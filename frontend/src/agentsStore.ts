@@ -56,7 +56,7 @@ export function subscribeAgents(notify: () => void): () => void {
     refreshAgents().catch(() => setState({ loaded: true }));
   }
   eventSocket.subscribe((event) => {
-    if (event.type === 'agent_created' || event.type === 'agent_deleted' || event.type === 'agent_status') {
+    if (event.type === 'agent_created' || event.type === 'agent_deleted' || event.type === 'agent_status' || event.type === 'agent_renamed') {
       scheduleRefresh();
     }
   });

@@ -5,6 +5,11 @@ import type { PanelKind } from './panels/types';
 
 export const SPAWN_EVENT = 'harness:spawn';
 
-export function spawnPanel(kind: PanelKind): void {
-  window.dispatchEvent(new CustomEvent(SPAWN_EVENT, { detail: kind }));
+export interface SpawnDetail {
+  kind: PanelKind;
+  agentId?: string;
+}
+
+export function spawnPanel(kind: PanelKind, agentId?: string): void {
+  window.dispatchEvent(new CustomEvent<SpawnDetail>(SPAWN_EVENT, { detail: { kind, agentId } }));
 }

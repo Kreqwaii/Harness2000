@@ -195,6 +195,15 @@ impl Repository {
         Ok(())
     }
 
+    pub async fn update_agent_name(&self, agent_id: &str, name: &str) -> Result<()> {
+        sqlx::query("UPDATE agents SET name = ? WHERE id = ?")
+            .bind(name)
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn delete_agent(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM agents WHERE id = ?")
             .bind(id)

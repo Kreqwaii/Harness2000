@@ -16,6 +16,10 @@ pub enum HarnessEvent {
     AgentDeleted {
         agent_id: String,
     },
+    AgentRenamed {
+        agent_id: String,
+        name: String,
+    },
     MessageSaved {
         agent_id: String,
         role: String,

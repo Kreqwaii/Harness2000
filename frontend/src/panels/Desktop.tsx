@@ -6,6 +6,7 @@ import { PanelContext, type PanelKind, type PanelState, PANEL_MIN_HEIGHT, PANEL_
 import { PanelContent } from './PanelContent';
 import { useAgents } from '../agentsStore';
 import { agentPanelTitle } from './types';
+import { eventSocket } from '../eventSocket';
 
 const DEFAULT_PANEL_WIDTH = 560;
 const DEFAULT_PANEL_HEIGHT = 420;
@@ -150,19 +151,28 @@ export function Desktop() {
   // Sidebar spawn requests arrive via the window event bus.
   useEffect(() => {
     const onSpawnEvent = (event: Event) => {
-      const kind = (event as CustomEvent<PanelKind>).detail;
-      if (kind === 'agent-chat') {
-        const agent = agents[0];
-        if (agent) {
-          spawn('agent-chat', agent.id);
-        }
-        return;
-      }
-      spawn(kind);
+      const { kind, agentId } = (event as CustomEvent<{ kind: PanelKind; agentId?: string }>).detail;
+      spawn(kind, agentId);
     };
     window.addEventListener(SPAWN_EVENT, onSpawnEvent);
     return () => window.removeEventListener(SPAWN_EVENT, onSpawnEvent);
-  }, [agents, spawn]);
+  }, [spawn]);
+
+  // Auto-titled chats: when the backend renames an agent, live-update the panel title.
+  useEffect(() => {
+    return eventSocket.subscribe((event) => {
+      if (event.type !== 'agent_renamed') {
+        return;
+      }
+      setPanels((current) =>
+        current.map((p) =>
+          p.kind === 'agent-chat' && p.agentId === event.agent_id
+            ? { ...p, title: agentPanelTitle(event.name) }
+            : p,
+        ),
+      );
+    });
+  }, []);
 
   // Global hotkeys: Ctrl+1..7 open panels, Ctrl+Shift+T tile, Ctrl+Shift+C cascade.
   useEffect(() => {
@@ -207,8 +217,8 @@ export function Desktop() {
       {panels.length === 0 && (
         <div className="desktop-hint">
           <div className="desktop-hint-title">Harness2000</div>
-          <div>Ctrl+1 · Agents&nbsp;&nbsp;Ctrl+2 · Main Chat&nbsp;&nbsp;Ctrl+3 · Providers</div>
-          <div>Ctrl+4 · Projects&nbsp;&nbsp;Ctrl+5 · Plugins&nbsp;&nbsp;Ctrl+Shift+T · Tile&nbsp;&nbsp;Ctrl+Shift+C · Cascade</div>
+          <div>Ctrl+1 · Agents&nbsp;&nbsp;Ctrl+2 · Providers&nbsp;&nbsp;Ctrl+3 · Projects</div>
+          <div>Ctrl+4 · Plugins&nbsp;&nbsp;Ctrl+Shift+T · Tile&nbsp;&nbsp;Ctrl+Shift+C · Cascade</div>
         </div>
       )}
       <PanelContext.Provider value={actions}>
@@ -224,7 +234,6 @@ export function Desktop() {
 
 const OPEN_ORDER: [PanelKind, boolean][] = [
   ['agents', false],
-  ['main-chat', false],
   ['providers', false],
   ['projects', false],
   ['plugins', false],
@@ -234,8 +243,6 @@ const OPEN_ORDER: [PanelKind, boolean][] = [
 
 function defaultTitle(kind: PanelKind): string {
   switch (kind) {
-    case 'main-chat':
-      return 'Main Chat';
     case 'agent-chat':
       return 'Agent Chat';
     case 'agents':

@@ -19,7 +19,6 @@ export function PanelContent({ panel, onSpawn }: { panel: PanelState; onSpawn: S
       return <AgentsPanel onSpawn={onSpawn} />;
     case 'agent-chat':
       return <AgentChatPanel agentId={panel.agentId ?? ''} />;
-    case 'main-chat':
     case 'graph':
       return <GraphPanel />;
     case 'providers':

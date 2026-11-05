@@ -158,6 +158,68 @@ impl Orchestrator {
         result
     }
 
+    /// Rename an agent in DB and broadcast the change.
+    pub async fn rename_agent(&self, agent_id: &str, name: &str) -> Result<()> {
+        self.repo.update_agent_name(agent_id, name).await?;
+        self.events.publish(HarnessEvent::AgentRenamed {
+            agent_id: agent_id.to_string(),
+            name: name.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Ask the LLM for a short chat title from the first user/assistant exchange.
+    /// Returns a fallback derived from the user message on any failure.
+    pub async fn generate_chat_title(&self, agent_id: &str, user_message: &str) -> Result<String> {
+        const TITLE_MAX_CHARS: usize = 60;
+
+        let fallback = || {
+            let mut t: String = user_message.chars().take(TITLE_MAX_CHARS).collect();
+            if user_message.chars().count() > TITLE_MAX_CHARS {
+                t.push('…');
+            }
+            t
+        };
+
+        let active = match self.resolve(agent_id).await {
+            Ok(a) => a,
+            Err(_) => return Ok(fallback()),
+        };
+
+        let prompt = format!(
+            "Generate a short title (3-6 words, no quotes, no trailing period) \
+             for a chat that starts with this message:\n\n{}",
+            user_message
+        );
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: prompt,
+        }];
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.llm.complete(&active.provider, &active.model, messages),
+        )
+        .await;
+
+        let title = match result {
+            Ok(Ok((content, _))) => {
+                let mut t = content.trim().trim_matches('"').to_string();
+                if t.chars().count() > TITLE_MAX_CHARS {
+                    t = t.chars().take(TITLE_MAX_CHARS).collect();
+                }
+                if t.is_empty() {
+                    fallback()
+                } else {
+                    t
+                }
+            }
+            _ => fallback(),
+        };
+
+        Ok(title)
+    }
+
     /// Build the full message history for an agent, appending a new user message.
     pub async fn build_context(
         &self,

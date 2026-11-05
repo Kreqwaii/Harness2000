@@ -18,7 +18,6 @@ export interface PanelBounds {
 }
 
 export type PanelKind =
-  | 'main-chat'
   | 'agent-chat'
   | 'agents'
   | 'projects'

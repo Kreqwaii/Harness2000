@@ -52,6 +52,7 @@ export type HarnessEvent =
   | { type: 'agent_status'; agent_id: string; status: string }
   | { type: 'agent_created'; agent_id: string; name: string }
   | { type: 'agent_deleted'; agent_id: string }
+  | { type: 'agent_renamed'; agent_id: string; name: string }
   | { type: 'message_saved'; agent_id: string; role: string; message_id: string }
   | { type: 'provider_changed'; provider_id: string }
   | { type: 'conversation_rewound'; agent_id: string; message_id: string };

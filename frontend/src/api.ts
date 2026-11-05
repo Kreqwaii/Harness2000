@@ -35,6 +35,8 @@ export const createAgent = (data: { name: string; provider_id: string; model: st
   request<Agent>('/agents', { method: 'POST', body: JSON.stringify(data) });
 export const deleteAgent = (id: string) =>
   request<void>(`/agents/${id}`, { method: 'DELETE' });
+export const renameAgent = (id: string, name: string) =>
+  request<void>(`/agents/${id}/rename`, { method: 'POST', body: JSON.stringify({ name }) });
 export const getConversation = (agentId: string) =>
   request<Message[]>(`/agents/${agentId}/conversation`);
 export const clearConversation = (agentId: string) =>

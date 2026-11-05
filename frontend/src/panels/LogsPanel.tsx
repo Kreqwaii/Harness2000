@@ -19,6 +19,8 @@ function describe(event: HarnessEvent): string {
       return `agent created: ${event.name} (${event.agent_id.slice(0, 8)})`;
     case 'agent_deleted':
       return `agent deleted: ${event.agent_id.slice(0, 8)}`;
+    case 'agent_renamed':
+      return `agent renamed to "${event.name}" (${event.agent_id.slice(0, 8)})`;
     case 'message_saved':
       return `message saved (${event.role}) for ${event.agent_id.slice(0, 8)}`;
     case 'provider_changed':

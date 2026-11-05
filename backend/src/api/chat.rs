@@ -37,6 +37,7 @@ async fn run_completion(
     agent_id: String,
     user_content: String,
 ) -> EventStream {
+    let first_user_message = user_content.clone();
     let fail = |msg: String| -> EventStream {
         vec![Ok(Event::default().event("error").data(msg))]
     };
@@ -149,6 +150,19 @@ async fn run_completion(
     };
 
     state.orchestrator.set_status(&agent_id, "idle").await.ok();
+
+    // Auto-name new chats: temp-named agents (prefix "chat-") get a title from
+    // the LLM based on the first exchange.
+    if let Some(agent) = state.repo.get_agent(&agent_id).await.ok().flatten() {
+        if agent.name.starts_with("chat-") {
+            let title = state
+                .orchestrator
+                .generate_chat_title(&agent_id, &first_user_message)
+                .await
+                .unwrap_or_else(|_| "New chat".to_string());
+            state.orchestrator.rename_agent(&agent_id, &title).await.ok();
+        }
+    }
 
     state
         .orchestrator

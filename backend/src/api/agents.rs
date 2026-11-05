@@ -24,6 +24,7 @@ pub fn router() -> Router<AgentState> {
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/:id", get(get_agent).delete(delete_agent))
         .route("/api/agents/:id/status", post(update_status))
+        .route("/api/agents/:id/rename", post(rename_agent))
         .route(
             "/api/agents/:id/conversation",
             get(get_conversation).delete(clear_conversation),
@@ -106,6 +107,27 @@ async fn update_status(
     Json(data): Json<StatusUpdate>,
 ) -> impl IntoResponse {
     match state.orchestrator.set_status(&id, &data.status).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenameRequest {
+    name: String,
+}
+
+/// POST /api/agents/:id/rename — change the agent (chat) display name.
+async fn rename_agent(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+    Json(data): Json<RenameRequest>,
+) -> impl IntoResponse {
+    let name = data.name.trim().to_string();
+    if name.is_empty() {
+        return error_response("Name must not be empty");
+    }
+    match state.orchestrator.rename_agent(&id, &name).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(&e.to_string()),
     }
