@@ -474,13 +474,17 @@ textarea {
 .chat-input-row {
   display: flex;
   gap: 6px;
-  align-items: flex-end;
+  align-items: stretch;
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
 
 .chat-input-row textarea {
   flex: 1;
+}
+
+.chat-input-row button {
+  align-self: stretch;
 }
 
 /* --- Logs --- */
