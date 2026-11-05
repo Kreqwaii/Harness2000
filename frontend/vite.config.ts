@@ -6,8 +6,8 @@ const BACKEND_PORT = 3000;
 export default defineConfig({
   plugins: [react()],
   server: {
-    // IPv4-only: браузер идет на 127.0.0.1, а без хоста Node вешает ::1 и каждый запрос теряет ~2с на fallback
-    host: '127.0.0.1',
+    // Слушать оба стека (IPv4+IPv6): нет fallback-задержек ни с 127.0.0.1, ни с ::1
+    host: true,
     proxy: {
       '/api': `http://127.0.0.1:${BACKEND_PORT}`,
       '/ws': {

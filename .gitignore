@@ -1,5 +1,7 @@
 node_modules/
 dist/
-target/
+# backend/target внутри backend/
+backend/target/
+Cargo.lock.orig
 *.log
 .env

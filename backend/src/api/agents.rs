@@ -1,0 +1,139 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::db::{CreateAgent, Repository};
+use crate::events::HarnessEvent;
+use crate::orchestrator::Orchestrator;
+
+/// Shared application state for all API routes.
+#[derive(Clone)]
+pub struct AgentState {
+    pub repo: Repository,
+    pub orchestrator: Orchestrator,
+}
+
+pub fn router() -> Router<AgentState> {
+    Router::new()
+        .route("/api/agents", get(list_agents).post(create_agent))
+        .route("/api/agents/:id", get(get_agent).delete(delete_agent))
+        .route("/api/agents/:id/status", post(update_status))
+        .route(
+            "/api/agents/:id/conversation",
+            get(get_conversation).delete(clear_conversation),
+        )
+        .route("/api/agents/:id/rewind", post(rewind_conversation))
+}
+
+#[derive(Deserialize)]
+struct RewindRequest {
+    message_id: String,
+}
+
+/// Rewind conversation to a message: everything after it is deleted.
+async fn rewind_conversation(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+    Json(data): Json<RewindRequest>,
+) -> impl IntoResponse {
+    match state.repo.rewind_conversation(&id, &data.message_id).await {
+        Ok(deleted) => {
+            state.orchestrator.publish_event(HarnessEvent::ConversationRewound {
+                agent_id: id,
+                message_id: data.message_id,
+            });
+            (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+        }
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    project_id: Option<String>,
+}
+
+async fn list_agents(
+    State(state): State<AgentState>,
+    Query(query): Query<ListQuery>,
+) -> impl IntoResponse {
+    match state.repo.list_agents(query.project_id.as_deref()).await {
+        Ok(agents) => (StatusCode::OK, Json(agents)).into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+async fn get_agent(Path(id): Path<String>, State(state): State<AgentState>) -> impl IntoResponse {
+    match state.repo.get_agent(&id).await {
+        Ok(Some(agent)) => (StatusCode::OK, Json(agent)).into_response(),
+        Ok(None) => not_found("Agent not found"),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+async fn create_agent(
+    State(state): State<AgentState>,
+    Json(data): Json<CreateAgent>,
+) -> impl IntoResponse {
+    match state.orchestrator.create_agent(data).await {
+        Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+async fn delete_agent(Path(id): Path<String>, State(state): State<AgentState>) -> impl IntoResponse {
+    match state.orchestrator.delete_agent(&id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusUpdate {
+    status: String,
+}
+
+async fn update_status(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+    Json(data): Json<StatusUpdate>,
+) -> impl IntoResponse {
+    match state.orchestrator.set_status(&id, &data.status).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+async fn get_conversation(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+) -> impl IntoResponse {
+    match state.repo.get_conversation(&id).await {
+        Ok(messages) => (StatusCode::OK, Json(messages)).into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+async fn clear_conversation(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+) -> impl IntoResponse {
+    match state.repo.delete_conversation(&id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+fn error_response(message: &str) -> axum::response::Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": message}))).into_response()
+}
+
+fn not_found(message: &str) -> axum::response::Response {
+    (StatusCode::NOT_FOUND, Json(json!({"error": message}))).into_response()
+}

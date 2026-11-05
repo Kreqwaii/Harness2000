@@ -1,0 +1,330 @@
+use sqlx::SqlitePool;
+use anyhow::Result;
+use chrono::Utc;
+use uuid::Uuid;
+
+use super::models::*;
+
+#[derive(Clone)]
+pub struct Repository {
+    pool: SqlitePool,
+}
+
+impl Repository {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    // Provider CRUD
+    pub async fn create_provider(&self, data: CreateProvider) -> Result<Provider> {
+        let created_at = Utc::now().to_rfc3339();
+
+        let provider = Provider {
+            id: Uuid::new_v4().to_string(),
+            name: data.name,
+            base_url: data.base_url,
+            api_key: data.api_key,
+            default_model: data.default_model,
+            created_at: created_at.clone(),
+        };
+
+        sqlx::query(
+            "INSERT INTO providers (id, name, base_url, api_key, default_model, created_at) 
+             VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&provider.id)
+        .bind(&provider.name)
+        .bind(&provider.base_url)
+        .bind(&provider.api_key)
+        .bind(&provider.default_model)
+        .bind(&provider.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(provider)
+    }
+
+    pub async fn get_provider(&self, id: &str) -> Result<Option<Provider>> {
+        let provider = sqlx::query_as::<_, Provider>(
+            "SELECT * FROM providers WHERE id = ?"
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(provider)
+    }
+
+    pub async fn list_providers(&self) -> Result<Vec<Provider>> {
+        let providers = sqlx::query_as::<_, Provider>(
+            "SELECT * FROM providers ORDER BY created_at DESC"
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(providers)
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM providers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    // Project CRUD
+    pub async fn create_project(&self, data: CreateProject) -> Result<Project> {
+        let project = Project {
+            id: Uuid::new_v4().to_string(),
+            name: data.name,
+            memory_path: data.memory_path,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        sqlx::query(
+            "INSERT INTO projects (id, name, memory_path, created_at) VALUES (?, ?, ?, ?)"
+        )
+        .bind(&project.id)
+        .bind(&project.name)
+        .bind(&project.memory_path)
+        .bind(&project.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(project)
+    }
+
+    pub async fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        let project = sqlx::query_as::<_, Project>(
+            "SELECT * FROM projects WHERE id = ?"
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(project)
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        let projects = sqlx::query_as::<_, Project>(
+            "SELECT * FROM projects ORDER BY created_at DESC"
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(projects)
+    }
+
+    pub async fn delete_project(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    // Agent CRUD
+    pub async fn create_agent(&self, data: CreateAgent) -> Result<Agent> {
+        let agent = Agent {
+            id: Uuid::new_v4().to_string(),
+            project_id: data.project_id,
+            provider_id: data.provider_id,
+            model: data.model,
+            name: data.name,
+            status: "idle".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        sqlx::query(
+            "INSERT INTO agents (id, project_id, provider_id, model, name, status, created_at) 
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&agent.id)
+        .bind(&agent.project_id)
+        .bind(&agent.provider_id)
+        .bind(&agent.model)
+        .bind(&agent.name)
+        .bind(&agent.status)
+        .bind(&agent.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(agent)
+    }
+
+    pub async fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
+        let agent = sqlx::query_as::<_, Agent>(
+            "SELECT * FROM agents WHERE id = ?"
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(agent)
+    }
+
+    pub async fn list_agents(&self, project_id: Option<&str>) -> Result<Vec<Agent>> {
+        let agents = if let Some(proj_id) = project_id {
+            sqlx::query_as::<_, Agent>(
+                "SELECT * FROM agents WHERE project_id = ? ORDER BY created_at DESC"
+            )
+            .bind(proj_id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, Agent>(
+                "SELECT * FROM agents ORDER BY created_at DESC"
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        Ok(agents)
+    }
+
+    pub async fn update_agent_status(&self, id: &str, status: &str) -> Result<()> {
+        sqlx::query("UPDATE agents SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_agent(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM agents WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    // Message CRUD
+    pub async fn create_message(&self, data: CreateMessage) -> Result<Message> {
+        let message = Message {
+            id: Uuid::new_v4().to_string(),
+            agent_id: data.agent_id,
+            role: data.role,
+            content: data.content,
+            thinking: data.thinking,
+            timestamp: Utc::now().to_rfc3339(),
+        };
+
+        sqlx::query(
+            "INSERT INTO messages (id, agent_id, role, content, thinking, timestamp) 
+             VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&message.id)
+        .bind(&message.agent_id)
+        .bind(&message.role)
+        .bind(&message.content)
+        .bind(&message.thinking)
+        .bind(&message.timestamp)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(message)
+    }
+
+    pub async fn get_conversation(&self, agent_id: &str) -> Result<Vec<Message>> {
+        let messages = sqlx::query_as::<_, Message>(
+            "SELECT * FROM messages WHERE agent_id = ? ORDER BY timestamp ASC"
+        )
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(messages)
+    }
+
+    pub async fn delete_conversation(&self, agent_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM messages WHERE agent_id = ?")
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Rewind: delete all messages strictly after `message_id` (inclusive of nothing,
+    /// the target message itself stays). Returns number of deleted messages.
+    pub async fn rewind_conversation(&self, agent_id: &str, message_id: &str) -> Result<u64> {
+        let target: Option<(String,)> = sqlx::query_as(
+            "SELECT timestamp FROM messages WHERE id = ? AND agent_id = ?",
+        )
+        .bind(message_id)
+        .bind(agent_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let (target_ts,) = target
+            .ok_or_else(|| anyhow::anyhow!("Message not found: {}", message_id))?;
+
+        let result = sqlx::query(
+            "DELETE FROM messages WHERE agent_id = ? AND timestamp > ?",
+        )
+        .bind(agent_id)
+        .bind(target_ts)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
+    // Layout CRUD
+    pub async fn save_layout(&self, name: String, config_json: String) -> Result<Layout> {
+        let layout = Layout {
+            id: Uuid::new_v4().to_string(),
+            name,
+            config_json,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        sqlx::query(
+            "INSERT INTO layouts (id, name, config_json, created_at) VALUES (?, ?, ?, ?)"
+        )
+        .bind(&layout.id)
+        .bind(&layout.name)
+        .bind(&layout.config_json)
+        .bind(&layout.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(layout)
+    }
+
+    pub async fn get_layout(&self, id: &str) -> Result<Option<Layout>> {
+        let layout = sqlx::query_as::<_, Layout>(
+            "SELECT * FROM layouts WHERE id = ?"
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(layout)
+    }
+
+    pub async fn list_layouts(&self) -> Result<Vec<Layout>> {
+        let layouts = sqlx::query_as::<_, Layout>(
+            "SELECT * FROM layouts ORDER BY created_at DESC"
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(layouts)
+    }
+
+    pub async fn delete_layout(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM layouts WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(())
+    }
+}
