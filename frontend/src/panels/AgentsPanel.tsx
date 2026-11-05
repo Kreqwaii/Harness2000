@@ -1,6 +1,7 @@
 // Agents list: statuses, open chat, create agent.
 
 import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import * as api from '../api';
 import { useAgents } from '../agentsStore';
 import type { Provider } from '../types';
@@ -82,8 +83,8 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
             <button className="panel-btn" onClick={() => onSpawn('agent-chat', agent.id)}>
               Open
             </button>
-            <button className="panel-btn panel-btn-close" onClick={() => onDelete(agent.id)}>
-              ×
+            <button className="panel-btn panel-btn-close" title="Delete agent" onClick={() => onDelete(agent.id)}>
+              <X size={12} strokeWidth={2.2} />
             </button>
           </div>
         ))}

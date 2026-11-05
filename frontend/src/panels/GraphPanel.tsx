@@ -1,6 +1,7 @@
 // Graph viewer: agents ↔ providers topology (placeholder until ReactFlow milestone).
 
 import { useEffect, useState } from 'react';
+import { MoveRight } from 'lucide-react';
 import * as api from '../api';
 import { useAgents } from '../agentsStore';
 import type { Provider } from '../types';
@@ -21,7 +22,7 @@ export function GraphPanel() {
         <div key={agent.id} className="graph-node">
           <span className={`status-dot status-${agent.status}`} />
           <span className="agent-name">{agent.name}</span>
-          <span className="graph-arrow">→</span>
+          <MoveRight className="graph-arrow" size={13} strokeWidth={2} />
           <span className="agent-model">{providerName(agent.provider_id)} · {agent.model}</span>
         </div>
       ))}

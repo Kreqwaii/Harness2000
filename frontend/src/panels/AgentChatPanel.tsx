@@ -1,6 +1,7 @@
 // Chat with a single agent: live thinking + content streaming via SSE.
 
 import { useEffect, useRef, useState } from 'react';
+import { History } from 'lucide-react';
 import * as api from '../api';
 import { streamAgentMessage } from '../stream';
 import { eventSocket } from '../eventSocket';
@@ -172,11 +173,11 @@ function ChatEntry({
       )}
       <div className="chat-text">
         {content}
-        {live && <span className="caret">▍</span>}
+        {live && <span className="caret" />}
       </div>
       {onRewind && !live && (
         <button className="rewind-btn" title="Rewind context to this message" onClick={onRewind}>
-          ⏪
+          <History size={13} strokeWidth={2.2} />
         </button>
       )}
     </div>

@@ -1,6 +1,7 @@
 // Providers config: base URL + API key + default model.
 
 import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import * as api from '../api';
 import type { Provider } from '../types';
 
@@ -67,8 +68,8 @@ export function ProvidersPanel() {
             <span className="provider-key" title={provider.api_key}>
               {provider.api_key === '' ? '—' : MASK}
             </span>
-            <button className="panel-btn panel-btn-close" onClick={() => onDelete(provider.id)}>
-              ×
+            <button className="panel-btn panel-btn-close" title="Delete provider" onClick={() => onDelete(provider.id)}>
+              <X size={12} strokeWidth={2.2} />
             </button>
           </div>
         ))}

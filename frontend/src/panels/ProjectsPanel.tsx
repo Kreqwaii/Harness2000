@@ -1,6 +1,7 @@
 // Projects catalog.
 
 import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import * as api from '../api';
 import type { Project } from '../types';
 
@@ -50,8 +51,8 @@ export function ProjectsPanel() {
           <div key={project.id} className="agent-row">
             <span className="agent-name">{project.name}</span>
             <span className="agent-model">{project.memory_path ?? ''}</span>
-            <button className="panel-btn panel-btn-close" onClick={() => onDelete(project.id)}>
-              ×
+            <button className="panel-btn panel-btn-close" title="Delete project" onClick={() => onDelete(project.id)}>
+              <X size={12} strokeWidth={2.2} />
             </button>
           </div>
         ))}

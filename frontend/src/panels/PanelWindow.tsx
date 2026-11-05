@@ -1,6 +1,7 @@
 // A single floating window: titlebar with drag, edges with resize.
 
 import { useCallback, useRef } from 'react';
+import { Minus, X } from 'lucide-react';
 import type { PanelState } from './types';
 import { PANEL_RESIZE_HANDLE, PANEL_TITLEBAR_HEIGHT, usePanelActions } from './types';
 import type { ReactNode } from 'react';
@@ -114,10 +115,10 @@ export function PanelWindow({ panel, children }: { panel: PanelState; children: 
       >
         <span className="panel-title">{panel.title}</span>
         <button className="panel-btn" title="Minimize" onClick={() => actions.toggleMinimize(panel.id)}>
-          –
+          <Minus size={12} strokeWidth={2.2} />
         </button>
         <button className="panel-btn panel-btn-close" title="Close" onClick={() => actions.close(panel.id)}>
-          ×
+          <X size={12} strokeWidth={2.2} />
         </button>
       </div>
       <div className="panel-body">{children}</div>
