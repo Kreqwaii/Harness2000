@@ -251,29 +251,32 @@ impl Repository {
         Ok(())
     }
 
-    /// Rewind: delete all messages strictly after `message_id` (inclusive of nothing,
-    /// the target message itself stays). Returns number of deleted messages.
-    pub async fn rewind_conversation(&self, agent_id: &str, message_id: &str) -> Result<u64> {
-        let target: Option<(String,)> = sqlx::query_as(
-            "SELECT timestamp FROM messages WHERE id = ? AND agent_id = ?",
+    /// Rewind: delete the target message AND everything after it (Antigravity-style:
+    /// the user's message is removed from history and returned for editing in the input box).
+    /// Only user messages can be rewound. Returns the deleted user message content.
+    pub async fn rewind_conversation(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<String> {
+        let target: Option<(String, String)> = sqlx::query_as(
+            "SELECT timestamp, content FROM messages WHERE id = ? AND agent_id = ? AND role = 'user'",
         )
         .bind(message_id)
         .bind(agent_id)
         .fetch_optional(&self.pool)
         .await?;
 
-        let (target_ts,) = target
-            .ok_or_else(|| anyhow::anyhow!("Message not found: {}", message_id))?;
+        let (target_ts, content) = target
+            .ok_or_else(|| anyhow::anyhow!("User message not found: {}", message_id))?;
 
-        let result = sqlx::query(
-            "DELETE FROM messages WHERE agent_id = ? AND timestamp > ?",
-        )
-        .bind(agent_id)
-        .bind(target_ts)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("DELETE FROM messages WHERE agent_id = ? AND timestamp >= ?")
+            .bind(agent_id)
+            .bind(target_ts)
+            .execute(&self.pool)
+            .await?;
 
-        Ok(result.rows_affected())
+        Ok(content)
     }
 
     // Layout CRUD

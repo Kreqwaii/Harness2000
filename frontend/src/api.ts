@@ -40,7 +40,7 @@ export const getConversation = (agentId: string) =>
 export const clearConversation = (agentId: string) =>
   request<void>(`/agents/${agentId}/conversation`, { method: 'DELETE' });
 export const rewindConversation = (agentId: string, messageId: string) =>
-  request<{ deleted: number }>(`/agents/${agentId}/rewind`, {
+  request<{ content: string }>(`/agents/${agentId}/rewind`, {
     method: 'POST',
     body: JSON.stringify({ message_id: messageId }),
   });

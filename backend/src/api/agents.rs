@@ -36,19 +36,20 @@ struct RewindRequest {
     message_id: String,
 }
 
-/// Rewind conversation to a message: everything after it is deleted.
+/// Rewind conversation to a user message: the message itself and everything after
+/// it is deleted; its content is returned so the UI can put it back into the input box.
 async fn rewind_conversation(
     Path(id): Path<String>,
     State(state): State<AgentState>,
     Json(data): Json<RewindRequest>,
 ) -> impl IntoResponse {
     match state.repo.rewind_conversation(&id, &data.message_id).await {
-        Ok(deleted) => {
+        Ok(content) => {
             state.orchestrator.publish_event(HarnessEvent::ConversationRewound {
                 agent_id: id,
                 message_id: data.message_id,
             });
-            (StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()
+            (StatusCode::OK, Json(json!({ "content": content }))).into_response()
         }
         Err(e) => error_response(&e.to_string()),
     }

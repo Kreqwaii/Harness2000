@@ -87,9 +87,17 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
   const onRewind = async (messageId: string) => {
     setStreaming(false);
     setLive(null);
-    await api.rewindConversation(agentId, messageId);
-    const updated = await api.getConversation(agentId);
-    setHistory(updated);
+    try {
+      const { content } = await api.rewindConversation(agentId, messageId);
+      // Antigravity-style: rewound user text goes back to the input for editing.
+      setInput(content);
+      const updated = await api.getConversation(agentId);
+      setHistory(updated);
+      stickToBottom.current = true;
+    } catch {
+      // Rewound message already gone (e.g. second click) — just refresh.
+      api.getConversation(agentId).then(setHistory).catch(() => {});
+    }
   };
 
   return (
@@ -108,7 +116,8 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
             content={message.content}
             thinking={message.thinking}
             showThinking={showThinking}
-            onRewind={() => onRewind(message.id)}
+            // Rewind (Antigravity-style) is only available on user messages.
+            onRewind={message.role === 'user' ? () => onRewind(message.id) : undefined}
           />
         ))}
         {live && (
