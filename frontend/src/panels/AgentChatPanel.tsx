@@ -105,7 +105,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     <div className="fill-column">
       <div className="chat-toolbar">
         <button className="panel-btn" onClick={() => setShowThinking((v) => !v)}>
-          {showThinking ? 'Hide thinking' : 'Show thinking'}
+          {showThinking ? 'Hide thoughts' : 'Show thoughts'}
         </button>
         {streaming && <span className="streaming-badge">streaming…</span>}
       </div>
@@ -167,7 +167,7 @@ function ChatEntry({
     <div className={`chat-entry chat-${role}`}>
       {showThinking && thinking !== null && thinking !== '' && (
         <details className="thinking-block" open={live}>
-          <summary>thinking</summary>
+          <summary>thoughts</summary>
           <div className="thinking-text">{thinking}</div>
         </details>
       )}
