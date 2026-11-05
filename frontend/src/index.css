@@ -467,8 +467,7 @@ textarea {
   max-height: 200px;
   overflow-y: auto;
   margin-top: 4px;
-  padding: 6px 0 2px 12px;
-  border-left: 2px solid var(--accent-dim);
+  padding: 6px 0 2px 4px;
 }
 
 .chat-input-row {
