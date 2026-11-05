@@ -89,7 +89,7 @@ export function ProvidersPanel() {
     <div className="fill-column">
       <div className="agent-create">
         <input placeholder="Name" value={name} onChange={(e) => setName(e.target.value)} />
-        <input placeholder="Base URL (https://…/v1)" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
+        <input placeholder="Base URL" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
         <input placeholder="API key" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
         <button onClick={onCreate}>Add</button>
       </div>
