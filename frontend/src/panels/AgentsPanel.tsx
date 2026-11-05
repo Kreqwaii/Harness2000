@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import * as api from '../api';
 import { useAgents } from '../agentsStore';
+import { isTempChatName } from './types';
 import type { Provider } from '../types';
 import type { PanelKind } from './types';
 
@@ -78,7 +79,7 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
         {agents.map((agent) => (
           <div key={agent.id} className="agent-row">
             <span className={`status-dot status-${agent.status ?? statuses[agent.id]}`} />
-            <span className="agent-name">{agent.name}</span>
+            <span className="agent-name">{isTempChatName(agent.name) ? 'New chat…' : agent.name}</span>
             <span className="agent-model">{agent.model}</span>
             <button className="panel-btn" onClick={() => onSpawn('agent-chat', agent.id)}>
               Open
