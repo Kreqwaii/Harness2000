@@ -60,15 +60,9 @@ export function agentPanelTitle(name: string): string {
   return `Chat · ${name}`;
 }
 
-// Временное имя до первого ответа LLM — в UI показываем пустой титул, не техничку.
-export const TEMP_CHAT_PREFIX = 'chat-';
-
-export function isTempChatName(name: string): boolean {
-  return name.startsWith(TEMP_CHAT_PREFIX);
-}
-
+// Unnamed chats (empty name until the LLM titles them) show no technical placeholder.
 export function agentChatTitle(name: string | undefined): string {
-  if (!name || isTempChatName(name)) {
+  if (!name || name.trim() === '') {
     return '';
   }
   return agentPanelTitle(name);

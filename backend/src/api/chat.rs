@@ -73,10 +73,11 @@ async fn run_completion(
 
     state.orchestrator.set_status(&agent_id, "thinking").await.ok();
 
-    // Auto-name new chats BEFORE the main reply: temp-named agents (prefix "chat-")
-    // get an LLM-generated title first, so the panel is named before tokens arrive.
+    // Auto-name new chats BEFORE the main reply: unnamed agents (empty name = "needs
+    // auto-title") get an LLM-generated title first, so the panel is named before
+    // tokens arrive.
     if let Some(agent) = state.repo.get_agent(&agent_id).await.ok().flatten() {
-        if agent.name.starts_with("chat-") {
+        if agent.name.trim().is_empty() {
             let title = state
                 .orchestrator
                 .generate_chat_title(&agent_id, &first_user_message)

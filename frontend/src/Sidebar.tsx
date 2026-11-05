@@ -18,8 +18,6 @@ const TABS: { kind: PanelKind; label: string; hotkey: string }[] = [
   { kind: 'logs', label: 'Logs', hotkey: '7' },
 ];
 
-const TEMP_CHAT_PREFIX = 'chat-';
-
 export function Sidebar({ onSpawn }: SidebarProps) {
   const onNewChat = async () => {
     try {
@@ -30,11 +28,10 @@ export function Sidebar({ onSpawn }: SidebarProps) {
         return;
       }
       const provider = providers[0];
-      // Temp name (prefix "chat-") signals the backend to auto-title this chat
-      // after the first exchange.
-      const tempName = `${TEMP_CHAT_PREFIX}${Date.now()}`;
+      // Empty name marks "needs auto-title"; the backend names the chat via LLM
+      // after the first exchange. UI never shows a technical placeholder name.
       const agent = await api.createAgent({
-        name: tempName,
+        name: '',
         provider_id: provider.id,
         model: provider.default_model || 'default',
       });

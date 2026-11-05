@@ -5,7 +5,7 @@ import { SPAWN_EVENT } from '../spawnBus';
 import { PanelContext, type PanelKind, type PanelState, PANEL_MIN_HEIGHT, PANEL_MIN_WIDTH } from './types';import { PanelWindow } from './PanelWindow';
 import { PanelContent } from './PanelContent';
 import { useAgents } from '../agentsStore';
-import { agentPanelTitle, agentChatTitle, isTempChatName } from './types';
+import { agentPanelTitle, agentChatTitle } from './types';
 import { eventSocket } from '../eventSocket';
 
 const DEFAULT_PANEL_WIDTH = 560;
@@ -164,12 +164,10 @@ export function Desktop() {
       if (event.type !== 'agent_renamed') {
         return;
       }
-      // Temp names (chat-...) are technical — don't surface them as titles.
-      const newTitle = isTempChatName(event.name) ? '' : agentPanelTitle(event.name);
       setPanels((current) =>
         current.map((p) =>
           p.kind === 'agent-chat' && p.agentId === event.agent_id
-            ? { ...p, title: newTitle }
+            ? { ...p, title: agentPanelTitle(event.name) }
             : p,
         ),
       );
