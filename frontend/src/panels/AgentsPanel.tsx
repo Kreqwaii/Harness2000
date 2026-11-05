@@ -23,7 +23,6 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
       setProviders(all);
       if (all.length > 0 && providerId === NO_PROVIDER) {
         setProviderId(all[0].id);
-        setModel(all[0].default_model);
       }
     }).catch((e) => setError(String(e)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -39,7 +38,7 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
       const agent = await api.createAgent({
         name: name.trim(),
         provider_id: providerId,
-        model: model.trim() || providers.find((p) => p.id === providerId)?.default_model || 'default',
+        model: model.trim(),
       });
       setName('');
       onSpawn('agent-chat', agent.id);
@@ -56,13 +55,7 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
     <div className="fill-column">
       <div className="agent-create">
         <input placeholder="Agent name" value={name} onChange={(e) => setName(e.target.value)} />
-        <select value={providerId} onChange={(e) => {
-          setProviderId(e.target.value);
-          const provider = providers.find((p) => p.id === e.target.value);
-          if (provider) {
-            setModel(provider.default_model);
-          }
-        }}>
+        <select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
           {providers.length === 0 && <option value="">No providers yet</option>}
           {providers.map((provider) => (
             <option key={provider.id} value={provider.id}>

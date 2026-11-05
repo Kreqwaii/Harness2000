@@ -19,11 +19,11 @@ pub async fn init_database(database_url: &str) -> Result<SqlitePool> {
 }
 
 async fn run_migrations(pool: &SqlitePool) -> Result<()> {
-    let migration_sql = include_str!("../../migrations/001_initial_schema.sql");
-    
-    sqlx::query(migration_sql)
-        .execute(pool)
-        .await?;
+    let initial_sql = include_str!("../../migrations/001_initial_schema.sql");
+    sqlx::query(initial_sql).execute(pool).await?;
+
+    let drop_default_model_sql = include_str!("../../migrations/002_drop_provider_default_model.sql");
+    sqlx::query(drop_default_model_sql).execute(pool).await?;
 
     tracing::info!("Database migrations completed");
     Ok(())

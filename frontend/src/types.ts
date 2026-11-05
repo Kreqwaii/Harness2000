@@ -5,7 +5,6 @@ export interface Provider {
   name: string;
   base_url: string;
   api_key: string;
-  default_model: string;
   created_at: string;
 }
 

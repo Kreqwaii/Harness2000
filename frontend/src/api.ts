@@ -24,6 +24,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const listProviders = () => request<Provider[]>('/providers');
 export const createProvider = (data: Omit<Provider, 'id' | 'created_at'>) =>
   request<Provider>('/providers', { method: 'POST', body: JSON.stringify(data) });
+export const updateProvider = (id: string, data: Omit<Provider, 'id' | 'created_at'>) =>
+  request<void>(`/providers/${id}`, { method: 'PUT', body: JSON.stringify(data) });
 export const deleteProvider = (id: string) =>
   request<void>(`/providers/${id}`, { method: 'DELETE' });
 

@@ -33,7 +33,7 @@ export function Sidebar({ onSpawn }: SidebarProps) {
       const agent = await api.createAgent({
         name: '',
         provider_id: provider.id,
-        model: provider.default_model || 'default',
+        model: 'default',
       });
       onSpawn('agent-chat', agent.id);
     } catch {

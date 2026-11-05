@@ -7,7 +7,6 @@ pub struct Provider {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
-    pub default_model: String,
     pub created_at: String,
 }
 
@@ -16,7 +15,13 @@ pub struct CreateProvider {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
-    pub default_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProvider {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

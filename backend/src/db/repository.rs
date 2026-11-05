@@ -24,24 +24,32 @@ impl Repository {
             name: data.name,
             base_url: data.base_url,
             api_key: data.api_key,
-            default_model: data.default_model,
             created_at: created_at.clone(),
         };
 
         sqlx::query(
-            "INSERT INTO providers (id, name, base_url, api_key, default_model, created_at) 
-             VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO providers (id, name, base_url, api_key, created_at) VALUES (?, ?, ?, ?, ?)"
         )
         .bind(&provider.id)
         .bind(&provider.name)
         .bind(&provider.base_url)
         .bind(&provider.api_key)
-        .bind(&provider.default_model)
         .bind(&provider.created_at)
         .execute(&self.pool)
         .await?;
 
         Ok(provider)
+    }
+
+    pub async fn update_provider(&self, id: &str, data: UpdateProvider) -> Result<()> {
+        sqlx::query("UPDATE providers SET name = ?, base_url = ?, api_key = ? WHERE id = ?")
+            .bind(&data.name)
+            .bind(&data.base_url)
+            .bind(&data.api_key)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn get_provider(&self, id: &str) -> Result<Option<Provider>> {

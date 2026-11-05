@@ -299,6 +299,28 @@ textarea {
   white-space: nowrap;
 }
 
+.provider-key {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-edit {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.provider-edit input {
+  flex: 1 1 160px;
+}
+
+.provider-edit-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
 .plugin-row {
   padding: 8px;
   border-bottom: 1px solid var(--border);
