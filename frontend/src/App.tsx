@@ -14,8 +14,8 @@ export function App() {
     return () => eventSocket.close();
   }, []);
 
-  const onSidebarSpawn = useCallback((kind: PanelKind) => {
-    spawnPanel(kind);
+  const onSidebarSpawn = useCallback((kind: PanelKind, agentId?: string) => {
+    spawnPanel(kind, agentId);
   }, []);
 
   return (
