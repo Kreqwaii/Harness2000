@@ -8,7 +8,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::db::{CreateAgent, Repository};
+use crate::db::{CreateAgent, Repository, UpdateAgentConfig};
 use crate::events::HarnessEvent;
 use crate::orchestrator::Orchestrator;
 
@@ -22,7 +22,10 @@ pub struct AgentState {
 pub fn router() -> Router<AgentState> {
     Router::new()
         .route("/api/agents", get(list_agents).post(create_agent))
-        .route("/api/agents/:id", get(get_agent).delete(delete_agent))
+        .route(
+            "/api/agents/:id",
+            get(get_agent).patch(patch_agent).delete(delete_agent),
+        )
         .route("/api/agents/:id/status", post(update_status))
         .route("/api/agents/:id/rename", post(rename_agent))
         .route(
@@ -30,6 +33,7 @@ pub fn router() -> Router<AgentState> {
             get(get_conversation).delete(clear_conversation),
         )
         .route("/api/agents/:id/rewind", post(rewind_conversation))
+        .route("/api/agents/:id/stop", post(stop_agent))
 }
 
 #[derive(Deserialize)]
@@ -54,6 +58,12 @@ async fn rewind_conversation(
         }
         Err(e) => error_response(&e.to_string()),
     }
+}
+
+/// POST /api/agents/:id/stop — abort the agent's running generation immediately.
+async fn stop_agent(Path(id): Path<String>, State(state): State<AgentState>) -> impl IntoResponse {
+    state.orchestrator.request_stop(&id).await;
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -85,6 +95,60 @@ async fn create_agent(
 ) -> impl IntoResponse {
     match state.orchestrator.create_agent(data).await {
         Ok(agent) => (StatusCode::CREATED, Json(agent)).into_response(),
+        Err(e) => error_response(&e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentPatch {
+    model: Option<String>,
+    reasoning: Option<String>,
+    project_id: Option<String>,
+    tools_mode: Option<String>,
+}
+
+/// PATCH /api/agents/:id — update model, reasoning and (until the first message)
+/// the bound project. The project locks once the conversation has any message.
+async fn patch_agent(
+    Path(id): Path<String>,
+    State(state): State<AgentState>,
+    Json(data): Json<AgentPatch>,
+) -> impl IntoResponse {
+    if let Some(r) = &data.reasoning {
+        if !matches!(r.as_str(), "low" | "medium" | "high") {
+            return error_response("Reasoning must be low, medium or high");
+        }
+    }
+    if let Some(m) = &data.tools_mode {
+        if !matches!(m.as_str(), "standard" | "omni") {
+            return error_response("tools_mode must be standard or omni");
+        }
+    }
+    if let Some(p) = &data.project_id {
+        // Reject unknown projects, and lock the binding once messages exist.
+        match state.repo.get_project(p).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return error_response("Project not found"),
+            Err(e) => return error_response(&e.to_string()),
+        }
+        let has_messages = state
+            .repo
+            .get_conversation(&id)
+            .await
+            .map(|m| !m.is_empty())
+            .unwrap_or(true);
+        if has_messages {
+            return error_response("Project is locked after the first message");
+        }
+    }
+    let patch = UpdateAgentConfig {
+        model: data.model,
+        reasoning: data.reasoning,
+        project_id: data.project_id,
+        tools_mode: data.tools_mode,
+    };
+    match state.orchestrator.update_agent_config(&id, &patch).await {
+        Ok(agent) => (StatusCode::OK, Json(agent)).into_response(),
         Err(e) => error_response(&e.to_string()),
     }
 }

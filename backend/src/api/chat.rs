@@ -9,10 +9,15 @@ use std::convert::Infallible;
 
 use crate::db::CreateMessage;
 use crate::events::HarnessEvent;
+use crate::llm::client::{ChatMessage, ToolCallRequest};
 use crate::llm::streaming::{stream_completion, StreamEvent};
 use crate::plugins::HookEvent;
+use crate::tools::{ToolContext, ToolMode, ToolRegistry};
 
 use super::agents::AgentState;
+
+/// Guard against runaway tool loops: max LLM round-trips per user message.
+const MAX_TOOL_ITERATIONS: usize = 40;
 
 #[derive(Deserialize)]
 pub struct SendMessage {
@@ -20,167 +25,381 @@ pub struct SendMessage {
 }
 
 /// POST /api/agents/:id/send — send a user message, stream the LLM reply via SSE.
-/// SSE events: `thinking` (token chunks), `content` (token chunks), `done`, `error`.
+/// SSE events: `thinking` (token chunks), `content` (token chunks), `tool_call`,
+/// `tool_result`, `done`, `error`.
+/// Events are forwarded to the client incrementally, as they arrive from upstream.
 pub async fn send_message(
     Path(agent_id): Path<String>,
     State(state): State<AgentState>,
     Json(data): Json<SendMessage>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let events = run_completion(state, agent_id, data.content).await;
-    Sse::new(futures::stream::iter(events)).keep_alive(KeepAlive::default())
+    let signal = state.orchestrator.begin_generation(&agent_id).await;
+    let stream = run_completion(state, agent_id, data.content, signal).await;
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-type EventStream = Vec<Result<Event, Infallible>>;
+/// Releases the stop slot when the generation stream ends (including client
+/// disconnect mid-stream); resets the status to idle if a stop was requested.
+struct GenerationGuard {
+    orchestrator: crate::orchestrator::Orchestrator,
+    agent_id: String,
+}
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        let orch = self.orchestrator.clone();
+        let id = self.agent_id.clone();
+        tokio::spawn(async move {
+            let stopped = orch.is_stop_requested(&id).await;
+            orch.end_generation(&id).await;
+            if stopped {
+                orch.set_status(&id, "idle").await.ok();
+            }
+        });
+    }
+}
 
 async fn run_completion(
     state: AgentState,
     agent_id: String,
     user_content: String,
-) -> EventStream {
-    let first_user_message = user_content.clone();
-    let fail = |msg: String| -> EventStream {
-        vec![Ok(Event::default().event("error").data(msg))]
-    };
+    signal: std::sync::Arc<crate::orchestrator::StopSignal>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    async_stream::stream! {
+        let _guard = GenerationGuard { orchestrator: state.orchestrator.clone(), agent_id: agent_id.clone() };
+        let first_user_message = user_content.clone();
+        let fail = |msg: String| -> Result<Event, Infallible> {
+            Ok(Event::default().event("error").data(msg))
+        };
 
-    // Resolve agent config + build context.
-    let active = match state.orchestrator.resolve(&agent_id).await {
-        Ok(a) => a,
-        Err(e) => return fail(e.to_string()),
-    };
+        // Resolve agent config + build context.
+        let active = match state.orchestrator.resolve(&agent_id).await {
+            Ok(a) => a,
+            Err(e) => {
+                yield fail(e.to_string());
+                return;
+            }
+        };
 
-    let messages = match state.orchestrator.build_context(&agent_id, &user_content).await {
-        Ok(m) => m,
-        Err(e) => return fail(e.to_string()),
-    };
+        let mut messages = match state.orchestrator.build_context(&agent_id, &user_content).await {
+            Ok(m) => m,
+            Err(e) => {
+                yield fail(e.to_string());
+                return;
+            }
+        };
 
-    // Persist user message.
-    let user_msg = CreateMessage {
-        agent_id: agent_id.clone(),
-        role: "user".into(),
-        content: user_content,
-        thinking: None,
-    };
-    let user_saved = state.repo.create_message(user_msg).await;
-
-    match user_saved {
-        Ok(saved) => state.orchestrator.publish_event(HarnessEvent::MessageSaved {
+        // Persist user message.
+        let user_msg = CreateMessage {
             agent_id: agent_id.clone(),
-            role: saved.role,
-            message_id: saved.id,
-        }),
-        Err(e) => return fail(e.to_string()),
-    }
+            role: "user".into(),
+            content: user_content,
+            thinking: None,
+            tool_calls: None,
+        };
+        let user_saved = state.repo.create_message(user_msg).await;
 
-    state.orchestrator.set_status(&agent_id, "thinking").await.ok();
-
-    // Auto-name new chats BEFORE the main reply: unnamed agents (empty name = "needs
-    // auto-title") get an LLM-generated title first, so the panel is named before
-    // tokens arrive.
-    if let Some(agent) = state.repo.get_agent(&agent_id).await.ok().flatten() {
-        if agent.name.trim().is_empty() {
-            let title = state
-                .orchestrator
-                .generate_chat_title(&agent_id, &first_user_message)
-                .await
-                .unwrap_or_else(|_| "New chat".to_string());
-            state.orchestrator.rename_agent(&agent_id, &title).await.ok();
-        }
-    }
-
-    state
-        .orchestrator
-        .dispatch_plugin_event(HookEvent::BeforeLlmRequest {
-            agent_id: agent_id.clone(),
-            model: active.model.clone(),
-        })
-        .await;
-
-    // Kick off the upstream stream.
-    let mut upstream = match stream_completion(
-        state.orchestrator.llm(),
-        &active.provider,
-        &active.model,
-        messages,
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            state.orchestrator.set_status(&agent_id, "error").await.ok();
-            return fail(e.to_string());
-        }
-    };
-
-    // Consume upstream, forwarding tokens and assembling the full reply.
-    let mut content_buf = String::new();
-    let mut thinking_buf = String::new();
-    let mut events: EventStream = Vec::new();
-
-    while let Some(event) = futures::StreamExt::next(&mut upstream).await {
-        match event {
-            StreamEvent::Thinking(chunk) => {
-                thinking_buf.push_str(&chunk);
-                events.push(Ok(Event::default().event("thinking").data(json_str(&chunk))));
-            }
-            StreamEvent::Content(chunk) => {
-                if chunk.is_empty() {
-                    continue;
-                }
-                content_buf.push_str(&chunk);
-                events.push(Ok(Event::default().event("content").data(json_str(&chunk))));
-            }
-            StreamEvent::Done(_, _) => break,
-            StreamEvent::Error(e) => {
-                state.orchestrator.set_status(&agent_id, "error").await.ok();
-                events.push(Ok(Event::default().event("error").data(e)));
-                return events;
-            }
-        }
-    }
-
-    // Persist assistant reply.
-    let thinking_opt = if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) };
-    let assistant_msg = CreateMessage {
-        agent_id: agent_id.clone(),
-        role: "assistant".into(),
-        content: content_buf.clone(),
-        thinking: thinking_opt,
-    };
-    let persist_ok = state.repo.create_message(assistant_msg).await;
-
-    let persist_ok = match persist_ok {
-        Ok(saved) => {
-            state.orchestrator.publish_event(HarnessEvent::MessageSaved {
+        match user_saved {
+            Ok(saved) => state.orchestrator.publish_event(HarnessEvent::MessageSaved {
                 agent_id: agent_id.clone(),
                 role: saved.role,
                 message_id: saved.id,
-            });
-            true
+            }),
+            Err(e) => {
+                yield fail(e.to_string());
+                return;
+            }
         }
-        Err(e) => {
-            tracing::error!("Failed to persist reply: {}", e);
-            false
+
+        state.orchestrator.set_status(&agent_id, "thinking").await.ok();
+
+        // Auto-name new chats BEFORE the main reply: unnamed agents (empty name = "needs
+        // auto-title") get an LLM-generated title first, so the panel is named before
+        // tokens arrive.
+        if let Some(agent) = state.repo.get_agent(&agent_id).await.ok().flatten() {
+            if agent.name.trim().is_empty() {
+                let title = state
+                    .orchestrator
+                    .generate_chat_title(&agent_id, &first_user_message)
+                    .await
+                    .unwrap_or_else(|_| "New chat".to_string());
+                state.orchestrator.rename_agent(&agent_id, &title).await.ok();
+            }
         }
-    };
 
-    state.orchestrator.set_status(&agent_id, "idle").await.ok();
+        state
+            .orchestrator
+            .dispatch_plugin_event(HookEvent::BeforeLlmRequest {
+                agent_id: agent_id.clone(),
+                model: active.model.clone(),
+            })
+            .await;
 
-    state
-        .orchestrator
-        .dispatch_plugin_event(HookEvent::AfterLlmResponse {
+        // Tool layer: definitions depend on the agent's access mode + workspace.
+        let tools = ToolRegistry::new();
+        let tool_defs = tools.definitions();
+        let tool_ctx = ToolContext {
+            mode: ToolMode::from_str(&active.tools_mode),
+            workspace_root: agent_workspace(&state, &agent_id).await,
+        };
+
+        // Tool-calling loop: LLM may respond with tool calls repeatedly; each
+        // result is fed back until a text answer or the iteration guard trips.
+        let stop_check = || async { state.orchestrator.is_stop_requested(&agent_id).await };
+        let mut content_buf = String::new();
+        let mut thinking_buf = String::new();
+        let mut executed_tools: Vec<serde_json::Value> = Vec::new();
+        let mut finished = false;
+        let mut stopped = false;
+
+        for _iteration in 0..MAX_TOOL_ITERATIONS {
+            if stop_check().await {
+                stopped = true;
+                break;
+            }
+            let mut upstream = match stream_completion(
+                state.orchestrator.llm(),
+                &active.provider,
+                &active.model,
+                Some(&active.reasoning),
+                messages.clone(),
+                Some(tool_defs.clone()),
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    state.orchestrator.set_status(&agent_id, "error").await.ok();
+                    yield fail(e.to_string());
+                    return;
+                }
+            };
+
+            let mut tool_calls: Option<Vec<ToolCallRequest>> = None;
+            let mut upstream_done = false;
+
+            while let Some(event) =
+                tokio::select! {
+                    // Instant stop: race the next upstream chunk against the stop signal.
+                    _ = signal.notify.notified() => None,
+                    event = futures::StreamExt::next(&mut upstream) => event,
+                }
+            {
+                match event {
+                    StreamEvent::Thinking(chunk) => {
+                        thinking_buf.push_str(&chunk);
+                        yield Ok(Event::default().event("thinking").data(json_str(&chunk)));
+                    }
+                    StreamEvent::Content(chunk) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        content_buf.push_str(&chunk);
+                        yield Ok(Event::default().event("content").data(json_str(&chunk)));
+                    }
+                    StreamEvent::ToolCalls(calls) => {
+                        tool_calls = Some(calls);
+                    }
+                    StreamEvent::Done(_, _) => {
+                        upstream_done = true;
+                        break;
+                    }
+                    StreamEvent::Error(e) => {
+                        state.orchestrator.set_status(&agent_id, "error").await.ok();
+                        yield Ok(Event::default().event("error").data(e));
+                        return;
+                    }
+                }
+            }
+
+            if stop_check().await {
+                stopped = true;
+                break;
+            }
+
+            let Some(calls) = tool_calls else {
+                finished = true;
+                break;
+            };
+
+            if !upstream_done && content_buf.is_empty() && thinking_buf.is_empty() {
+                // Stream ended without Done and without any token: silent upstream failure.
+                let msg = "stream ended without any content (upstream closed or [DONE] was lost)".to_string();
+                tracing::error!("Chat stream for agent {} produced nothing: {}", agent_id, msg);
+                state.orchestrator.set_status(&agent_id, "error").await.ok();
+                yield fail(msg);
+                return;
+            }
+
+            // Keep the assistant turn (with its tool_calls) in the context.
+            messages.push(ChatMessage::assistant_tool_calls(calls.clone()));
+
+            // Execute each call and feed results back.
+            for call in calls {
+                if stop_check().await {
+                    stopped = true;
+                    break;
+                }
+                state.orchestrator.publish_event(HarnessEvent::ToolCall {
+                    agent_id: agent_id.clone(),
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    arguments: call.arguments.to_string(),
+                });
+                yield Ok(Event::default().event("tool_call").data(serde_json::json!({
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "arguments": call.arguments.to_string()
+                }).to_string()));
+
+                let result = tools.execute(&call.name, call.arguments.clone(), &tool_ctx).await;
+                let summary = truncate_summary(&result.content);
+
+                state.orchestrator.publish_event(HarnessEvent::ToolResult {
+                    agent_id: agent_id.clone(),
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    is_error: result.is_error,
+                    result_summary: summary.clone(),
+                });
+                yield Ok(Event::default().event("tool_result").data(serde_json::json!({
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "is_error": result.is_error,
+                    "result_summary": summary.clone()
+                }).to_string()));
+
+                executed_tools.push(serde_json::json!({
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "arguments": call.arguments.to_string(),
+                    "result": {
+                        "is_error": result.is_error,
+                        "summary": summary
+                    }
+                }));
+
+                messages.push(ChatMessage::tool_result(&call.id, &result.content, result.is_error));
+            }
+
+            // Propagate the mid-tool-loop stop out of the iteration loop.
+            if stopped {
+                break;
+            }
+        }
+
+        if stopped {
+            if !content_buf.is_empty() || !thinking_buf.is_empty() || !executed_tools.is_empty() {
+                let thinking_opt = if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) };
+                let tool_calls_json = if executed_tools.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&executed_tools).ok()
+                };
+                let assistant_msg = CreateMessage {
+                    agent_id: agent_id.clone(),
+                    role: "assistant".into(),
+                    content: content_buf.clone(),
+                    thinking: thinking_opt,
+                    tool_calls: tool_calls_json,
+                };
+                if let Ok(saved) = state.repo.create_message(assistant_msg).await {
+                    state.orchestrator.publish_event(HarnessEvent::MessageSaved {
+                        agent_id: agent_id.clone(),
+                        role: saved.role,
+                        message_id: saved.id,
+                    });
+                }
+            }
+            state.orchestrator.set_status(&agent_id, "idle").await.ok();
+            yield Ok(Event::default().event("stopped").data("ok"));
+            return;
+        }
+
+        if !finished {
+            let msg = format!("tool loop hit the {} iteration limit", MAX_TOOL_ITERATIONS);
+            state.orchestrator.set_status(&agent_id, "error").await.ok();
+            yield fail(msg);
+            return;
+        }
+
+        // Persist assistant reply.
+        if content_buf.is_empty() && thinking_buf.is_empty() && executed_tools.is_empty() {
+            let msg = "model returned an empty reply".to_string();
+            tracing::error!("Chat stream for agent {} produced nothing: {}", agent_id, msg);
+            state.orchestrator.set_status(&agent_id, "error").await.ok();
+            yield fail(msg);
+            return;
+        }
+        let thinking_opt = if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) };
+        let tool_calls_json = if executed_tools.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&executed_tools).ok()
+        };
+        let assistant_msg = CreateMessage {
             agent_id: agent_id.clone(),
+            role: "assistant".into(),
             content: content_buf.clone(),
-            thinking: if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) },
-        })
-        .await;
+            thinking: thinking_opt,
+            tool_calls: tool_calls_json,
+        };
+        let persist_ok = state.repo.create_message(assistant_msg).await;
 
-    if persist_ok {
-        events.push(Ok(Event::default().event("done").data("ok")));
-    } else {
-        events.push(Ok(Event::default().event("error").data("Failed to persist reply")));
+        let persist_ok = match persist_ok {
+            Ok(saved) => {
+                state.orchestrator.publish_event(HarnessEvent::MessageSaved {
+                    agent_id: agent_id.clone(),
+                    role: saved.role,
+                    message_id: saved.id,
+                });
+                true
+            }
+            Err(e) => {
+                tracing::error!("Failed to persist reply: {}", e);
+                false
+            }
+        };
+
+        state.orchestrator.set_status(&agent_id, "idle").await.ok();
+
+        state
+            .orchestrator
+            .dispatch_plugin_event(HookEvent::AfterLlmResponse {
+                agent_id: agent_id.clone(),
+                content: content_buf.clone(),
+                thinking: if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) },
+            })
+            .await;
+
+        if persist_ok {
+            yield Ok(Event::default().event("done").data("ok"));
+        } else {
+            yield fail("Failed to persist reply".to_string());
+        }
     }
+}
 
-    events
+/// Workspace root for the agent's bound project (None = unbound).
+async fn agent_workspace(state: &AgentState, agent_id: &str) -> Option<std::path::PathBuf> {
+    let agent = state.repo.get_agent(agent_id).await.ok().flatten()?;
+    let project = state.repo.get_project(agent.project_id.as_deref()?).await.ok().flatten()?;
+    let path = project.memory_path?;
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(path))
+    }
+}
+
+/// Short preview of a tool result for the UI event stream.
+fn truncate_summary(content: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    if content.chars().count() <= MAX_CHARS {
+        content.to_string()
+    } else {
+        let head: String = content.chars().take(MAX_CHARS).collect();
+        format!("{}…", head)
+    }
 }
 
 /// SSE data lines cannot contain raw newlines; encode chunks as JSON strings.

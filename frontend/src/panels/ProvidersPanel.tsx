@@ -1,9 +1,19 @@
 // Providers config: base URL + API key. Inline edit via pencil button.
 
 import { useEffect, useState } from 'react';
-import { Pencil, X } from 'lucide-react';
+import { ListChecks, Pencil, X } from 'lucide-react';
 import * as api from '../api';
+import { Modal } from '../Modal';
 import type { Provider } from '../types';
+
+interface ModelsModalState {
+  provider: Provider;
+  models: string[];
+  selected: Set<string>;
+  loading: boolean;
+  error: string;
+  search: string;
+}
 
 export function ProvidersPanel() {
   const [providers, setProviders] = useState<Provider[]>([]);
@@ -15,6 +25,7 @@ export function ProvidersPanel() {
   const [editName, setEditName] = useState('');
   const [editBaseUrl, setEditBaseUrl] = useState('');
   const [editApiKey, setEditApiKey] = useState('');
+  const [modelsModal, setModelsModal] = useState<ModelsModalState | null>(null);
 
   const reload = () => {
     api.listProviders().then(setProviders).catch((e) => setError(String(e)));
@@ -85,6 +96,62 @@ export function ProvidersPanel() {
     reload();
   };
 
+  const openModels = (provider: Provider) => {
+    setModelsModal({ provider, models: [], selected: new Set(), loading: true, error: '', search: '' });
+    Promise.all([api.listProviderModels(provider.id), api.getSelectedModels(provider.id)])
+      .then(([available, saved]) => {
+        setModelsModal({
+          provider,
+          models: available.map((model) => model.id),
+          selected: new Set(saved),
+          loading: false,
+          error: '',
+          search: '',
+        });
+      })
+      .catch((e) => {
+        setModelsModal({ provider, models: [], selected: new Set(), loading: false, error: String(e), search: '' });
+      });
+  };
+
+  const toggleModel = (modelId: string) => {
+    setModelsModal((current) => {
+      if (!current) {
+        return current;
+      }
+      const selected = new Set(current.selected);
+      if (selected.has(modelId)) {
+        selected.delete(modelId);
+      } else {
+        selected.add(modelId);
+      }
+      return { ...current, selected };
+    });
+  };
+
+  const toggleAll = () => {
+    setModelsModal((current) => {
+      if (!current) {
+        return current;
+      }
+      const allSelected = current.models.every((modelId) => current.selected.has(modelId));
+      const selected = allSelected ? new Set<string>() : new Set(current.models);
+      return { ...current, selected };
+    });
+  };
+
+  const saveModels = async () => {
+    if (!modelsModal) {
+      return;
+    }
+    try {
+      await api.setProviderModels(modelsModal.provider.id, [...modelsModal.selected]);
+      setModelsModal(null);
+    } catch (e) {
+      setModelsModal((current) => (current ? { ...current, error: String(e) } : current));
+    }
+  };
+
   return (
     <div className="fill-column">
       <div className="agent-create">
@@ -113,6 +180,9 @@ export function ProvidersPanel() {
               <span className="agent-name">{provider.name}</span>
               <span className="provider-url">{provider.base_url}</span>
               <span className="provider-key">{provider.api_key === '' ? '—' : provider.api_key}</span>
+              <button className="panel-btn" title="Select models" onClick={() => openModels(provider)}>
+                <ListChecks size={12} strokeWidth={2.2} />
+              </button>
               <button className="panel-btn" title="Edit provider" onClick={() => startEdit(provider)}>
                 <Pencil size={12} strokeWidth={2.2} />
               </button>
@@ -124,6 +194,44 @@ export function ProvidersPanel() {
         )}
         {providers.length === 0 && <div className="empty-hint">No providers — add base URL + API key above</div>}
       </div>
+      {modelsModal && (
+        <Modal title={`Models — ${modelsModal.provider.name}`} onClose={() => setModelsModal(null)}>
+          {modelsModal.loading && <div className="empty-hint">Loading models…</div>}
+          {modelsModal.error && <div className="error-line">{modelsModal.error}</div>}
+          {!modelsModal.loading && modelsModal.error === '' && (
+            <>
+              <input
+                placeholder="Search…"
+                value={modelsModal.search}
+                onChange={(e) => setModelsModal({ ...modelsModal, search: e.target.value })}
+              />
+              <div className="modal-list">
+                {modelsModal.models
+                  .filter((m) => m.toLowerCase().includes(modelsModal.search.toLowerCase()))
+                  .map((modelId) => (
+                  <label key={modelId} className="modal-model-row">
+                    <input
+                      type="checkbox"
+                      checked={modelsModal.selected.has(modelId)}
+                      onChange={() => toggleModel(modelId)}
+                    />
+                    <span>{modelId}</span>
+                  </label>
+                ))}
+                {modelsModal.models.filter((m) => m.toLowerCase().includes(modelsModal.search.toLowerCase())).length === 0 && (
+                  <div className="empty-hint">No models match</div>
+                )}
+              </div>
+              <div className="modal-footer">
+                <button onClick={toggleAll}>
+                  {modelsModal.models.every((modelId) => modelsModal.selected.has(modelId)) ? 'Deselect All' : 'Select All'}
+                </button>
+                <button onClick={saveModels}>Save</button>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
     </div>
   );
 }

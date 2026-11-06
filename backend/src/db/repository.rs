@@ -141,14 +141,16 @@ impl Repository {
             project_id: data.project_id,
             provider_id: data.provider_id,
             model: data.model,
+            reasoning: "medium".to_string(),
             name: data.name,
             status: "idle".to_string(),
+            tools_mode: "standard".to_string(),
             created_at: Utc::now().to_rfc3339(),
         };
 
         sqlx::query(
-            "INSERT INTO agents (id, project_id, provider_id, model, name, status, created_at) 
-             VALUES (?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO agents (id, project_id, provider_id, model, name, status, tools_mode, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&agent.id)
         .bind(&agent.project_id)
@@ -156,6 +158,7 @@ impl Repository {
         .bind(&agent.model)
         .bind(&agent.name)
         .bind(&agent.status)
+        .bind(&agent.tools_mode)
         .bind(&agent.created_at)
         .execute(&self.pool)
         .await?;
@@ -212,6 +215,68 @@ impl Repository {
         Ok(())
     }
 
+    pub async fn update_agent_config(&self, id: &str, data: &UpdateAgentConfig) -> Result<()> {
+        if let Some(model) = &data.model {
+            sqlx::query("UPDATE agents SET model = ? WHERE id = ?")
+                .bind(model)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(reasoning) = &data.reasoning {
+            sqlx::query("UPDATE agents SET reasoning = ? WHERE id = ?")
+                .bind(reasoning)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        // A chat's project can only be set while the conversation is still empty
+        // (the API layer checks this); afterwards it stays fixed.
+        if let Some(project_id) = &data.project_id {
+            sqlx::query("UPDATE agents SET project_id = ? WHERE id = ?")
+                .bind(project_id)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        if let Some(tools_mode) = &data.tools_mode {
+            sqlx::query("UPDATE agents SET tools_mode = ? WHERE id = ?")
+                .bind(tools_mode)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // Provider models
+    pub async fn set_provider_models(&self, provider_id: &str, models: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM provider_models WHERE provider_id = ?")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await?;
+        for model_id in models {
+            sqlx::query("INSERT OR IGNORE INTO provider_models (provider_id, model_id) VALUES (?, ?)")
+                .bind(provider_id)
+                .bind(model_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_provider_models(&self, provider_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<ProviderModel> = sqlx::query_as::<_, ProviderModel>(
+            "SELECT model_id FROM provider_models WHERE provider_id = ? ORDER BY model_id ASC",
+        )
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|m| m.model_id).collect())
+    }
+
     pub async fn delete_agent(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM agents WHERE id = ?")
             .bind(id)
@@ -229,18 +294,20 @@ impl Repository {
             role: data.role,
             content: data.content,
             thinking: data.thinking,
+            tool_calls: data.tool_calls,
             timestamp: Utc::now().to_rfc3339(),
         };
 
         sqlx::query(
-            "INSERT INTO messages (id, agent_id, role, content, thinking, timestamp) 
-             VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO messages (id, agent_id, role, content, thinking, tool_calls, timestamp) 
+             VALUES (?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&message.id)
         .bind(&message.agent_id)
         .bind(&message.role)
         .bind(&message.content)
         .bind(&message.thinking)
+        .bind(&message.tool_calls)
         .bind(&message.timestamp)
         .execute(&self.pool)
         .await?;

@@ -5,6 +5,7 @@ mod events;
 mod llm;
 mod orchestrator;
 mod plugins;
+mod tools;
 
 use anyhow::Result;
 use std::sync::Arc;

@@ -29,16 +29,34 @@ export const updateProvider = (id: string, data: Omit<Provider, 'id' | 'created_
 export const deleteProvider = (id: string) =>
   request<void>(`/providers/${id}`, { method: 'DELETE' });
 
+// --- Provider models ---
+
+export const listProviderModels = (id: string) =>
+  request<{ id: string }[]>(`/providers/${id}/models`);
+export const setProviderModels = (id: string, models: string[]) =>
+  request<void>(`/providers/${id}/models`, { method: 'PUT', body: JSON.stringify({ models }) });
+export const getSelectedModels = (id: string) =>
+  request<string[]>(`/providers/${id}/selected-models`);
+
 // --- Agents ---
 
 export const listAgents = (projectId?: string) =>
   request<Agent[]>(`/agents${projectId ? `?project_id=${projectId}` : ''}`);
-export const createAgent = (data: { name: string; provider_id: string; model: string; project_id?: string | null }) =>
-  request<Agent>('/agents', { method: 'POST', body: JSON.stringify(data) });
+export const createAgent = (data: {
+  name: string;
+  provider_id: string;
+  model: string;
+  reasoning?: 'low' | 'medium' | 'high';
+  project_id?: string | null;
+}) => request<Agent>('/agents', { method: 'POST', body: JSON.stringify(data) });
 export const deleteAgent = (id: string) =>
   request<void>(`/agents/${id}`, { method: 'DELETE' });
 export const renameAgent = (id: string, name: string) =>
   request<void>(`/agents/${id}/rename`, { method: 'POST', body: JSON.stringify({ name }) });
+export const updateAgent = (
+  id: string,
+  data: { model?: string; reasoning?: 'low' | 'medium' | 'high'; project_id?: string | null; tools_mode?: 'standard' | 'omni' },
+) => request<Agent>(`/agents/${id}`, { method: 'PATCH', body: JSON.stringify(data) });
 export const getConversation = (agentId: string) =>
   request<Message[]>(`/agents/${agentId}/conversation`);
 export const clearConversation = (agentId: string) =>
@@ -48,10 +66,14 @@ export const rewindConversation = (agentId: string, messageId: string) =>
     method: 'POST',
     body: JSON.stringify({ message_id: messageId }),
   });
+export const stopAgent = (agentId: string) =>
+  request<void>(`/agents/${agentId}/stop`, { method: 'POST' });
 
 // --- Projects ---
 
 export const listProjects = () => request<Project[]>('/projects');
+export const pickProjectFolder = () =>
+  request<{ path: string | null }>('/projects/pick-folder', { method: 'POST' });
 export const createProject = (data: { name: string; memory_path?: string | null }) =>
   request<Project>('/projects', { method: 'POST', body: JSON.stringify(data) });
 export const deleteProject = (id: string) =>

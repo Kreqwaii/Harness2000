@@ -27,6 +27,12 @@ function describe(event: HarnessEvent): string {
       return `provider changed: ${event.provider_id.slice(0, 8)}`;
     case 'conversation_rewound':
       return `conversation rewound to ${event.message_id.slice(0, 8)} (${event.agent_id.slice(0, 8)})`;
+    case 'tool_call':
+      return `tool call: ${event.tool} on ${event.agent_id.slice(0, 8)}`;
+    case 'tool_result':
+      return `tool ${event.tool} → ${event.is_error ? 'error' : 'ok'} on ${event.agent_id.slice(0, 8)}`;
+    case 'projects_changed':
+      return 'projects changed';
   }
 }
 

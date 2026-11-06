@@ -28,12 +28,14 @@ export function Sidebar({ onSpawn }: SidebarProps) {
         return;
       }
       const provider = providers[0];
+      const models = await api.getSelectedModels(provider.id);
       // Empty name marks "needs auto-title"; the backend names the chat via LLM
       // after the first exchange. UI never shows a technical placeholder name.
+      // No selected models yet is fine — the chat opens with an empty model pick.
       const agent = await api.createAgent({
         name: '',
         provider_id: provider.id,
-        model: 'default',
+        model: models[0] ?? '',
       });
       onSpawn('agent-chat', agent.id);
     } catch {

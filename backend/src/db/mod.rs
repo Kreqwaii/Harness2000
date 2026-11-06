@@ -32,6 +32,34 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         Err(e) => tracing::info!("Migration 002 skipped: {}", e),
     }
 
+    // Guarded migration: 003 adds provider_models table + agents.reasoning column.
+    // A DB migrated once no longer needs them - errors are expected and skipped.
+    let migration_result = sqlx::query(include_str!("../../migrations/003_add_provider_models.sql"))
+        .execute(pool)
+        .await;
+    match migration_result {
+        Ok(_) => tracing::info!("Migration 003 applied: provider_models + agents.reasoning"),
+        Err(e) => tracing::info!("Migration 003 skipped: {}", e),
+    }
+
+    // Guarded migration: 004 adds agents.tools_mode (standard | omni).
+    let tools_mode_result = sqlx::query(include_str!("../../migrations/004_add_agent_tools_mode.sql"))
+        .execute(pool)
+        .await;
+    match tools_mode_result {
+        Ok(_) => tracing::info!("Migration 004 applied: agents.tools_mode"),
+        Err(e) => tracing::info!("Migration 004 skipped: {}", e),
+    }
+
+    // Guarded migration: 005 adds messages.tool_calls.
+    let tool_calls_result = sqlx::query("ALTER TABLE messages ADD COLUMN tool_calls TEXT")
+        .execute(pool)
+        .await;
+    match tool_calls_result {
+        Ok(_) => tracing::info!("Migration 005 applied: messages.tool_calls"),
+        Err(e) => tracing::info!("Migration 005 skipped: {}", e),
+    }
+
     tracing::info!("Database migrations completed");
     Ok(())
 }

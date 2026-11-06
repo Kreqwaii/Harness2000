@@ -63,6 +63,10 @@ export function subscribeAgents(notify: () => void): () => void {
   return () => subscribers.delete(notify);
 }
 
+export function updateAgentInStore(id: string, patch: Partial<Agent>): void {
+  setState({ agents: state.agents.map((agent) => (agent.id === id ? { ...agent, ...patch } : agent)) });
+}
+
 export function useAgents(): AgentsState {
   return useSyncExternalStore(subscribeAgents, () => state);
 }

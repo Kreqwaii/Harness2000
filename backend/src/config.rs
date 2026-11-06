@@ -12,7 +12,7 @@ impl Default for Config {
         Self {
             database_url: "sqlite://harness2000.db?mode=rwc".to_string(),
             host: "127.0.0.1".to_string(),
-            port: 3000,
+            port: 8377,
         }
     }
 }
@@ -27,7 +27,7 @@ impl Config {
             port: std::env::var("PORT")
                 .ok()
                 .and_then(|p| p.parse().ok())
-                .unwrap_or(3000),
+                .unwrap_or(8377),
         }
     }
 }

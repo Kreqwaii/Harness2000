@@ -1,35 +1,45 @@
-// Projects catalog.
+// Projects catalog: each project is bound to a real folder on disk.
 
 import { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { FolderOpen, X } from 'lucide-react';
 import * as api from '../api';
+import { eventSocket } from '../eventSocket';
 import type { Project } from '../types';
 
 export function ProjectsPanel() {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [name, setName] = useState('');
-  const [memoryPath, setMemoryPath] = useState('');
   const [error, setError] = useState('');
+  const [picking, setPicking] = useState(false);
 
   const reload = () => {
     api.listProjects().then(setProjects).catch((e) => setError(String(e)));
   };
 
-  useEffect(reload, []);
+  useEffect(() => {
+    reload();
+    return eventSocket.subscribe((event) => {
+      if (event.type === 'projects_changed') {
+        reload();
+      }
+    });
+  }, []);
 
-  const onCreate = async () => {
+  const onPickFolder = async () => {
     setError('');
-    if (name.trim() === '') {
-      setError('Project name is required');
-      return;
-    }
+    setPicking(true);
     try {
-      await api.createProject({ name: name.trim(), memory_path: memoryPath.trim() || null });
-      setName('');
-      setMemoryPath('');
+      const { path } = await api.pickProjectFolder();
+      if (path === null) {
+        // User cancelled the dialog.
+        return;
+      }
+      const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+      await api.createProject({ name, memory_path: path });
       reload();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setPicking(false);
     }
   };
 
@@ -41,9 +51,10 @@ export function ProjectsPanel() {
   return (
     <div className="fill-column">
       <div className="agent-create">
-        <input placeholder="Project name" value={name} onChange={(e) => setName(e.target.value)} />
-        <input placeholder="Memory path (optional)" value={memoryPath} onChange={(e) => setMemoryPath(e.target.value)} />
-        <button onClick={onCreate}>Add</button>
+        <button onClick={onPickFolder} disabled={picking}>
+          <FolderOpen size={13} strokeWidth={2} />
+          {picking ? 'Picking…' : 'Add Folder'}
+        </button>
       </div>
       {error && <div className="error-line">{error}</div>}
       <div className="scroll-fill">

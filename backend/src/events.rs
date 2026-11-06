@@ -32,6 +32,23 @@ pub enum HarnessEvent {
         agent_id: String,
         message_id: String,
     },
+    /// Agent is executing a tool call (shown live in the chat).
+    ToolCall {
+        agent_id: String,
+        call_id: String,
+        tool: String,
+        arguments: String,
+    },
+    /// Tool finished; result_summary is truncated for display.
+    ToolResult {
+        agent_id: String,
+        call_id: String,
+        tool: String,
+        is_error: bool,
+        result_summary: String,
+    },
+    /// Projects collection changed (created, deleted).
+    ProjectsChanged,
 }
 
 /// Broadcast hub. Any component publishes; WS clients subscribe.

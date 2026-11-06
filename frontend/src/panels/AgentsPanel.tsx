@@ -4,10 +4,9 @@ import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import * as api from '../api';
 import { useAgents } from '../agentsStore';
-import type { Provider } from '../types';
+import type { Provider, Reasoning } from '../types';
 import type { PanelKind } from './types';
 
-const EMPTY_MODEL = '';
 const NO_PROVIDER = '';
 
 export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: string) => void }) {
@@ -15,7 +14,9 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
   const [providers, setProviders] = useState<Provider[]>([]);
   const [name, setName] = useState('');
   const [providerId, setProviderId] = useState(NO_PROVIDER);
-  const [model, setModel] = useState(EMPTY_MODEL);
+  const [models, setModels] = useState<string[]>([]);
+  const [model, setModel] = useState('');
+  const [reasoning, setReasoning] = useState<Reasoning>('medium');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -28,6 +29,16 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (providerId === NO_PROVIDER) {
+      setModels([]);
+      return;
+    }
+    api.getSelectedModels(providerId)
+      .then((res) => setModels(res))
+      .catch(() => setModels([]));
+  }, [providerId]);
+
   const onCreate = async () => {
     setError('');
     if (name.trim() === '' || providerId === NO_PROVIDER) {
@@ -38,7 +49,8 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
       const agent = await api.createAgent({
         name: name.trim(),
         provider_id: providerId,
-        model: model.trim(),
+        model: model,
+        reasoning,
       });
       setName('');
       onSpawn('agent-chat', agent.id);
@@ -63,7 +75,17 @@ export function AgentsPanel({ onSpawn }: { onSpawn: (kind: PanelKind, agentId?: 
             </option>
           ))}
         </select>
-        <input placeholder="Model" value={model} onChange={(e) => setModel(e.target.value)} />
+        <select value={model} onChange={(e) => setModel(e.target.value)}>
+          {models.length === 0 && <option value="">No selected models</option>}
+          {models.map((modelId) => (
+            <option key={modelId} value={modelId}>{modelId}</option>
+          ))}
+        </select>
+        <select value={reasoning} onChange={(e) => setReasoning(e.target.value as Reasoning)}>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
         <button onClick={onCreate}>Create</button>
       </div>
       {error && <div className="error-line">{error}</div>}

@@ -1,8 +1,9 @@
 use anyhow::Result;
 use futures::StreamExt;
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::client::{ChatMessage, ChatRequest, LlmClient, ProviderConfig};
+use super::client::{ChatMessage, ChatRequest, LlmClient, ProviderConfig, ToolCallRequest};
 
 /// Events emitted while a completion streams in.
 #[derive(Debug, Clone)]
@@ -11,6 +12,8 @@ pub enum StreamEvent {
     Thinking(String),
     /// Content token chunk.
     Content(String),
+    /// Model requested tool calls (assembled from stream deltas, emitted on [DONE]).
+    ToolCalls(Vec<ToolCallRequest>),
     /// Stream finished, full assembled (content, thinking).
     Done(String, Option<String>),
     /// API or parse error; stream terminates.
@@ -31,15 +34,22 @@ pub async fn stream_completion(
     client: &LlmClient,
     provider: &ProviderConfig,
     model: &str,
+    reasoning_effort: Option<&str>,
     messages: Vec<ChatMessage>,
+    tools: Option<Vec<Value>>,
 ) -> Result<impl futures::Stream<Item = StreamEvent>> {
     let request = ChatRequest {
         model: model.to_string(),
         messages,
         stream: true,
+        tools,
         temperature: None,
         max_tokens: None,
+        reasoning_effort: reasoning_effort.map(|s| s.to_string()),
     };
+
+    // Log the exact request going upstream: enough to replay it manually byte-for-byte.
+    tracing::info!("LLM request: url={}, model={}, messages={}", completions_url(&provider.base_url), model, serde_json::to_string(&request.messages).unwrap_or_default());
 
     let response = client
         .http()
@@ -52,25 +62,46 @@ pub async fn stream_completion(
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
+        tracing::error!("LLM API error {}: {}", status, body);
         anyhow::bail!("LLM API error {}: {}", status, body);
     }
 
-    let stream = response.bytes_stream().map(move |chunk| match chunk {
-        Ok(bytes) => parse_sse_chunk(&bytes),
-        Err(e) => StreamEvent::Error(e.to_string()),
-    });
+    // Buffer partial SSE frames: TCP chunks may split `data: {...}` mid-frame.
+    // The assembler glues streamed tool_call deltas split across frames.
+    let stream = response
+        .bytes_stream()
+        .scan(
+            (String::new(), ToolCallAssembler::default()),
+            |(buffer, assembler), chunk| {
+                let out = match chunk {
+                    Ok(bytes) => {
+                        buffer.push_str(&String::from_utf8_lossy(&bytes));
+                        // Frames are separated by a blank line; keep any trailing partial frame buffered.
+                        let mut events = Vec::new();
+                        while let Some(pos) = buffer.find("\n\n") {
+                            let frame: String = buffer.drain(..pos + 2).collect();
+                            events.extend(parse_sse_frame(frame.trim(), assembler));
+                        }
+                        events
+                    }
+                    Err(e) => vec![StreamEvent::Error(e.to_string())],
+                };
+                futures::future::ready(Some(futures::stream::iter(out)))
+            },
+        )
+        .flatten();
 
     Ok(stream)
 }
 
-/// Parse one SSE chunk into events. A chunk may hold multiple `data:` lines.
-fn parse_sse_chunk(bytes: &[u8]) -> StreamEvent {
-    let text = String::from_utf8_lossy(bytes);
+/// Parse one complete SSE frame (may hold multiple `data:` lines) into events.
+fn parse_sse_frame(frame: &str, assembler: &mut ToolCallAssembler) -> Vec<StreamEvent> {
+    let mut events: Vec<StreamEvent> = Vec::new();
     let mut content = String::new();
     let mut thinking = String::new();
     let mut done = false;
 
-    for line in text.lines() {
+    for line in frame.lines() {
         let line = line.trim();
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
@@ -83,6 +114,11 @@ fn parse_sse_chunk(bytes: &[u8]) -> StreamEvent {
         }
 
         let Ok(parsed) = serde_json::from_str::<StreamDelta>(payload) else {
+            // Provider-side error object or unknown payload — surface it instead of swallowing.
+            if serde_json::from_str::<SseError>(payload).map(|e| e.error.is_some()).unwrap_or(false) {
+                return vec![StreamEvent::Error(payload.to_string())];
+            }
+            tracing::warn!("Unparseable SSE payload skipped: {}", payload);
             continue;
         };
 
@@ -96,23 +132,84 @@ fn parse_sse_chunk(bytes: &[u8]) -> StreamEvent {
         if let Some(chunk_content) = delta.content {
             content.push_str(&chunk_content);
         }
-    }
-
-    if done {
-        // [DONE] may arrive in the same chunk as the last tokens.
-        if !content.is_empty() || !thinking.is_empty() {
-            return StreamEvent::Content(content); // tail tokens flush before Done
+        if let Some(tool_calls) = delta.tool_calls {
+            for tc in tool_calls {
+                assembler.feed(tc);
+            }
         }
-        return StreamEvent::Done(String::new(), None);
     }
 
     if !thinking.is_empty() {
-        StreamEvent::Thinking(thinking)
-    } else if !content.is_empty() {
-        StreamEvent::Content(content)
-    } else {
+        events.push(StreamEvent::Thinking(thinking));
+    }
+    if !content.is_empty() {
+        events.push(StreamEvent::Content(content));
+    }
+
+    if done {
+        // [DONE] flush: assembled tool calls win over a plain Done.
+        // Done is emitted in both cases so the consumer can tell a normal
+        // completion from a stream cut mid-way.
+        let assembled = assembler.take_all();
+        if !assembled.is_empty() {
+            events.push(StreamEvent::ToolCalls(assembled));
+        }
+        events.push(StreamEvent::Done(String::new(), None));
+    } else if events.is_empty() {
         // Keepalive or empty line; ignore.
-        StreamEvent::Content(String::new())
+        events.push(StreamEvent::Content(String::new()));
+    }
+
+    events
+}
+
+/// Glues streamed tool_call deltas (split id/name/argument fragments) into
+/// complete ToolCallRequests.
+#[derive(Default)]
+struct ToolCallAssembler {
+    calls: Vec<PartialToolCall>,
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl ToolCallAssembler {
+    fn feed(&mut self, delta: StreamToolCallDelta) {
+        let index = delta.index.unwrap_or(0) as usize;
+        while self.calls.len() <= index {
+            self.calls.push(PartialToolCall::default());
+        }
+        let slot = &mut self.calls[index];
+        if let Some(id) = &delta.id {
+            slot.id = id.clone();
+        }
+        if let Some(func) = &delta.function {
+            if let Some(name) = &func.name {
+                slot.name.push_str(name);
+            }
+            if let Some(args) = &func.arguments {
+                slot.arguments.push_str(args);
+            }
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<ToolCallRequest> {
+        self.calls
+            .drain(..)
+            .map(|partial| {
+                let arguments: Value = if partial.arguments.trim().is_empty() {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    serde_json::from_str(&partial.arguments)
+                        .unwrap_or(Value::String(partial.arguments.clone()))
+                };
+                ToolCallRequest { id: partial.id, name: partial.name, arguments }
+            })
+            .collect()
     }
 }
 
@@ -132,4 +229,30 @@ struct StreamDeltaBody {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<StreamToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamToolCallDelta {
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<StreamToolFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamToolFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseError {
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }

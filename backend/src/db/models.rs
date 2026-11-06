@@ -25,6 +25,19 @@ pub struct UpdateProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProviderModel {
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateAgentConfig {
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub project_id: Option<String>,
+    pub tools_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -44,8 +57,10 @@ pub struct Agent {
     pub project_id: Option<String>,
     pub provider_id: String,
     pub model: String,
+    pub reasoning: String,
     pub name: String,
     pub status: String,
+    pub tools_mode: String,
     pub created_at: String,
 }
 
@@ -64,6 +79,7 @@ pub struct Message {
     pub role: String,
     pub content: String,
     pub thinking: Option<String>,
+    pub tool_calls: Option<String>,
     pub timestamp: String,
 }
 
@@ -73,6 +89,7 @@ pub struct CreateMessage {
     pub role: String,
     pub content: String,
     pub thinking: Option<String>,
+    pub tool_calls: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

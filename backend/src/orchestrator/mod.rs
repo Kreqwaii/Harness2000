@@ -1,12 +1,19 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::db::{CreateAgent, Repository};
+use crate::db::{CreateAgent, Repository, UpdateAgentConfig};
 use crate::events::{EventHub, HarnessEvent};
 use crate::llm::{ChatMessage, LlmClient, ProviderConfig};
 use crate::plugins::{HookContext, HookEvent, PluginRegistry};
+
+/// Stop signal for a running agent generation: polled flag + instant wakeup.
+#[derive(Default)]
+pub struct StopSignal {
+    pub flag: std::sync::atomic::AtomicBool,
+    pub notify: tokio::sync::Notify,
+}
 
 /// A running agent: DB identity + resolved provider config.
 #[derive(Debug, Clone)]
@@ -14,6 +21,8 @@ pub struct ActiveAgent {
     pub id: String,
     pub provider: ProviderConfig,
     pub model: String,
+    pub reasoning: String,
+    pub tools_mode: String,
 }
 
 /// Shared agent registry. Tracks which agents exist and their resolved configs.
@@ -24,6 +33,8 @@ pub struct Orchestrator {
     events: EventHub,
     plugins: PluginRegistry,
     agents: Arc<RwLock<HashMap<String, ActiveAgent>>>,
+    /// Per-agent stop signals; a slot exists while a generation is in flight.
+    stop_signals: Arc<Mutex<HashMap<String, Arc<StopSignal>>>>,
 }
 
 impl Orchestrator {
@@ -34,7 +45,37 @@ impl Orchestrator {
             events,
             plugins: PluginRegistry::new(),
             agents: Arc::new(RwLock::new(HashMap::new())),
+            stop_signals: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Begin a generation for the agent: creates a fresh stop signal.
+    pub async fn begin_generation(&self, agent_id: &str) -> Arc<StopSignal> {
+        let signal = Arc::new(StopSignal::default());
+        self.stop_signals.lock().await.insert(agent_id.to_string(), signal.clone());
+        signal
+    }
+
+    /// End a generation: drop the stop signal slot.
+    pub async fn end_generation(&self, agent_id: &str) {
+        self.stop_signals.lock().await.remove(agent_id);
+    }
+
+    /// Request an immediate stop of the agent's running generation.
+    pub async fn request_stop(&self, agent_id: &str) {
+        if let Some(signal) = self.stop_signals.lock().await.get(agent_id) {
+            signal.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            signal.notify.notify_waiters();
+        }
+    }
+
+    /// True if a stop was requested for the agent's current generation.
+    pub async fn is_stop_requested(&self, agent_id: &str) -> bool {
+        self.stop_signals
+            .lock()
+            .await
+            .get(agent_id)
+            .is_some_and(|s| s.flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Expose the plugin registry so main can register plugins at startup.
@@ -78,6 +119,8 @@ impl Orchestrator {
                 api_key: provider.api_key,
             },
             model: agent.model.clone(),
+            reasoning: agent.reasoning.clone(),
+            tools_mode: agent.tools_mode.clone(),
         };
 
         self.agents.write().await.insert(agent.id.clone(), active);
@@ -113,6 +156,8 @@ impl Orchestrator {
                     api_key: provider.api_key,
                 },
                 model: agent.model,
+                reasoning: agent.reasoning,
+                tools_mode: agent.tools_mode,
             },
         );
         Ok(())
@@ -158,6 +203,23 @@ impl Orchestrator {
         result
     }
 
+    /// Update agent model/reasoning in DB and refresh the registry cache.
+    pub async fn update_agent_config(&self, agent_id: &str, data: &UpdateAgentConfig) -> Result<crate::db::Agent> {
+        self.repo.update_agent_config(agent_id, data).await?;
+        let agent = self
+            .repo
+            .get_agent(agent_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Agent not found: {}", agent_id))?;
+
+        if let Some(active) = self.agents.write().await.get_mut(agent_id) {
+            active.model = agent.model.clone();
+            active.reasoning = agent.reasoning.clone();
+            active.tools_mode = agent.tools_mode.clone();
+        }
+        Ok(agent)
+    }
+
     /// Rename an agent in DB and broadcast the change.
     pub async fn rename_agent(&self, agent_id: &str, name: &str) -> Result<()> {
         self.repo.update_agent_name(agent_id, name).await?;
@@ -191,10 +253,7 @@ impl Orchestrator {
              for a chat that starts with this message:\n\n{}",
             user_message
         );
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: prompt,
-        }];
+        let messages = vec![ChatMessage::text("user", prompt)];
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -230,16 +289,10 @@ impl Orchestrator {
 
         let mut messages: Vec<ChatMessage> = history
             .into_iter()
-            .map(|m| ChatMessage {
-                role: m.role,
-                content: m.content,
-            })
+            .map(|m| ChatMessage::text(&m.role, m.content))
             .collect();
 
-        messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: user_message.to_string(),
-        });
+        messages.push(ChatMessage::text("user", user_message));
 
         Ok(messages)
     }
