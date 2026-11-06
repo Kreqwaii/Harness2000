@@ -38,21 +38,66 @@ pub async fn send_message(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+struct ActiveTurnState {
+    agent_id: String,
+    content_buf: String,
+    thinking_buf: String,
+    chrono_blocks: Vec<serde_json::Value>,
+    saved: bool,
+}
+
 /// Releases the stop slot when the generation stream ends (including client
 /// disconnect mid-stream); resets the status to idle if a stop was requested.
+/// Ensures accumulated content and tool calls are persisted even on early drop.
 struct GenerationGuard {
     orchestrator: crate::orchestrator::Orchestrator,
+    repo: crate::db::Repository,
     agent_id: String,
+    turn: std::sync::Arc<tokio::sync::Mutex<ActiveTurnState>>,
 }
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
         let orch = self.orchestrator.clone();
+        let repo = self.repo.clone();
         let id = self.agent_id.clone();
+        let turn = self.turn.clone();
         tokio::spawn(async move {
             let stopped = orch.is_stop_requested(&id).await;
             orch.end_generation(&id).await;
             if stopped {
                 orch.set_status(&id, "idle").await.ok();
+            }
+            let mut guard = turn.lock().await;
+            if !guard.saved
+                && (!guard.content_buf.is_empty()
+                    || !guard.thinking_buf.is_empty()
+                    || !guard.chrono_blocks.is_empty())
+            {
+                guard.saved = true;
+                let thinking_opt = if guard.thinking_buf.is_empty() {
+                    None
+                } else {
+                    Some(guard.thinking_buf.clone())
+                };
+                let tool_calls_json = if guard.chrono_blocks.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&guard.chrono_blocks).ok()
+                };
+                let assistant_msg = CreateMessage {
+                    agent_id: guard.agent_id.clone(),
+                    role: "assistant".into(),
+                    content: guard.content_buf.clone(),
+                    thinking: thinking_opt,
+                    tool_calls: tool_calls_json,
+                };
+                if let Ok(saved) = repo.create_message(assistant_msg).await {
+                    orch.publish_event(HarnessEvent::MessageSaved {
+                        agent_id: guard.agent_id.clone(),
+                        role: saved.role,
+                        message_id: saved.id,
+                    });
+                }
             }
         });
     }
@@ -65,7 +110,19 @@ async fn run_completion(
     signal: std::sync::Arc<crate::orchestrator::StopSignal>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
-        let _guard = GenerationGuard { orchestrator: state.orchestrator.clone(), agent_id: agent_id.clone() };
+        let turn = std::sync::Arc::new(tokio::sync::Mutex::new(ActiveTurnState {
+            agent_id: agent_id.clone(),
+            content_buf: String::new(),
+            thinking_buf: String::new(),
+            chrono_blocks: Vec::new(),
+            saved: false,
+        }));
+        let _guard = GenerationGuard {
+            orchestrator: state.orchestrator.clone(),
+            repo: state.repo.clone(),
+            agent_id: agent_id.clone(),
+            turn: turn.clone(),
+        };
         let first_user_message = user_content.clone();
         let fail = |msg: String| -> Result<Event, Infallible> {
             Ok(Event::default().event("error").data(msg))
@@ -147,7 +204,6 @@ async fn run_completion(
         let stop_check = || async { state.orchestrator.is_stop_requested(&agent_id).await };
         let mut content_buf = String::new();
         let mut thinking_buf = String::new();
-        let mut executed_tools: Vec<serde_json::Value> = Vec::new();
         let mut finished = false;
         let mut stopped = false;
 
@@ -187,6 +243,23 @@ async fn run_completion(
                 match event {
                     StreamEvent::Thinking(chunk) => {
                         thinking_buf.push_str(&chunk);
+                        {
+                            let mut t = turn.lock().await;
+                            t.thinking_buf.push_str(&chunk);
+                            if let Some(last) = t.chrono_blocks.last_mut() {
+                                if last.get("type").and_then(|x| x.as_str()) == Some("thinking") {
+                                    if let Some(txt) = last.get_mut("text") {
+                                        let mut s = txt.as_str().unwrap_or("").to_string();
+                                        s.push_str(&chunk);
+                                        *txt = serde_json::Value::String(s);
+                                    }
+                                } else {
+                                    t.chrono_blocks.push(serde_json::json!({ "type": "thinking", "text": chunk }));
+                                }
+                            } else {
+                                t.chrono_blocks.push(serde_json::json!({ "type": "thinking", "text": chunk }));
+                            }
+                        }
                         yield Ok(Event::default().event("thinking").data(json_str(&chunk)));
                     }
                     StreamEvent::Content(chunk) => {
@@ -194,6 +267,23 @@ async fn run_completion(
                             continue;
                         }
                         content_buf.push_str(&chunk);
+                        {
+                            let mut t = turn.lock().await;
+                            t.content_buf.push_str(&chunk);
+                            if let Some(last) = t.chrono_blocks.last_mut() {
+                                if last.get("type").and_then(|x| x.as_str()) == Some("text") {
+                                    if let Some(txt) = last.get_mut("text") {
+                                        let mut s = txt.as_str().unwrap_or("").to_string();
+                                        s.push_str(&chunk);
+                                        *txt = serde_json::Value::String(s);
+                                    }
+                                } else {
+                                    t.chrono_blocks.push(serde_json::json!({ "type": "text", "text": chunk }));
+                                }
+                            } else {
+                                t.chrono_blocks.push(serde_json::json!({ "type": "text", "text": chunk }));
+                            }
+                        }
                         yield Ok(Event::default().event("content").data(json_str(&chunk)));
                     }
                     StreamEvent::ToolCalls(calls) => {
@@ -239,6 +329,17 @@ async fn run_completion(
                     stopped = true;
                     break;
                 }
+                let tool_obj = serde_json::json!({
+                    "type": "tool",
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "arguments": call.arguments.to_string()
+                });
+                {
+                    let mut t = turn.lock().await;
+                    t.chrono_blocks.push(tool_obj);
+                }
+
                 state.orchestrator.publish_event(HarnessEvent::ToolCall {
                     agent_id: agent_id.clone(),
                     call_id: call.id.clone(),
@@ -254,6 +355,20 @@ async fn run_completion(
                 let result = tools.execute(&call.name, call.arguments.clone(), &tool_ctx).await;
                 let summary = truncate_summary(&result.content);
 
+                {
+                    let mut t = turn.lock().await;
+                    if let Some(tool_item) = t.chrono_blocks.iter_mut().rev().find(|b| {
+                        b.get("call_id").and_then(|id| id.as_str()) == Some(&call.id)
+                    }) {
+                        if let Some(obj) = tool_item.as_object_mut() {
+                            obj.insert("result".into(), serde_json::json!({
+                                "is_error": result.is_error,
+                                "summary": summary.clone()
+                            }));
+                        }
+                    }
+                }
+
                 state.orchestrator.publish_event(HarnessEvent::ToolResult {
                     agent_id: agent_id.clone(),
                     call_id: call.id.clone(),
@@ -268,16 +383,6 @@ async fn run_completion(
                     "result_summary": summary.clone()
                 }).to_string()));
 
-                executed_tools.push(serde_json::json!({
-                    "call_id": call.id,
-                    "tool": call.name,
-                    "arguments": call.arguments.to_string(),
-                    "result": {
-                        "is_error": result.is_error,
-                        "summary": summary
-                    }
-                }));
-
                 messages.push(ChatMessage::tool_result(&call.id, &result.content, result.is_error));
             }
 
@@ -288,17 +393,19 @@ async fn run_completion(
         }
 
         if stopped {
-            if !content_buf.is_empty() || !thinking_buf.is_empty() || !executed_tools.is_empty() {
-                let thinking_opt = if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) };
-                let tool_calls_json = if executed_tools.is_empty() {
+            let mut t = turn.lock().await;
+            if !t.saved && (!t.content_buf.is_empty() || !t.thinking_buf.is_empty() || !t.chrono_blocks.is_empty()) {
+                t.saved = true;
+                let thinking_opt = if t.thinking_buf.is_empty() { None } else { Some(t.thinking_buf.clone()) };
+                let tool_calls_json = if t.chrono_blocks.is_empty() {
                     None
                 } else {
-                    serde_json::to_string(&executed_tools).ok()
+                    serde_json::to_string(&t.chrono_blocks).ok()
                 };
                 let assistant_msg = CreateMessage {
                     agent_id: agent_id.clone(),
                     role: "assistant".into(),
-                    content: content_buf.clone(),
+                    content: t.content_buf.clone(),
                     thinking: thinking_opt,
                     tool_calls: tool_calls_json,
                 };
@@ -323,23 +430,25 @@ async fn run_completion(
         }
 
         // Persist assistant reply.
-        if content_buf.is_empty() && thinking_buf.is_empty() && executed_tools.is_empty() {
+        let mut t = turn.lock().await;
+        if t.content_buf.is_empty() && t.thinking_buf.is_empty() && t.chrono_blocks.is_empty() {
             let msg = "model returned an empty reply".to_string();
             tracing::error!("Chat stream for agent {} produced nothing: {}", agent_id, msg);
             state.orchestrator.set_status(&agent_id, "error").await.ok();
             yield fail(msg);
             return;
         }
-        let thinking_opt = if thinking_buf.is_empty() { None } else { Some(thinking_buf.clone()) };
-        let tool_calls_json = if executed_tools.is_empty() {
+        t.saved = true;
+        let thinking_opt = if t.thinking_buf.is_empty() { None } else { Some(t.thinking_buf.clone()) };
+        let tool_calls_json = if t.chrono_blocks.is_empty() {
             None
         } else {
-            serde_json::to_string(&executed_tools).ok()
+            serde_json::to_string(&t.chrono_blocks).ok()
         };
         let assistant_msg = CreateMessage {
             agent_id: agent_id.clone(),
             role: "assistant".into(),
-            content: content_buf.clone(),
+            content: t.content_buf.clone(),
             thinking: thinking_opt,
             tool_calls: tool_calls_json,
         };

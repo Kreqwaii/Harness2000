@@ -9,11 +9,14 @@ import { updateAgentInStore, useAgents } from '../agentsStore';
 import type { Message, Project, Reasoning, ToolsMode } from '../types';
 import { ChatMarkdown } from '../ChatMarkdown';
 
+export type ChatBlock =
+  | { type: 'thinking'; text: string }
+  | { type: 'text'; text: string }
+  | { type: 'tool'; tool: ToolActivity };
+
 interface LiveMessage {
   role: string;
-  content: string;
-  thinking: string;
-  tool_calls: ToolActivity[];
+  blocks: ChatBlock[];
 }
 
 export interface ToolActivity {
@@ -23,14 +26,54 @@ export interface ToolActivity {
   result?: { is_error: boolean; summary: string };
 }
 
-function parseToolCalls(raw?: string | null): ToolActivity[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
+function parseBlocks(message: Message): ChatBlock[] {
+  if (message.tool_calls) {
+    try {
+      const parsed = JSON.parse(message.tool_calls);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const hasBlocks = parsed.some((item: any) => typeof item.type === 'string');
+        if (hasBlocks) {
+          return parsed.map((item: any) => {
+            if (item.type === 'tool') {
+              return {
+                type: 'tool' as const,
+                tool: {
+                  call_id: item.call_id,
+                  tool: item.tool,
+                  arguments: item.arguments,
+                  result: item.result,
+                },
+              };
+            }
+            return {
+              type: item.type as 'thinking' | 'text',
+              text: item.text ?? '',
+            };
+          });
+        }
+        // Legacy fallback
+        const legacy: ChatBlock[] = [];
+        if (message.thinking) {
+          legacy.push({ type: 'thinking', text: message.thinking });
+        }
+        if (message.content) {
+          legacy.push({ type: 'text', text: message.content });
+        }
+        parsed.forEach((t: any) => {
+          legacy.push({ type: 'tool', tool: t });
+        });
+        return legacy;
+      }
+    } catch {}
   }
+  const blocks: ChatBlock[] = [];
+  if (message.thinking) {
+    blocks.push({ type: 'thinking', text: message.thinking });
+  }
+  if (message.content) {
+    blocks.push({ type: 'text', text: message.content });
+  }
+  return blocks;
 }
 
 // User messages taller than this many lines render collapsed with a "show more" toggle.
@@ -50,50 +93,6 @@ const THINKING_WORDS = [
   'Scheming',
 ] as const;
 const THINKING_WORD_INTERVAL_MS = 1800;
-// Smooth catch-up render: shown text chases the buffer at these rates.
-const SMOOTH_MIN_CHARS_PER_SEC = 60;
-const SMOOTH_MAX_CHARS_PER_SEC = 900;
-
-// Smooth catch-up text: the rendered portion chases the full text via rAF,
-// so uneven SSE chunks flow as one continuous stream.
-function useSmoothText(text: string): string {
-  const [shownLength, setShownLength] = useState(0);
-  const shownRef = useRef(0);
-  const targetRef = useRef(0);
-  const lastFrameRef = useRef(0);
-
-  useEffect(() => {
-    targetRef.current = text.length;
-    // Reset when a new message stream starts.
-    if (targetRef.current < shownRef.current) {
-      shownRef.current = 0;
-      setShownLength(0);
-    }
-  }, [text]);
-
-  useEffect(() => {
-    let raf: number;
-    const tick = (now: number) => {
-      const dt = Math.min((now - lastFrameRef.current) / 1000, 0.1);
-      lastFrameRef.current = now;
-      const gap = targetRef.current - shownRef.current;
-      if (gap > 0) {
-        // Adaptive speed: slow tail for small gaps, fast catch-up for big ones.
-        const speed = Math.min(
-          SMOOTH_MAX_CHARS_PER_SEC,
-          Math.max(SMOOTH_MIN_CHARS_PER_SEC, gap * 4),
-        );
-        shownRef.current = Math.min(targetRef.current, shownRef.current + speed * dt);
-        setShownLength(shownRef.current);
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, []);
-
-  return text.slice(0, shownLength);
-}
 
 // Claude-style status: spinning glyph + rotating one-word verb, fade between words.
 function ThinkingStatus() {
@@ -165,37 +164,51 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     return eventSocket.subscribe((event) => {
       if (event.type === 'message_saved' && event.agent_id === agentId) {
         // Re-fetch on persist to stay in sync across panels.
-        api.getConversation(agentId).then(setHistory).catch(() => {});
+        api.getConversation(agentId).then((updated) => {
+          setHistory(updated);
+          setLive(null);
+        }).catch(() => {});
       }
       if (event.type === 'projects_changed') {
         api.listProjects().then(setProjects).catch(() => {});
       }
       if (event.type === 'tool_call' && event.agent_id === agentId) {
-        setLive((current) =>
-          current
-            ? {
-                ...current,
-                tool_calls: [
-                  ...current.tool_calls.filter((t) => t.call_id !== event.call_id),
-                  { call_id: event.call_id, tool: event.tool, arguments: event.arguments },
-                ],
-              }
-            : current,
-        );
+        setLive((current) => {
+          if (!current) return current;
+          const exists = current.blocks.some(
+            (b) => b.type === 'tool' && b.tool?.call_id === event.call_id,
+          );
+          if (exists) return current;
+          return {
+            ...current,
+            blocks: [
+              ...current.blocks,
+              {
+                type: 'tool',
+                tool: { call_id: event.call_id, tool: event.tool, arguments: event.arguments },
+              },
+            ],
+          };
+        });
       }
       if (event.type === 'tool_result' && event.agent_id === agentId) {
-        setLive((current) =>
-          current
-            ? {
-                ...current,
-                tool_calls: current.tool_calls.map((t) =>
-                  t.call_id === event.call_id
-                    ? { ...t, result: { is_error: event.is_error, summary: event.result_summary } }
-                    : t,
-                ),
-              }
-            : current,
-        );
+        setLive((current) => {
+          if (!current) return current;
+          return {
+            ...current,
+            blocks: current.blocks.map((b) =>
+              b.type === 'tool' && b.tool?.call_id === event.call_id
+                ? {
+                    ...b,
+                    tool: {
+                      ...b.tool,
+                      result: { is_error: event.is_error, summary: event.result_summary },
+                    },
+                  }
+                : b,
+            ),
+          };
+        });
       }
     });
   }, [agentId]);
@@ -211,82 +224,107 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     setInput('');
     setStreaming(true);
     setError(null);
-    setLive({ role: 'assistant', content: '', thinking: '', tool_calls: [] });
+    setLive({ role: 'assistant', blocks: [] });
 
     const abort = new AbortController();
     abortRef.current = abort;
     try {
       await streamAgentMessage(agentId, content, (event, data) => {
-        if (event === 'thinking' || event === 'content') {
+        if (event === 'thinking') {
           const chunk = JSON.parse(data);
-          setLive((current) =>
-            current
-              ? { ...current, [event]: current[event] + chunk }
-              : current,
-          );
+          setLive((current) => {
+            if (!current) return current;
+            const blocks = [...current.blocks];
+            const last = blocks[blocks.length - 1];
+            if (last && last.type === 'thinking') {
+              blocks[blocks.length - 1] = { ...last, text: (last.text ?? '') + chunk };
+            } else {
+              blocks.push({ type: 'thinking', text: chunk });
+            }
+            return { ...current, blocks };
+          });
+        } else if (event === 'content') {
+          const chunk = JSON.parse(data);
+          setLive((current) => {
+            if (!current) return current;
+            const blocks = [...current.blocks];
+            const last = blocks[blocks.length - 1];
+            if (last && last.type === 'text') {
+              blocks[blocks.length - 1] = { ...last, text: (last.text ?? '') + chunk };
+            } else {
+              blocks.push({ type: 'text', text: chunk });
+            }
+            return { ...current, blocks };
+          });
         } else if (event === 'tool_call') {
           const call = JSON.parse(data);
-          setLive((current) =>
-            current
-              ? {
-                  ...current,
-                  tool_calls: [
-                    ...current.tool_calls.filter((t) => t.call_id !== call.call_id),
-                    { call_id: call.call_id, tool: call.tool, arguments: call.arguments },
-                  ],
-                }
-              : current,
-          );
+          setLive((current) => {
+            if (!current) return current;
+            const exists = current.blocks.some(
+              (b) => b.type === 'tool' && b.tool?.call_id === call.call_id,
+            );
+            if (exists) return current;
+            return {
+              ...current,
+              blocks: [
+                ...current.blocks,
+                {
+                  type: 'tool',
+                  tool: { call_id: call.call_id, tool: call.tool, arguments: call.arguments },
+                },
+              ],
+            };
+          });
         } else if (event === 'tool_result') {
           const res = JSON.parse(data);
-          setLive((current) =>
-            current
-              ? {
-                  ...current,
-                  tool_calls: current.tool_calls.map((t) =>
-                    t.call_id === res.call_id
-                      ? { ...t, result: { is_error: res.is_error, summary: res.result_summary } }
-                      : t,
-                  ),
-                }
-              : current,
-          );
+          setLive((current) => {
+            if (!current) return current;
+            return {
+              ...current,
+              blocks: current.blocks.map((b) =>
+                b.type === 'tool' && b.tool?.call_id === res.call_id
+                  ? {
+                      ...b,
+                      tool: {
+                        ...b.tool,
+                        result: { is_error: res.is_error, summary: res.result_summary },
+                      },
+                    }
+                  : b,
+              ),
+            };
+          });
         } else if (event === 'error') {
           setError(data);
         }
       }, abort.signal);
     } catch (e) {
-      // Aborted stop is not an error.
       if (!abort.signal.aborted) {
         setError(String(e));
       }
     } finally {
       abortRef.current = null;
       setStreaming(false);
-      api.getConversation(agentId)
-        .then((updated) => {
-          setHistory(updated);
-          setLive(null);
-        })
-        .catch(() => {
-          setLive(null);
-        });
+      setTimeout(() => {
+        api.getConversation(agentId)
+          .then((updated) => {
+            if (updated.length > 0) {
+              setHistory(updated);
+              setLive(null);
+            }
+          })
+          .catch(() => {});
+      }, 200);
     }
   };
 
-  // Instant stop: abort the SSE fetch client-side and tell the backend to
-  // kill the upstream stream and tool loop immediately.
+  // Stop button: simply tells the backend to stop.
+  // NEVER clears or deletes anything from the chat.
   const onStop = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
     api.stopAgent(agentId).catch(() => {});
     setStreaming(false);
-    api.getConversation(agentId)
-      .then((updated) => {
-        setHistory(updated);
-        setLive(null);
-      })
-      .catch(() => {});
+    abortRef.current?.abort();
+    abortRef.current = null;
   };
 
   const [projects, setProjects] = useState<Project[]>([]);
@@ -390,22 +428,18 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
           <ChatEntry
             key={message.id}
             role={message.role}
-            content={message.content}
-            thinking={message.thinking}
-            toolCalls={parseToolCalls(message.tool_calls)}
+            blocks={parseBlocks(message)}
             showThinking={showThinking}
             // Rewind (Antigravity-style) is only available on user messages.
             onRewind={message.role === 'user' ? () => onRewind(message.id) : undefined}
           />
         ))}
         {/* Status sits above the live reply (above its thoughts block). */}
-        {streaming && live?.content === '' && (!live.tool_calls || live.tool_calls.length === 0) && <ThinkingStatus />}
+        {streaming && (!live || live.blocks.length === 0) && <ThinkingStatus />}
         {live && (
           <ChatEntry
             role={live.role}
-            content={live.content}
-            thinking={live.thinking === '' ? null : live.thinking}
-            toolCalls={live.tool_calls}
+            blocks={live.blocks}
             showThinking={showThinking}
             live
           />
@@ -483,74 +517,71 @@ function ChatModelOptions({ agent }: { agent: { id: string; provider_id: string;
 
 function ChatEntry({
   role,
-  content,
-  thinking,
-  toolCalls,
+  blocks,
   showThinking,
   live,
   onRewind,
 }: {
   role: string;
-  content: string;
-  thinking: string | null;
-  toolCalls?: ToolActivity[];
+  blocks: ChatBlock[];
   showThinking: boolean;
   live?: boolean;
   onRewind?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
-  const smoothContent = useSmoothText(content);
-  const smoothThinking = useSmoothText(thinking ?? '');
-  const collapsible = role === 'user' && content.split('\n').length > USER_COLLAPSE_LINES && !live;
-  const lines = content.split('\n');
-  const visible = collapsible && !expanded ? lines.slice(-USER_COLLAPSE_LINES).join('\n') : content;
-  const shownContent = live ? smoothContent : content;
-  const shownThinking = live ? smoothThinking : thinking;
-  const hasToolCalls = toolCalls && toolCalls.length > 0;
+
+  // Full text for copying and rewind:
+  const textBlocks = blocks.filter((b) => b.type === 'text');
+  const fullText = textBlocks.map((b) => b.text ?? '').join('\n\n');
+  const collapsible = role === 'user' && fullText.split('\n').length > USER_COLLAPSE_LINES && !live;
+  const lines = fullText.split('\n');
+  const visibleText = collapsible && !expanded ? lines.slice(-USER_COLLAPSE_LINES).join('\n') : fullText;
+
   return (
     <div className={`chat-message${live ? ' chat-live' : ''}`}>
       <div className={`chat-entry chat-${role}`}>
-        {showThinking && shownThinking !== null && shownThinking !== '' && (
-          <details className="thinking-block" open={live && content === '' && !hasToolCalls}>
-            <summary>thoughts</summary>
-            <div className="thinking-text">{shownThinking}</div>
-          </details>
-        )}
-        {hasToolCalls && (
-          <div className="tool-activity">
-            {toolCalls.map((t) => (
-              <ToolCallBlock key={t.call_id} tool={t} />
-            ))}
-          </div>
-        )}
-        {(shownContent !== '' || (!hasToolCalls && !shownThinking)) && (
+        {role === 'user' ? (
           <div className="chat-text">
-            {/* Assistant text renders as markdown live, while the buffer still chases. */}
-            {role === 'assistant' ? (
-              <ChatMarkdown text={live ? shownContent : visible} />
-            ) : live ? (
-              shownContent
-            ) : (
-              visible
-            )}
+            {visibleText}
             {collapsible && !expanded && (
               <button className="expand-btn" onClick={() => setExpanded(true)}>
                 … show more
               </button>
             )}
-            {live && shownContent.length < content.length && <span className="stream-fade" aria-hidden />}
           </div>
+        ) : (
+          blocks.map((block, idx) => {
+            if (block.type === 'thinking') {
+              if (!showThinking || !block.text) return null;
+              return (
+                <details key={idx} className="thinking-block" open={live && idx === blocks.length - 1}>
+                  <summary>thoughts</summary>
+                  <div className="thinking-text">{block.text}</div>
+                </details>
+              );
+            }
+            if (block.type === 'tool' && block.tool) {
+              return <ToolCallBlock key={block.tool.call_id || idx} tool={block.tool} />;
+            }
+            if (block.type === 'text' && block.text) {
+              return (
+                <div key={idx} className="chat-text">
+                  <ChatMarkdown text={block.text} />
+                </div>
+              );
+            }
+            return null;
+          })
         )}
       </div>
-      {/* Action row sits outside the message border, under its bottom edge. */}
-      {!live && (
+      {!live && fullText !== '' && (
         <div className="chat-actions">
           <button
             className={`chat-action-btn${copied ? ' copied' : ''}`}
             title="Copy message"
             onClick={() => {
-              navigator.clipboard.writeText(content);
+              navigator.clipboard.writeText(fullText);
               setCopied(true);
               setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
             }}
