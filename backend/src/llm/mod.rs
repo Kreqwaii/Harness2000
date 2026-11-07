@@ -1,4 +1,4 @@
 pub mod client;
 pub mod streaming;
 
-pub use client::{ChatMessage, LlmClient, ProviderConfig};
+pub use client::{AssistantBlock, ChatMessage, LlmClient, ProviderConfig};

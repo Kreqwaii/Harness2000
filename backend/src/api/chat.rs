@@ -69,15 +69,6 @@ impl TurnBlock {
         blocks.push(block);
     }
 
-    /// Builds the OpenAI history message for this round: text plus tool calls.
-    fn assistant_message(&self, calls: Vec<ToolCallRequest>) -> ChatMessage {
-        match self.kind {
-            BlockKind::Text if !self.text.is_empty() => {
-                ChatMessage::assistant_tool_calls_with_content(&self.text, calls)
-            }
-            _ => ChatMessage::assistant_tool_calls(calls),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +416,10 @@ async fn run_completion(
                     break;
                 }
                 let arguments = call.arguments.to_string();
-                let tool_block = TurnBlock {
+                let tool_block_call_id = call.id.clone();
+                let tool_block_tool = call.name.clone();
+                let tool_block_arguments = arguments.clone();
+                turn_blocks.push(TurnBlock {
                     kind: BlockKind::Tool {
                         call_id: call.id.clone(),
                         tool: call.name.clone(),
@@ -433,14 +427,13 @@ async fn run_completion(
                         result: None,
                     },
                     text: String::new(),
-                };
-                turn_blocks.push(tool_block);
+                });
                 {
                     turn.lock().await.blocks.push(TurnBlock {
                         kind: BlockKind::Tool {
-                            call_id: call.id.clone(),
-                            tool: call.name.clone(),
-                            arguments: arguments.clone(),
+                            call_id: tool_block_call_id,
+                            tool: tool_block_tool,
+                            arguments: tool_block_arguments,
                             result: None,
                         },
                         text: String::new(),

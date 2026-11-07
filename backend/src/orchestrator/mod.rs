@@ -5,7 +5,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::db::{CreateAgent, Repository, UpdateAgentConfig};
 use crate::events::{EventHub, HarnessEvent};
-use crate::llm::{ChatMessage, LlmClient, ProviderConfig};
+use crate::llm::{AssistantBlock, ChatMessage, LlmClient, ProviderConfig};
 use crate::plugins::{HookContext, HookEvent, PluginRegistry};
 
 /// Stop signal for a running agent generation: polled flag + instant wakeup.
@@ -280,6 +280,8 @@ impl Orchestrator {
     }
 
     /// Build the full message history for an agent, appending a new user message.
+    /// Assistant turns are replayed from their stored blocks (tool calls + results
+    /// included), so the model never re-runs a call it already made.
     pub async fn build_context(
         &self,
         agent_id: &str,
@@ -287,13 +289,31 @@ impl Orchestrator {
     ) -> Result<Vec<ChatMessage>> {
         let history = self.repo.get_conversation(agent_id).await?;
 
-        let mut messages: Vec<ChatMessage> = history
-            .into_iter()
-            .map(|m| ChatMessage::text(&m.role, m.content))
-            .collect();
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        for message in history {
+            if message.role != "assistant" {
+                messages.push(ChatMessage::text(&message.role, message.content));
+                continue;
+            }
+            let blocks = stored_blocks(message.tool_calls.as_deref());
+            let replay = ChatMessage::from_stored(&blocks, "assistant");
+            if replay.is_empty() {
+                messages.push(ChatMessage::text("assistant", message.content));
+            } else {
+                messages.extend(replay);
+            }
+        }
 
         messages.push(ChatMessage::text("user", user_message));
 
         Ok(messages)
     }
+}
+
+/// Parses the stored chronological blocks; unparsable JSON means "no blocks".
+fn stored_blocks(raw: Option<&str>) -> Vec<AssistantBlock> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    serde_json::from_str(raw).unwrap_or_default()
 }

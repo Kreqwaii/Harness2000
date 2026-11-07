@@ -58,6 +58,139 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.to_string()),
         }
     }
+
+    /// Replays one stored assistant turn as the wire history the model sees.
+    /// Tool calls are replayed as `assistant(tool_calls)` + `tool(result)` pairs
+    /// so the model never re-runs a call it already made; prose written right
+    /// before a call rides on the call itself, not as a finished answer.
+    pub fn from_stored(blocks: &[AssistantBlock], role: &str) -> Vec<Self> {
+        let mut messages: Vec<Self> = Vec::new();
+        let mut prose = String::new();
+        let mut calls: Vec<ToolCallRequest> = Vec::new();
+        let mut results: Vec<Self> = Vec::new();
+
+        for block in blocks {
+            match block {
+                AssistantBlock::Thinking { .. } => {}
+                AssistantBlock::Text { text } => {
+                    if calls.is_empty() {
+                        prose.push_str(text);
+                        continue;
+                    }
+                    flush_round(&mut messages, &mut prose, &mut calls, &mut results);
+                    prose.push_str(text);
+                }
+                AssistantBlock::Tool { call_id, tool, arguments, result, is_error } => {
+                    calls.push(ToolCallRequest {
+                        id: call_id.clone(),
+                        name: tool.clone(),
+                        arguments: arguments.to_json(),
+                    });
+                    let (summary, failed) = match result {
+                        Some(result) => (result.summary().to_string(), result.is_error()),
+                        None => (String::new(), *is_error),
+                    };
+                    results.push(ChatMessage::tool_result(call_id, &summary, failed));
+                }
+            }
+        }
+
+        flush_round(&mut messages, &mut prose, &mut calls, &mut results);
+        if !prose.trim().is_empty() {
+            messages.push(ChatMessage::text(role, prose));
+        }
+        messages
+    }
+}
+
+/// One tool round: assistant message with its calls, then each call's result.
+fn flush_round(
+    messages: &mut Vec<ChatMessage>,
+    prose: &mut String,
+    calls: &mut Vec<ToolCallRequest>,
+    results: &mut Vec<ChatMessage>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let text = std::mem::take(prose);
+    messages.push(ChatMessage::assistant_tool_calls_with_content(&text, std::mem::take(calls)));
+    messages.append(results);
+}
+
+/// One chronological block of a stored assistant turn (`messages.tool_calls`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantBlock {
+    Thinking {
+        #[serde(default)]
+        text: String,
+    },
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    Tool {
+        #[serde(default)]
+        call_id: String,
+        #[serde(default)]
+        tool: String,
+        /// Raw JSON text; older rows stored it as an object.
+        #[serde(default)]
+        arguments: StoredArguments,
+        #[serde(default)]
+        result: Option<StoredResult>,
+        #[serde(default)]
+        is_error: bool,
+    },
+}
+
+/// `arguments` arrives as JSON text from the model but as an object in older rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredArguments {
+    Text(String),
+    Value(Value),
+}
+
+impl Default for StoredArguments {
+    fn default() -> Self {
+        StoredArguments::Text(String::new())
+    }
+}
+
+impl StoredArguments {
+    fn to_json(&self) -> Value {
+        match self {
+            StoredArguments::Text(raw) => serde_json::from_str(raw)
+                .unwrap_or(Value::Object(serde_json::Map::new())),
+            StoredArguments::Value(value) => value.clone(),
+        }
+    }
+}
+
+/// Result of one tool call: a plain string, or `{ is_error, summary }` from older rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredResult {
+    Text(String),
+    Summary { summary: String, #[serde(default)] is_error: bool },
+}
+
+impl StoredResult {
+    pub fn summary(&self) -> &str {
+        match self {
+            StoredResult::Text(text) => text,
+            StoredResult::Summary { summary, .. } => summary,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        match self {
+            StoredResult::Text(_) => false,
+            StoredResult::Summary { is_error, .. } => *is_error,
+        }
+    }
 }
 
 /// A tool call the model asked us to run.

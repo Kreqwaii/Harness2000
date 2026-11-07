@@ -67,35 +67,64 @@ pub async fn stream_completion(
     }
 
     // Buffer partial SSE frames: TCP chunks may split `data: {...}` mid-frame.
-    // The assembler glues streamed tool_call deltas split across frames.
+    // A tail frame without a trailing blank line is flushed when the stream ends,
+    // otherwise the last words of the reply are lost.
+    let framer = std::sync::Arc::new(std::sync::Mutex::new(SseFramer::default()));
+    let tail_framer = framer.clone();
     let stream = response
         .bytes_stream()
-        .scan(
-            (String::new(), ToolCallAssembler::default()),
-            |(buffer, assembler), chunk| {
-                let out = match chunk {
-                    Ok(bytes) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        // Frames are separated by a blank line; keep any trailing partial frame buffered.
-                        let mut events = Vec::new();
-                        while let Some(pos) = buffer.find("\n\n") {
-                            let frame: String = buffer.drain(..pos + 2).collect();
-                            events.extend(parse_sse_frame(frame.trim(), assembler));
-                        }
-                        events
-                    }
-                    Err(e) => vec![StreamEvent::Error(e.to_string())],
-                };
-                futures::future::ready(Some(futures::stream::iter(out)))
-            },
-        )
-        .flatten();
+        .scan(framer, |framer, chunk| {
+            let mut framer = framer.lock().unwrap_or_else(|e| e.into_inner());
+            let out = match chunk {
+                Ok(bytes) => framer.push(&bytes),
+                Err(e) => vec![StreamEvent::Error(e.to_string())],
+            };
+            futures::future::ready(Some(futures::stream::iter(out)))
+        })
+        .flatten()
+        // Stream ended: replay the buffered tail frame, else the last words are lost.
+        .chain(
+            futures::stream::iter(std::iter::once(()))
+                .flat_map(move |_| {
+                    let events = tail_framer.lock().unwrap_or_else(|e| e.into_inner()).flush();
+                    futures::stream::iter(events)
+                }),
+        );
 
     Ok(stream)
 }
 
+/// Splits an SSE byte stream into complete frames and keeps the remainder.
+#[derive(Default)]
+pub struct SseFramer {
+    buffer: String,
+    assembler: ToolCallAssembler,
+}
+
+impl SseFramer {
+    /// Parses every complete frame inside `bytes`, keeping the trailing partial one.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
+        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        let mut events = Vec::new();
+        while let Some(pos) = self.buffer.find("\n\n") {
+            let frame: String = self.buffer.drain(..pos + 2).collect();
+            events.extend(parse_sse_frame(frame.trim(), &mut self.assembler));
+        }
+        events
+    }
+
+    /// Parses the last frame even without the closing blank line.
+    pub fn flush(&mut self) -> Vec<StreamEvent> {
+        let tail = std::mem::take(&mut self.buffer);
+        if tail.trim().is_empty() {
+            return Vec::new();
+        }
+        parse_sse_frame(tail.trim(), &mut self.assembler)
+    }
+}
+
 /// Parse one complete SSE frame (may hold multiple `data:` lines) into events.
-fn parse_sse_frame(frame: &str, assembler: &mut ToolCallAssembler) -> Vec<StreamEvent> {
+pub(crate) fn parse_sse_frame(frame: &str, assembler: &mut ToolCallAssembler) -> Vec<StreamEvent> {
     let mut events: Vec<StreamEvent> = Vec::new();
     let mut content = String::new();
     let mut thinking = String::new();
@@ -166,7 +195,7 @@ fn parse_sse_frame(frame: &str, assembler: &mut ToolCallAssembler) -> Vec<Stream
 /// Glues streamed tool_call deltas (split id/name/argument fragments) into
 /// complete ToolCallRequests.
 #[derive(Default)]
-struct ToolCallAssembler {
+pub(crate) struct ToolCallAssembler {
     calls: Vec<PartialToolCall>,
 }
 
