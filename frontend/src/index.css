@@ -837,10 +837,19 @@ textarea {
   background: transparent;
 }
 
+/* Chat column flows block by block: thinking segment -> text -> tool call, in order. */
+.chat-assistant { display: block; }
+
+/* Separate text segments of one reply must not merge into a single paragraph. */
+.chat-text-block { display: block; margin: 4px 0; }
+
 /* Tool call blocks in chat: subtle, compact, styled like thinking blocks */
 .tool-activity { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
 .tool-block { display: block; background: transparent; padding: 0; margin-bottom: 3px; }
-.tool-block summary { cursor: pointer; color: var(--text-faint); font-size: 11px; user-select: none; padding: 2px 0; display: inline-flex; align-items: center; gap: 6px; }
+.tool-block summary { cursor: pointer; color: var(--text-faint); font-size: 11px; user-select: none; padding: 2px 0; display: block; list-style: none; }
+.tool-block summary::-webkit-details-marker { display: none; }
+.tool-block summary::before { content: '› '; }
+.tool-block[open] summary::before { content: '⌄ '; }
 .tool-block summary:hover { color: var(--text-dim); }
 .tool-name { font-family: var(--font-mono, monospace); font-size: 11px; color: var(--text-faint); }
 .tool-block summary:hover .tool-name { color: var(--text-dim); }

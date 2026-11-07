@@ -33,7 +33,7 @@ function parseBlocks(message: Message): ChatBlock[] {
       if (Array.isArray(parsed) && parsed.length > 0) {
         const hasBlocks = parsed.some((item: any) => typeof item.type === 'string');
         if (hasBlocks) {
-          const blocks = parsed.map((item: any) => {
+          const blocks: ChatBlock[] = parsed.map((item: any) => {
             if (item.type === 'tool') {
               return {
                 type: 'tool' as const,
@@ -56,7 +56,7 @@ function parseBlocks(message: Message): ChatBlock[] {
           }
           return blocks;
         }
-        // Legacy fallback
+        // Legacy rows (flat tool list) keep the old shape: thinking, content, then tools.
         const legacy: ChatBlock[] = [];
         if (message.thinking) {
           legacy.push({ type: 'thinking', text: message.thinking });
@@ -83,6 +83,8 @@ function parseBlocks(message: Message): ChatBlock[] {
 
 // User messages taller than this many lines render collapsed with a "show more" toggle.
 const USER_COLLAPSE_LINES = 10;
+// Distance from the bottom (px) that still counts as "user is reading the tail".
+const SCROLL_STICK_PX = 40;
 const COPY_FEEDBACK_MS = 1000;
 // Thinking status: rare one-word English verbs rotating while no content streams yet.
 const THINKING_WORDS = [
@@ -115,6 +117,11 @@ function ThinkingStatus() {
       <span key={index} className="thinking-status-word">{THINKING_WORDS[index]}</span>
     </div>
   );
+}
+
+// Thinking stays open only while it is the tail of the reply.
+function isLastBlock(blocks: ChatBlock[], index: number): boolean {
+  return index === blocks.length - 1;
 }
 
 function ToolCallBlock({ tool }: { tool: ToolActivity }) {
@@ -167,7 +174,10 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     }
     api.getConversation(agentId).then(setHistory).catch(() => setHistory([]));
     return eventSocket.subscribe((event) => {
-      if (event.type === 'message_saved' && event.agent_id === agentId) {
+      // Only the persisted assistant reply replaces the live stream. The backend also emits
+      // message_saved for the user message right at the start of /send, which used to kill
+      // the live block before the first token arrived.
+      if (event.type === 'message_saved' && event.agent_id === agentId && event.role === 'assistant') {
         // Re-fetch on persist to stay in sync across panels.
         api.getConversation(agentId).then((updated) => {
           setHistory(updated);
@@ -340,6 +350,18 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     }
   };
 
+  // Follow the stream: keep the newest block in view while the reply grows.
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) {
+      return;
+    }
+    const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < SCROLL_STICK_PX;
+    if (atBottom || live) {
+      scroll.scrollTop = scroll.scrollHeight;
+    }
+  }, [live, history]);
+
   const noModel = !agent || agent.model.trim() === '';
   const sendDisabled = streaming || input.trim() === '' || noModel;
   return (
@@ -482,6 +504,15 @@ function ChatModelOptions({ agent }: { agent: { id: string; provider_id: string;
 
 // Never render a selectable empty option: an unset model stays on "model…" placeholder.
 
+// Assistant log entries: markdown rendering blocks, spaced as separate reply segments.
+function ChatTextBlock({ text }: { text: string }) {
+  return (
+    <div className="chat-text-block">
+      <ChatMarkdown text={text} />
+    </div>
+  );
+}
+
 function ChatEntry({
   role,
   blocks,
@@ -522,7 +553,7 @@ function ChatEntry({
             if (block.type === 'thinking') {
               if (!showThinking || !block.text) return null;
               return (
-                <details key={idx} className="thinking-block" open={live && idx === blocks.length - 1}>
+                <details key={idx} className="thinking-block" open={live && isLastBlock(blocks, idx)}>
                   <summary>thoughts</summary>
                   <div className="thinking-text">{block.text}</div>
                 </details>
@@ -533,9 +564,7 @@ function ChatEntry({
             }
             if (block.type === 'text' && block.text) {
               return (
-                <div key={idx} className="chat-text">
-                  <ChatMarkdown text={block.text} />
-                </div>
+                <ChatTextBlock key={idx} text={block.text} />
               );
             }
             return null;
