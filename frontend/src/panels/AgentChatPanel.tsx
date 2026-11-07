@@ -85,6 +85,8 @@ function parseBlocks(message: Message): ChatBlock[] {
 const USER_COLLAPSE_LINES = 10;
 // Distance from the bottom (px) that still counts as "user is reading the tail".
 const SCROLL_STICK_PX = 40;
+// Id for the locally rendered copy of the message being sent (never persisted under this id).
+const PENDING_MESSAGE_ID = 'pending-user-message';
 const COPY_FEEDBACK_MS = 1000;
 // Thinking status: rare one-word English verbs rotating while no content streams yet.
 const THINKING_WORDS = [
@@ -163,6 +165,9 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [live, setLive] = useState<LiveMessage | null>(null);
+  // The user's own line is appended locally on send so it stays visible while the reply streams;
+  // the first message_saved event for the conversation replaces it with the persisted rows.
+  const [pending, setPending] = useState<Message | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showThinking, setShowThinking] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -172,7 +177,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     if (agentId === '') {
       return;
     }
-    api.getConversation(agentId).then(setHistory).catch(() => setHistory([]));
+    api.getConversation(agentId).then((rows) => { setHistory(rows); setPending(null); }).catch(() => setHistory([]));
     return eventSocket.subscribe((event) => {
       // Only the persisted assistant reply replaces the live stream. The backend also emits
       // message_saved for the user message right at the start of /send, which used to kill
@@ -181,6 +186,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
         // Re-fetch on persist to stay in sync across panels.
         api.getConversation(agentId).then((updated) => {
           setHistory(updated);
+          setPending(null);
           setLive(null);
         }).catch(() => {});
       }
@@ -201,6 +207,15 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     setInput('');
     setStreaming(true);
     setError(null);
+    setPending({
+      id: PENDING_MESSAGE_ID,
+      agent_id: agentId,
+      role: 'user',
+      content,
+      thinking: null,
+      tool_calls: null,
+      timestamp: new Date().toISOString(),
+    });
     setLive({ role: 'assistant', blocks: [] });
 
     const abort = new AbortController();
@@ -287,6 +302,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
           .then((updated) => {
             if (updated.length > 0) {
               setHistory(updated);
+              setPending(null);
               setLive(null);
             }
           })
@@ -351,8 +367,9 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
   };
 
   // Follow the stream: keep the newest block in view while the reply grows.
-  // Runs before the browser paints, so the first tick after the panel mounts (scrollTop 0)
-  // must not look like "user scrolled away".
+  // Depends on every piece of the list, not just live/history, so the first tick after the
+  // panel mounts also reaches the bottom instead of leaving the view at scrollTop 0.
+  // Runs before the browser paints, so that tick must not look like "user scrolled away".
   const scrollPinnedRef = useRef(true);
   useEffect(() => {
     const scroll = scrollRef.current;
@@ -362,7 +379,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
     if (scrollPinnedRef.current) {
       scroll.scrollTop = scroll.scrollHeight;
     }
-  }, [live, history]);
+  }, [history, pending, live, streaming, error]);
 
   // User moved the wheel/touchpad: follow the tail only while they stay at the bottom.
   const onScroll = () => {
@@ -434,6 +451,9 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
             onRewind={message.role === 'user' ? () => onRewind(message.id) : undefined}
           />
         ))}
+        {pending && (
+          <ChatEntry role={pending.role} blocks={parseBlocks(pending)} showThinking={showThinking} />
+        )}
         {/* Status sits above the live reply (above its thoughts block). */}
         {streaming && (!live || live.blocks.length === 0) && <ThinkingStatus />}
         {live && (
@@ -444,7 +464,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
             live
           />
         )}
-        {history.length === 0 && !live && <div className="empty-hint">Say something…</div>}
+        {history.length === 0 && !pending && !live && <div className="empty-hint">Say something…</div>}
         {error && <div className="chat-error">[error] {error}</div>}
       </div>
       <div className="chat-input-row">
