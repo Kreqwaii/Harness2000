@@ -39,8 +39,10 @@ enum BlockKind {
     Tool { call_id: String, tool: String, arguments: String, result: Option<ToolBlockResult> },
 }
 
+#[derive(Clone)]
 struct ToolBlockResult {
     is_error: bool,
+    /// Full output fed back to the model; replaying a shortened copy made it re-run the call.
     summary: String,
 }
 
@@ -168,12 +170,7 @@ fn build_message(agent_id: &str, blocks: &[TurnBlock]) -> CreateMessage {
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let content = blocks
-        .iter()
-        .filter(|b| matches!(b.kind, BlockKind::Text))
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let content = stored_reply_blocks(blocks);
     let blocks_json: Vec<serde_json::Value> = blocks.iter().map(block_to_json).collect();
 
     CreateMessage {
@@ -187,6 +184,38 @@ fn build_message(agent_id: &str, blocks: &[TurnBlock]) -> CreateMessage {
             serde_json::to_string(&blocks_json).ok()
         },
     }
+}
+
+/// The reply the user sees: the prose of each LLM round that ended without a
+/// tool call. A round that only promised a tool call contributes nothing;
+/// rounds are separated, otherwise the text reads as `посмотрю.Привет!`.
+fn stored_reply_blocks(blocks: &[TurnBlock]) -> String {
+    let mut rounds: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Text => current.push_str(&block.text),
+            BlockKind::Tool { .. } => current.clear(),
+            BlockKind::Thinking => {}
+        }
+    }
+    if !current.trim().is_empty() {
+        rounds.push(current.trim().to_string());
+    }
+    rounds.join("\n\n")
+}
+
+#[cfg(test)]
+pub(crate) fn stored_reply(blocks: &[crate::llm::AssistantBlock]) -> String {
+    let mut current = String::new();
+    for block in blocks {
+        match block {
+            crate::llm::AssistantBlock::Text { text } => current.push_str(text),
+            crate::llm::AssistantBlock::Tool { .. } => current.clear(),
+            crate::llm::AssistantBlock::Thinking { .. } => {}
+        }
+    }
+    current.trim().to_string()
 }
 
 fn block_to_json(block: &TurnBlock) -> serde_json::Value {
@@ -453,16 +482,18 @@ async fn run_completion(
                 }).to_string()));
 
                 let result = tools.execute(&call.name, call.arguments.clone(), &tool_ctx).await;
-                let summary = truncate_summary(&result.content);
-                let tool_result = ToolBlockResult { is_error: result.is_error, summary };
+                // The UI gets a preview, the stored block gets the full output: replaying a
+                // shortened copy made the model call the tool again to see the rest.
+                let preview = truncate_summary(&result.content);
+                let stored = ToolBlockResult { is_error: result.is_error, summary: result.content.clone() };
 
                 if let Some(TurnBlock { kind: BlockKind::Tool { result, .. }, .. }) = turn_blocks.last_mut() {
-                    *result = Some(ToolBlockResult { is_error: tool_result.is_error, summary: tool_result.summary.clone() });
+                    *result = Some(stored.clone());
                 }
                 {
                     let mut t = turn.lock().await;
                     if let Some(TurnBlock { kind: BlockKind::Tool { result, .. }, .. }) = t.blocks.last_mut() {
-                        *result = Some(ToolBlockResult { is_error: tool_result.is_error, summary: tool_result.summary.clone() });
+                        *result = Some(stored.clone());
                     }
                 }
 
@@ -470,14 +501,14 @@ async fn run_completion(
                     agent_id: agent_id.clone(),
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    is_error: tool_result.is_error,
-                    result_summary: tool_result.summary.clone(),
+                    is_error: stored.is_error,
+                    result_summary: preview.clone(),
                 });
                 yield Ok(Event::default().event("tool_result").data(serde_json::json!({
                     "call_id": call.id,
                     "tool": call.name,
-                    "is_error": tool_result.is_error,
-                    "result_summary": tool_result.summary
+                    "is_error": stored.is_error,
+                    "result_summary": preview
                 }).to_string()));
 
                 messages.push(ChatMessage::tool_result(&call.id, &result.content, result.is_error));

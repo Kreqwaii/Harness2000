@@ -7,3 +7,6 @@ Cargo.lock.orig
 .env
 *.db
 *.exe
+
+TestLogs.txt
+AppLogs.txt

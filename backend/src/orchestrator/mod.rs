@@ -289,7 +289,7 @@ impl Orchestrator {
     ) -> Result<Vec<ChatMessage>> {
         let history = self.repo.get_conversation(agent_id).await?;
 
-        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut messages: Vec<ChatMessage> = vec![ChatMessage::text("system", SYSTEM_PROMPT)];
         for message in history {
             if message.role != "assistant" {
                 messages.push(ChatMessage::text(&message.role, message.content));
@@ -301,8 +301,7 @@ impl Orchestrator {
                 messages.push(ChatMessage::text("assistant", message.content));
             } else {
                 messages.extend(replay);
-            }
-        }
+            }        }
 
         messages.push(ChatMessage::text("user", user_message));
 
@@ -317,3 +316,20 @@ fn stored_blocks(raw: Option<&str>) -> Vec<AssistantBlock> {
     };
     serde_json::from_str(raw).unwrap_or_default()
 }
+
+/// Base instructions for every agent: the history already contains each tool
+/// result, so a repeated call is never needed.
+pub fn system_prompt() -> &'static str {
+    SYSTEM_PROMPT
+}
+
+const SYSTEM_PROMPT: &str = "\
+You are a coding agent working on the user's project through tools: powershell, \
+background_terminal, read_file and write_file.
+
+Rules:
+- Tool results are already in the conversation. Read them before acting; never repeat a \
+call that already has a result in the history.
+- Answer in the language the user writes in.
+- Prefer one precise call over several exploratory ones.
+- Paths are relative to the project folder.";

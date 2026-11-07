@@ -63,7 +63,7 @@ impl ChatMessage {
     /// Tool calls are replayed as `assistant(tool_calls)` + `tool(result)` pairs
     /// so the model never re-runs a call it already made; prose written right
     /// before a call rides on the call itself, not as a finished answer.
-    pub fn from_stored(blocks: &[AssistantBlock], role: &str) -> Vec<Self> {
+    pub fn from_stored(blocks: &[AssistantBlock], _role: &str) -> Vec<Self> {
         let mut messages: Vec<Self> = Vec::new();
         let mut prose = String::new();
         let mut calls: Vec<ToolCallRequest> = Vec::new();
@@ -72,38 +72,48 @@ impl ChatMessage {
         for block in blocks {
             match block {
                 AssistantBlock::Thinking { .. } => {}
+                // Prose written before a call belongs to that call: a promise must
+                // never stand as a finished answer. Prose written after the last
+                // call is the reply shown to the user, so it stays out of history.
                 AssistantBlock::Text { text } => {
                     if calls.is_empty() {
                         prose.push_str(text);
                         continue;
                     }
+                    // Text after a call belongs to the next round: close this one first.
                     flush_round(&mut messages, &mut prose, &mut calls, &mut results);
                     prose.push_str(text);
                 }
                 AssistantBlock::Tool { call_id, tool, arguments, result, is_error } => {
+                    let summary = result.as_ref().map(|r| r.summary());
+                    // A call whose result was never stored is dropped: replaying it
+                    // leaves `assistant(tool_calls)` without a `tool` reply, which the
+                    // model reads as broken history and answers by calling again.
+                    let Some(summary) = summary else {
+                        continue;
+                    };
+                    if calls.iter().any(|c| c.id == *call_id) {
+                        continue;
+                    }
                     calls.push(ToolCallRequest {
                         id: call_id.clone(),
                         name: tool.clone(),
                         arguments: arguments.to_json(),
                     });
-                    let (summary, failed) = match result {
-                        Some(result) => (result.summary().to_string(), result.is_error()),
-                        None => (String::new(), *is_error),
-                    };
-                    results.push(ChatMessage::tool_result(call_id, &summary, failed));
+                    let failed = result.as_ref().is_some_and(|r| r.is_error()) || *is_error;
+                    results.push(ChatMessage::tool_result(call_id, summary, failed));
                 }
             }
         }
 
         flush_round(&mut messages, &mut prose, &mut calls, &mut results);
-        if !prose.trim().is_empty() {
-            messages.push(ChatMessage::text(role, prose));
-        }
         messages
     }
 }
 
 /// One tool round: assistant message with its calls, then each call's result.
+/// A call without a result is dropped together with its prose: a dangling
+/// `assistant(tool_calls)` makes the model call the tool again.
 fn flush_round(
     messages: &mut Vec<ChatMessage>,
     prose: &mut String,
@@ -114,7 +124,7 @@ fn flush_round(
         return;
     }
     let text = std::mem::take(prose);
-    messages.push(ChatMessage::assistant_tool_calls_with_content(&text, std::mem::take(calls)));
+    messages.push(ChatMessage::assistant_tool_calls_with_content(text.trim(), std::mem::take(calls)));
     messages.append(results);
 }
 
