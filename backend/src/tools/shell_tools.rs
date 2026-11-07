@@ -106,21 +106,31 @@ impl Tool for PowerShellTool {
         })
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolResult {
         let parsed: PsArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => return ToolResult::err(format!("Invalid arguments: {}", e)),
         };
 
-        let mut child = match Command::new("powershell")
-            .arg("-NoProfile")
+        if let Some(ref root) = ctx.workspace_root {
+            if !root.exists() {
+                return ToolResult::err(format!("Workspace root does not exist: {}", root.display()));
+            }
+        }
+
+        let mut cmd = Command::new("powershell");
+        cmd.arg("-NoProfile")
             .arg("-Command")
             .arg(&parsed.command)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
+            .kill_on_drop(true);
+
+        if let Some(ref root) = ctx.workspace_root {
+            cmd.current_dir(root);
+        }
+
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ToolResult::err(format!("Failed to spawn powershell: {}", e)),
         };
@@ -222,7 +232,7 @@ impl Tool for BgTerminalTool {
         })
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> ToolResult {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> ToolResult {
         let parsed: BgArgs = match serde_json::from_value(args) {
             Ok(a) => a,
             Err(e) => return ToolResult::err(format!("Invalid arguments: {}", e)),
@@ -234,15 +244,23 @@ impl Tool for BgTerminalTool {
                     Some(c) if !c.trim().is_empty() => c.clone(),
                     _ => return ToolResult::err("'command' is required for action 'start'".to_string()),
                 };
+                if let Some(ref root) = ctx.workspace_root {
+                    if !root.exists() {
+                        return ToolResult::err(format!("Workspace root does not exist: {}", root.display()));
+                    }
+                }
                 let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
-                let child = Command::new("powershell")
-                    .arg("-NoProfile")
+                let mut cmd = Command::new("powershell");
+                cmd.arg("-NoProfile")
                     .arg("-Command")
                     .arg(&command)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn();
+                    .kill_on_drop(true);
+                if let Some(ref root) = ctx.workspace_root {
+                    cmd.current_dir(root);
+                }
+                let child = cmd.spawn();
                 match child {
                     Ok(c) => {
                         let manager = bg_manager();
@@ -333,6 +351,77 @@ impl Tool for BgTerminalTool {
             }
             other => ToolResult::err(format!("Unknown action '{}': use start, read, stop or list", other)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolMode;
+
+    #[tokio::test]
+    async fn test_powershell_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("harness_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = PowerShellTool;
+        let ctx = ToolContext {
+            mode: ToolMode::Standard,
+            workspace_root: Some(dir.clone()),
+        };
+        let res = tool.execute(json!({ "command": "(Get-Location).Path" }), &ctx).await;
+        assert!(!res.is_error, "Tool failed: {}", res.content);
+        let expected = dir.canonicalize().unwrap().to_string_lossy().to_string();
+        let actual = std::path::PathBuf::from(res.content.trim())
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, expected, "PowerShell should execute in workspace_root");
+    }
+
+    #[tokio::test]
+    async fn test_bg_terminal_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("harness_test_bg_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = BgTerminalTool::new();
+        let ctx = ToolContext {
+            mode: ToolMode::Standard,
+            workspace_root: Some(dir.clone()),
+        };
+        let start_res = tool.execute(json!({ "action": "start", "command": "(Get-Location).Path" }), &ctx).await;
+        assert!(!start_res.is_error, "Start failed: {}", start_res.content);
+        let val: Value = serde_json::from_str(&start_res.content).unwrap();
+        let id = val.get("id").unwrap().as_str().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let read_res = tool.execute(json!({ "action": "read", "id": id }), &ctx).await;
+        assert!(!read_res.is_error, "Read failed: {}", read_res.content);
+        let read_val: Value = serde_json::from_str(&read_res.content).unwrap();
+        let new_output = read_val.get("new_output").unwrap().as_str().unwrap();
+
+        let expected = dir.canonicalize().unwrap().to_string_lossy().to_string();
+        let actual = std::path::PathBuf::from(new_output.trim())
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, expected, "BgTerminal should execute in workspace_root");
+    }
+
+    #[tokio::test]
+    async fn test_nonexistent_workspace_root() {
+        let non_existent = std::env::temp_dir().join(format!("non_existent_{}", uuid::Uuid::new_v4()));
+        let tool = PowerShellTool;
+        let ctx = ToolContext {
+            mode: ToolMode::Standard,
+            workspace_root: Some(non_existent),
+        };
+        let res = tool.execute(json!({ "command": "echo 1" }), &ctx).await;
+        assert!(res.is_error, "Expected error on non-existent workspace root");
+        assert!(res.content.contains("Workspace root does not exist"));
     }
 }
 
