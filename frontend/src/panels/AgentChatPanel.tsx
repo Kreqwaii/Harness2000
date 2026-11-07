@@ -351,16 +351,27 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
   };
 
   // Follow the stream: keep the newest block in view while the reply grows.
+  // Runs before the browser paints, so the first tick after the panel mounts (scrollTop 0)
+  // must not look like "user scrolled away".
+  const scrollPinnedRef = useRef(true);
   useEffect(() => {
     const scroll = scrollRef.current;
     if (!scroll) {
       return;
     }
-    const atBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < SCROLL_STICK_PX;
-    if (atBottom || live) {
+    if (scrollPinnedRef.current) {
       scroll.scrollTop = scroll.scrollHeight;
     }
   }, [live, history]);
+
+  // User moved the wheel/touchpad: follow the tail only while they stay at the bottom.
+  const onScroll = () => {
+    const scroll = scrollRef.current;
+    if (!scroll) {
+      return;
+    }
+    scrollPinnedRef.current = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < SCROLL_STICK_PX;
+  };
 
   const noModel = !agent || agent.model.trim() === '';
   const sendDisabled = streaming || input.trim() === '' || noModel;
@@ -412,7 +423,7 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
           {showThinking ? 'Hide thoughts' : 'Show thoughts'}
         </button>
       </div>
-      <div className="chat-scroll scroll-fill" ref={scrollRef}>
+      <div className="chat-scroll scroll-fill" ref={scrollRef} onScroll={onScroll}>
         {history.map((message) => (
           <ChatEntry
             key={message.id}
