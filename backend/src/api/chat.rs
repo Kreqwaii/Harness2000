@@ -232,6 +232,7 @@ async fn run_completion(
 
             let mut tool_calls: Option<Vec<ToolCallRequest>> = None;
             let mut upstream_done = false;
+            let mut iter_content = String::new();
 
             while let Some(event) =
                 tokio::select! {
@@ -266,9 +267,18 @@ async fn run_completion(
                         if chunk.is_empty() {
                             continue;
                         }
-                        content_buf.push_str(&chunk);
+                        iter_content.push_str(&chunk);
                         {
                             let mut t = turn.lock().await;
+                            let is_new_block = match t.chrono_blocks.last() {
+                                Some(last) => last.get("type").and_then(|x| x.as_str()) != Some("text"),
+                                None => true,
+                            };
+                            if is_new_block && !t.content_buf.is_empty() && !t.content_buf.ends_with('\n') {
+                                t.content_buf.push_str("\n\n");
+                                content_buf.push_str("\n\n");
+                            }
+                            content_buf.push_str(&chunk);
                             t.content_buf.push_str(&chunk);
                             if let Some(last) = t.chrono_blocks.last_mut() {
                                 if last.get("type").and_then(|x| x.as_str()) == Some("text") {
@@ -320,8 +330,11 @@ async fn run_completion(
                 return;
             }
 
-            // Keep the assistant turn (with its tool_calls) in the context.
-            messages.push(ChatMessage::assistant_tool_calls(calls.clone()));
+            // Keep the assistant turn (with its content and tool_calls) in the context.
+            messages.push(ChatMessage::assistant_tool_calls_with_content(
+                &iter_content,
+                calls.clone(),
+            ));
 
             // Execute each call and feed results back.
             for call in calls {

@@ -37,6 +37,17 @@ impl ChatMessage {
         }
     }
 
+    /// Assistant message carrying tool calls and preceding content text.
+    pub fn assistant_tool_calls_with_content(content: &str, tool_calls: Vec<ToolCallRequest>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: Value::String(content.to_string()),
+            tool_calls: Some(tool_calls),
+            name: None,
+            tool_call_id: None,
+        }
+    }
+
     /// Tool execution result fed back to the model.
     pub fn tool_result(tool_call_id: &str, content: &str, _is_error: bool) -> Self {
         Self {

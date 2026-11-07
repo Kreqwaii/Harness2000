@@ -3,8 +3,6 @@
 
 export type StreamCallback = (event: string, data: string) => void;
 
-const SSE_BUFFER_FLUSH_MS = 0;
-
 export async function streamAgentMessage(
   agentId: string,
   content: string,
@@ -31,11 +29,13 @@ async function readSseStream(body: ReadableStream<Uint8Array>, onEvent: StreamCa
   let buffer = '';
 
   const flush = () => {
-    // SSE frames are separated by blank lines.
-    const frames = buffer.split('\n\n');
+    // SSE frames are separated by blank lines (LF LF or CRLF CRLF).
+    const frames = buffer.split(/\r?\n\r?\n/);
     buffer = frames.pop() ?? '';
     for (const frame of frames) {
-      dispatchFrame(frame, onEvent);
+      if (frame.trim().length > 0) {
+        dispatchFrame(frame, onEvent);
+      }
     }
   };
 
@@ -43,7 +43,7 @@ async function readSseStream(body: ReadableStream<Uint8Array>, onEvent: StreamCa
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    setTimeout(flush, SSE_BUFFER_FLUSH_MS);
+    flush();
   }
 
   buffer += decoder.decode();
@@ -54,7 +54,7 @@ function dispatchFrame(frame: string, onEvent: StreamCallback): void {
   let event = 'message';
   const dataLines: string[] = [];
 
-  for (const line of frame.split('\n')) {
+  for (const line of frame.split(/\r?\n/)) {
     if (line.startsWith('event:')) {
       event = line.slice('event:'.length).trim();
     } else if (line.startsWith('data:')) {

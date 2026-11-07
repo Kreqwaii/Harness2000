@@ -33,7 +33,7 @@ function parseBlocks(message: Message): ChatBlock[] {
       if (Array.isArray(parsed) && parsed.length > 0) {
         const hasBlocks = parsed.some((item: any) => typeof item.type === 'string');
         if (hasBlocks) {
-          return parsed.map((item: any) => {
+          const blocks = parsed.map((item: any) => {
             if (item.type === 'tool') {
               return {
                 type: 'tool' as const,
@@ -50,6 +50,11 @@ function parseBlocks(message: Message): ChatBlock[] {
               text: item.text ?? '',
             };
           });
+          const hasText = blocks.some((b) => b.type === 'text');
+          if (!hasText && message.content && message.content.trim()) {
+            blocks.push({ type: 'text', text: message.content });
+          }
+          return blocks;
         }
         // Legacy fallback
         const legacy: ChatBlock[] = [];
@@ -171,44 +176,6 @@ export function AgentChatPanel({ agentId }: { agentId: string }) {
       }
       if (event.type === 'projects_changed') {
         api.listProjects().then(setProjects).catch(() => {});
-      }
-      if (event.type === 'tool_call' && event.agent_id === agentId) {
-        setLive((current) => {
-          if (!current) return current;
-          const exists = current.blocks.some(
-            (b) => b.type === 'tool' && b.tool?.call_id === event.call_id,
-          );
-          if (exists) return current;
-          return {
-            ...current,
-            blocks: [
-              ...current.blocks,
-              {
-                type: 'tool',
-                tool: { call_id: event.call_id, tool: event.tool, arguments: event.arguments },
-              },
-            ],
-          };
-        });
-      }
-      if (event.type === 'tool_result' && event.agent_id === agentId) {
-        setLive((current) => {
-          if (!current) return current;
-          return {
-            ...current,
-            blocks: current.blocks.map((b) =>
-              b.type === 'tool' && b.tool?.call_id === event.call_id
-                ? {
-                    ...b,
-                    tool: {
-                      ...b.tool,
-                      result: { is_error: event.is_error, summary: event.result_summary },
-                    },
-                  }
-                : b,
-            ),
-          };
-        });
       }
     });
   }, [agentId]);
