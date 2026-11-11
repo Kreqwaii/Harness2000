@@ -46,23 +46,28 @@ fn history_keeps_tool_calls_and_results() {
     let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(
         roles,
-        vec!["assistant", "tool"],
+        vec!["assistant", "tool", "assistant"],
         "tool call + result must be replayed, otherwise the model sees an unfinished promise and re-runs the call"
     );
     assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_1"));
     assert_eq!(messages[1].content, json!("calc.py"));
 }
 
-/// Text after a tool round is reserved for the user-visible reply; the model must
-/// not see it as an answer it already gave.
+/// The text a turn ends on is the answer the model gave. Dropping it left the
+/// model blind to its own conclusions in every turn that used a tool.
 #[test]
-fn final_prose_of_a_turn_is_not_replayed_as_an_answer() {
+fn final_prose_of_a_turn_is_replayed_as_the_answer() {
     let messages = ChatMessage::from_stored(&duplicated_listing_turn(), "assistant");
     let assistants: Vec<&ChatMessage> = messages.iter().filter(|m| m.role == "assistant").collect();
-    assert_eq!(assistants.len(), 1, "one call message, no extra assistant reply");
+    assert_eq!(assistants.len(), 2, "the call message plus the closing answer");
+    assert_eq!(
+        assistants[1].content,
+        json!("В проекте один файл calc.py."),
+        "the model must see what it already told the user, otherwise it forgets its own findings"
+    );
     assert!(
-        !assistants[0].content.as_str().unwrap_or_default().contains("В проекте один файл"),
-        "the final answer is the reply, not a history entry"
+        assistants[1].tool_calls.is_none(),
+        "the closing answer carries no tool calls"
     );
 }
 
@@ -94,7 +99,7 @@ fn stored_json_rebuilds_tool_pairs() {
     let raw = serde_json::to_string(&duplicated_listing_turn()).unwrap();
     let blocks: Vec<AssistantBlock> = serde_json::from_str(&raw).unwrap();
     let messages = ChatMessage::from_stored(&blocks, "assistant");
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 3, "call + result + closing answer");
 }
 
 /// Rows written before the arguments format was unified must not lose the call.
@@ -139,10 +144,86 @@ fn call_without_a_stored_result_is_not_replayed() {
     assert!(messages.is_empty(), "neither the call nor its dangling promise may be replayed");
 }
 
-/// The trailing prose of a turn is the user-visible reply, not something the
-/// model already said aloud: it must not be replayed as an assistant answer.
+/// A turn cut mid-call has no answer to remember: replaying the prose that came
+/// with the lost call would make the model think it already answered.
 #[test]
-fn trailing_prose_is_reply_not_history() {
+fn prose_of_a_cut_turn_is_not_replayed_as_an_answer() {
+    let blocks = vec![
+        AssistantBlock::Text { text: "Сейчас посмотрю.".into() },
+        AssistantBlock::Tool {
+            call_id: "call_1".into(),
+            tool: "powershell".into(),
+            arguments: StoredArguments::default(),
+            result: None,
+            is_error: false,
+        },
+        AssistantBlock::Text { text: "Готово.".into() },
+    ];
+    let messages = ChatMessage::from_stored(&blocks, "assistant");
+    assert!(messages.is_empty(), "a cut turn contributes nothing to history");
+}
+
+/// Providers may close the connection without `[DONE]` after streaming a call.
+/// Dropping the assembled call left the turn looking like a finished text answer.
+#[test]
+fn tool_calls_survive_a_stream_cut_without_done() {
+    let mut framer = SseFramer::default();
+    framer.push(
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"powershell\",\"arguments\":\"{\\\"command\\\":\\\"Get-Date\\\"}\"}}]}}]}\n\n",
+    );
+    let events = framer.flush();
+
+    let calls = events
+        .iter()
+        .find_map(|e| match e {
+            crate::llm::streaming::StreamEvent::ToolCalls(calls) => Some(calls.clone()),
+            _ => None,
+        })
+        .expect("a tool call streamed before the cut must still be executed");
+
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "powershell");
+    assert_eq!(calls[0].arguments["command"], "Get-Date");
+}
+
+/// Only an explicit `omni` may widen access. A typo, an empty value or a value
+/// from a future migration must keep the workspace guard instead of opening the disk.
+#[test]
+fn unknown_tools_mode_fails_closed() {
+    use crate::tools::ToolMode;
+    assert_eq!(ToolMode::from_str("omni"), ToolMode::Omni);
+    assert_eq!(ToolMode::from_str("standard"), ToolMode::Standard);
+    assert_eq!(ToolMode::from_str("Omni"), ToolMode::Standard);
+    assert_eq!(ToolMode::from_str(""), ToolMode::Standard);
+    assert_eq!(ToolMode::from_str("unrestricted"), ToolMode::Standard);
+}
+
+/// A base URL holding two pasted URLs used to reach the DB untouched and every
+/// request then failed with a 404 that pointed at the path instead of the field.
+#[test]
+fn base_url_with_two_urls_is_rejected() {
+    let err = crate::api::providers::validate_base_url(
+        "https://api.deepseek.com/responses https://api.basisweb.ru/v1",
+    )
+    .expect_err("two URLs in one field must be rejected");
+    assert!(err.contains("without spaces"), "unhelpful error: {}", err);
+}
+
+#[test]
+fn base_url_is_trimmed_and_keeps_a_valid_value() {
+    assert_eq!(
+        crate::api::providers::validate_base_url("  https://api.deepseek.com/v1/  ").unwrap(),
+        "https://api.deepseek.com/v1"
+    );
+    assert!(crate::api::providers::validate_base_url("api.deepseek.com").is_err());
+    assert!(crate::api::providers::validate_base_url("   ").is_err());
+    assert!(crate::api::providers::validate_base_url("https://").is_err());
+}
+
+/// The closing prose after the last call is the reply the model gave: it must
+/// stay in history so the next turn can build on it.
+#[test]
+fn trailing_prose_is_replayed_as_the_answer() {
     let blocks = vec![
         AssistantBlock::Text { text: "Привет! Сейчас посмотрю.".into() },
         tool_block("call_1", "powershell", "calc.py"),
@@ -152,12 +233,18 @@ fn trailing_prose_is_reply_not_history() {
     let messages = ChatMessage::from_stored(&blocks, "assistant");
     assert_eq!(
         messages.iter().filter(|m| m.role == "assistant").count(),
-        1,
-        "only the call round belongs to history; the final answer is the reply"
+        2,
+        "one call round plus the answer that closed the turn"
     );
     assert!(
-        messages.iter().all(|m| !m.content.as_str().unwrap_or_default().contains("Вот проект")),
-        "the final answer must not be replayed"
+        messages.iter().any(|m| m.content == json!("Привет! 👋 Вот проект.")),
+        "the answer must be replayed, otherwise the model forgets what it reported"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.tool_calls.is_none() && m.content.as_str().unwrap_or_default().contains("Сейчас посмотрю")),
+        "the promise of the tool round stays attached to the call, not a separate answer"
     );
 }
 
@@ -351,8 +438,13 @@ fn long_turn_keeps_every_round() {
     assert_eq!(tool_messages, 40, "every executed tool call must be replayed exactly once");
     assert_eq!(
         messages.iter().filter(|m| m.role == "assistant").count(),
-        1,
-        "the closing prose is the reply, not a replayed answer"
+        2,
+        "the call rounds plus the closing answer the model gave"
+    );
+    assert_eq!(
+        messages.last().map(|m| m.content.clone()),
+        Some(json!("Готово.")),
+        "the closing answer must be the last thing the model remembers saying"
     );
 }
 

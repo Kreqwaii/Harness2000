@@ -3,7 +3,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::client::{ChatMessage, ChatRequest, LlmClient, ProviderConfig, ToolCallRequest};
+use super::client::{completions_url, ChatMessage, ChatRequest, LlmClient, ProviderConfig, ToolCallRequest};
 
 /// Events emitted while a completion streams in.
 #[derive(Debug, Clone)]
@@ -18,15 +18,6 @@ pub enum StreamEvent {
     Done(String, Option<String>),
     /// API or parse error; stream terminates.
     Error(String),
-}
-
-fn completions_url(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    if base.ends_with("/v1") {
-        format!("{}/chat/completions", base)
-    } else {
-        format!("{}/v1/chat/completions", base)
-    }
 }
 
 /// POST a streaming chat completion and map the SSE byte stream into StreamEvents.
@@ -51,6 +42,8 @@ pub async fn stream_completion(
     // Log the exact request going upstream: enough to replay it manually byte-for-byte.
     tracing::info!("LLM request: url={}, model={}, messages={}", completions_url(&provider.base_url), model, serde_json::to_string(&request.messages).unwrap_or_default());
 
+    // No total timeout here: a streaming reply legitimately runs for minutes. A
+    // silent provider is interrupted by the client-side Stop, not by a clock.
     let response = client
         .http()
         .post(completions_url(&provider.base_url))
@@ -113,13 +106,23 @@ impl SseFramer {
         events
     }
 
-    /// Parses the last frame even without the closing blank line.
+    /// Parses the last frame even without the closing blank line, then releases any
+    /// tool calls the provider streamed before closing without a `[DONE]`.
     pub fn flush(&mut self) -> Vec<StreamEvent> {
         let tail = std::mem::take(&mut self.buffer);
-        if tail.trim().is_empty() {
-            return Vec::new();
+        let mut events = if tail.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_sse_frame(tail.trim(), &mut self.assembler)
+        };
+
+        // [DONE] already drained the assembler; anything left was cut off by the
+        // connection closing. Emitting it beats losing a call the model made.
+        let assembled = self.assembler.take_all();
+        if !assembled.is_empty() {
+            events.push(StreamEvent::ToolCalls(assembled));
         }
-        parse_sse_frame(tail.trim(), &mut self.assembler)
+        events
     }
 }
 

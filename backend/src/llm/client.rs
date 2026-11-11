@@ -1,6 +1,13 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
+
+/// Bounds on outbound HTTP: a dead provider must fail, not hang the request forever.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Model listing is a quick metadata call; it must not sit behind a slow gateway.
+pub const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -62,19 +69,24 @@ impl ChatMessage {
     /// Replays one stored assistant turn as the wire history the model sees.
     /// Tool calls are replayed as `assistant(tool_calls)` + `tool(result)` pairs
     /// so the model never re-runs a call it already made; prose written right
-    /// before a call rides on the call itself, not as a finished answer.
+    /// before a call rides on the call itself, not as a finished answer. Prose
+    /// left after the last call IS the answer the model gave, so it closes the
+    /// turn as an ordinary assistant message — dropping it made the model forget
+    /// every conclusion it reached in a turn that used tools.
     pub fn from_stored(blocks: &[AssistantBlock], _role: &str) -> Vec<Self> {
         let mut messages: Vec<Self> = Vec::new();
         let mut prose = String::new();
         let mut calls: Vec<ToolCallRequest> = Vec::new();
         let mut results: Vec<Self> = Vec::new();
+        // A call stored without its result means the turn was cut mid-call: the
+        // trailing prose is then a promise of work that never happened, not an answer.
+        let mut cut_mid_call = false;
 
         for block in blocks {
             match block {
                 AssistantBlock::Thinking { .. } => {}
                 // Prose written before a call belongs to that call: a promise must
-                // never stand as a finished answer. Prose written after the last
-                // call is the reply shown to the user, so it stays out of history.
+                // never stand as a finished answer.
                 AssistantBlock::Text { text } => {
                     if calls.is_empty() {
                         prose.push_str(text);
@@ -90,6 +102,7 @@ impl ChatMessage {
                     // leaves `assistant(tool_calls)` without a `tool` reply, which the
                     // model reads as broken history and answers by calling again.
                     let Some(summary) = summary else {
+                        cut_mid_call = true;
                         continue;
                     };
                     if calls.iter().any(|c| c.id == *call_id) {
@@ -107,6 +120,13 @@ impl ChatMessage {
         }
 
         flush_round(&mut messages, &mut prose, &mut calls, &mut results);
+
+        // Whatever prose is left is the answer the model actually gave. A turn cut
+        // mid-call has no answer to replay, only a promise.
+        let answer = prose.trim();
+        if !cut_mid_call && !answer.is_empty() {
+            messages.push(ChatMessage::text("assistant", answer));
+        }
         messages
     }
 }
@@ -237,20 +257,47 @@ pub struct LlmClient {
     http: reqwest::Client,
 }
 
+/// `{base}/chat/completions`, tolerating a base URL that already ends with `/v1`.
+pub fn completions_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{}/chat/completions", base)
+    } else {
+        format!("{}/v1/chat/completions", base)
+    }
+}
+
+/// Candidate model-list URLs, most likely first.
+///
+/// Providers disagree on where `/models` lives: DeepSeek only answers
+/// `https://api.deepseek.com/models` (a `/v1/models` request is a hard 404), while
+/// OpenAI-compatible gateways usually want `/v1/models`. Probe both instead of
+/// guessing one and reporting a 404 as "provider is broken".
+pub fn models_urls(base_url: &str) -> Vec<String> {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let mut urls = vec![format!("{}/models", base), format!("{}/v1/models", base)];
+    let root_models = format!("{}/models", root);
+    if !urls.contains(&root_models) {
+        urls.push(root_models);
+    }
+    urls.dedup();
+    urls
+}
+
 impl LlmClient {
     pub fn new() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-        }
+        // Streaming replies stay open for minutes, so no total timeout here; only
+        // the connect step is bounded. Every non-streaming request sets its own.
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
     }
 
     pub fn completions_url(base_url: &str) -> String {
-        let base = base_url.trim_end_matches('/');
-        if base.ends_with("/v1") {
-            format!("{}/chat/completions", base)
-        } else {
-            format!("{}/v1/chat/completions", base)
-        }
+        completions_url(base_url)
     }
 
     /// Non-streaming completion. Returns (content, thinking).
@@ -273,6 +320,7 @@ impl LlmClient {
         let response = self
             .http
             .post(Self::completions_url(&provider.base_url))
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(&provider.api_key)
             .json(&request)
             .send()

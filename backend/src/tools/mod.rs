@@ -22,10 +22,12 @@ pub enum ToolMode {
 }
 
 impl ToolMode {
+    /// Only the exact `omni` opt-in grants full disk access: an unknown or empty
+    /// value must fall back to the workspace guard, never widen it.
     pub fn from_str(s: &str) -> Self {
         match s {
-            "standard" => ToolMode::Standard,
-            _ => ToolMode::Omni,
+            "omni" => ToolMode::Omni,
+            _ => ToolMode::Standard,
         }
     }
 }

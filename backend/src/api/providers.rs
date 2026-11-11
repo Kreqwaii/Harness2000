@@ -42,7 +42,17 @@ async fn create_provider(
     State(state): State<AgentState>,
     Json(data): Json<CreateProvider>,
 ) -> impl IntoResponse {
-    match state.repo.create_provider(data).await {
+    let name = data.name.trim().to_string();
+    if name.is_empty() {
+        return bad_request("Name is required");
+    }
+    let base_url = match validate_base_url(&data.base_url) {
+        Ok(url) => url,
+        Err(e) => return bad_request(&e),
+    };
+
+    let provider = CreateProvider { name, base_url, api_key: data.api_key.trim().to_string() };
+    match state.repo.create_provider(provider).await {
         Ok(provider) => {
             state.orchestrator.publish_event(HarnessEvent::ProviderChanged {
                 provider_id: provider.id.clone(),
@@ -71,13 +81,16 @@ async fn update_provider(
     Json(data): Json<UpdateProvider>,
 ) -> impl IntoResponse {
     let name = data.name.trim().to_string();
-    let base_url = data.base_url.trim().to_string();
-    if name.is_empty() || base_url.is_empty() {
-        return error_response("Name and base URL are required");
+    if name.is_empty() {
+        return bad_request("Name is required");
     }
+    let base_url = match validate_base_url(&data.base_url) {
+        Ok(url) => url,
+        Err(e) => return bad_request(&e),
+    };
     match state
         .repo
-        .update_provider(&id, UpdateProvider { name, base_url, api_key: data.api_key })
+        .update_provider(&id, UpdateProvider { name, base_url, api_key: data.api_key.trim().to_string() })
         .await
     {
         Ok(_) => {
@@ -94,6 +107,40 @@ fn error_response(message: &str) -> axum::response::Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": message}))).into_response()
 }
 
+fn bad_request(message: &str) -> axum::response::Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
+}
+
+/// A base URL is one `http(s)` URL. Pasted pairs of URLs, stray spaces or a
+/// missing scheme used to reach the database untouched, and every later request
+/// failed with an unrelated 404 that pointed at the wrong thing.
+pub(crate) fn validate_base_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("Base URL is required".to_string());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Base URL must be a single URL without spaces, got: {}",
+            url
+        ));
+    }
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match host {
+        Some(host) if !host.trim_matches('/').is_empty() => {}
+        Some(_) => return Err(format!("Base URL has no host: {}", url)),
+        None => {
+            return Err(format!(
+                "Base URL must start with http:// or https://, got: {}",
+                url
+            ))
+        }
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
 fn bad_gateway(message: &str) -> axum::response::Response {
     (StatusCode::BAD_GATEWAY, Json(json!({"error": message}))).into_response()
 }
@@ -108,7 +155,9 @@ struct UpstreamModel {
     id: String,
 }
 
-/// GET /api/providers/:id/models — proxy GET {base_url}/v1/models.
+/// GET /api/providers/:id/models — proxy the provider's model list.
+/// Providers disagree on the path (`/models` vs `/v1/models`), so every candidate
+/// is probed and the first successful one wins; only then is an error reported.
 async fn list_upstream_models(
     Path(id): Path<String>,
     State(state): State<AgentState>,
@@ -117,41 +166,49 @@ async fn list_upstream_models(
         return error_response("Provider not found");
     };
 
-    let url = {
-        let base = provider.base_url.trim_end_matches('/');
-        if base.ends_with("/v1") {
-            format!("{}/models", base)
-        } else {
-            format!("{}/v1/models", base)
-        }
-    };
+    let client = state.orchestrator.llm().http();
+    let mut failures: Vec<String> = Vec::new();
 
-    let response = match state
-        .orchestrator
-        .llm()
-        .http()
-        .get(&url)
-        .bearer_auth(&provider.api_key)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return bad_gateway(&format!("Failed to reach provider: {}", e)),
-    };
+    for url in crate::llm::client::models_urls(&provider.base_url) {
+        let response = match client
+            .get(&url)
+            .timeout(crate::llm::client::MODELS_TIMEOUT)
+            .bearer_auth(&provider.api_key)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                failures.push(format!("{} → {}", url, e));
+                continue;
+            }
+        };
 
-    if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return bad_gateway(&format!("Provider models error {}: {}", status, body));
+        if !status.is_success() {
+            // 404 on one path is expected; try the next candidate.
+            let body = response.text().await.unwrap_or_default();
+            failures.push(format!("{} → HTTP {} {}", url, status, body.trim()));
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                // Auth problems will not improve on another path.
+                return bad_gateway(&format!("Provider rejected the API key ({}): {}", status, body.trim()));
+            }
+            continue;
+        }
+
+        match response.json::<UpstreamModels>().await {
+            Ok(parsed) => {
+                let models: Vec<_> = parsed.data.into_iter().map(|m| json!({ "id": m.id })).collect();
+                return (StatusCode::OK, Json(models)).into_response();
+            }
+            Err(e) => failures.push(format!("{} → unparsable response: {}", url, e)),
+        }
     }
 
-    match response.json::<UpstreamModels>().await {
-        Ok(parsed) => {
-            let models: Vec<_> = parsed.data.into_iter().map(|m| json!({ "id": m.id })).collect();
-            (StatusCode::OK, Json(models)).into_response()
-        }
-        Err(e) => bad_gateway(&format!("Failed to parse provider response: {}", e)),
-    }
+    bad_gateway(&format!(
+        "Could not list models. Tried: {}",
+        failures.join("; ")
+    ))
 }
 
 #[derive(Deserialize)]
