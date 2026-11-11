@@ -61,6 +61,17 @@ async fn drain_output(child: &mut Child, stdout_buf: &mut Vec<u8>, stderr_buf: &
     }
 }
 
+/// Reads a pipe to the end. Used to drain stdout/stderr while the child runs:
+/// pipes hold ~64 KB, so a child writing more blocks on write and never exits —
+/// waiting for it before reading is a deadlock, not a slow command.
+async fn read_pipe_to_end<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf).await;
+    }
+    buf
+}
+
 fn buffers_to_string(stdout: &[u8], stderr: &[u8]) -> String {
     let mut combined = String::new();
     if !stdout.is_empty() {
@@ -135,13 +146,16 @@ impl Tool for PowerShellTool {
             Err(e) => return ToolResult::err(format!("Failed to spawn powershell: {}", e)),
         };
 
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
+        // Take the pipes first so both are drained by their own task while the
+        // child runs; waiting on the child with full pipes would deadlock.
+        let stdout_task = tokio::spawn(read_pipe_to_end(child.stdout.take()));
+        let stderr_task = tokio::spawn(read_pipe_to_end(child.stderr.take()));
 
         let finished = timeout(POWERSHELL_TIMEOUT, child.wait()).await;
         match finished {
             Ok(Ok(status)) => {
-                drain_output(&mut child, &mut stdout_buf, &mut stderr_buf).await;
+                let stdout_buf = stdout_task.await.unwrap_or_default();
+                let stderr_buf = stderr_task.await.unwrap_or_default();
                 let output = buffers_to_string(&stdout_buf, &stderr_buf);
                 let output = truncate_output(&output);
                 if status.success() {
@@ -153,6 +167,9 @@ impl Tool for PowerShellTool {
             Ok(Err(e)) => ToolResult::err(format!("powershell wait failed: {}", e)),
             Err(_) => {
                 let _ = child.kill().await;
+                // Closing the pipes ends the readers.
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
                 ToolResult::err(format!(
                     "powershell timed out after {}s: for longer tasks use background_terminal",
                     POWERSHELL_TIMEOUT.as_secs()
@@ -422,6 +439,33 @@ mod tests {
         let res = tool.execute(json!({ "command": "echo 1" }), &ctx).await;
         assert!(res.is_error, "Expected error on non-existent workspace root");
         assert!(res.content.contains("Workspace root does not exist"));
+    }
+
+    /// A command whose output is far larger than the OS pipe buffer (~64 KB) used
+    /// to deadlock: the child blocked writing while we waited for it to exit, so
+    /// every real build or recursive listing ended in a bogus 60s timeout.
+    #[tokio::test]
+    async fn test_powershell_large_output_does_not_deadlock() {
+        let tool = PowerShellTool;
+        let ctx = ToolContext { mode: ToolMode::Omni, workspace_root: None };
+        let started = std::time::Instant::now();
+        // ~200 KB of output, well past the pipe buffer.
+        let res = tool
+            .execute(json!({ "command": "1..5000 | ForEach-Object { 'x' * 40 }" }), &ctx)
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(!res.is_error, "Tool failed: {}", res.content);
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "expected a fast run, took {:?}: the pipe deadlock is back",
+            elapsed
+        );
+        assert!(
+            res.content.contains("lines skipped"),
+            "large output must be truncated head+tail, got {} chars",
+            res.content.len()
+        );
     }
 }
 

@@ -26,7 +26,13 @@ async fn handle_socket(socket: axum::extract::ws::WebSocket, state: AgentState) 
 
     // Forward hub events to this client.
     let mut send_task = tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                // A client that fell behind must skip the gap, not lose the socket.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let Ok(json) = serde_json::to_string(&event) else {
                 continue;
             };

@@ -1,6 +1,10 @@
 use axum::{
     extract::{Path, State},
-    response::sse::{Event, KeepAlive, Sse},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
 use futures::Stream;
@@ -96,10 +100,18 @@ pub async fn send_message(
     Path(agent_id): Path<String>,
     State(state): State<AgentState>,
     Json(data): Json<SendMessage>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let signal = state.orchestrator.begin_generation(&agent_id).await;
+) -> Response {
+    let Some(signal) = state.orchestrator.try_begin_generation(&agent_id).await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "This chat is already generating a reply; stop it first"
+            })),
+        )
+            .into_response();
+    };
     let stream = run_completion(state, agent_id, data.content, signal).await;
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
 }
 
 struct ActiveTurnState {
@@ -123,9 +135,11 @@ impl Drop for GenerationGuard {
         let repo = self.repo.clone();
         let id = self.agent_id.clone();
         let turn = self.turn.clone();
+        // Free the generation slot before the async cleanup: an awaited release kept
+        // the chat looking busy, so the next turn was refused as "already generating".
+        let stopped = orch.is_stop_requested(&id);
+        orch.end_generation(&id);
         tokio::spawn(async move {
-            let stopped = orch.is_stop_requested(&id).await;
-            orch.end_generation(&id).await;
             if stopped {
                 orch.set_status(&id, "idle").await.ok();
             }
@@ -334,7 +348,7 @@ async fn run_completion(
 
         // Tool-calling loop: LLM may respond with tool calls repeatedly; each
         // result is fed back until a text answer or the iteration guard trips.
-        let stop_check = || async { state.orchestrator.is_stop_requested(&agent_id).await };
+        let stop_check = || state.orchestrator.is_stop_requested(&agent_id);
         // Accumulated reply blocks, kept in emission order for persistence.
         let mut turn_blocks: Vec<TurnBlock> = Vec::new();
         let mut answer_text = String::new();
@@ -342,7 +356,7 @@ async fn run_completion(
         let mut stopped = false;
 
         for _iteration in 0..MAX_TOOL_ITERATIONS {
-            if stop_check().await {
+            if stop_check() {
                 stopped = true;
                 break;
             }
@@ -410,7 +424,7 @@ async fn run_completion(
                 }
             }
 
-            if stop_check().await {
+            if stop_check() {
                 stopped = true;
                 break;
             }
@@ -440,7 +454,7 @@ async fn run_completion(
 
             // Execute each call and feed results back.
             for call in calls {
-                if stop_check().await {
+                if stop_check() {
                     stopped = true;
                     break;
                 }

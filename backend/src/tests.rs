@@ -345,6 +345,130 @@ fn framer_reassembles_frames_split_across_tcp_chunks() {
     assert_eq!(text, "привет");
 }
 
+#[tokio::test]
+async fn a_provider_edit_reaches_agents_that_cached_it() {
+    use crate::db::{CreateAgent, CreateProvider, Repository, UpdateProvider};
+    use crate::orchestrator::Orchestrator;
+
+    // A temp file, not `sqlite::memory:`: the pool opens several connections and
+    // each one would see its own empty database.
+    let db_path = std::env::temp_dir().join(format!("h2000-test-{}.db", uuid::Uuid::new_v4()));
+    let url = format!("sqlite://{}?mode=rwc", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = Repository::new(crate::db::init_database(&url).await.unwrap());
+    let provider = repo
+        .create_provider(CreateProvider {
+            name: "p".into(),
+            base_url: "https://old.example".into(),
+            api_key: "old-key".into(),
+        })
+        .await
+        .unwrap();
+    let orchestrator = Orchestrator::new(
+        repo.clone(),
+        std::sync::Arc::new(crate::llm::LlmClient::new()),
+        crate::events::EventHub::new(),
+    );
+    let agent = orchestrator
+        .create_agent(CreateAgent {
+            project_id: None,
+            provider_id: provider.id.clone(),
+            model: "m".into(),
+            name: "chat".into(),
+        })
+        .await
+        .unwrap();
+    let cached = orchestrator.resolve(&agent.id).await.unwrap();
+    assert_eq!(cached.provider.api_key, "old-key");
+
+    repo.update_provider(
+        &provider.id,
+        UpdateProvider {
+            name: "p".into(),
+            base_url: "https://new.example".into(),
+            api_key: "new-key".into(),
+        },
+    )
+    .await
+    .unwrap();
+    orchestrator.invalidate_provider(&provider.id).await;
+
+    let resolved = orchestrator.resolve(&agent.id).await.unwrap();
+    assert_eq!(resolved.provider.api_key, "new-key");
+    assert_eq!(resolved.provider.base_url, "https://new.example");
+
+    drop(orchestrator);
+    drop(repo);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn a_second_turn_on_a_busy_chat_is_refused() {
+    use crate::db::{CreateAgent, CreateProvider, Repository};
+    use crate::orchestrator::Orchestrator;
+
+    let db_path = std::env::temp_dir().join(format!("h2000-test-{}.db", uuid::Uuid::new_v4()));
+    let url = format!("sqlite://{}?mode=rwc", db_path.to_string_lossy().replace('\\', "/"));
+    let repo = Repository::new(crate::db::init_database(&url).await.unwrap());
+    let provider = repo
+        .create_provider(CreateProvider {
+            name: "p".into(),
+            base_url: "https://example".into(),
+            api_key: "k".into(),
+        })
+        .await
+        .unwrap();
+    let orchestrator = Orchestrator::new(
+        repo.clone(),
+        std::sync::Arc::new(crate::llm::LlmClient::new()),
+        crate::events::EventHub::new(),
+    );
+    let agent = orchestrator
+        .create_agent(CreateAgent {
+            project_id: None,
+            provider_id: provider.id.clone(),
+            model: "m".into(),
+            name: "chat".into(),
+        })
+        .await
+        .unwrap();
+
+    assert!(orchestrator.try_begin_generation(&agent.id).await.is_some());
+    assert!(
+        orchestrator.try_begin_generation(&agent.id).await.is_none(),
+        "a concurrent turn must not steal the running turn's stop signal"
+    );
+    orchestrator.end_generation(&agent.id);
+    assert!(orchestrator.try_begin_generation(&agent.id).await.is_some());
+
+    drop(orchestrator);
+    drop(repo);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn framer_keeps_a_character_split_across_chunks() {
+    let word = "\u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}";
+    let frame = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+        word
+    );
+    let bytes = frame.as_bytes();
+    // Cut one byte into the first two-byte character: the worst TCP split possible.
+    let cut = frame.find(word).unwrap() + 1;
+
+    let mut framer = SseFramer::default();
+    let mut events = framer.push(&bytes[..cut]);
+    events.extend(framer.push(&bytes[cut..]));
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            crate::llm::streaming::StreamEvent::Content(chunk) => Some(chunk.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, word);
+}
+
 #[test]
 fn stream_tail_must_not_be_lost_without_done() {
     let mut assembler = ToolCallAssembler::default();

@@ -62,7 +62,7 @@ async fn rewind_conversation(
 
 /// POST /api/agents/:id/stop — abort the agent's running generation immediately.
 async fn stop_agent(Path(id): Path<String>, State(state): State<AgentState>) -> impl IntoResponse {
-    state.orchestrator.request_stop(&id).await;
+    state.orchestrator.request_stop(&id);
     StatusCode::NO_CONTENT
 }
 

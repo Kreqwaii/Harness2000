@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use super::client::{completions_url, ChatMessage, ChatRequest, LlmClient, ProviderConfig, ToolCallRequest};
 
+/// A frame ends at a blank line; the bytes are matched before any decoding.
+const FRAME_SEPARATOR: &[u8] = b"\n\n";
+
 /// Events emitted while a completion streams in.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
@@ -88,19 +91,22 @@ pub async fn stream_completion(
 }
 
 /// Splits an SSE byte stream into complete frames and keeps the remainder.
+/// Bytes are buffered, not text: a Cyrillic character split across two TCP
+/// chunks previously decoded into two replacement marks.
 #[derive(Default)]
 pub struct SseFramer {
-    buffer: String,
+    buffer: Vec<u8>,
     assembler: ToolCallAssembler,
 }
 
 impl SseFramer {
     /// Parses every complete frame inside `bytes`, keeping the trailing partial one.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<StreamEvent> {
-        self.buffer.push_str(&String::from_utf8_lossy(bytes));
+        self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let frame: String = self.buffer.drain(..pos + 2).collect();
+        while let Some(pos) = frame_end(&self.buffer) {
+            let frame = String::from_utf8_lossy(&self.buffer[..pos]).into_owned();
+            self.buffer.drain(..pos + FRAME_SEPARATOR.len());
             events.extend(parse_sse_frame(frame.trim(), &mut self.assembler));
         }
         events
@@ -110,10 +116,11 @@ impl SseFramer {
     /// tool calls the provider streamed before closing without a `[DONE]`.
     pub fn flush(&mut self) -> Vec<StreamEvent> {
         let tail = std::mem::take(&mut self.buffer);
-        let mut events = if tail.trim().is_empty() {
+        let mut events = if tail.iter().all(|b| b.is_ascii_whitespace()) {
             Vec::new()
         } else {
-            parse_sse_frame(tail.trim(), &mut self.assembler)
+            let frame = String::from_utf8_lossy(&tail).into_owned();
+            parse_sse_frame(frame.trim(), &mut self.assembler)
         };
 
         // [DONE] already drained the assembler; anything left was cut off by the
@@ -124,6 +131,13 @@ impl SseFramer {
         }
         events
     }
+}
+
+/// Offset of the first `\n\n` frame separator.
+fn frame_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(FRAME_SEPARATOR.len())
+        .position(|window| window == FRAME_SEPARATOR)
 }
 
 /// Parse one complete SSE frame (may hold multiple `data:` lines) into events.

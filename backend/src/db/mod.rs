@@ -1,4 +1,7 @@
-use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::SqlitePool;
+use std::str::FromStr;
+use std::time::Duration;
 use anyhow::Result;
 
 pub mod models;
@@ -7,10 +10,22 @@ pub mod repository;
 pub use models::*;
 pub use repository::Repository;
 
+const DB_MAX_CONNECTIONS: u32 = 5;
+/// A writer waits this long for the SQLite lock instead of failing the request.
+const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn init_database(database_url: &str) -> Result<SqlitePool> {
+    // Schema declares ON DELETE CASCADE; SQLite only honours it with this pragma on.
+    // WAL lets the UI and the stress suite read while a turn is being written.
+    let options = SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(DB_BUSY_TIMEOUT);
+
     let pool = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect(database_url)
+        .max_connections(DB_MAX_CONNECTIONS)
+        .connect_with(options)
         .await?;
 
     run_migrations(&pool).await?;

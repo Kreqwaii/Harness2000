@@ -66,6 +66,7 @@ async fn create_provider(
 async fn delete_provider(Path(id): Path<String>, State(state): State<AgentState>) -> impl IntoResponse {
     match state.repo.delete_provider(&id).await {
         Ok(_) => {
+            state.orchestrator.invalidate_provider(&id).await;
             state.orchestrator.publish_event(HarnessEvent::ProviderChanged {
                 provider_id: id,
             });
@@ -94,6 +95,7 @@ async fn update_provider(
         .await
     {
         Ok(_) => {
+            state.orchestrator.invalidate_provider(&id).await;
             state.orchestrator.publish_event(HarnessEvent::ProviderChanged {
                 provider_id: id,
             });

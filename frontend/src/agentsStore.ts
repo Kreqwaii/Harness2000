@@ -49,17 +49,21 @@ function scheduleRefresh(): void {
   }, STATUS_DEBOUNCE_MS);
 }
 
+// One subscription for the whole app: subscribing per React mount leaked a
+// listener on every re-subscribe and refreshed the list N times per event.
+const AGENT_EVENT_TYPES = new Set(['agent_created', 'agent_deleted', 'agent_status', 'agent_renamed']);
+eventSocket.subscribe((event) => {
+  if (AGENT_EVENT_TYPES.has(event.type)) {
+    scheduleRefresh();
+  }
+});
+
 export function subscribeAgents(notify: () => void): () => void {
   subscribers.add(notify);
   if (!state.loaded && !initialLoadStarted) {
     initialLoadStarted = true;
     refreshAgents().catch(() => setState({ loaded: true }));
   }
-  eventSocket.subscribe((event) => {
-    if (event.type === 'agent_created' || event.type === 'agent_deleted' || event.type === 'agent_status' || event.type === 'agent_renamed') {
-      scheduleRefresh();
-    }
-  });
   return () => subscribers.delete(notify);
 }
 

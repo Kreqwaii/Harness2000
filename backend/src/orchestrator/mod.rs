@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use crate::db::{CreateAgent, Repository, UpdateAgentConfig};
 use crate::events::{EventHub, HarnessEvent};
@@ -19,6 +19,7 @@ pub struct StopSignal {
 #[derive(Debug, Clone)]
 pub struct ActiveAgent {
     pub id: String,
+    pub provider_id: String,
     pub provider: ProviderConfig,
     pub model: String,
     pub reasoning: String,
@@ -34,7 +35,8 @@ pub struct Orchestrator {
     plugins: PluginRegistry,
     agents: Arc<RwLock<HashMap<String, ActiveAgent>>>,
     /// Per-agent stop signals; a slot exists while a generation is in flight.
-    stop_signals: Arc<Mutex<HashMap<String, Arc<StopSignal>>>>,
+    /// A plain mutex, so the slot can be released in `Drop` without awaiting.
+    stop_signals: Arc<std::sync::Mutex<HashMap<String, Arc<StopSignal>>>>,
 }
 
 impl Orchestrator {
@@ -45,35 +47,47 @@ impl Orchestrator {
             events,
             plugins: PluginRegistry::new(),
             agents: Arc::new(RwLock::new(HashMap::new())),
-            stop_signals: Arc::new(Mutex::new(HashMap::new())),
+            stop_signals: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
-    /// Begin a generation for the agent: creates a fresh stop signal.
-    pub async fn begin_generation(&self, agent_id: &str) -> Arc<StopSignal> {
+    /// Claims the agent's single generation slot. `None` means a reply is already
+    /// streaming: two turns in flight used to overwrite each other's stop signal.
+    pub async fn try_begin_generation(&self, agent_id: &str) -> Option<Arc<StopSignal>> {
+        let mut signals = self
+            .stop_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if signals.contains_key(agent_id) {
+            return None;
+        }
         let signal = Arc::new(StopSignal::default());
-        self.stop_signals.lock().await.insert(agent_id.to_string(), signal.clone());
-        signal
+        signals.insert(agent_id.to_string(), signal.clone());
+        Some(signal)
     }
 
     /// End a generation: drop the stop signal slot.
-    pub async fn end_generation(&self, agent_id: &str) {
-        self.stop_signals.lock().await.remove(agent_id);
+    pub fn end_generation(&self, agent_id: &str) {
+        self.stop_signals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(agent_id);
     }
 
     /// Request an immediate stop of the agent's running generation.
-    pub async fn request_stop(&self, agent_id: &str) {
-        if let Some(signal) = self.stop_signals.lock().await.get(agent_id) {
+    pub fn request_stop(&self, agent_id: &str) {
+        let signals = self.stop_signals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(signal) = signals.get(agent_id) {
             signal.flag.store(true, std::sync::atomic::Ordering::Relaxed);
             signal.notify.notify_waiters();
         }
     }
 
     /// True if a stop was requested for the agent's current generation.
-    pub async fn is_stop_requested(&self, agent_id: &str) -> bool {
+    pub fn is_stop_requested(&self, agent_id: &str) -> bool {
         self.stop_signals
             .lock()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .get(agent_id)
             .is_some_and(|s| s.flag.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -114,6 +128,7 @@ impl Orchestrator {
 
         let active = ActiveAgent {
             id: agent.id.clone(),
+            provider_id: agent.provider_id.clone(),
             provider: ProviderConfig {
                 base_url: provider.base_url,
                 api_key: provider.api_key,
@@ -151,6 +166,7 @@ impl Orchestrator {
             agent.id.clone(),
             ActiveAgent {
                 id: agent.id,
+                provider_id: agent.provider_id.clone(),
                 provider: ProviderConfig {
                     base_url: provider.base_url,
                     api_key: provider.api_key,
@@ -178,6 +194,8 @@ impl Orchestrator {
     }
 
     pub async fn delete_agent(&self, agent_id: &str) -> Result<()> {
+        // A deleted agent may still have a turn streaming: stop it before the row goes.
+        self.request_stop(agent_id);
         self.agents.write().await.remove(agent_id);
         let result = self.repo.delete_agent(agent_id).await;
 
@@ -188,6 +206,14 @@ impl Orchestrator {
         }
 
         result
+    }
+
+    /// A provider edit must not leave cached agents talking to the old URL or key.
+    pub async fn invalidate_provider(&self, provider_id: &str) {
+        self.agents
+            .write()
+            .await
+            .retain(|_, agent| agent.provider_id != provider_id);
     }
 
     pub async fn set_status(&self, agent_id: &str, status: &str) -> Result<()> {

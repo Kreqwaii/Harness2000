@@ -9,13 +9,14 @@ interface SidebarProps {
   onSpawn: (kind: PanelKind, agentId?: string) => void;
 }
 
+// Hotkeys mirror OPEN_ORDER in Desktop.tsx.
 const TABS: { kind: PanelKind; label: string; hotkey: string }[] = [
   { kind: 'agents', label: 'Agents', hotkey: '1' },
-  { kind: 'providers', label: 'Providers', hotkey: '3' },
-  { kind: 'projects', label: 'Projects', hotkey: '4' },
-  { kind: 'plugins', label: 'Plugins', hotkey: '5' },
-  { kind: 'graph', label: 'Graph', hotkey: '6' },
-  { kind: 'logs', label: 'Logs', hotkey: '7' },
+  { kind: 'providers', label: 'Providers', hotkey: '2' },
+  { kind: 'projects', label: 'Projects', hotkey: '3' },
+  { kind: 'plugins', label: 'Plugins', hotkey: '4' },
+  { kind: 'graph', label: 'Graph', hotkey: '5' },
+  { kind: 'logs', label: 'Logs', hotkey: '6' },
 ];
 
 export function Sidebar({ onSpawn }: SidebarProps) {

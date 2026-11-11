@@ -13,8 +13,11 @@ export class EventSocket {
   private listeners = new Set<EventListener>();
   private connectionListeners = new Set<ConnectionListener>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // close() must not be undone by the socket's own onclose handler.
+  private wantOpen = false;
 
   connect(): void {
+    this.wantOpen = true;
     if (this.socket) {
       return;
     }
@@ -37,6 +40,9 @@ export class EventSocket {
     this.socket.onclose = () => {
       this.socket = null;
       this.connectionListeners.forEach((listener) => listener(false));
+      if (!this.wantOpen) {
+        return;
+      }
       this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_DELAY_MS);
     };
   }
@@ -58,8 +64,10 @@ export class EventSocket {
   }
 
   close(): void {
+    this.wantOpen = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     this.socket?.close();
     this.socket = null;
