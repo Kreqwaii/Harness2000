@@ -102,6 +102,50 @@ const THINKING_WORDS = [
   'Scheming',
 ] as const;
 const THINKING_WORD_INTERVAL_MS = 1800;
+// Smooth catch-up render: shown text chases the buffer at these rates.
+const SMOOTH_MIN_CHARS_PER_SEC = 60;
+const SMOOTH_MAX_CHARS_PER_SEC = 900;
+
+// Smooth catch-up text: the rendered portion chases the full text via rAF,
+// so uneven SSE chunks flow as one continuous stream.
+function useSmoothText(text: string): string {
+  const [shownLength, setShownLength] = useState(0);
+  const shownRef = useRef(0);
+  const targetRef = useRef(0);
+  const lastFrameRef = useRef(0);
+
+  useEffect(() => {
+    targetRef.current = text.length;
+    // Reset when a new message stream starts.
+    if (targetRef.current < shownRef.current) {
+      shownRef.current = 0;
+      setShownLength(0);
+    }
+  }, [text]);
+
+  useEffect(() => {
+    let raf: number;
+    const tick = (now: number) => {
+      const dt = Math.min((now - lastFrameRef.current) / 1000, 0.1);
+      lastFrameRef.current = now;
+      const gap = targetRef.current - shownRef.current;
+      if (gap > 0) {
+        // Adaptive speed: slow tail for small gaps, fast catch-up for big ones.
+        const speed = Math.min(
+          SMOOTH_MAX_CHARS_PER_SEC,
+          Math.max(SMOOTH_MIN_CHARS_PER_SEC, gap * 4),
+        );
+        shownRef.current = Math.min(targetRef.current, shownRef.current + speed * dt);
+        setShownLength(shownRef.current);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  return text.slice(0, shownLength);
+}
 
 // Claude-style status: spinning glyph + rotating one-word verb, fade between words.
 function ThinkingStatus() {
@@ -124,6 +168,18 @@ function ThinkingStatus() {
 // Thinking stays open only while it is the tail of the reply.
 function isLastBlock(blocks: ChatBlock[], index: number): boolean {
   return index === blocks.length - 1;
+}
+
+// Thoughts stream through the same catch-up render as the answer, so they never jump.
+function ThinkingBlock({ text, live }: { text: string; live: boolean }) {
+  const smoothText = useSmoothText(text);
+  const shownText = live ? smoothText : text;
+  return (
+    <details className="thinking-block" open={live}>
+      <summary>thoughts</summary>
+      <div className="thinking-text">{shownText}</div>
+    </details>
+  );
 }
 
 function ToolCallBlock({ tool }: { tool: ToolActivity }) {
@@ -536,10 +592,13 @@ function ChatModelOptions({ agent }: { agent: { id: string; provider_id: string;
 // Never render a selectable empty option: an unset model stays on "model…" placeholder.
 
 // Assistant log entries: markdown rendering blocks, spaced as separate reply segments.
-function ChatTextBlock({ text }: { text: string }) {
+// The rendered portion chases the buffer while live, so bursts of chunks never jump.
+function ChatTextBlock({ text, live }: { text: string; live?: boolean }) {
+  const smoothText = useSmoothText(text);
+  const shownText = live ? smoothText : text;
   return (
     <div className="chat-text-block">
-      <ChatMarkdown text={text} />
+      <ChatMarkdown text={shownText} />
     </div>
   );
 }
@@ -584,10 +643,7 @@ function ChatEntry({
             if (block.type === 'thinking') {
               if (!showThinking || !block.text) return null;
               return (
-                <details key={idx} className="thinking-block" open={live && isLastBlock(blocks, idx)}>
-                  <summary>thoughts</summary>
-                  <div className="thinking-text">{block.text}</div>
-                </details>
+                <ThinkingBlock key={idx} text={block.text} live={live === true && isLastBlock(blocks, idx)} />
               );
             }
             if (block.type === 'tool' && block.tool) {
@@ -595,7 +651,7 @@ function ChatEntry({
             }
             if (block.type === 'text' && block.text) {
               return (
-                <ChatTextBlock key={idx} text={block.text} />
+                <ChatTextBlock key={idx} text={block.text} live={live} />
               );
             }
             return null;
