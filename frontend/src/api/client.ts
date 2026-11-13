@@ -205,6 +205,10 @@ export const api = {
     });
   },
 
+  waitChatTitle(id: string): Promise<SseTitleUpdatedPayload> {
+    return request<SseTitleUpdatedPayload>(`/chats/${encodeURIComponent(id)}/title/wait`);
+  },
+
   async sendChatStream(
     chatId: string,
     body: SendMessageRequest,

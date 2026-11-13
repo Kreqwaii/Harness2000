@@ -12,9 +12,8 @@ use crate::llm::sse::{parse_openai_chunk, SseFramer};
 use crate::models::{ReasoningLevel, StageName};
 
 const MODELS_TIMEOUT_SECS: u64 = 15;
-const TITLE_TIMEOUT_SECS: u64 = 6;
+const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
-const TITLE_FALLBACK_MAX_CHARS: usize = 42;
 const TITLE_MAX_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,29 +395,31 @@ pub async fn stream_chat(
     }
 }
 
-/// Generates a concise 3-5 word chat title, falling back deterministically on any failure.
+/// Generates a concise 2-5 word chat title without capping thinking tokens.
 pub async fn generate_title(
     http: &Client,
     base_url: &str,
     api_key: &str,
     model: &str,
     user_prompt: &str,
-) -> String {
-    let fallback = fallback_title(user_prompt);
-    let Ok(normalized) = normalize_base_url(base_url) else {
-        return fallback;
+) -> Option<String> {
+    let normalized = match normalize_base_url(base_url) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::warn!(error = %err, "Invalid base URL for title generation");
+            return None;
+        }
     };
 
     let url = build_completions_url(&normalized);
     let payload = serde_json::json!({
         "model": model,
         "stream": false,
-        "max_tokens": 32,
         "temperature": 0.2,
         "messages": [
             {
                 "role": "system",
-                "content": "Generate a concise 3 to 5 word English title for the user prompt. Return only the title with no quotes, markdown, or trailing punctuation."
+                "content": "Generate a concise 2 to 5 word title for this chat in the same language as the user's message. Return only the title with no quotes, markdown, or trailing punctuation."
             },
             {
                 "role": "user",
@@ -437,20 +438,27 @@ pub async fn generate_title(
     {
         Ok(resp) if resp.status().is_success() => resp,
         Ok(resp) => {
+            let status = resp.status().as_u16();
+            let snippet = read_error_snippet(resp, ERROR_BODY_LIMIT_BYTES).await;
             tracing::warn!(
-                status = resp.status().as_u16(),
+                status = status,
+                error = %snippet,
                 "Title generation returned non-2xx"
             );
-            return fallback;
+            return None;
         }
         Err(err) => {
             tracing::warn!(error = %err, "Title generation request failed");
-            return fallback;
+            return None;
         }
     };
 
-    let Ok(json) = resp.json::<Value>().await else {
-        return fallback;
+    let json = match resp.json::<Value>().await {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(error = %err, "Invalid JSON in title generation response");
+            return None;
+        }
     };
 
     let raw_title = json
@@ -464,9 +472,10 @@ pub async fn generate_title(
 
     let cleaned = sanitize_title(raw_title);
     if cleaned.is_empty() {
-        fallback
+        tracing::warn!("Title generation returned empty content");
+        None
     } else {
-        cleaned
+        Some(cleaned)
     }
 }
 
@@ -580,14 +589,6 @@ fn sanitize_title(raw: &str) -> String {
 
     let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&collapsed, TITLE_MAX_CHARS)
-}
-
-fn fallback_title(user_prompt: &str) -> String {
-    let collapsed = user_prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return "New Chat".to_string();
-    }
-    truncate_chars(&collapsed, TITLE_FALLBACK_MAX_CHARS)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

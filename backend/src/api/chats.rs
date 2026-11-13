@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -14,6 +16,8 @@ use crate::{
     },
     state::AppState,
 };
+
+const WAIT_TITLE_TIMEOUT_SECS: u64 = 30;
 
 fn overlay_status(state: &AppState, mut chat: ChatSummary) -> ChatSummary {
     chat.status = if state.is_generating(&chat.id) {
@@ -90,6 +94,9 @@ pub async fn update_chat(
     Path(id): Path<String>,
     Json(req): Json<UpdateChatRequest>,
 ) -> Result<Json<ChatSummary>, AppError> {
+    if req.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        state.cancel_title_generation(&id);
+    }
     let chat = db::chats::update_chat(&state.db, &id, &req).await?;
     Ok(Json(overlay_status(&state, chat)))
 }
@@ -100,6 +107,7 @@ pub async fn delete_chat(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     state.stop_turn(&id);
+    state.cancel_title_generation(&id);
     db::chats::delete_chat(&state.db, &id).await?;
     tracing::info!(chat_id = %id, "Deleted chat");
     Ok(Json(json!({ "ok": true })))
@@ -112,6 +120,7 @@ pub async fn stop_chat(
 ) -> Result<Json<Value>, AppError> {
     let stopped = state.stop_turn(&id);
     if stopped {
+        state.cancel_title_generation(&id);
         tracing::info!(chat_id = %id, "Requested stop for active chat turn");
     }
     Ok(Json(json!({ "stopped": stopped })))
@@ -130,6 +139,9 @@ pub async fn rewind_chat(
     }
 
     let response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
+    if response.messages.is_empty() {
+        state.cancel_title_generation(&id);
+    }
     tracing::info!(
         chat_id = %id,
         message_seq = req.message_seq,
@@ -137,4 +149,30 @@ pub async fn rewind_chat(
         "Rewound chat messages"
     );
     Ok(Json(response))
+}
+
+/// Awaits an in-flight background title generation task (if any) and returns the chat title.
+pub async fn wait_chat_title(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let maybe_rx = state.subscribe_active_title(&id);
+    let chat = db::chats::get_chat(&state.db, &id).await?;
+    if !chat.title.trim().is_empty() {
+        return Ok(Json(json!({ "chat_id": id, "title": chat.title })));
+    }
+
+    if let Some(mut rx) = maybe_rx {
+        if rx.borrow().is_none() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(WAIT_TITLE_TIMEOUT_SECS),
+                rx.changed(),
+            )
+            .await;
+        }
+        let updated = db::chats::get_chat(&state.db, &id).await?;
+        return Ok(Json(json!({ "chat_id": id, "title": updated.title })));
+    }
+
+    Ok(Json(json!({ "chat_id": id, "title": chat.title })))
 }

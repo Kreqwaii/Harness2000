@@ -1,4 +1,11 @@
-use std::{convert::Infallible, time::Instant};
+use std::{
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 use axum::{
     extract::{Path, State},
@@ -10,7 +17,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
@@ -231,25 +238,18 @@ async fn run_turn_stream(
         })
         .collect();
 
-    let mut title_task: Option<JoinHandle<String>> = if initial_title.trim().is_empty() {
-        let http = state.http.clone();
-        let base_url = provider.base_url.clone();
-        let api_key = provider.api_key.clone();
-        let title_model = model.clone();
-        let prompt_copy = user_prompt;
-        Some(tokio::spawn(async move {
-            client::generate_title(&http, &base_url, &api_key, &title_model, &prompt_copy).await
-        }))
-    } else {
-        None
-    };
+    let mut needs_title =
+        initial_title.trim().is_empty() && !state.is_generating_title(&chat_id);
+    let mut title_rx: Option<watch::Receiver<Option<String>>> = None;
+    let mut title_emitted = false;
+    let turn_succeeded = Arc::new(AtomicBool::new(false));
 
     let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
     let cancel_rx = _permit.subscribe();
     tokio::spawn(client::stream_chat(
         state.http.clone(),
-        provider.base_url,
-        provider.api_key,
+        provider.base_url.clone(),
+        provider.api_key.clone(),
         model.clone(),
         reasoning,
         llm_messages,
@@ -261,24 +261,26 @@ async fn run_turn_stream(
     let mut content_buf = String::new();
 
     loop {
-        let event = if let Some(handle) = title_task.as_mut() {
-            tokio::select! {
-                biased;
-                maybe_event = llm_rx.recv() => maybe_event,
-                title_res = handle => {
-                    title_task = None;
-                    if let Ok(generated_title) = title_res {
-                        persist_and_emit_title(&state.db, &chat_id, &generated_title, &sse_tx).await;
-                    }
-                    continue;
+        let event = tokio::select! {
+            biased;
+            maybe_event = llm_rx.recv() => maybe_event,
+            maybe_title = wait_for_title(&mut title_rx), if title_rx.is_some() => {
+                title_rx = None;
+                if let Some(generated_title) = maybe_title.filter(|t| !t.is_empty()) {
+                    title_emitted = true;
+                    send_sse_json(
+                        &sse_tx,
+                        "title_updated",
+                        &json!({ "chat_id": chat_id, "title": generated_title }),
+                    )
+                    .await;
                 }
+                continue;
             }
-        } else {
-            llm_rx.recv().await
         };
 
         let Some(stream_event) = event else {
-            abort_title_task(title_task.take());
+            state.cancel_title_generation(&chat_id);
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
@@ -295,6 +297,18 @@ async fn run_turn_stream(
             LlmStreamEvent::StageEntered(stage) => {
                 tracker.advance(stage);
                 send_stage_event(&sse_tx, &tracker).await;
+                if needs_title && stage == StageName::WaitingResponse {
+                    needs_title = false;
+                    title_rx = Some(state.spawn_title_generation(
+                        &chat_id,
+                        provider.base_url.clone(),
+                        provider.api_key.clone(),
+                        model.clone(),
+                        user_prompt.clone(),
+                        _permit.subscribe(),
+                        Arc::clone(&turn_succeeded),
+                    ));
+                }
             }
             LlmStreamEvent::ThinkingDelta(delta) => {
                 thinking_buf.push_str(&delta);
@@ -306,13 +320,28 @@ async fn run_turn_stream(
             }
             LlmStreamEvent::Finished { stopped } => {
                 if stopped {
-                    abort_title_task(title_task.take());
-                } else if let Some(handle) = title_task.take() {
-                    if let Ok(generated_title) = handle.await {
-                        persist_and_emit_title(&state.db, &chat_id, &generated_title, &sse_tx)
+                    state.cancel_title_generation(&chat_id);
+                } else {
+                    turn_succeeded.store(true, Ordering::Release);
+                    if !title_emitted {
+                        let ready_title = title_rx
+                            .as_ref()
+                            .and_then(|rx| rx.borrow().clone())
+                            .filter(|t| !t.is_empty());
+                        if let Some(generated_title) = ready_title {
+                            title_emitted = true;
+                            send_sse_json(
+                                &sse_tx,
+                                "title_updated",
+                                &json!({ "chat_id": chat_id, "title": generated_title }),
+                            )
                             .await;
+                        }
                     }
                 }
+
+                let title_pending =
+                    !stopped && !title_emitted && state.is_generating_title(&chat_id);
 
                 let timings = tracker.finish();
                 let saved_message = if !thinking_buf.is_empty() || !content_buf.is_empty() {
@@ -370,13 +399,14 @@ async fn run_turn_stream(
                         "message": saved_message,
                         "timings": timings,
                         "stopped": stopped,
+                        "title_pending": title_pending,
                     }),
                 )
                 .await;
                 return;
             }
             LlmStreamEvent::Failed(err_msg) => {
-                abort_title_task(title_task.take());
+                state.cancel_title_generation(&chat_id);
                 let timings = tracker.finish();
                 if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
                     tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
@@ -400,33 +430,14 @@ async fn run_turn_stream(
     }
 }
 
-async fn persist_and_emit_title(
-    db: &sqlx::SqlitePool,
-    chat_id: &str,
-    title: &str,
-    sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
-) {
-    match db::chats::set_chat_title_if_empty(db, chat_id, title).await {
-        Ok(true) => {
-            tracing::info!(chat_id = %chat_id, title = %title, "Generated chat title");
-            send_sse_json(
-                sse_tx,
-                "title_updated",
-                &json!({ "chat_id": chat_id, "title": title }),
-            )
-            .await;
-        }
-        Ok(false) => {}
-        Err(err) => {
-            tracing::warn!(chat_id = %chat_id, error = %err, "Failed to save generated title");
-        }
+async fn wait_for_title(rx: &mut Option<watch::Receiver<Option<String>>>) -> Option<String> {
+    let Some(receiver) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    if receiver.borrow().is_none() && receiver.changed().await.is_err() {
+        return None;
     }
-}
-
-fn abort_title_task(handle: Option<JoinHandle<String>>) {
-    if let Some(h) = handle {
-        h.abort();
-    }
+    receiver.borrow().clone()
 }
 
 async fn send_stage_event(

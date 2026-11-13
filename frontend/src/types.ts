@@ -128,6 +128,7 @@ export interface SseDonePayload {
   message: Message | null;
   timings: TurnTimings;
   stopped: boolean;
+  title_pending?: boolean;
 }
 
 export interface SseErrorPayload {

@@ -60,6 +60,7 @@ const streamControllers = new Map<string, AbortController>();
 const streamRunIds = new Map<string, number>();
 const pendingDoneByChat = new Map<string, PendingDoneInfo>();
 const deletedChatIds = new Set<string>();
+const pendingTitleWaiters = new Set<string>();
 
 let nextRunId = 1;
 let selectRequestSeq = 0;
@@ -291,6 +292,27 @@ function pickDefaultProviderModel(providers: Provider[]): {
     return { providerId: configured.id, model: configured.selected_models[0] };
   }
   return { providerId: providers[0]?.id ?? null, model: '' };
+}
+
+async function awaitPendingTitle(chatId: string): Promise<void> {
+  if (deletedChatIds.has(chatId) || pendingTitleWaiters.has(chatId)) return;
+  pendingTitleWaiters.add(chatId);
+  try {
+    const res = await api.waitChatTitle(chatId);
+    if (deletedChatIds.has(chatId)) return;
+    const nextTitle = res.title?.trim();
+    if (!nextTitle) return;
+    setState((prev) => ({
+      ...prev,
+      chats: prev.chats.map((c) =>
+        c.id === chatId && !c.title.trim() ? { ...c, title: nextTitle } : c,
+      ),
+    }));
+  } catch {
+    // Ignore background title wait failures
+  } finally {
+    pendingTitleWaiters.delete(chatId);
+  }
 }
 
 async function refreshChatQuietly(chatId: string): Promise<void> {
@@ -773,8 +795,12 @@ export const harnessActions = {
             message: Message | null;
             timings?: TurnTimings;
             stopped?: boolean;
+            title_pending?: boolean;
           }) => {
             if (!isCurrentRun()) return;
+            if (payload.title_pending) {
+              void awaitPendingTitle(resolvedChatId);
+            }
             const stopped = Boolean(payload.stopped);
             const stream = state.liveStreamsByChat[resolvedChatId];
             const alreadyCaughtUp =
@@ -898,6 +924,10 @@ export const harnessActions = {
       }
       setState((prev) => ({
         ...prev,
+        chats:
+          res.messages.length === 0
+            ? prev.chats.map((c) => (c.id === chatId ? { ...c, title: '' } : c))
+            : prev.chats,
         messagesByChat: {
           ...prev.messagesByChat,
           [chatId]: res.messages,

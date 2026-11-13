@@ -379,6 +379,13 @@ pub async fn rewind_messages(
     .fetch_all(&mut *tx)
     .await?;
 
+    if remaining_rows.is_empty() {
+        sqlx::query("UPDATE chats SET title = '' WHERE id = ?")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     tx.commit().await?;
 
     let messages = remaining_rows

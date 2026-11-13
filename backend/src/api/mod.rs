@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/chats/:id/send", post(chat_stream::send_message))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
+        .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))
         .with_state(state)
         .layer(CorsLayer::permissive())
 }

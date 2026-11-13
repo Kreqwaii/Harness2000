@@ -83,10 +83,23 @@ class MockProviderState:
         self.lock = threading.Lock()
         self.chat_requests: list[dict] = []
         self.models_requests: int = 0
+        self.active_single_slot_streams: int = 0
 
     def record_chat(self, headers: dict, body: dict) -> None:
         with self.lock:
-            self.chat_requests.append({"headers": headers, "body": body})
+            self.chat_requests.append({"headers": headers, "body": body, "ts": time.perf_counter()})
+
+    def enter_single_slot_stream(self) -> None:
+        with self.lock:
+            self.active_single_slot_streams += 1
+
+    def exit_single_slot_stream(self) -> None:
+        with self.lock:
+            self.active_single_slot_streams = max(0, self.active_single_slot_streams - 1)
+
+    def has_active_single_slot_stream(self) -> bool:
+        with self.lock:
+            return self.active_single_slot_streams > 0
 
     def snapshot_chats(self) -> list[dict]:
         with self.lock:
@@ -184,7 +197,46 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         headers_dict = {k.lower(): v for k, v in self.headers.items()}
         self.server.state.record_chat(headers_dict, body)
 
+        messages = body.get("messages") or []
+        last_user = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                last_user = str(msg.get("content", ""))
+                break
+
         if not body.get("stream", False):
+            if "[CASE:PARALLEL_429_FALLBACK]" in last_user and self.server.state.has_active_single_slot_stream():
+                self._send_json(429, {"error": {"message": "Concurrent request limit reached while streaming"}})
+                return
+
+            if "[CASE:PARALLEL_SLOW_TITLE]" in last_user:
+                time.sleep(0.60)
+
+            max_tok = body.get("max_tokens")
+            if max_tok is None:
+                max_tok = body.get("max_completion_tokens")
+            model_name = str(body.get("model", ""))
+            if model_name.startswith("mock-reasoner") and max_tok is not None and int(max_tok) < 256:
+                self._send_json(
+                    200,
+                    {
+                        "id": "chatcmpl-title-truncated",
+                        "object": "chat.completion",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "reasoning_content": "Thinking budget consumed small max_tokens cap.",
+                                },
+                                "finish_reason": "length",
+                            }
+                        ],
+                    },
+                )
+                return
+
             self._send_json(
                 200,
                 {
@@ -204,13 +256,6 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        messages = body.get("messages") or []
-        last_user = ""
-        for msg in reversed(messages):
-            if msg.get("role") == "user":
-                last_user = str(msg.get("content", ""))
-                break
-
         if "[CASE:ERROR_500]" in last_user:
             self._send_json(500, {"error": {"message": "Simulated upstream 500 failure"}})
             return
@@ -219,25 +264,36 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             # Delay HTTP status/headers to simulate slow proxies like AGYtoAPI.
             time.sleep(0.25)
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        single_slot = "[CASE:PARALLEL_429_FALLBACK]" in last_user
+        if single_slot:
+            self.server.state.enter_single_slot_stream()
 
-        if "[CASE:REASONING_SPLIT_UTF8]" in last_user:
-            self._stream_reasoning_split_utf8()
-        elif "[CASE:NO_DONE]" in last_user:
-            self._stream_no_done()
-        elif "[CASE:SLOW_STOP]" in last_user:
-            self._stream_slow_stop()
-        elif "[CASE:MULTI_TURN]" in last_user:
-            self._stream_multi_turn(messages)
-        elif "[CASE:PARALLEL:" in last_user:
-            marker = last_user.split("[CASE:PARALLEL:", 1)[1].split("]", 1)[0]
-            self._stream_parallel(marker)
-        else:
-            self._stream_simple_reply(last_user)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            if "[CASE:REASONING_SPLIT_UTF8]" in last_user:
+                self._stream_reasoning_split_utf8()
+            elif "[CASE:NO_DONE]" in last_user:
+                self._stream_no_done()
+            elif "[CASE:SLOW_STOP]" in last_user:
+                self._stream_slow_stop()
+            elif "[CASE:MULTI_TURN]" in last_user:
+                self._stream_multi_turn(messages)
+            elif "[CASE:PARALLEL:" in last_user:
+                marker = last_user.split("[CASE:PARALLEL:", 1)[1].split("]", 1)[0]
+                self._stream_parallel(marker)
+            elif single_slot:
+                time.sleep(0.15)
+                self._stream_simple_reply(last_user)
+            else:
+                self._stream_simple_reply(last_user)
+        finally:
+            if single_slot:
+                self.server.state.exit_single_slot_stream()
 
     def _write_flush(self, data: bytes) -> bool:
         try:
@@ -958,6 +1014,80 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 "parallel chats stream simultaneously without mixing histories",
                 content_a == "parallel-reply-ALPHA" and content_b == "parallel-reply-BETA",
                 f"A={content_a!r} (st={res_a[0]}, err={res_a[2]}, sse_err={errs_a}) B={content_b!r} (st={res_b[0]}, err={res_b[2]}, sse_err={errs_b})",
+            )
+
+            # 9b. Parallel non-blocking title generation & user-first priority + 429 post-turn fallback
+            logger.info("\n=== Parallel Non-Blocking Title & Priority ===")
+            _, chat_slow_t = http_json(base_url, "POST", "/api/chats", {})
+            chat_slow_tid = chat_slow_t["id"]
+            req_start_idx = len(mock_state.snapshot_chats())
+            t_send_start = time.perf_counter()
+            st_slow_t, ev_slow_t, err_slow_t = http_sse(
+                base_url,
+                f"/api/chats/{chat_slow_tid}/send",
+                {"content": "[CASE:PARALLEL_SLOW_TITLE] Quick reply while title takes 600ms"},
+            )
+            turn_wall_ms = (time.perf_counter() - t_send_start) * 1000.0
+            done_slow_t = [p for name, p in ev_slow_t if name == "done" and isinstance(p, dict)]
+
+            # Wait briefly if title request is still arriving on another thread, then inspect order
+            deadline_order = time.perf_counter() + 2.0
+            while len(mock_state.snapshot_chats()) < req_start_idx + 2 and time.perf_counter() < deadline_order:
+                time.sleep(0.01)
+            pair_reqs = mock_state.snapshot_chats()[req_start_idx : req_start_idx + 2]
+
+            logger.check(
+                "user stream request reaches upstream before parallel title request",
+                len(pair_reqs) == 2
+                and pair_reqs[0]["body"].get("stream") is True
+                and pair_reqs[1]["body"].get("stream") is False,
+                f"order={[r['body'].get('stream') for r in pair_reqs]}",
+            )
+            logger.check(
+                "SSE turn completes immediately without blocking on 600ms title task",
+                st_slow_t == 200
+                and err_slow_t is None
+                and len(done_slow_t) == 1
+                and turn_wall_ms < 350.0
+                and done_slow_t[0].get("title_pending") is True,
+                f"turn_wall_ms={turn_wall_ms:.1f} done={done_slow_t}",
+            )
+
+            wait_code, wait_payload = http_json(
+                base_url,
+                "GET",
+                f"/api/chats/{chat_slow_tid}/title/wait",
+                timeout=5.0,
+            )
+            logger.check(
+                "GET /api/chats/:id/title/wait resolves auto-title once background task finishes",
+                wait_code == 200
+                and isinstance(wait_payload, dict)
+                and wait_payload.get("title") == EXPECTED_AUTO_TITLE,
+                f"status={wait_code} payload={wait_payload}",
+            )
+
+            _, chat_fb = http_json(base_url, "POST", "/api/chats", {})
+            chat_fb_id = chat_fb["id"]
+            st_fb, ev_fb, err_fb = http_sse(
+                base_url,
+                f"/api/chats/{chat_fb_id}/send",
+                {"content": "[CASE:PARALLEL_429_FALLBACK] Single-slot upstream rejects parallel title"},
+            )
+            fb_wait_code, fb_wait_payload = http_json(
+                base_url,
+                "GET",
+                f"/api/chats/{chat_fb_id}/title/wait",
+                timeout=5.0,
+            )
+            logger.check(
+                "when parallel title hits 429 during stream, user reply succeeds and title retries after turn",
+                st_fb == 200
+                and err_fb is None
+                and fb_wait_code == 200
+                and isinstance(fb_wait_payload, dict)
+                and fb_wait_payload.get("title") == EXPECTED_AUTO_TITLE,
+                f"send_status={st_fb} wait_status={fb_wait_code} payload={fb_wait_payload}",
             )
 
             # 10. Delete active chat stops generation and cascades messages
