@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanelLeft, Settings, X } from 'lucide-react';
+import { PanelLeft, X } from 'lucide-react';
 import { Composer } from './components/Composer';
 import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
@@ -16,8 +16,6 @@ interface PendingDraftConfig {
 export function App() {
   const state = useHarnessStore();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [editingTitleChatId, setEditingTitleChatId] = useState<string | null>(null);
-  const [titleInput, setTitleInput] = useState('');
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [pendingConfig, setPendingConfig] = useState<PendingDraftConfig>({
     providerId: null,
@@ -25,7 +23,6 @@ export function App() {
     reasoning: 'off',
   });
 
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const landingSendInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -36,15 +33,6 @@ export function App() {
     () => state.chats.find((c) => c.id === state.activeChatId) ?? null,
     [state.chats, state.activeChatId],
   );
-
-  const editingTitle = activeChat !== null && editingTitleChatId === activeChat.id;
-
-  useEffect(() => {
-    if (editingTitle) {
-      titleInputRef.current?.focus();
-      titleInputRef.current?.select();
-    }
-  }, [editingTitle]);
 
   const effectivePendingProvider = useMemo(() => {
     if (state.providers.length === 0) return null;
@@ -69,11 +57,6 @@ export function App() {
   const selectedProviderId = activeChat
     ? activeChat.provider_id
     : (effectivePendingProvider?.id ?? null);
-
-  const selectedProvider = useMemo(
-    () => state.providers.find((p) => p.id === selectedProviderId) ?? null,
-    [state.providers, selectedProviderId],
-  );
 
   const selectedModel = activeChat ? activeChat.model : effectivePendingModel;
   const selectedReasoning: ReasoningLevel = activeChat
@@ -213,32 +196,6 @@ export function App() {
     void harnessActions.stopGeneration(state.activeChatId);
   }, [state.activeChatId]);
 
-  const startTitleRename = () => {
-    if (!activeChat) return;
-    setTitleInput(activeChat.title.trim() || 'New Chat');
-    setEditingTitleChatId(activeChat.id);
-  };
-
-  const commitTitleRename = () => {
-    if (!activeChat) {
-      setEditingTitleChatId(null);
-      return;
-    }
-    const nextTitle = titleInput.trim();
-    setEditingTitleChatId(null);
-    if (nextTitle && nextTitle !== activeChat.title) {
-      void harnessActions.updateChatConfig(activeChat.id, { title: nextTitle });
-    }
-  };
-
-  const displayTitle = activeChat ? activeChat.title.trim() || 'New Chat' : 'New Chat';
-  const modelPillText =
-    selectedProvider && selectedModel
-      ? `${selectedProvider.name} · ${selectedModel}`
-      : selectedProvider
-        ? `${selectedProvider.name} · No model`
-        : 'No provider';
-
   return (
     <div className="app-shell">
       <Sidebar
@@ -246,6 +203,7 @@ export function App() {
         activeChatId={state.activeChatId}
         liveChatIds={liveChatIds}
         collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         onNewChat={handleNewChat}
         onSelectChat={(id) => {
           void harnessActions.selectChat(id);
@@ -257,74 +215,17 @@ export function App() {
       />
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="topbar-left">
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setSidebarCollapsed((c) => !c)}
-              title={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}
-              aria-label={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'}
-            >
-              <PanelLeft size={17} aria-hidden="true" />
-            </button>
-
-            <span className="topbar-brand">HARNESS2000</span>
-            <span
-              className={
-                isGenerating
-                  ? 'topbar-status topbar-status-live'
-                  : 'topbar-status topbar-status-idle'
-              }
-            >
-              {isGenerating ? 'LIVE' : 'IDLE'}
-            </span>
-
-            {editingTitle && activeChat ? (
-              <input
-                ref={titleInputRef}
-                type="text"
-                className="topbar-title-input"
-                value={titleInput}
-                onChange={(e) => setTitleInput(e.target.value)}
-                onBlur={commitTitleRename}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitTitleRename();
-                  } else if (e.key === 'Escape') {
-                    setEditingTitleChatId(null);
-                  }
-                }}
-                aria-label="Chat title"
-              />
-            ) : (
-              <span
-                className="topbar-title"
-                onClick={activeChat ? startTitleRename : undefined}
-                onDoubleClick={activeChat ? startTitleRename : undefined}
-                title={activeChat ? 'Click to rename chat' : displayTitle}
-              >
-                {displayTitle}
-              </span>
-            )}
-          </div>
-
-          <div className="topbar-right">
-            <span className="topbar-model-pill" title={modelPillText}>
-              {modelPillText}
-            </span>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => harnessActions.setSettingsOpen(true)}
-              title="Settings"
-              aria-label="Open settings"
-            >
-              <Settings size={16} aria-hidden="true" />
-            </button>
-          </div>
-        </header>
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="floating-sidebar-toggle"
+            onClick={() => setSidebarCollapsed(false)}
+            title="Show sidebar"
+            aria-label="Show sidebar"
+          >
+            <PanelLeft size={16} aria-hidden="true" />
+          </button>
+        )}
 
         {state.error !== null && (
           <div className="error-banner" role="alert">

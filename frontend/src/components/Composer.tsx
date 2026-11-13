@@ -30,7 +30,7 @@ export interface ComposerProps {
 
 type OpenMenu = 'provider' | 'model' | 'reasoning' | null;
 
-const MAX_TEXTAREA_HEIGHT_PX = 220;
+const MAX_TEXTAREA_HEIGHT_PX = 180;
 const MODEL_SEARCH_THRESHOLD = 6;
 
 const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }> = [

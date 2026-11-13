@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Loader2, Plus, Settings, Trash2 } from 'lucide-react';
+import { Loader2, PanelLeft, Plus, Settings, Trash2 } from 'lucide-react';
 import type { ChatSummary } from '../types';
 
 export interface SidebarProps {
@@ -7,6 +7,7 @@ export interface SidebarProps {
   activeChatId: string | null;
   liveChatIds: Set<string>;
   collapsed: boolean;
+  onToggleCollapse: () => void;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
   onDeleteChat: (id: string) => void;
@@ -45,6 +46,7 @@ export function Sidebar({
   activeChatId,
   liveChatIds,
   collapsed,
+  onToggleCollapse,
   onNewChat,
   onSelectChat,
   onDeleteChat,
@@ -76,8 +78,18 @@ export function Sidebar({
             onClick={onNewChat}
             tabIndex={collapsed ? -1 : undefined}
           >
-            <Plus size={16} strokeWidth={2} aria-hidden="true" />
+            <Plus size={15} strokeWidth={2} aria-hidden="true" />
             <span>New Chat</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn sidebar-collapse-btn"
+            onClick={onToggleCollapse}
+            title="Hide sidebar"
+            aria-label="Hide sidebar"
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <PanelLeft size={16} aria-hidden="true" />
           </button>
         </div>
 
