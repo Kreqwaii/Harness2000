@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { CheckCircle2, Clock, Loader2 } from 'lucide-react';
 import type { LiveStreamState, StageName, TurnTimings } from '../types';
 
@@ -29,7 +29,7 @@ function formatSeconds(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(2)}s`;
 }
 
-export function StageTimer({ live, timings }: StageTimerProps) {
+export const StageTimer = memo(function StageTimer({ live, timings }: StageTimerProps) {
   const [nowMs, setNowMs] = useState<number>(() => performance.now());
   const isLiveRunning = Boolean(live && live.activeStage !== null);
 
@@ -107,4 +107,4 @@ export function StageTimer({ live, timings }: StageTimerProps) {
       )}
     </div>
   );
-}
+});

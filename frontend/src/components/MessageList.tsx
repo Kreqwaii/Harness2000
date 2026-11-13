@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -52,7 +52,10 @@ interface CopyActionButtonProps {
   onCopy: (text: string) => void;
 }
 
-function CopyActionButton({ text, onCopy }: CopyActionButtonProps) {
+const CopyActionButton = memo(function CopyActionButton({
+  text,
+  onCopy,
+}: CopyActionButtonProps) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -87,7 +90,7 @@ function CopyActionButton({ text, onCopy }: CopyActionButtonProps) {
       <span>{copied ? 'Copied' : 'Copy'}</span>
     </button>
   );
-}
+});
 
 interface ThoughtsBlockProps {
   thinking: string;
@@ -95,7 +98,7 @@ interface ThoughtsBlockProps {
   defaultOpen: boolean;
 }
 
-function ThoughtsBlock({
+const ThoughtsBlock = memo(function ThoughtsBlock({
   thinking,
   isLiveThinking,
   defaultOpen,
@@ -122,7 +125,105 @@ function ThoughtsBlock({
       {isOpen && <div className="thoughts-body">{thinking}</div>}
     </div>
   );
+});
+
+interface UserMessageRowProps {
+  msg: Message;
+  disabledRewind: boolean;
+  onCopy: (text: string) => void;
+  onRewind: (seq: number) => void;
 }
+
+const UserMessageRow = memo(function UserMessageRow({
+  msg,
+  disabledRewind,
+  onCopy,
+  onRewind,
+}: UserMessageRowProps) {
+  return (
+    <div className="message-user">
+      <div className="message-user-bubble">{msg.content}</div>
+      <div className="message-user-actions">
+        <CopyActionButton text={msg.content} onCopy={onCopy} />
+        <button
+          type="button"
+          className="msg-action-btn"
+          onClick={() => onRewind(msg.seq)}
+          disabled={disabledRewind}
+          title="Rewind to this message"
+        >
+          <RotateCcw size={13} />
+          <span>Rewind</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
+interface AssistantMessageRowProps {
+  msg: Message;
+  onCopy: (text: string) => void;
+}
+
+const AssistantMessageRow = memo(function AssistantMessageRow({
+  msg,
+  onCopy,
+}: AssistantMessageRowProps) {
+  return (
+    <div className="message-assistant">
+      {msg.thinking.trim().length > 0 && (
+        <ThoughtsBlock
+          thinking={msg.thinking}
+          isLiveThinking={false}
+          defaultOpen={false}
+        />
+      )}
+      {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
+      {msg.stopped && <span className="stopped-badge">Stopped</span>}
+      <StageTimer timings={msg.timings} />
+      <div className="message-assistant-footer">
+        <CopyActionButton text={msg.content} onCopy={onCopy} />
+        {msg.created_at && (
+          <span className="message-timestamp" title={formatFullTime(msg.created_at)}>
+            {formatShortTime(msg.created_at)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface MessageHistoryProps {
+  messages: Message[];
+  disabledRewind: boolean;
+  onCopy: (text: string) => void;
+  onRewind: (seq: number) => void;
+}
+
+const MessageHistory = memo(function MessageHistory({
+  messages,
+  disabledRewind,
+  onCopy,
+  onRewind,
+}: MessageHistoryProps) {
+  return (
+    <>
+      {messages.map((msg) =>
+        msg.role === 'user' ? (
+          <UserMessageRow
+            key={msg.id}
+            msg={msg}
+            disabledRewind={disabledRewind}
+            onCopy={onCopy}
+            onRewind={onRewind}
+          />
+        ) : (
+          <AssistantMessageRow key={msg.id} msg={msg} onCopy={onCopy} />
+        ),
+      )}
+    </>
+  );
+});
 
 export function MessageList({
   chatId,
@@ -211,54 +312,12 @@ export function MessageList({
   return (
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
       <div className="message-column">
-        {messages.map((msg) => {
-          if (msg.role === 'user') {
-            return (
-              <div key={msg.id} className="message-user">
-                <div className="message-user-bubble">{msg.content}</div>
-                <div className="message-user-actions">
-                  <CopyActionButton text={msg.content} onCopy={onCopy} />
-                  <button
-                    type="button"
-                    className="msg-action-btn"
-                    onClick={() => onRewind(msg.seq)}
-                    disabled={effectiveGenerating}
-                    title="Rewind to this message"
-                  >
-                    <RotateCcw size={13} />
-                    <span>Rewind</span>
-                  </button>
-                </div>
-              </div>
-            );
-          }
-
-          return (
-            <div key={msg.id} className="message-assistant">
-              {msg.thinking.trim().length > 0 && (
-                <ThoughtsBlock
-                  thinking={msg.thinking}
-                  isLiveThinking={false}
-                  defaultOpen={false}
-                />
-              )}
-              {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
-              {msg.stopped && <span className="stopped-badge">Stopped</span>}
-              <StageTimer timings={msg.timings} />
-              <div className="message-assistant-footer">
-                <CopyActionButton text={msg.content} onCopy={onCopy} />
-                {msg.created_at && (
-                  <span
-                    className="message-timestamp"
-                    title={formatFullTime(msg.created_at)}
-                  >
-                    {formatShortTime(msg.created_at)}
-                  </span>
-                )}
-              </div>
-            </div>
-          );
-        })}
+        <MessageHistory
+          messages={messages}
+          disabledRewind={effectiveGenerating}
+          onCopy={onCopy}
+          onRewind={onRewind}
+        />
 
         {liveStream && (
           <div className="message-assistant message-assistant-live">
@@ -274,7 +333,7 @@ export function MessageList({
               />
             )}
             {liveStream.displayedContent.length > 0 && (
-              <MarkdownRenderer content={liveStream.displayedContent} />
+              <MarkdownRenderer content={liveStream.displayedContent} streaming />
             )}
             <StageTimer live={liveStream} />
           </div>

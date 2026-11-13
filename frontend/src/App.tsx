@@ -5,7 +5,9 @@ import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { harnessActions, useHarnessStore } from './state/store';
-import type { ReasoningLevel } from './types';
+import type { Message, ReasoningLevel } from './types';
+
+const EMPTY_MESSAGES: Message[] = [];
 
 interface PendingDraftConfig {
   providerId: string | null;
@@ -63,21 +65,28 @@ export function App() {
     ? activeChat.reasoning
     : pendingConfig.reasoning;
 
-  const messages = state.activeChatId ? (state.messagesByChat[state.activeChatId] ?? []) : [];
+  const messages = state.activeChatId
+    ? (state.messagesByChat[state.activeChatId] ?? EMPTY_MESSAGES)
+    : EMPTY_MESSAGES;
   const liveStream = state.activeChatId
     ? (state.liveStreamsByChat[state.activeChatId] ?? null)
     : null;
   const isGenerating = Boolean(liveStream) || activeChat?.status === 'generating';
 
-  const liveChatIds = useMemo(() => {
+  const liveChatIdsKey = useMemo(() => {
     const ids = new Set<string>(Object.keys(state.liveStreamsByChat));
     for (const chat of state.chats) {
       if (chat.status === 'generating') {
         ids.add(chat.id);
       }
     }
-    return ids;
+    return Array.from(ids).sort().join('\0');
   }, [state.liveStreamsByChat, state.chats]);
+
+  const liveChatIds = useMemo(
+    () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : new Set<string>()),
+    [liveChatIdsKey],
+  );
 
   const draftKey = state.activeChatId ?? '';
   const draft = state.composerDraftByChat[draftKey] ?? '';
@@ -196,6 +205,49 @@ export function App() {
     void harnessActions.stopGeneration(state.activeChatId);
   }, [state.activeChatId]);
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((c) => !c);
+  }, []);
+
+  const handleShowSidebar = useCallback(() => {
+    setSidebarCollapsed(false);
+  }, []);
+
+  const handleSelectChat = useCallback((id: string) => {
+    void harnessActions.selectChat(id);
+  }, []);
+
+  const handleRenameChat = useCallback((id: string, title: string) => {
+    void harnessActions.updateChatConfig(id, { title });
+  }, []);
+
+  const handleDeleteChat = useCallback((id: string) => {
+    void harnessActions.deleteChat(id);
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    harnessActions.setSettingsOpen(true);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    harnessActions.setSettingsOpen(false);
+  }, []);
+
+  const handleProvidersChanged = useCallback(() => {
+    void harnessActions.refreshProviders();
+  }, []);
+
+  const handleDismissError = useCallback(() => {
+    harnessActions.clearError();
+  }, []);
+
+  const handleDraftChange = useCallback(
+    (text: string) => {
+      harnessActions.setComposerDraft(draftKey, text);
+    },
+    [draftKey],
+  );
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -203,18 +255,12 @@ export function App() {
         activeChatId={state.activeChatId}
         liveChatIds={liveChatIds}
         collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onToggleCollapse={handleToggleSidebar}
         onNewChat={handleNewChat}
-        onSelectChat={(id) => {
-          void harnessActions.selectChat(id);
-        }}
-        onRenameChat={(id, title) => {
-          void harnessActions.updateChatConfig(id, { title });
-        }}
-        onDeleteChat={(id) => {
-          void harnessActions.deleteChat(id);
-        }}
-        onOpenSettings={() => harnessActions.setSettingsOpen(true)}
+        onSelectChat={handleSelectChat}
+        onRenameChat={handleRenameChat}
+        onDeleteChat={handleDeleteChat}
+        onOpenSettings={handleOpenSettings}
       />
 
       <main className="main-area">
@@ -222,7 +268,7 @@ export function App() {
           <button
             type="button"
             className="floating-sidebar-toggle"
-            onClick={() => setSidebarCollapsed(false)}
+            onClick={handleShowSidebar}
             title="Show sidebar"
             aria-label="Show sidebar"
           >
@@ -236,7 +282,7 @@ export function App() {
             <button
               type="button"
               className="error-banner-close"
-              onClick={() => harnessActions.clearError()}
+              onClick={handleDismissError}
               aria-label="Dismiss error"
               title="Dismiss"
             >
@@ -254,12 +300,12 @@ export function App() {
           onCopy={handleCopy}
           onRewind={handleRewind}
           hasProviders={state.providers.length > 0}
-          onOpenSettings={() => harnessActions.setSettingsOpen(true)}
+          onOpenSettings={handleOpenSettings}
         />
 
         <Composer
           draft={draft}
-          onDraftChange={(text) => harnessActions.setComposerDraft(draftKey, text)}
+          onDraftChange={handleDraftChange}
           onSend={handleSend}
           onStop={handleStop}
           isGenerating={isGenerating}
@@ -270,7 +316,7 @@ export function App() {
           onSelectProvider={handleSelectProvider}
           onSelectModel={handleSelectModel}
           onSelectReasoning={handleSelectReasoning}
-          onOpenSettings={() => harnessActions.setSettingsOpen(true)}
+          onOpenSettings={handleOpenSettings}
           focusTrigger={focusTrigger}
         />
       </main>
@@ -278,8 +324,8 @@ export function App() {
       {state.settingsOpen && (
         <SettingsModal
           providers={state.providers}
-          onClose={() => harnessActions.setSettingsOpen(false)}
-          onProvidersChanged={() => harnessActions.refreshProviders()}
+          onClose={handleCloseSettings}
+          onProvidersChanged={handleProvidersChanged}
         />
       )}
     </div>

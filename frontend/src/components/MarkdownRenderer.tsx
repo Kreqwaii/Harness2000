@@ -1,4 +1,4 @@
-import { isValidElement, useEffect, useRef, useState } from 'react';
+import { isValidElement, memo, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
@@ -7,13 +7,22 @@ import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { Check, Copy } from 'lucide-react';
 
-interface MarkdownRendererProps {
+export interface MarkdownRendererProps {
   content: string;
+  streaming?: boolean;
 }
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeKatex];
 const COPY_RESET_MS = 1800;
+const MIN_FROZEN_CHUNK_CHARS = 240;
+const MIN_TAIL_LOOKAHEAD_CHARS = 12;
+
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const LIST_ITEM_RE = /^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/;
+const INDENTED_LINE_RE = /^(?: {2,}|\t)/;
+const LINK_DEF_RE = /^ {0,3}\[\^?[^\]]+\]:/;
+const MATH_OPEN_RE = /^ {0,3}(\${2,})(.*)$/;
 
 function extractNodeText(node: ReactNode): string {
   if (typeof node === 'string') return node;
@@ -111,16 +120,152 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export function MarkdownRenderer({ content }: MarkdownRendererProps) {
+function isFenceClosingLine(line: string, fenceMarker: string): boolean {
+  const trimmedStart = line.replace(/^ {0,3}/, '');
+  const trimmedEnd = trimmedStart.trimEnd();
+  if (trimmedEnd.length < fenceMarker.length) return false;
+  const fenceChar = fenceMarker[0];
+  for (let i = 0; i < trimmedEnd.length; i++) {
+    if (trimmedEnd[i] !== fenceChar) return false;
+  }
+  return true;
+}
+
+// Splits a growing Markdown stream into immutable top-level chunks so finished
+// paragraphs, lists, math, and code blocks are never re-parsed on subsequent frames.
+function splitStreamingMarkdownBlocks(content: string): {
+  frozen: string[];
+  tail: string;
+} {
+  if (content.length < MIN_FROZEN_CHUNK_CHARS + MIN_TAIL_LOOKAHEAD_CHARS) {
+    return { frozen: [], tail: content };
+  }
+
+  const frozen: string[] = [];
+  let chunkStart = 0;
+  let blankRunStart = 0;
+  let prevLineBlank = false;
+  let lastBlockIsList = false;
+  let fenceMarker: string | null = null;
+  let mathMarker: string | null = null;
+
+  let cursor = 0;
+  const totalLen = content.length;
+
+  while (cursor < totalLen) {
+    const nlIdx = content.indexOf('\n', cursor);
+    const hasNewline = nlIdx !== -1;
+    const rawEnd = hasNewline ? nlIdx : totalLen;
+    const lineEnd = rawEnd > cursor && content[rawEnd - 1] === '\r' ? rawEnd - 1 : rawEnd;
+    const line = content.slice(cursor, lineEnd);
+    const lineStart = cursor;
+    cursor = hasNewline ? nlIdx + 1 : totalLen;
+
+    if (fenceMarker !== null) {
+      if (isFenceClosingLine(line, fenceMarker)) {
+        fenceMarker = null;
+      }
+      prevLineBlank = false;
+      continue;
+    }
+
+    if (mathMarker !== null) {
+      if (line.trimEnd().endsWith(mathMarker)) {
+        mathMarker = null;
+      }
+      prevLineBlank = false;
+      continue;
+    }
+
+    if (line.trim().length === 0) {
+      if (!prevLineBlank) {
+        blankRunStart = lineStart;
+      }
+      prevLineBlank = true;
+      continue;
+    }
+
+    const canFreezeBeforeLine =
+      prevLineBlank &&
+      blankRunStart - chunkStart >= MIN_FROZEN_CHUNK_CHARS &&
+      (hasNewline || line.length >= MIN_TAIL_LOOKAHEAD_CHARS) &&
+      !INDENTED_LINE_RE.test(line) &&
+      !LINK_DEF_RE.test(line) &&
+      !(lastBlockIsList && LIST_ITEM_RE.test(line));
+
+    if (canFreezeBeforeLine) {
+      frozen.push(content.slice(chunkStart, blankRunStart));
+      chunkStart = lineStart;
+      lastBlockIsList = false;
+    }
+
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch && (fenceMatch[1][0] === '~' || !fenceMatch[2].includes('`'))) {
+      fenceMarker = fenceMatch[1];
+      lastBlockIsList = false;
+      prevLineBlank = false;
+      continue;
+    }
+
+    const mathMatch = MATH_OPEN_RE.exec(line);
+    if (mathMatch && !mathMatch[2].trimEnd().endsWith(mathMatch[1])) {
+      mathMarker = mathMatch[1];
+      lastBlockIsList = false;
+      prevLineBlank = false;
+      continue;
+    }
+
+    if (prevLineBlank || lineStart === chunkStart) {
+      if (LIST_ITEM_RE.test(line)) {
+        lastBlockIsList = true;
+      } else if (!INDENTED_LINE_RE.test(line)) {
+        lastBlockIsList = false;
+      }
+    } else if (LIST_ITEM_RE.test(line)) {
+      lastBlockIsList = true;
+    }
+
+    prevLineBlank = false;
+  }
+
+  return {
+    frozen,
+    tail: content.slice(chunkStart),
+  };
+}
+
+const MarkdownChunk = memo(function MarkdownChunk({ content }: { content: string }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
+export const MarkdownRenderer = memo(function MarkdownRenderer({
+  content,
+  streaming = false,
+}: MarkdownRendererProps) {
+  if (!streaming) {
+    return (
+      <div className="markdown-body">
+        <MarkdownChunk content={content} />
+      </div>
+    );
+  }
+
+  const { frozen, tail } = splitStreamingMarkdownBlocks(content);
+
   return (
     <div className="markdown-body">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {content}
-      </ReactMarkdown>
+      {frozen.map((block, idx) => (
+        <MarkdownChunk key={idx} content={block} />
+      ))}
+      {tail.length > 0 && <MarkdownChunk content={tail} />}
     </div>
   );
-}
+});

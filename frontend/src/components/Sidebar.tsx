@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Loader2, PanelLeft, Plus, Settings, Trash2 } from 'lucide-react';
 import type { ChatSummary } from '../types';
 
@@ -42,7 +42,7 @@ function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   return `${diffDays}d`;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   chats,
   activeChatId,
   liveChatIds,
@@ -254,6 +254,6 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});
 
 export default Sidebar;

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -40,7 +40,7 @@ const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }>
   { value: 'high', label: 'High' },
 ];
 
-export function Composer({
+export const Composer = memo(function Composer({
   draft,
   onDraftChange,
   onSend,
@@ -408,4 +408,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});
