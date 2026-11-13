@@ -1,15 +1,16 @@
 node_modules/
 dist/
-# backend/target внутри backend/
-backend/target/
+target/
 Cargo.lock.orig
 *.log
 .env
 *.db
-*.exe
-
-TestLogs.txt
-AppLogs.txt
-
 *.db-shm
 *.db-wal
+*.exe
+AppLogs.txt
+TestLogs.txt
+__pycache__/
+OldVer/backend/target/
+OldVer/frontend/node_modules/
+OldVer/frontend/dist/

@@ -1,67 +1,145 @@
-// Shared API models (mirror backend/src/db/models.rs).
+export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high';
+
+export type StageName =
+  | 'building_prompt'
+  | 'sending_request'
+  | 'waiting_response'
+  | 'thinking'
+  | 'streaming';
+
+export interface StageTiming {
+  stage: StageName;
+  label: string;
+  duration_ms: number;
+}
+
+export interface TurnTimings {
+  stages: StageTiming[];
+  total_ms: number;
+}
 
 export interface Provider {
   id: string;
   name: string;
   base_url: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  selected_models: string[];
+  created_at: string;
+}
+
+export interface CreateProviderRequest {
+  name: string;
+  base_url: string;
   api_key: string;
-  created_at: string;
 }
 
-export interface Project {
-  id: string;
-  name: string;
-  memory_path: string | null;
-  created_at: string;
+export interface UpdateProviderRequest {
+  name?: string;
+  base_url?: string;
+  api_key?: string;
 }
 
-export type Reasoning = 'low' | 'medium' | 'high';
-
-export type ToolsMode = 'standard' | 'omni';
-
-export interface Agent {
+export interface ChatSummary {
   id: string;
-  project_id: string | null;
-  provider_id: string;
+  title: string;
+  provider_id: string | null;
   model: string;
-  reasoning: Reasoning;
-  tools_mode: ToolsMode;
-  name: string;
-  status: string;
+  reasoning: ReasoningLevel;
+  status: 'idle' | 'generating';
   created_at: string;
+  updated_at: string;
+}
+
+export interface CreateChatRequest {
+  provider_id?: string | null;
+  model?: string;
+  reasoning?: ReasoningLevel;
+}
+
+export interface UpdateChatRequest {
+  title?: string;
+  provider_id?: string | null;
+  model?: string;
+  reasoning?: ReasoningLevel;
 }
 
 export interface Message {
   id: string;
-  agent_id: string;
-  role: string;
+  chat_id: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  thinking: string;
   content: string;
-  thinking: string | null;
-  tool_calls?: string | null;
-  timestamp: string;
-}
-
-export interface PluginInfo {
-  name: string;
-  version: string;
-  routes: [string, string][];
-}
-
-export interface Layout {
-  id: string;
-  name: string;
-  config_json: string;
+  timings: TurnTimings | null;
+  stopped: boolean;
   created_at: string;
 }
 
-export type HarnessEvent =
-  | { type: 'agent_status'; agent_id: string; status: string }
-  | { type: 'agent_created'; agent_id: string; name: string }
-  | { type: 'agent_deleted'; agent_id: string }
-  | { type: 'agent_renamed'; agent_id: string; name: string }
-  | { type: 'message_saved'; agent_id: string; role: string; message_id: string }
-  | { type: 'provider_changed'; provider_id: string }
-  | { type: 'conversation_rewound'; agent_id: string; message_id: string }
-  | { type: 'tool_call'; agent_id: string; call_id: string; tool: string; arguments: string }
-  | { type: 'tool_result'; agent_id: string; call_id: string; tool: string; is_error: boolean; result_summary: string }
-  | { type: 'projects_changed' };
+export interface ChatDetailResponse {
+  chat: ChatSummary;
+  messages: Message[];
+}
+
+export interface SendMessageRequest {
+  content: string;
+  provider_id?: string | null;
+  model?: string;
+  reasoning?: ReasoningLevel;
+}
+
+export interface RewindResponse {
+  restored_text: string;
+  messages: Message[];
+}
+
+export interface LiveStreamState {
+  activeStage: StageName | null;
+  stageStartedAtMs: number;
+  totalStartedAtMs: number;
+  completedStages: StageTiming[];
+  targetThinking: string;
+  displayedThinking: string;
+  targetContent: string;
+  displayedContent: string;
+  isFinishing: boolean;
+}
+
+export interface SseUserSavedPayload {
+  message: Message;
+}
+
+export interface SseStagePayload {
+  stage: StageName;
+  completed: StageTiming[];
+  elapsed_total_ms: number;
+}
+
+export interface SseDeltaPayload {
+  delta: string;
+}
+
+export interface SseTitleUpdatedPayload {
+  chat_id: string;
+  title: string;
+}
+
+export interface SseDonePayload {
+  message: Message | null;
+  timings: TurnTimings;
+  stopped: boolean;
+}
+
+export interface SseErrorPayload {
+  message: string;
+  timings?: TurnTimings;
+}
+
+export type SseEvent =
+  | { event: 'user_saved'; data: SseUserSavedPayload }
+  | { event: 'stage'; data: SseStagePayload }
+  | { event: 'thinking'; data: SseDeltaPayload }
+  | { event: 'content'; data: SseDeltaPayload }
+  | { event: 'title_updated'; data: SseTitleUpdatedPayload }
+  | { event: 'done'; data: SseDonePayload }
+  | { event: 'error'; data: SseErrorPayload };

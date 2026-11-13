@@ -1,41 +1,116 @@
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// The database sits next to the backend sources, so the process CWD never picks the file.
-const DB_FILE_NAME: &str = "harness2000.db";
+const DEFAULT_HOST: &str = "127.0.0.1";
+const DEFAULT_PORT: u16 = 8377;
+const DEFAULT_DB_FILENAME: &str = "harness2000.db";
+const DEFAULT_LOG_FILENAME: &str = "AppLogs.txt";
 
-fn default_database_url() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DB_FILE_NAME);
-    format!("sqlite://{}?mode=rwc", path.to_string_lossy().replace('\\', "/"))
-}
+const ENV_HOST: &str = "HARNESS_HOST";
+const ENV_PORT: &str = "HARNESS_PORT";
+const ENV_DB_PATH: &str = "HARNESS_DB_PATH";
+const ENV_LOG_PATH: &str = "HARNESS_LOG_PATH";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Runtime configuration loaded from environment variables with workspace defaults.
+#[derive(Debug, Clone)]
 pub struct Config {
-    pub database_url: String,
     pub host: String,
     pub port: u16,
+    pub db_path: PathBuf,
+    pub log_path: PathBuf,
 }
 
-impl Default for Config {
-    fn default() -> Self {
+impl Config {
+    /// Loads configuration using the workspace root and `HARNESS_*` environment overrides.
+    pub fn load() -> Self {
+        let root = resolve_workspace_root();
+        Self::from_lookup(root, |key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(root: PathBuf, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let host = non_empty_env(&lookup, ENV_HOST).unwrap_or_else(|| DEFAULT_HOST.to_string());
+        let port = non_empty_env(&lookup, ENV_PORT)
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+        let db_path = non_empty_env(&lookup, ENV_DB_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(DEFAULT_DB_FILENAME));
+        let log_path = non_empty_env(&lookup, ENV_LOG_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(DEFAULT_LOG_FILENAME));
+
         Self {
-            database_url: default_database_url(),
-            host: "127.0.0.1".to_string(),
-            port: 8377,
+            host,
+            port,
+            db_path,
+            log_path,
         }
     }
 }
 
-impl Config {
-    pub fn from_env() -> Self {
-        Self {
-            database_url: std::env::var("DATABASE_URL").unwrap_or_else(|_| default_database_url()),
-            host: std::env::var("HOST")
-                .unwrap_or_else(|_| "127.0.0.1".to_string()),
-            port: std::env::var("PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(8377),
+fn resolve_workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn non_empty_env<F>(lookup: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(key).and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
         }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn loads_defaults_when_env_absent() {
+        let root = PathBuf::from("/workspace");
+        let cfg = Config::from_lookup(root.clone(), |_| None);
+
+        assert_eq!(cfg.host, DEFAULT_HOST);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.db_path, root.join(DEFAULT_DB_FILENAME));
+        assert_eq!(cfg.log_path, root.join(DEFAULT_LOG_FILENAME));
+    }
+
+    #[test]
+    fn applies_env_overrides_and_ignores_invalid_port() {
+        let env = HashMap::from([
+            (ENV_HOST, "0.0.0.0"),
+            (ENV_PORT, "9090"),
+            (ENV_DB_PATH, "/tmp/custom.db"),
+            (ENV_LOG_PATH, "/tmp/custom.log"),
+        ]);
+        let cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
+            env.get(k).map(|v| (*v).to_string())
+        });
+
+        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.port, 9090);
+        assert_eq!(cfg.db_path, PathBuf::from("/tmp/custom.db"));
+        assert_eq!(cfg.log_path, PathBuf::from("/tmp/custom.log"));
+
+        let bad_port_cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
+            if k == ENV_PORT {
+                Some("not-a-port".to_string())
+            } else {
+                None
+            }
+        });
+        assert_eq!(bad_port_cfg.port, DEFAULT_PORT);
     }
 }

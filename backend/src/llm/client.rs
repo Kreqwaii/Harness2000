@@ -1,405 +1,553 @@
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Bounds on outbound HTTP: a dead provider must fail, not hang the request forever.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Model listing is a quick metadata call; it must not sit behind a slow gateway.
-pub const MODELS_TIMEOUT: Duration = Duration::from_secs(20);
+use futures::StreamExt;
+use reqwest::Client;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::{mpsc, watch};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
+use crate::error::AppError;
+use crate::llm::sse::{parse_openai_chunk, SseFramer};
+use crate::models::{ReasoningLevel, StageName};
+
+const MODELS_TIMEOUT_SECS: u64 = 15;
+const TITLE_TIMEOUT_SECS: u64 = 6;
+const ERROR_BODY_LIMIT_BYTES: usize = 1024;
+const TITLE_FALLBACK_MAX_CHARS: usize = 42;
+const TITLE_MAX_CHARS: usize = 60;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmMessage {
     pub role: String,
-    pub content: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<ToolCallRequest>>,
-    /// OpenAI protocol: assistant tool_calls need a `name` on the tool reply too.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
+    pub content: String,
 }
 
-impl ChatMessage {
-    pub fn text(role: &str, content: impl Into<String>) -> Self {
-        Self {
-            role: role.to_string(),
-            content: Value::String(content.into()),
-            tool_calls: None,
-            name: None,
-            tool_call_id: None,
-        }
+#[derive(Debug)]
+pub enum LlmStreamEvent {
+    StageEntered(StageName),
+    ThinkingDelta(String),
+    ContentDelta(String),
+    Finished { stopped: bool },
+    Failed(String),
+}
+
+enum FrameOutcome {
+    Continue,
+    Done,
+    Failed(String),
+}
+
+/// Validates and normalizes an upstream base URL.
+pub fn normalize_base_url(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("Base URL cannot be empty".to_string()));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::BadRequest(
+            "Base URL cannot contain whitespace or newlines".to_string(),
+        ));
     }
 
-    /// Assistant message carrying tool calls (content may be empty).
-    pub fn assistant_tool_calls(tool_calls: Vec<ToolCallRequest>) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: Value::String(String::new()),
-            tool_calls: Some(tool_calls),
-            name: None,
-            tool_call_id: None,
-        }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            AppError::BadRequest("Base URL must start with http:// or https://".to_string())
+        })?;
+
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(AppError::BadRequest(
+            "Base URL must include a valid host".to_string(),
+        ));
     }
 
-    /// Assistant message carrying tool calls and preceding content text.
-    pub fn assistant_tool_calls_with_content(content: &str, tool_calls: Vec<ToolCallRequest>) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: Value::String(content.to_string()),
-            tool_calls: Some(tool_calls),
-            name: None,
-            tool_call_id: None,
-        }
-    }
-
-    /// Tool execution result fed back to the model.
-    pub fn tool_result(tool_call_id: &str, content: &str, _is_error: bool) -> Self {
-        Self {
-            role: "tool".to_string(),
-            content: Value::String(content.to_string()),
-            tool_calls: None,
-            name: None,
-            tool_call_id: Some(tool_call_id.to_string()),
-        }
-    }
-
-    /// Replays one stored assistant turn as the wire history the model sees.
-    /// Tool calls are replayed as `assistant(tool_calls)` + `tool(result)` pairs
-    /// so the model never re-runs a call it already made; prose written right
-    /// before a call rides on the call itself, not as a finished answer. Prose
-    /// left after the last call IS the answer the model gave, so it closes the
-    /// turn as an ordinary assistant message — dropping it made the model forget
-    /// every conclusion it reached in a turn that used tools.
-    pub fn from_stored(blocks: &[AssistantBlock], _role: &str) -> Vec<Self> {
-        let mut messages: Vec<Self> = Vec::new();
-        let mut prose = String::new();
-        let mut calls: Vec<ToolCallRequest> = Vec::new();
-        let mut results: Vec<Self> = Vec::new();
-        // A call stored without its result means the turn was cut mid-call: the
-        // trailing prose is then a promise of work that never happened, not an answer.
-        let mut cut_mid_call = false;
-
-        for block in blocks {
-            match block {
-                AssistantBlock::Thinking { .. } => {}
-                // Prose written before a call belongs to that call: a promise must
-                // never stand as a finished answer.
-                AssistantBlock::Text { text } => {
-                    if calls.is_empty() {
-                        prose.push_str(text);
-                        continue;
-                    }
-                    // Text after a call belongs to the next round: close this one first.
-                    flush_round(&mut messages, &mut prose, &mut calls, &mut results);
-                    prose.push_str(text);
-                }
-                AssistantBlock::Tool { call_id, tool, arguments, result, is_error } => {
-                    let summary = result.as_ref().map(|r| r.summary());
-                    // A call whose result was never stored is dropped: replaying it
-                    // leaves `assistant(tool_calls)` without a `tool` reply, which the
-                    // model reads as broken history and answers by calling again.
-                    let Some(summary) = summary else {
-                        cut_mid_call = true;
-                        continue;
-                    };
-                    if calls.iter().any(|c| c.id == *call_id) {
-                        continue;
-                    }
-                    calls.push(ToolCallRequest {
-                        id: call_id.clone(),
-                        name: tool.clone(),
-                        arguments: arguments.to_json(),
-                    });
-                    let failed = result.as_ref().is_some_and(|r| r.is_error()) || *is_error;
-                    results.push(ChatMessage::tool_result(call_id, summary, failed));
-                }
-            }
-        }
-
-        flush_round(&mut messages, &mut prose, &mut calls, &mut results);
-
-        // Whatever prose is left is the answer the model actually gave. A turn cut
-        // mid-call has no answer to replay, only a promise.
-        let answer = prose.trim();
-        if !cut_mid_call && !answer.is_empty() {
-            messages.push(ChatMessage::text("assistant", answer));
-        }
-        messages
-    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
-/// One tool round: assistant message with its calls, then each call's result.
-/// A call without a result is dropped together with its prose: a dangling
-/// `assistant(tool_calls)` makes the model call the tool again.
-fn flush_round(
-    messages: &mut Vec<ChatMessage>,
-    prose: &mut String,
-    calls: &mut Vec<ToolCallRequest>,
-    results: &mut Vec<ChatMessage>,
-) {
-    if calls.is_empty() {
-        return;
-    }
-    let text = std::mem::take(prose);
-    messages.push(ChatMessage::assistant_tool_calls_with_content(text.trim(), std::mem::take(calls)));
-    messages.append(results);
-}
-
-/// One chronological block of a stored assistant turn (`messages.tool_calls`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AssistantBlock {
-    Thinking {
-        #[serde(default)]
-        text: String,
-    },
-    Text {
-        #[serde(default)]
-        text: String,
-    },
-    Tool {
-        #[serde(default)]
-        call_id: String,
-        #[serde(default)]
-        tool: String,
-        /// Raw JSON text; older rows stored it as an object.
-        #[serde(default)]
-        arguments: StoredArguments,
-        #[serde(default)]
-        result: Option<StoredResult>,
-        #[serde(default)]
-        is_error: bool,
-    },
-}
-
-/// `arguments` arrives as JSON text from the model but as an object in older rows.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum StoredArguments {
-    Text(String),
-    Value(Value),
-}
-
-impl Default for StoredArguments {
-    fn default() -> Self {
-        StoredArguments::Text(String::new())
-    }
-}
-
-impl StoredArguments {
-    fn to_json(&self) -> Value {
-        match self {
-            StoredArguments::Text(raw) => serde_json::from_str(raw)
-                .unwrap_or(Value::Object(serde_json::Map::new())),
-            StoredArguments::Value(value) => value.clone(),
-        }
-    }
-}
-
-/// Result of one tool call: a plain string, or `{ is_error, summary }` from older rows.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum StoredResult {
-    Text(String),
-    Summary { summary: String, #[serde(default)] is_error: bool },
-}
-
-impl StoredResult {
-    pub fn summary(&self) -> &str {
-        match self {
-            StoredResult::Text(text) => text,
-            StoredResult::Summary { summary, .. } => summary,
-        }
-    }
-
-    pub fn is_error(&self) -> bool {
-        match self {
-            StoredResult::Text(_) => false,
-            StoredResult::Summary { is_error, .. } => *is_error,
-        }
-    }
-}
-
-/// A tool call the model asked us to run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallRequest {
-    pub id: String,
-    pub name: String,
-    /// Raw JSON arguments as produced by the model.
-    pub arguments: Value,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ChatRequest {
-    pub model: String,
-    pub messages: Vec<ChatMessage>,
-    pub stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderConfig {
-    pub base_url: String,
-    pub api_key: String,
-}
-
-pub struct LlmClient {
-    http: reqwest::Client,
-}
-
-/// `{base}/chat/completions`, tolerating a base URL that already ends with `/v1`.
-pub fn completions_url(base_url: &str) -> String {
+/// Builds candidate `/models` endpoint URLs in priority order.
+pub fn build_models_urls(base_url: &str) -> Vec<String> {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/v1") {
-        format!("{}/chat/completions", base)
+        vec![format!("{base}/models")]
     } else {
-        format!("{}/v1/chat/completions", base)
+        vec![format!("{base}/v1/models"), format!("{base}/models")]
     }
 }
 
-/// Candidate model-list URLs, most likely first.
-///
-/// Providers disagree on where `/models` lives: DeepSeek only answers
-/// `https://api.deepseek.com/models` (a `/v1/models` request is a hard 404), while
-/// OpenAI-compatible gateways usually want `/v1/models`. Probe both instead of
-/// guessing one and reporting a 404 as "provider is broken".
-pub fn models_urls(base_url: &str) -> Vec<String> {
+/// Builds the OpenAI-compatible `/chat/completions` URL.
+pub fn build_completions_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    let root = base.strip_suffix("/v1").unwrap_or(base);
-    let mut urls = vec![format!("{}/models", base), format!("{}/v1/models", base)];
-    let root_models = format!("{}/models", root);
-    if !urls.contains(&root_models) {
-        urls.push(root_models);
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
     }
-    urls.dedup();
-    urls
 }
 
-impl LlmClient {
-    pub fn new() -> Self {
-        // Streaming replies stay open for minutes, so no total timeout here; only
-        // the connect step is bounded. Every non-streaming request sets its own.
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http }
-    }
+/// Fetches, deduplicates, and alphabetically sorts model IDs from an upstream provider.
+pub async fn fetch_models(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, AppError> {
+    let normalized = normalize_base_url(base_url)?;
+    let candidates = build_models_urls(&normalized);
+    let mut last_error: Option<AppError> = None;
 
-    pub fn completions_url(base_url: &str) -> String {
-        completions_url(base_url)
-    }
+    for url in candidates {
+        tracing::info!(url = %url, "Fetching upstream model list");
 
-    /// Non-streaming completion. Returns (content, thinking).
-    pub async fn complete(
-        &self,
-        provider: &ProviderConfig,
-        model: &str,
-        messages: Vec<ChatMessage>,
-    ) -> Result<(String, Option<String>)> {
-        let request = ChatRequest {
-            model: model.to_string(),
-            messages,
-            stream: false,
-            tools: None,
-            temperature: None,
-            max_tokens: None,
-            reasoning_effort: None,
+        let resp = match http
+            .get(&url)
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(MODELS_TIMEOUT_SECS))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_error = Some(AppError::Upstream(format!(
+                    "Failed to connect to {url}: {err}"
+                )));
+                continue;
+            }
         };
 
-        let response = self
-            .http
-            .post(Self::completions_url(&provider.base_url))
-            .timeout(REQUEST_TIMEOUT)
-            .bearer_auth(&provider.api_key)
-            .json(&request)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("LLM API error {}: {}", status, body);
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let snippet = read_error_snippet(resp, ERROR_BODY_LIMIT_BYTES).await;
+            last_error = Some(AppError::Upstream(format!(
+                "Upstream {url} returned HTTP {}: {}",
+                status.as_u16(),
+                snippet
+            )));
+            continue;
         }
 
-        let parsed: ChatResponse = response.json().await?;
-        let choice = parsed
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Empty choices in response"))?;
-
-        let content = match choice.message.content {
-            Value::String(s) => s,
-            other => other.to_string(),
+        let body: Value = match resp.json().await {
+            Ok(json) => json,
+            Err(err) => {
+                last_error = Some(AppError::Upstream(format!(
+                    "Invalid JSON from {url}: {err}"
+                )));
+                continue;
+            }
         };
-        Ok((content, choice.message.reasoning_content))
+
+        let Some(items) = body.get("data").and_then(Value::as_array) else {
+            last_error = Some(AppError::Upstream(format!(
+                "Response from {url} is missing 'data' array"
+            )));
+            continue;
+        };
+
+        let unique: BTreeSet<String> = items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect();
+
+        return Ok(unique.into_iter().collect());
     }
 
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    Err(last_error.unwrap_or_else(|| AppError::Upstream("No model endpoint succeeded".to_string())))
+}
+
+/// Streams an OpenAI-compatible chat completion, emitting stage transitions and deltas.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat(
+    http: Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    reasoning: ReasoningLevel,
+    messages: Vec<LlmMessage>,
+    mut cancel_rx: watch::Receiver<bool>,
+    tx: mpsc::Sender<LlmStreamEvent>,
+) {
+    if *cancel_rx.borrow() {
+        let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+        return;
     }
-}
 
-#[derive(Debug, Deserialize)]
-pub struct ChatResponse {
-    pub choices: Vec<ChatChoice>,
-}
+    let normalized = match normalize_base_url(&base_url) {
+        Ok(url) => url,
+        Err(err) => {
+            let _ = tx.send(LlmStreamEvent::Failed(err.to_string())).await;
+            return;
+        }
+    };
 
-#[derive(Debug, Deserialize)]
-pub struct ChatChoice {
-    pub message: ChatResponseMessage,
-}
+    let url = build_completions_url(&normalized);
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+    });
+    if let Some(effort) = reasoning.to_openai_effort() {
+        payload["reasoning_effort"] = Value::String(effort.to_string());
+    }
 
-#[derive(Debug, Deserialize)]
-pub struct ChatResponseMessage {
-    pub content: Value,
-    #[serde(default)]
-    pub reasoning_content: Option<String>,
-    #[serde(default)]
-    pub tool_calls: Option<Vec<RawToolCall>>,
-}
+    tracing::info!(
+        url = %url,
+        model = %model,
+        message_count = messages.len(),
+        reasoning = reasoning.as_str(),
+        "Starting chat completion stream"
+    );
 
-/// Raw wire format of a tool call inside a response.
-#[derive(Debug, Deserialize)]
-pub struct RawToolCall {
-    pub id: String,
-    pub function: RawToolFunction,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RawToolFunction {
-    pub name: String,
-    #[serde(default)]
-    pub arguments: Value,
-}
-
-impl RawToolCall {
-    pub fn into_request(self) -> Result<ToolCallRequest> {
-        let arguments = match self.function.arguments {
-            Value::String(s) => {
-                if s.trim().is_empty() {
-                    Value::Object(serde_json::Map::new())
-                } else {
-                    serde_json::from_str(&s)?
+    let response = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+            return;
+        }
+        res = http.post(&url).bearer_auth(&api_key).json(&payload).send() => {
+            match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::error!(error = %err, url = %url, "Chat completion request failed");
+                    let _ = tx.send(LlmStreamEvent::Failed(format!("Request failed: {err}"))).await;
+                    return;
                 }
             }
-            other => other,
-        };
-        Ok(ToolCallRequest {
-            id: self.id,
-            name: self.function.name,
-            arguments,
-        })
+        }
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let snippet = read_error_snippet(response, ERROR_BODY_LIMIT_BYTES).await;
+        let msg = format!("Upstream HTTP {}: {}", status.as_u16(), snippet);
+        tracing::error!(status = status.as_u16(), url = %url, "Upstream chat completion error");
+        let _ = tx.send(LlmStreamEvent::Failed(msg)).await;
+        return;
+    }
+
+    if tx
+        .send(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut framer = SseFramer::new();
+    let mut entered_thinking = false;
+    let mut entered_streaming = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                return;
+            }
+            next_chunk = stream.next() => {
+                match next_chunk {
+                    Some(Ok(bytes)) => {
+                        for frame in framer.push(&bytes) {
+                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &tx).await {
+                                FrameOutcome::Continue => {}
+                                FrameOutcome::Done => {
+                                    let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                                    return;
+                                }
+                                FrameOutcome::Failed(err) => {
+                                    let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        tracing::error!(error = %err, "Upstream SSE stream read error");
+                        let _ = tx.send(LlmStreamEvent::Failed(format!("Stream read error: {err}"))).await;
+                        return;
+                    }
+                    None => {
+                        for frame in framer.flush() {
+                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &tx).await {
+                                FrameOutcome::Continue => {}
+                                FrameOutcome::Done => {
+                                    let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                                    return;
+                                }
+                                FrameOutcome::Failed(err) => {
+                                    let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Generates a concise 3-5 word chat title, falling back deterministically on any failure.
+pub async fn generate_title(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    user_prompt: &str,
+) -> String {
+    let fallback = fallback_title(user_prompt);
+    let Ok(normalized) = normalize_base_url(base_url) else {
+        return fallback;
+    };
+
+    let url = build_completions_url(&normalized);
+    let payload = serde_json::json!({
+        "model": model,
+        "stream": false,
+        "max_tokens": 32,
+        "temperature": 0.2,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Generate a concise 3 to 5 word English title for the user prompt. Return only the title with no quotes, markdown, or trailing punctuation."
+            },
+            {
+                "role": "user",
+                "content": user_prompt
+            }
+        ]
+    });
+
+    let resp = match http
+        .post(&url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(TITLE_TIMEOUT_SECS))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            tracing::warn!(
+                status = resp.status().as_u16(),
+                "Title generation returned non-2xx"
+            );
+            return fallback;
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Title generation request failed");
+            return fallback;
+        }
+    };
+
+    let Ok(json) = resp.json::<Value>().await else {
+        return fallback;
+    };
+
+    let raw_title = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let cleaned = sanitize_title(raw_title);
+    if cleaned.is_empty() {
+        fallback
+    } else {
+        cleaned
+    }
+}
+
+async fn process_frame(
+    frame: &str,
+    entered_thinking: &mut bool,
+    entered_streaming: &mut bool,
+    tx: &mpsc::Sender<LlmStreamEvent>,
+) -> FrameOutcome {
+    let delta = match parse_openai_chunk(frame) {
+        Ok(Some(delta)) => delta,
+        Ok(None) => return FrameOutcome::Done,
+        Err(err) => return FrameOutcome::Failed(err),
+    };
+
+    if let Some(thinking) = delta.thinking {
+        if !*entered_thinking {
+            *entered_thinking = true;
+            if tx
+                .send(LlmStreamEvent::StageEntered(StageName::Thinking))
+                .await
+                .is_err()
+            {
+                return FrameOutcome::Done;
+            }
+        }
+        if tx
+            .send(LlmStreamEvent::ThinkingDelta(thinking))
+            .await
+            .is_err()
+        {
+            return FrameOutcome::Done;
+        }
+    }
+
+    if let Some(content) = delta.content {
+        if !*entered_streaming {
+            *entered_streaming = true;
+            if tx
+                .send(LlmStreamEvent::StageEntered(StageName::Streaming))
+                .await
+                .is_err()
+            {
+                return FrameOutcome::Done;
+            }
+        }
+        if tx
+            .send(LlmStreamEvent::ContentDelta(content))
+            .await
+            .is_err()
+        {
+            return FrameOutcome::Done;
+        }
+    }
+
+    FrameOutcome::Continue
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn read_error_snippet(resp: reqwest::Response, limit: usize) -> String {
+    let mut collected = Vec::new();
+    let mut stream = resp.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                let remaining = limit.saturating_sub(collected.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = bytes.len().min(remaining);
+                collected.extend_from_slice(&bytes[..take]);
+                if collected.len() >= limit {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let text = String::from_utf8_lossy(&collected).trim().to_string();
+    if text.is_empty() {
+        "Empty error body".to_string()
+    } else {
+        text
+    }
+}
+
+fn sanitize_title(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+
+    let stripped = first_line
+        .trim_start_matches(['#', '*', '-', '>', ' '])
+        .trim_matches(['"', '\'', '`', '“', '”', '«', '»'])
+        .trim_end_matches(['.', ',', ':', ';', '!', '?']);
+
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, TITLE_MAX_CHARS)
+}
+
+fn fallback_title(user_prompt: &str) -> String {
+    let collapsed = user_prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "New Chat".to_string();
+    }
+    truncate_chars(&collapsed, TITLE_FALLBACK_MAX_CHARS)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_base_url_validates_and_trims() {
+        assert_eq!(
+            normalize_base_url("  https://api.openai.com/v1/  ").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:11434///").unwrap(),
+            "http://localhost:11434"
+        );
+
+        assert!(normalize_base_url("").is_err());
+        assert!(normalize_base_url("ftp://example.com").is_err());
+        assert!(normalize_base_url("api.openai.com").is_err());
+        assert!(normalize_base_url("https://api.openai.com/v1\n").is_ok()); // trailing newline trimmed
+        assert!(normalize_base_url("https://api.openai.com/with space").is_err());
+        assert!(normalize_base_url("https://api.openai.com/\npath").is_err());
+        assert!(normalize_base_url("https://").is_err());
+    }
+
+    #[test]
+    fn build_models_urls_handles_v1_suffix() {
+        assert_eq!(
+            build_models_urls("https://api.openai.com/v1"),
+            vec!["https://api.openai.com/v1/models"]
+        );
+        assert_eq!(
+            build_models_urls("https://api.example.com"),
+            vec![
+                "https://api.example.com/v1/models",
+                "https://api.example.com/models"
+            ]
+        );
+    }
+
+    #[test]
+    fn build_completions_url_handles_v1_and_full_paths() {
+        assert_eq!(
+            build_completions_url("https://api.openai.com"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_completions_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            build_completions_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
     }
 }

@@ -1,49 +1,49 @@
-pub mod agents;
-pub mod chat;
-pub mod plugins_api;
+pub mod chat_stream;
+pub mod chats;
 pub mod providers;
-pub mod workspace;
-pub mod ws;
 
-use axum::{extract::State, response::IntoResponse, routing::any, Json, Router};
-use serde_json::Value;
+use axum::{
+    routing::{get, patch, post},
+    Json, Router,
+};
+use serde_json::{json, Value};
+use tower_http::cors::CorsLayer;
 
-use crate::db::Repository;
-use crate::orchestrator::Orchestrator;
+use crate::state::AppState;
 
-pub fn router(orchestrator: Orchestrator, repo: Repository) -> Router {
-    let state = agents::AgentState { repo, orchestrator };
-
+/// Builds the HTTP and SSE API router with permissive CORS.
+pub fn router(state: AppState) -> Router {
     Router::new()
-        .merge(providers::router())
-        .merge(agents::router())
-        .merge(plugins_api::router())
-        .merge(workspace::router())
-        .merge(ws::router())
+        .route("/api/health", get(health))
         .route(
-            "/api/agents/:id/send",
-            axum::routing::post(chat::send_message),
+            "/api/providers",
+            get(providers::list_providers).post(providers::create_provider),
         )
-        // Passthrough for plugin-declared API routes, e.g. GET /api/plugins/stats.
-        .route("/api/plugins/stats", any(plugin_passthrough))
+        .route(
+            "/api/providers/:id",
+            patch(providers::update_provider).delete(providers::delete_provider),
+        )
+        .route(
+            "/api/providers/:id/models",
+            get(providers::fetch_models).put(providers::save_selected_models),
+        )
+        .route(
+            "/api/chats",
+            get(chats::list_chats).post(chats::create_chat),
+        )
+        .route(
+            "/api/chats/:id",
+            get(chats::get_chat)
+                .patch(chats::update_chat)
+                .delete(chats::delete_chat),
+        )
+        .route("/api/chats/:id/send", post(chat_stream::send_message))
+        .route("/api/chats/:id/stop", post(chats::stop_chat))
+        .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .with_state(state)
+        .layer(CorsLayer::permissive())
 }
 
-/// Forward a request to the plugin that declared this path.
-async fn plugin_passthrough(
-    State(state): State<agents::AgentState>,
-    body: Option<Json<Value>>,
-) -> impl IntoResponse {
-    let method = "GET";
-    let path = "/api/plugins/stats";
-    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
-
-    match state.orchestrator.plugins().handle_api(method, path, body).await {
-        Ok(value) => (axum::http::StatusCode::OK, Json(value)).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
 }

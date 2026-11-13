@@ -1,0 +1,140 @@
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde_json::{json, Value};
+
+use crate::{
+    db,
+    error::AppError,
+    models::{
+        ChatDetailResponse, ChatSummary, CreateChatRequest, ReasoningLevel, RewindRequest,
+        RewindResponse, UpdateChatRequest,
+    },
+    state::AppState,
+};
+
+fn overlay_status(state: &AppState, mut chat: ChatSummary) -> ChatSummary {
+    chat.status = if state.is_generating(&chat.id) {
+        "generating".to_string()
+    } else {
+        "idle".to_string()
+    };
+    chat
+}
+
+/// Lists all chats ordered by recent activity with live generation status.
+pub async fn list_chats(State(state): State<AppState>) -> Result<Json<Vec<ChatSummary>>, AppError> {
+    let chats = db::chats::list_chats(&state.db).await?;
+    let overlaid = chats
+        .into_iter()
+        .map(|chat| overlay_status(&state, chat))
+        .collect();
+    Ok(Json(overlaid))
+}
+
+/// Creates a new chat using provided settings or the default provider and model.
+pub async fn create_chat(
+    State(state): State<AppState>,
+    body: Option<Json<CreateChatRequest>>,
+) -> Result<(StatusCode, Json<ChatSummary>), AppError> {
+    let req = body.map(|Json(payload)| payload);
+    let requested_provider = req
+        .as_ref()
+        .and_then(|r| r.provider_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_model = req
+        .as_ref()
+        .and_then(|r| r.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reasoning = req
+        .as_ref()
+        .and_then(|r| r.reasoning)
+        .unwrap_or(ReasoningLevel::Off);
+
+    let (provider_id, model) = match requested_provider {
+        Some(pid) => (Some(pid), requested_model.unwrap_or_default()),
+        None => {
+            let (default_pid, default_model) =
+                db::providers::pick_default_provider_model(&state.db).await?;
+            (default_pid, requested_model.unwrap_or(default_model))
+        }
+    };
+
+    let chat = db::chats::create_chat(&state.db, provider_id, model, reasoning).await?;
+    tracing::info!(chat_id = %chat.id, "Created chat");
+    Ok((StatusCode::CREATED, Json(overlay_status(&state, chat))))
+}
+
+/// Returns chat metadata with live status and ordered message history.
+pub async fn get_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ChatDetailResponse>, AppError> {
+    let chat = db::chats::get_chat(&state.db, &id).await?;
+    let messages = db::chats::list_messages(&state.db, &id).await?;
+    Ok(Json(ChatDetailResponse {
+        chat: overlay_status(&state, chat),
+        messages,
+    }))
+}
+
+/// Updates chat title, provider, model, or reasoning level.
+pub async fn update_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateChatRequest>,
+) -> Result<Json<ChatSummary>, AppError> {
+    let chat = db::chats::update_chat(&state.db, &id, &req).await?;
+    Ok(Json(overlay_status(&state, chat)))
+}
+
+/// Stops any active turn on the chat and deletes it.
+pub async fn delete_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    state.stop_turn(&id);
+    db::chats::delete_chat(&state.db, &id).await?;
+    tracing::info!(chat_id = %id, "Deleted chat");
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Signals cancellation for an active generation turn on the chat.
+pub async fn stop_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let stopped = state.stop_turn(&id);
+    if stopped {
+        tracing::info!(chat_id = %id, "Requested stop for active chat turn");
+    }
+    Ok(Json(json!({ "stopped": stopped })))
+}
+
+/// Rewinds chat history back to a user message sequence number if idle.
+pub async fn rewind_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RewindRequest>,
+) -> Result<Json<RewindResponse>, AppError> {
+    if state.is_generating(&id) {
+        return Err(AppError::Conflict(
+            "Cannot rewind while chat is generating".into(),
+        ));
+    }
+
+    let response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
+    tracing::info!(
+        chat_id = %id,
+        message_seq = req.message_seq,
+        remaining = response.messages.len(),
+        "Rewound chat messages"
+    );
+    Ok(Json(response))
+}

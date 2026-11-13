@@ -6,23 +6,19 @@ const BACKEND_PORT = 8377;
 export default defineConfig({
   plugins: [react()],
   server: {
-    // Слушать оба стека (IPv4+IPv6): нет fallback-задержек ни с 127.0.0.1, ни с ::1
     host: true,
+    port: 5173,
+    strictPort: true,
     proxy: {
-      '/api': { target: `http://127.0.0.1:${BACKEND_PORT}`, configure: identityEncoding },
-      '/ws': {
-        target: `ws://127.0.0.1:${BACKEND_PORT}`,
-        ws: true,
+      '/api': {
+        target: `http://127.0.0.1:${BACKEND_PORT}`,
+        configure: (proxy) => {
+          proxy.on('proxyReq', (proxyReq) => {
+            // Force uncompressed SSE chunks so tokens stream immediately without buffering.
+            proxyReq.setHeader('accept-encoding', 'identity');
+          });
+        },
       },
     },
   },
 });
-
-// SSE-чанки должны уходить в браузер сразу: просим у бэкенда поток без сжатия.
-function identityEncoding(proxy: {
-  on: (event: 'proxyReq', handler: (proxyReq: { setHeader: (k: string, v: string) => void }) => void) => void;
-}) {
-  proxy.on('proxyReq', (proxyReq) => {
-    proxyReq.setHeader('accept-encoding', 'identity');
-  });
-}

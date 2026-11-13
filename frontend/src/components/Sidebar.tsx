@@ -1,0 +1,166 @@
+import { useEffect, useState } from 'react';
+import { Loader2, Plus, Settings, Trash2 } from 'lucide-react';
+import type { ChatSummary } from '../types';
+
+export interface SidebarProps {
+  chats: ChatSummary[];
+  activeChatId: string | null;
+  liveChatIds: Set<string>;
+  collapsed: boolean;
+  onNewChat: () => void;
+  onSelectChat: (id: string) => void;
+  onDeleteChat: (id: string) => void;
+  onOpenSettings: () => void;
+}
+
+const AGE_REFRESH_INTERVAL_MS = 30_000;
+
+function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
+  const parsedMs = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsedMs)) {
+    return '';
+  }
+
+  const diffSeconds = Math.max(0, Math.floor((nowMs - parsedMs) / 1000));
+  if (diffSeconds < 60) {
+    return 'now';
+  }
+
+  const diffMinutes = Math.floor(diffSeconds / 60);
+  if (diffMinutes < 60) {
+    return `${diffMinutes}m`;
+  }
+
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return `${diffHours}h`;
+  }
+
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d`;
+}
+
+export function Sidebar({
+  chats,
+  activeChatId,
+  liveChatIds,
+  collapsed,
+  onNewChat,
+  onSelectChat,
+  onDeleteChat,
+  onOpenSettings,
+}: SidebarProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, AGE_REFRESH_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  return (
+    <aside
+      className={`sidebar${collapsed ? ' collapsed' : ''}`}
+      aria-label="Chat navigation"
+      aria-hidden={collapsed}
+    >
+      <div className="sidebar-inner">
+        <div className="sidebar-header">
+          <button
+            type="button"
+            className="new-chat-btn"
+            onClick={onNewChat}
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <Plus size={16} strokeWidth={2} aria-hidden="true" />
+            <span>New Chat</span>
+          </button>
+        </div>
+
+        <div className="sidebar-section-label">Chats</div>
+
+        <div className="chat-list" role="list">
+          {chats.length === 0 ? (
+            <div className="chat-list-empty">No chats yet</div>
+          ) : (
+            chats.map((chat) => {
+              const isActive = chat.id === activeChatId;
+              const isGenerating =
+                liveChatIds.has(chat.id) || chat.status === 'generating';
+              const displayTitle = chat.title.trim() || 'New Chat';
+              const relativeAge = formatRelativeAge(
+                chat.updated_at || chat.created_at,
+                nowMs,
+              );
+
+              return (
+                <div
+                  key={chat.id}
+                  role="listitem"
+                  className={`chat-item${isActive ? ' active' : ''}`}
+                  tabIndex={collapsed ? -1 : 0}
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => onSelectChat(chat.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectChat(chat.id);
+                    }
+                  }}
+                >
+                  <span className="chat-item-title" title={displayTitle}>
+                    {displayTitle}
+                  </span>
+
+                  <div className="chat-item-meta">
+                    {isGenerating ? (
+                      <Loader2
+                        size={14}
+                        className="chat-item-spinner animate-spin"
+                        aria-label="Generating"
+                      />
+                    ) : (
+                      <span className="chat-item-age">{relativeAge}</span>
+                    )}
+
+                    <button
+                      type="button"
+                      className="chat-delete-btn"
+                      title="Delete chat"
+                      aria-label={`Delete ${displayTitle}`}
+                      tabIndex={collapsed ? -1 : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteChat(chat.id);
+                      }}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="settings-btn"
+            onClick={onOpenSettings}
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <Settings size={16} aria-hidden="true" />
+            <span>Settings</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+export default Sidebar;
