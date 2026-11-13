@@ -206,14 +206,7 @@ impl futures::Stream for RequestBodyStream {
             return Poll::Ready(None);
         }
 
-        // Hold back the final byte for a second poll so hyper does not stop polling at
-        // Content-Length EOF before we observe that the full body has been handed off.
-        let remaining = len - self.offset;
-        let end = if remaining == 1 {
-            len
-        } else {
-            (self.offset + REQUEST_BODY_CHUNK_BYTES).min(len - 1)
-        };
+        let end = (self.offset + REQUEST_BODY_CHUNK_BYTES).min(len);
         let chunk = self.payload[self.offset..end].to_vec();
         self.offset = end;
 
@@ -720,7 +713,10 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        let http = Client::builder().build().expect("http client");
+        let http = Client::builder()
+            .tcp_nodelay(true)
+            .build()
+            .expect("http client");
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let messages = vec![LlmMessage {
@@ -784,5 +780,50 @@ mod tests {
             content_ms.saturating_sub(wait_ms) >= 180,
             "WaitingResponse did not capture delayed headers: wait_ms={wait_ms}, content_ms={content_ms}"
         );
+    }
+
+    #[tokio::test]
+    async fn request_body_stream_emits_contiguous_chunks_without_tail_split() {
+        let payload = b"{\"model\":\"test\",\"stream\":true}".to_vec();
+        let (tx, mut rx) = mpsc::channel(8);
+        let waiting_sent = Arc::new(AtomicBool::new(false));
+        let mut body_stream = RequestBodyStream::new(payload.clone(), tx, waiting_sent);
+
+        let first = body_stream
+            .next()
+            .await
+            .expect("first chunk")
+            .expect("ok chunk");
+        assert_eq!(first, payload);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
+        ));
+        assert!(body_stream.next().await.is_none());
+
+        let large_payload = vec![b'x'; REQUEST_BODY_CHUNK_BYTES + 128];
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let waiting_sent2 = Arc::new(AtomicBool::new(false));
+        let mut large_stream = RequestBodyStream::new(large_payload, tx2, waiting_sent2);
+
+        let chunk1 = large_stream
+            .next()
+            .await
+            .expect("chunk 1")
+            .expect("ok chunk 1");
+        assert_eq!(chunk1.len(), REQUEST_BODY_CHUNK_BYTES);
+        assert!(rx2.try_recv().is_err());
+
+        let chunk2 = large_stream
+            .next()
+            .await
+            .expect("chunk 2")
+            .expect("ok chunk 2");
+        assert_eq!(chunk2.len(), 128);
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
+        ));
+        assert!(large_stream.next().await.is_none());
     }
 }

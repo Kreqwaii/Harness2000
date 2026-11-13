@@ -30,6 +30,7 @@ impl AppState {
     /// Creates application state with a configured HTTP client and empty turn registry.
     pub fn new(db: sqlx::SqlitePool) -> Self {
         let http = reqwest::Client::builder()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
             .pool_idle_timeout(Duration::from_secs(HTTP_POOL_IDLE_TIMEOUT_SECS))
             .build()
