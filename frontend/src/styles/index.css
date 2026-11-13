@@ -292,6 +292,19 @@ button:disabled {
   font-weight: 400;
 }
 
+.chat-item-rename-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  background: rgba(13, 14, 20, 0.85);
+  border: 1px solid var(--blue);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12.5px;
+  color: var(--text-bright);
+  outline: none;
+}
+
 .chat-item-meta {
   display: flex;
   align-items: center;
@@ -622,66 +635,44 @@ button:disabled {
 }
 
 .thoughts-box {
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
 }
 
 .thoughts-toggle,
 .thoughts-header {
-  width: 100%;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 7px;
-  padding: 7px 11px;
+  gap: 4px;
+  padding: 2px 0;
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 500;
   text-align: left;
-  transition: background 110ms ease, color 110ms ease;
-}
-
-.thoughts-header[aria-expanded='true'],
-.thoughts-toggle[aria-expanded='true'] {
-  color: var(--amber);
-}
-
-.thoughts-header-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.thoughts-header-left svg {
-  color: var(--amber);
-}
-
-.thoughts-toggle > svg:last-child,
-.thoughts-header > svg:last-child {
-  margin-left: auto;
-  flex-shrink: 0;
+  transition: color 110ms ease;
 }
 
 .thoughts-toggle:hover,
-.thoughts-header:hover {
-  background: var(--bg-surface);
-  color: var(--amber);
+.thoughts-header:hover,
+.thoughts-header[aria-expanded='true'],
+.thoughts-toggle[aria-expanded='true'] {
+  color: var(--text-bright);
 }
 
-.thoughts-icon-active {
-  color: var(--amber);
+.thoughts-header.active {
+  color: var(--text-primary);
 }
 
 .thoughts-content,
 .thoughts-body {
-  padding: 10px 12px;
-  background: var(--bg-app);
-  font-size: 13.5px;
-  line-height: 1.62;
+  width: 100%;
+  margin-top: 6px;
+  padding: 2px 0 2px 12px;
+  border-left: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.6;
   color: var(--text-secondary);
-  border-top: 1px solid var(--border);
   white-space: pre-wrap;
   word-break: break-word;
   max-height: 360px;

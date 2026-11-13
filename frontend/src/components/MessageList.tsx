@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -109,15 +108,16 @@ function ThoughtsBlock({
     <div className="thoughts-box">
       <button
         type="button"
-        className="thoughts-header"
+        className={`thoughts-header${isLiveThinking ? ' active' : ''}`}
         onClick={() => setManualOpen(!isOpen)}
         aria-expanded={isOpen}
       >
-        <span className="thoughts-header-left">
-          <Brain size={14} className={isLiveThinking ? 'thoughts-icon-active' : undefined} />
-          <span>{isLiveThinking ? 'Thinking...' : 'Thoughts'}</span>
-        </span>
-        {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span>{isLiveThinking ? 'Thinking...' : 'Thoughts'}</span>
+        {isOpen ? (
+          <ChevronDown size={14} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={14} aria-hidden="true" />
+        )}
       </button>
       {isOpen && <div className="thoughts-body">{thinking}</div>}
     </div>

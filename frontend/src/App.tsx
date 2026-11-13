@@ -208,6 +208,9 @@ export function App() {
         onSelectChat={(id) => {
           void harnessActions.selectChat(id);
         }}
+        onRenameChat={(id, title) => {
+          void harnessActions.updateChatConfig(id, { title });
+        }}
         onDeleteChat={(id) => {
           void harnessActions.deleteChat(id);
         }}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Loader2, PanelLeft, Plus, Settings, Trash2 } from 'lucide-react';
 import type { ChatSummary } from '../types';
 
@@ -10,6 +10,7 @@ export interface SidebarProps {
   onToggleCollapse: () => void;
   onNewChat: () => void;
   onSelectChat: (id: string) => void;
+  onRenameChat: (id: string, title: string) => void;
   onDeleteChat: (id: string) => void;
   onOpenSettings: () => void;
 }
@@ -49,10 +50,15 @@ export function Sidebar({
   onToggleCollapse,
   onNewChat,
   onSelectChat,
+  onRenameChat,
   onDeleteChat,
   onOpenSettings,
 }: SidebarProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [editingChatId, setEditingChatId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+  const editInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelEditRef = useRef(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -63,6 +69,39 @@ export function Sidebar({
       window.clearInterval(timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!editingChatId || collapsed) return;
+    editInputRef.current?.focus();
+    editInputRef.current?.select();
+  }, [editingChatId, collapsed]);
+
+  const startRename = (chat: ChatSummary) => {
+    cancelEditRef.current = false;
+    setEditingChatId(chat.id);
+    setEditingTitle(chat.title.trim() || 'New Chat');
+  };
+
+  const commitRename = (chat: ChatSummary) => {
+    if (cancelEditRef.current) {
+      cancelEditRef.current = false;
+      setEditingChatId(null);
+      return;
+    }
+
+    const nextTitle = editingTitle.trim();
+    const currentTitle = chat.title.trim() || 'New Chat';
+    setEditingChatId(null);
+
+    if (nextTitle && nextTitle !== currentTitle) {
+      onRenameChat(chat.id, nextTitle);
+    }
+  };
+
+  const cancelRename = () => {
+    cancelEditRef.current = true;
+    setEditingChatId(null);
+  };
 
   return (
     <aside
@@ -109,6 +148,8 @@ export function Sidebar({
                 nowMs,
               );
 
+              const isEditing = !collapsed && editingChatId === chat.id;
+
               return (
                 <div
                   key={chat.id}
@@ -116,43 +157,79 @@ export function Sidebar({
                   className={`chat-item${isActive ? ' active' : ''}`}
                   tabIndex={collapsed ? -1 : 0}
                   aria-current={isActive ? 'page' : undefined}
-                  onClick={() => onSelectChat(chat.id)}
+                  onClick={() => {
+                    if (!isEditing) {
+                      onSelectChat(chat.id);
+                    }
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    startRename(chat);
+                  }}
                   onKeyDown={(e) => {
+                    if (isEditing) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelectChat(chat.id);
                     }
                   }}
                 >
-                  <span className="chat-item-title" title={displayTitle}>
-                    {displayTitle}
-                  </span>
-
-                  <div className="chat-item-meta">
-                    {isGenerating ? (
-                      <Loader2
-                        size={14}
-                        className="chat-item-spinner animate-spin"
-                        aria-label="Generating"
-                      />
-                    ) : (
-                      <span className="chat-item-age">{relativeAge}</span>
-                    )}
-
-                    <button
-                      type="button"
-                      className="chat-delete-btn"
-                      title="Delete chat"
-                      aria-label={`Delete ${displayTitle}`}
-                      tabIndex={collapsed ? -1 : undefined}
-                      onClick={(e) => {
+                  {isEditing ? (
+                    <input
+                      ref={editInputRef}
+                      type="text"
+                      className="chat-item-rename-input"
+                      value={editingTitle}
+                      aria-label="Rename chat"
+                      onChange={(e) => setEditingTitle(e.target.value)}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onBlur={() => commitRename(chat)}
+                      onKeyDown={(e) => {
                         e.stopPropagation();
-                        onDeleteChat(chat.id);
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitRename(chat);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          cancelRename();
+                        }
                       }}
-                    >
-                      <Trash2 size={14} aria-hidden="true" />
-                    </button>
-                  </div>
+                    />
+                  ) : (
+                    <>
+                      <span className="chat-item-title" title={displayTitle}>
+                        {displayTitle}
+                      </span>
+
+                      <div className="chat-item-meta">
+                        {isGenerating ? (
+                          <Loader2
+                            size={14}
+                            className="chat-item-spinner animate-spin"
+                            aria-label="Generating"
+                          />
+                        ) : (
+                          <span className="chat-item-age">{relativeAge}</span>
+                        )}
+
+                        <button
+                          type="button"
+                          className="chat-delete-btn"
+                          title="Delete chat"
+                          aria-label={`Delete ${displayTitle}`}
+                          tabIndex={collapsed ? -1 : undefined}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteChat(chat.id);
+                          }}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               );
             })
