@@ -159,6 +159,92 @@ pub async fn fetch_models(
     Err(last_error.unwrap_or_else(|| AppError::Upstream("No model endpoint succeeded".to_string())))
 }
 
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+const REQUEST_BODY_CHUNK_BYTES: usize = 64 * 1024;
+
+struct RequestBodyStream {
+    payload: Vec<u8>,
+    offset: usize,
+    tx: mpsc::Sender<LlmStreamEvent>,
+    waiting_sent: Arc<AtomicBool>,
+}
+
+impl RequestBodyStream {
+    fn new(
+        payload: Vec<u8>,
+        tx: mpsc::Sender<LlmStreamEvent>,
+        waiting_sent: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            payload,
+            offset: 0,
+            tx,
+            waiting_sent,
+        }
+    }
+}
+
+impl futures::Stream for RequestBodyStream {
+    type Item = Result<Vec<u8>, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let len = self.payload.len();
+        if self.offset >= len {
+            if !self.waiting_sent.swap(true, Ordering::AcqRel) {
+                let _ = self
+                    .tx
+                    .try_send(LlmStreamEvent::StageEntered(StageName::WaitingResponse));
+            }
+            return Poll::Ready(None);
+        }
+
+        // Hold back the final byte for a second poll so hyper does not stop polling at
+        // Content-Length EOF before we observe that the full body has been handed off.
+        let remaining = len - self.offset;
+        let end = if remaining == 1 {
+            len
+        } else {
+            (self.offset + REQUEST_BODY_CHUNK_BYTES).min(len - 1)
+        };
+        let chunk = self.payload[self.offset..end].to_vec();
+        self.offset = end;
+
+        if self.offset >= len && !self.waiting_sent.swap(true, Ordering::AcqRel) {
+            let _ = self
+                .tx
+                .try_send(LlmStreamEvent::StageEntered(StageName::WaitingResponse));
+        }
+
+        Poll::Ready(Some(Ok(chunk)))
+    }
+}
+
+/// Serializes an OpenAI-compatible streaming chat completion request payload.
+pub fn build_chat_payload(
+    model: &str,
+    reasoning: ReasoningLevel,
+    messages: &[LlmMessage],
+) -> Result<Vec<u8>, String> {
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+    });
+    if let Some(effort) = reasoning.to_openai_effort() {
+        payload["reasoning_effort"] = Value::String(effort.to_string());
+    }
+    serde_json::to_vec(&payload)
+        .map_err(|err| format!("Failed to serialize chat request payload: {err}"))
+}
+
 /// Streams an OpenAI-compatible chat completion, emitting stage transitions and deltas.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat(
@@ -185,13 +271,20 @@ pub async fn stream_chat(
     };
 
     let url = build_completions_url(&normalized);
-    let mut payload = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "stream": true,
-    });
-    if let Some(effort) = reasoning.to_openai_effort() {
-        payload["reasoning_effort"] = Value::String(effort.to_string());
+    let payload_bytes = match build_chat_payload(&model, reasoning, &messages) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+            return;
+        }
+    };
+
+    if tx
+        .send(LlmStreamEvent::StageEntered(StageName::SendingRequest))
+        .await
+        .is_err()
+    {
+        return;
     }
 
     tracing::info!(
@@ -199,8 +292,17 @@ pub async fn stream_chat(
         model = %model,
         message_count = messages.len(),
         reasoning = reasoning.as_str(),
+        body_bytes = payload_bytes.len(),
         "Starting chat completion stream"
     );
+
+    let waiting_sent = Arc::new(AtomicBool::new(false));
+    let body_len = payload_bytes.len();
+    let body = reqwest::Body::wrap_stream(RequestBodyStream::new(
+        payload_bytes,
+        tx.clone(),
+        waiting_sent.clone(),
+    ));
 
     let response = tokio::select! {
         biased;
@@ -208,7 +310,13 @@ pub async fn stream_chat(
             let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
             return;
         }
-        res = http.post(&url).bearer_auth(&api_key).json(&payload).send() => {
+        res = http
+            .post(&url)
+            .bearer_auth(&api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_LENGTH, body_len)
+            .body(body)
+            .send() => {
             match res {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -229,10 +337,11 @@ pub async fn stream_chat(
         return;
     }
 
-    if tx
-        .send(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
-        .await
-        .is_err()
+    if !waiting_sent.swap(true, Ordering::AcqRel)
+        && tx
+            .send(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
+            .await
+            .is_err()
     {
         return;
     }
@@ -548,6 +657,132 @@ mod tests {
         assert_eq!(
             build_completions_url("https://api.openai.com/v1/chat/completions"),
             "https://api.openai.com/v1/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_stage_starts_before_delayed_response_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            let mut expected_total = None;
+
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read request");
+                assert!(n > 0, "unexpected EOF reading request");
+                req_buf.extend_from_slice(&chunk[..n]);
+
+                if header_end.is_none() {
+                    let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_str = String::from_utf8_lossy(&req_buf[..end]);
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("Content-Length header present");
+                    expected_total = Some(end + content_len);
+                }
+
+                if expected_total.is_some_and(|total| req_buf.len() >= total) {
+                    break;
+                }
+            }
+
+            // Simulate a proxy like AGYtoAPI holding 200 OK headers until upstream responds.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            let _ = socket.shutdown().await;
+        });
+
+        let http = Client::builder().build().expect("http client");
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let messages = vec![LlmMessage {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+        }];
+
+        let started = Instant::now();
+        tokio::spawn(stream_chat(
+            http,
+            format!("http://{addr}"),
+            "test-key".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            messages,
+            cancel_rx,
+            tx,
+        ));
+
+        let mut sending_at = None;
+        let mut waiting_at = None;
+        let mut first_content_at = None;
+        let mut saw_finished = false;
+
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("stream timeout")
+        {
+            let elapsed = started.elapsed();
+            match ev {
+                LlmStreamEvent::StageEntered(StageName::SendingRequest) => {
+                    sending_at = Some(elapsed);
+                }
+                LlmStreamEvent::StageEntered(StageName::WaitingResponse) => {
+                    waiting_at = Some(elapsed);
+                }
+                LlmStreamEvent::ContentDelta(delta) => {
+                    assert_eq!(delta, "hi");
+                    first_content_at = Some(elapsed);
+                }
+                LlmStreamEvent::Finished { stopped } => {
+                    assert!(!stopped);
+                    saw_finished = true;
+                    break;
+                }
+                LlmStreamEvent::Failed(err) => panic!("unexpected failure: {err}"),
+                _ => {}
+            }
+        }
+
+        server_task.await.expect("server join");
+        assert!(saw_finished);
+        let send_ms = sending_at.expect("SendingRequest").as_millis();
+        let wait_ms = waiting_at.expect("WaitingResponse").as_millis();
+        let content_ms = first_content_at.expect("ContentDelta").as_millis();
+        assert!(
+            wait_ms.saturating_sub(send_ms) < 120,
+            "Sending swallowed proxy wait: send_ms={send_ms}, wait_ms={wait_ms}"
+        );
+        assert!(
+            content_ms.saturating_sub(wait_ms) >= 180,
+            "WaitingResponse did not capture delayed headers: wait_ms={wait_ms}, content_ms={content_ms}"
         );
     }
 }

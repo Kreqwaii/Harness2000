@@ -269,6 +269,17 @@ export function App() {
               <PanelLeft size={17} aria-hidden="true" />
             </button>
 
+            <span className="topbar-brand">HARNESS2000</span>
+            <span
+              className={
+                isGenerating
+                  ? 'topbar-status topbar-status-live'
+                  : 'topbar-status topbar-status-idle'
+              }
+            >
+              {isGenerating ? 'LIVE' : 'IDLE'}
+            </span>
+
             {editingTitle && activeChat ? (
               <input
                 ref={titleInputRef}

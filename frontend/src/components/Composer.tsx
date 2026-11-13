@@ -186,7 +186,7 @@ export function Composer({
           placeholder={
             !hasProviders
               ? 'Configure a provider in Settings to start chatting...'
-              : 'Ask anything... (Enter to send, Shift+Enter for newline)'
+              : 'Ask anything'
           }
           aria-label="Message input"
         />

@@ -215,6 +215,10 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": {"message": "Simulated upstream 500 failure"}})
             return
 
+        if "[CASE:DELAYED_HEADERS]" in last_user:
+            # Delay HTTP status/headers to simulate slow proxies like AGYtoAPI.
+            time.sleep(0.25)
+
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -820,6 +824,34 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and code == 200
                 and detail_after_err.get("chat", {}).get("status") == "idle",
                 f"err_events={err_events}",
+            )
+
+            # 7b. Delayed HTTP response headers belong to waiting_response, not sending_request
+            logger.info("\n=== Delayed Headers Timing ===")
+            code, chat_delay = http_json(base_url, "POST", "/api/chats", {})
+            chat_delay_id = chat_delay["id"]
+            status, events_delay, err_delay = http_sse(
+                base_url,
+                f"/api/chats/{chat_delay_id}/send",
+                {"content": "[CASE:DELAYED_HEADERS] Proxy header latency test"},
+            )
+            done_delay = [p for name, p in events_delay if name == "done" and isinstance(p, dict)]
+            delay_timings = done_delay[-1].get("timings", {}) if done_delay else {}
+            delay_map = {
+                s.get("stage"): int(s.get("duration_ms", 0))
+                for s in delay_timings.get("stages", [])
+                if isinstance(s, dict)
+            }
+            verify_stage_timings(logger, "delayed headers", delay_timings, require_thinking=False)
+            sending_ms = delay_map.get("sending_request", -1)
+            waiting_ms = delay_map.get("waiting_response", -1)
+            logger.check(
+                "delayed 200 OK headers counted under waiting_response, not sending_request",
+                status == 200
+                and err_delay is None
+                and 0 <= sending_ms < 100
+                and waiting_ms >= 200,
+                f"sending_ms={sending_ms} waiting_ms={waiting_ms} stages={delay_map}",
             )
 
             # 8. Stop generation + 409 Conflict guard

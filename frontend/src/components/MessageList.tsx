@@ -193,13 +193,13 @@ export function MessageList({
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
-          <h1 className="empty-state-title">Harness2000</h1>
+          <h1 className="empty-state-title">HARNESS2000</h1>
           <p className="empty-state-subtitle">
             Select a model below or configure a provider to start chatting.
           </p>
           {!hasProviders && (
             <button type="button" className="empty-state-btn" onClick={onOpenSettings}>
-              <Settings size={15} />
+              <Settings size={15} aria-hidden="true" />
               <span>Open Settings</span>
             </button>
           )}
@@ -215,6 +215,7 @@ export function MessageList({
           if (msg.role === 'user') {
             return (
               <div key={msg.id} className="message-user">
+                <span className="message-user-tag">YOU</span>
                 <div className="message-user-bubble">{msg.content}</div>
                 <div className="message-user-actions">
                   <CopyActionButton text={msg.content} onCopy={onCopy} />

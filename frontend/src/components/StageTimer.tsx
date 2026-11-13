@@ -52,20 +52,26 @@ export function StageTimer({ live, timings }: StageTimerProps) {
         <div className="stage-timer-pills">
           {live.completedStages.map((stageItem) => (
             <span key={stageItem.stage} className="stage-pill stage-pill-done">
-              <CheckCircle2 size={12} />
+              <CheckCircle2 size={12} aria-hidden="true" />
               <span>{stageItem.label || STAGE_LABELS[stageItem.stage]}</span>
-              <span className="stage-time">{formatSeconds(stageItem.duration_ms)}</span>
+              <span className="stage-time tabular-nums">
+                {formatSeconds(stageItem.duration_ms)}
+              </span>
             </span>
           ))}
           {live.activeStage && (
             <span className="stage-pill stage-pill-active">
-              <Loader2 size={12} className="spin" />
+              <Loader2 size={12} className="spin" aria-hidden="true" />
               <span>{STAGE_LABELS[live.activeStage]}</span>
-              <span className="stage-time">{formatSeconds(activeElapsedMs)}</span>
+              <span className="stage-time tabular-nums">
+                {formatSeconds(activeElapsedMs)}
+              </span>
             </span>
           )}
         </div>
-        <span className="stage-timer-total">Total {formatSeconds(totalElapsedMs)}</span>
+        <span className="stage-timer-total tabular-nums">
+          Total {formatSeconds(totalElapsedMs)}
+        </span>
       </div>
     );
   }
@@ -77,8 +83,10 @@ export function StageTimer({ live, timings }: StageTimerProps) {
   return (
     <div className="timings-bar">
       <span className="timings-total-wrap">
-        <Clock size={12} />
-        <span className="timings-total">Total {formatSeconds(timings.total_ms)}</span>
+        <Clock size={12} aria-hidden="true" />
+        <span className="timings-total tabular-nums">
+          Total {formatSeconds(timings.total_ms)}
+        </span>
       </span>
       {timings.stages.length > 0 && (
         <span className="timings-stages">
@@ -90,7 +98,9 @@ export function StageTimer({ live, timings }: StageTimerProps) {
             >
               {idx > 0 && <span className="timings-sep" aria-hidden="true">·</span>}
               <span>{SHORT_STAGE_LABELS[stageItem.stage] ?? stageItem.label}</span>
-              <span className="stage-time">{formatSeconds(stageItem.duration_ms)}</span>
+              <span className="stage-time tabular-nums">
+                {formatSeconds(stageItem.duration_ms)}
+              </span>
             </span>
           ))}
         </span>

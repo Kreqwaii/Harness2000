@@ -244,9 +244,6 @@ async fn run_turn_stream(
         None
     };
 
-    tracker.advance(StageName::SendingRequest);
-    send_stage_event(&sse_tx, &tracker).await;
-
     let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
     let cancel_rx = _permit.subscribe();
     tokio::spawn(client::stream_chat(
