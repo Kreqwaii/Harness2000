@@ -215,7 +215,6 @@ export function MessageList({
           if (msg.role === 'user') {
             return (
               <div key={msg.id} className="message-user">
-                <span className="message-user-tag">YOU</span>
                 <div className="message-user-bubble">{msg.content}</div>
                 <div className="message-user-actions">
                   <CopyActionButton text={msg.content} onCopy={onCopy} />
