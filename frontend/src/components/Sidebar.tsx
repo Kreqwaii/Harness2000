@@ -197,39 +197,43 @@ export function Sidebar({
                       }}
                     />
                   ) : (
-                    <>
-                      <span className="chat-item-title" title={displayTitle}>
-                        {displayTitle}
-                      </span>
-
-                      <div className="chat-item-meta">
-                        {isGenerating ? (
-                          <Loader2
-                            size={14}
-                            className="chat-item-spinner animate-spin"
-                            aria-label="Generating"
-                          />
-                        ) : (
-                          <span className="chat-item-age">{relativeAge}</span>
-                        )}
-
-                        <button
-                          type="button"
-                          className="chat-delete-btn"
-                          title="Delete chat"
-                          aria-label={`Delete ${displayTitle}`}
-                          tabIndex={collapsed ? -1 : undefined}
-                          onDoubleClick={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteChat(chat.id);
-                          }}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-                    </>
+                    <span className="chat-item-title" title={displayTitle}>
+                      {displayTitle}
+                    </span>
                   )}
+
+                  <div className="chat-item-meta">
+                    {isGenerating ? (
+                      <Loader2
+                        size={14}
+                        className="chat-item-spinner animate-spin"
+                        aria-label="Generating"
+                      />
+                    ) : (
+                      <span className="chat-item-age">{relativeAge}</span>
+                    )}
+
+                    <button
+                      type="button"
+                      className="chat-delete-btn"
+                      title="Delete chat"
+                      aria-label={`Delete ${displayTitle}`}
+                      tabIndex={collapsed ? -1 : undefined}
+                      onMouseDown={() => {
+                        if (isEditing) {
+                          cancelEditRef.current = true;
+                        }
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingChatId(null);
+                        onDeleteChat(chat.id);
+                      }}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
               );
             })
