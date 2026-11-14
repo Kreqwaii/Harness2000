@@ -1,14 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ArrowUpRight,
-  GitFork,
-  Maximize,
-  MessageSquare,
-  Minus,
-  Plus,
-  Shield,
-  X,
-} from 'lucide-react';
+import { GitFork, Maximize, MessageSquare, Minus, Plus, Shield } from 'lucide-react';
 import type { AgentMessage, ChatSummary, LiveStreamState, StageName } from '../types';
 
 export interface SubagentGraphProps {
@@ -21,38 +12,48 @@ export interface SubagentGraphProps {
   onFocusMainChat: () => void;
 }
 
-interface PositionedNode {
+interface SimNode {
   id: string;
   handle: string;
   isRoot: boolean;
-  chat: ChatSummary;
   parentId: string | null;
-  depth: number;
   x: number;
   y: number;
-  cx: number;
-  cy: number;
-  diameter: number;
+  vx: number;
+  vy: number;
+  fx: number | null;
+  fy: number | null;
+  degree: number;
   radius: number;
+  hoverMix: number;
 }
 
-interface AggregatedCommEdge {
+interface SimLink {
   key: string;
-  senderId: string;
-  recipientId: string;
+  sourceId: string;
+  targetId: string;
+  kind: 'spawn' | 'comm';
   count: number;
-  lastPreview: string;
-  isHierarchyPair: boolean;
 }
 
-const SLOT_SIZE = 54;
-const ROOT_DIAMETER = 48;
-const NODE_DIAMETER = 38;
-const H_GAP = 86;
-const V_GAP = 86;
-const MIN_ZOOM = 0.45;
-const MAX_ZOOM = 1.85;
-const POPOVER_WIDTH = 238;
+const MIN_ZOOM = 0.18;
+const MAX_ZOOM = 3.5;
+
+const PALETTE = {
+  rootDot: '#7dcfff',
+  subDot: '#a9b1d6',
+  roDot: '#bb9af7',
+  busyDot: '#e0af68',
+  hoverDot: '#8b8df8',
+  neighborDot: '#c0caf5',
+  spawnIdle: [122, 162, 247] as const,
+  commIdle: [187, 154, 247] as const,
+  busyLink: [224, 175, 104] as const,
+  hoverSpawn: [139, 141, 248] as const,
+  hoverComm: [187, 154, 247] as const,
+  labelText: [192, 202, 245] as const,
+  labelMuted: [169, 177, 214] as const,
+};
 
 function stageShortLabel(stage: StageName | null | undefined): string {
   switch (stage) {
@@ -74,96 +75,104 @@ function getAgentHandle(chat: ChatSummary): string {
   return chat.agent_name?.trim() || chat.title.replace(/^@/, '').trim() || chat.id.slice(0, 8);
 }
 
-function computeTreeLayout(
-  rootChat: ChatSummary,
-  subagents: ChatSummary[],
-): PositionedNode[] {
-  const nodesById = new Map<string, ChatSummary>();
-  nodesById.set(rootChat.id, rootChat);
-  for (const sub of subagents) {
-    nodesById.set(sub.id, sub);
+function rgba(rgb: readonly [number, number, number], alpha: number): string {
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+}
+
+function stepPhysics(
+  nodes: SimNode[],
+  nodeById: Map<string, SimNode>,
+  links: SimLink[],
+  alpha: number,
+  dt: number,
+) {
+  const n = nodes.length;
+  if (n === 0) return;
+
+  const k = alpha * dt;
+  const centerStrength = 0.018;
+  const repelStrength = 2600;
+  const linkStrength = 0.085;
+
+  // Center gravity (pulls detached or dragged-far clusters smoothly back to origin)
+  for (let i = 0; i < n; i += 1) {
+    const node = nodes[i];
+    if (node.fx !== null && node.fy !== null) continue;
+    const anchorPull = node.isRoot ? centerStrength * 1.45 : centerStrength;
+    node.vx += (0 - node.x) * anchorPull * k;
+    node.vy += (0 - node.y) * anchorPull * k;
   }
 
-  const childrenMap = new Map<string, ChatSummary[]>();
-  for (const sub of subagents) {
-    const pid =
-      sub.parent_chat_id && nodesById.has(sub.parent_chat_id)
-        ? sub.parent_chat_id
-        : rootChat.id;
-    const arr = childrenMap.get(pid) ?? [];
-    arr.push(sub);
-    childrenMap.set(pid, arr);
+  // Pairwise Coulomb repulsion
+  for (let i = 0; i < n; i += 1) {
+    const a = nodes[i];
+    for (let j = i + 1; j < n; j += 1) {
+      const b = nodes[j];
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      if (dx === 0 && dy === 0) {
+        dx = (i + 1) * 0.5 - (j + 1) * 0.3;
+        dy = (j - i) * 0.4;
+      }
+      const distSq = dx * dx + dy * dy + 220;
+      const dist = Math.sqrt(distSq);
+      const force = (repelStrength * k) / distSq;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+
+      if (a.fx === null) {
+        a.vx -= fx;
+        a.vy -= fy;
+      }
+      if (b.fx === null) {
+        b.vx += fx;
+        b.vy += fy;
+      }
+    }
   }
 
-  const subtreeWidth = new Map<string, number>();
-  const visitedMeasure = new Set<string>();
+  // Elastic spring links (Spawn + P2P)
+  for (let i = 0; i < links.length; i += 1) {
+    const link = links[i];
+    const s = nodeById.get(link.sourceId);
+    const t = nodeById.get(link.targetId);
+    if (!s || !t) continue;
 
-  const measure = (id: string): number => {
-    if (visitedMeasure.has(id)) return SLOT_SIZE;
-    visitedMeasure.add(id);
-    const kids = childrenMap.get(id) ?? [];
-    if (kids.length === 0) {
-      subtreeWidth.set(id, SLOT_SIZE);
-      return SLOT_SIZE;
+    const dx = t.x - s.x;
+    const dy = t.y - s.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const restLen = link.kind === 'spawn' ? 104 : 114;
+    const stretch = ((dist - restLen) / dist) * linkStrength * k;
+    const totalDeg = Math.max(1, s.degree + t.degree);
+    const sBias = t.degree / totalDeg;
+    const tBias = s.degree / totalDeg;
+
+    if (s.fx === null) {
+      s.vx += dx * stretch * sBias * 1.8;
+      s.vy += dy * stretch * sBias * 1.8;
     }
-    let sum = 0;
-    for (let i = 0; i < kids.length; i += 1) {
-      if (i > 0) sum += H_GAP;
-      sum += measure(kids[i].id);
+    if (t.fx === null) {
+      t.vx -= dx * stretch * tBias * 1.8;
+      t.vy -= dy * stretch * tBias * 1.8;
     }
-    const width = Math.max(SLOT_SIZE, sum);
-    subtreeWidth.set(id, width);
-    return width;
-  };
+  }
 
-  measure(rootChat.id);
-
-  const positioned: PositionedNode[] = [];
-  const visitedPlace = new Set<string>();
-
-  const place = (chat: ChatSummary, depth: number, leftX: number, parentId: string | null) => {
-    if (visitedPlace.has(chat.id)) return;
-    visitedPlace.add(chat.id);
-
-    const span = subtreeWidth.get(chat.id) ?? SLOT_SIZE;
-    const centerX = Math.round(leftX + span / 2);
-    const isRoot = parentId === null;
-    const diameter = isRoot ? ROOT_DIAMETER : NODE_DIAMETER;
-    const radius = diameter / 2;
-    const centerY = Math.round(depth * (SLOT_SIZE + V_GAP) + SLOT_SIZE / 2);
-
-    positioned.push({
-      id: chat.id,
-      handle: getAgentHandle(chat),
-      isRoot,
-      chat,
-      parentId,
-      depth,
-      x: Math.round(centerX - radius),
-      y: Math.round(centerY - radius),
-      cx: centerX,
-      cy: centerY,
-      diameter,
-      radius,
-    });
-
-    const kids = childrenMap.get(chat.id) ?? [];
-    if (kids.length === 0) return;
-
-    const kidsTotalWidth = kids.reduce(
-      (acc, k, idx) => acc + (subtreeWidth.get(k.id) ?? SLOT_SIZE) + (idx > 0 ? H_GAP : 0),
-      0,
-    );
-    let cursorX = centerX - kidsTotalWidth / 2;
-    for (const child of kids) {
-      const w = subtreeWidth.get(child.id) ?? SLOT_SIZE;
-      place(child, depth + 1, cursorX, chat.id);
-      cursorX += w + H_GAP;
+  // Integrate velocities with damping
+  const damping = Math.pow(0.8, dt);
+  for (let i = 0; i < n; i += 1) {
+    const node = nodes[i];
+    if (node.fx !== null && node.fy !== null) {
+      node.x = node.fx;
+      node.y = node.fy;
+      node.vx = 0;
+      node.vy = 0;
+    } else {
+      node.vx *= damping;
+      node.vy *= damping;
+      node.x += node.vx * dt;
+      node.y += node.vy * dt;
     }
-  };
-
-  place(rootChat, 0, 0, null);
-  return positioned;
+  }
 }
 
 export const SubagentGraph = memo(function SubagentGraph({
@@ -171,268 +180,23 @@ export const SubagentGraph = memo(function SubagentGraph({
   subagents,
   agentMessages,
   liveStreamsByChat,
-  selectedSubagentId,
   onSelectSubagent,
   onFocusMainChat,
 }: SubagentGraphProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const hoverTimerRef = useRef<number | null>(null);
-  const dragRef = useRef<{
-    active: boolean;
-    moved: boolean;
-    startX: number;
-    startY: number;
-    originPanX: number;
-    originPanY: number;
-  }>({
-    active: false,
-    moved: false,
-    startX: 0,
-    startY: 0,
-    originPanX: 0,
-    originPanY: 0,
-  });
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [transform, setTransform] = useState<{ x: number; y: number; scale: number }>({
-    x: 24,
-    y: 28,
-    scale: 1,
-  });
-  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
-    width: 430,
-    height: 600,
-  });
-  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [zoomPct, setZoomPct] = useState<number>(100);
 
-  const clearHoverTimer = useCallback(() => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => clearHoverTimer, [clearHoverTimer]);
-
-  const scheduleHoverClear = useCallback(() => {
-    clearHoverTimer();
-    hoverTimerRef.current = window.setTimeout(() => {
-      setHoveredNodeId(null);
-      hoverTimerRef.current = null;
-    }, 150);
-  }, [clearHoverTimer]);
-
-  const nodes = useMemo(() => {
-    if (!rootChat) return [];
-    return computeTreeLayout(rootChat, subagents);
-  }, [rootChat, subagents]);
-
-  const nodeMap = useMemo(() => {
-    const map = new Map<string, PositionedNode>();
-    for (const n of nodes) {
-      map.set(n.id, n);
+  const chatsById = useMemo(() => {
+    const map = new Map<string, ChatSummary>();
+    if (rootChat) map.set(rootChat.id, rootChat);
+    for (const s of subagents) {
+      map.set(s.id, s);
     }
     return map;
-  }, [nodes]);
-
-  useEffect(() => {
-    if (pinnedNodeId && !nodeMap.has(pinnedNodeId)) {
-      setPinnedNodeId(null);
-    }
-    if (hoveredNodeId && !nodeMap.has(hoveredNodeId)) {
-      setHoveredNodeId(null);
-    }
-  }, [nodeMap, pinnedNodeId, hoveredNodeId]);
-
-  useEffect(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    const updateSize = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setViewportSize({ width: rect.width, height: rect.height });
-      }
-    };
-    updateSize();
-    const observer = new ResizeObserver(updateSize);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  const bounds = useMemo(() => {
-    if (nodes.length === 0) {
-      return { minX: 0, minY: 0, width: SLOT_SIZE, height: SLOT_SIZE };
-    }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of nodes) {
-      if (n.x < minX) minX = n.x;
-      if (n.y < minY) minY = n.y;
-      if (n.x + n.diameter > maxX) maxX = n.x + n.diameter;
-      if (n.y + n.diameter > maxY) maxY = n.y + n.diameter;
-    }
-    return {
-      minX,
-      minY,
-      width: Math.max(SLOT_SIZE, maxX - minX),
-      height: Math.max(SLOT_SIZE, maxY - minY),
-    };
-  }, [nodes]);
-
-  const fitGraph = useCallback(() => {
-    const el = viewportRef.current;
-    if (!el || nodes.length === 0) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const padX = 36;
-    const padY = 56;
-    const availW = Math.max(120, rect.width - padX * 2);
-    const availH = Math.max(120, rect.height - padY * 2);
-    const rawScale = Math.min(availW / bounds.width, availH / bounds.height, 1);
-    const scale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rawScale));
-    const centeredX = Math.round((rect.width - bounds.width * scale) / 2 - bounds.minX * scale);
-    const centeredY = Math.round(
-      Math.max(padY, (rect.height - bounds.height * scale) / 2.5) - bounds.minY * scale,
-    );
-
-    setTransform({ x: centeredX, y: centeredY, scale });
-  }, [bounds, nodes.length]);
-
-  useEffect(() => {
-    fitGraph();
-  }, [rootChat?.id, subagents.length, fitGraph]);
-
-  const commEdges = useMemo<AggregatedCommEdge[]>(() => {
-    const map = new Map<string, AggregatedCommEdge>();
-    for (const edge of agentMessages) {
-      if (!nodeMap.has(edge.sender_chat_id) || !nodeMap.has(edge.recipient_chat_id)) {
-        continue;
-      }
-      const senderNode = nodeMap.get(edge.sender_chat_id)!;
-      const recipientNode = nodeMap.get(edge.recipient_chat_id)!;
-      const isHierarchyPair =
-        senderNode.parentId === recipientNode.id || recipientNode.parentId === senderNode.id;
-
-      const key = `${edge.sender_chat_id}->${edge.recipient_chat_id}`;
-      const preview = edge.content.replace(/\s+/g, ' ').trim().slice(0, 90);
-      const existing = map.get(key);
-      if (existing) {
-        existing.count += 1;
-        existing.lastPreview = preview;
-      } else {
-        map.set(key, {
-          key,
-          senderId: edge.sender_chat_id,
-          recipientId: edge.recipient_chat_id,
-          count: 1,
-          lastPreview: preview,
-          isHierarchyPair,
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [agentMessages, nodeMap]);
-
-  const commEdgeKeys = useMemo(() => new Set(commEdges.map((e) => e.key)), [commEdges]);
-
-  const spawnLines = useMemo(() => {
-    const list: Array<{
-      key: string;
-      sx: number;
-      sy: number;
-      tx: number;
-      ty: number;
-      childBusy: boolean;
-      isReadOnly: boolean;
-    }> = [];
-
-    for (const node of nodes) {
-      if (!node.parentId) continue;
-      const parent = nodeMap.get(node.parentId);
-      if (!parent) continue;
-
-      const dx = node.cx - parent.cx;
-      const dy = node.cy - parent.cy;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-
-      const sx = parent.cx + ux * (parent.radius + 3);
-      const sy = parent.cy + uy * (parent.radius + 3);
-      const tx = node.cx - ux * (node.radius + 7);
-      const ty = node.cy - uy * (node.radius + 7);
-      const childBusy =
-        Boolean(liveStreamsByChat[node.id]) || node.chat.status === 'generating';
-
-      list.push({
-        key: `spawn-${parent.id}-${node.id}`,
-        sx,
-        sy,
-        tx,
-        ty,
-        childBusy,
-        isReadOnly: Boolean(node.chat.read_only),
-      });
-    }
-
-    return list;
-  }, [nodes, nodeMap, liveStreamsByChat]);
-
-  const peerLines = useMemo(() => {
-    const result: Array<{
-      edge: AggregatedCommEdge;
-      from: PositionedNode;
-      to: PositionedNode;
-      sx: number;
-      sy: number;
-      tx: number;
-      ty: number;
-      midX: number;
-      midY: number;
-    }> = [];
-
-    for (const edge of commEdges) {
-      if (edge.isHierarchyPair) continue;
-      const from = nodeMap.get(edge.senderId);
-      const to = nodeMap.get(edge.recipientId);
-      if (!from || !to) continue;
-
-      const hasReverse = commEdgeKeys.has(`${edge.recipientId}->${edge.senderId}`);
-      const dx = to.cx - from.cx;
-      const dy = to.cy - from.cy;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-      const nx = -uy;
-      const ny = ux;
-
-      const offset = hasReverse ? 10 : 0;
-      const alongFrom = Math.sqrt(Math.max(0, from.radius * from.radius - offset * offset));
-      const alongTo = Math.sqrt(Math.max(0, to.radius * to.radius - offset * offset));
-
-      const sx = from.cx + ux * (alongFrom + 3) + nx * offset;
-      const sy = from.cy + uy * (alongFrom + 3) + ny * offset;
-      const tx = to.cx - ux * (alongTo + 7) + nx * offset;
-      const ty = to.cy - uy * (alongTo + 7) + ny * offset;
-
-      result.push({
-        edge,
-        from,
-        to,
-        sx,
-        sy,
-        tx,
-        ty,
-        midX: (sx + tx) / 2,
-        midY: (sy + ty) / 2,
-      });
-    }
-
-    return result;
-  }, [commEdges, commEdgeKeys, nodeMap]);
+  }, [rootChat, subagents]);
 
   const msgCountsByNode = useMemo(() => {
     const counts = new Map<string, number>();
@@ -443,108 +207,750 @@ export const SubagentGraph = memo(function SubagentGraph({
     return counts;
   }, [agentMessages]);
 
-  const activePopoverId = pinnedNodeId ?? hoveredNodeId;
-  const activePopoverNode = activePopoverId ? (nodeMap.get(activePopoverId) ?? null) : null;
+  const liveDataRef = useRef({
+    chatsById,
+    liveStreamsByChat,
+    onSelectSubagent,
+    onFocusMainChat,
+  });
+  liveDataRef.current = {
+    chatsById,
+    liveStreamsByChat,
+    onSelectSubagent,
+    onFocusMainChat,
+  };
 
-  const popoverPlacement = useMemo(() => {
-    if (!activePopoverNode) return null;
-    const screenX = transform.x + activePopoverNode.cx * transform.scale;
-    const screenY = transform.y + activePopoverNode.cy * transform.scale;
-    const screenR = activePopoverNode.radius * transform.scale;
-    const left = Math.max(
-      12,
-      Math.min(viewportSize.width - POPOVER_WIDTH - 12, Math.round(screenX - POPOVER_WIDTH / 2)),
-    );
-    const placeAbove = screenY - screenR > 148;
-    return placeAbove
-      ? { left, bottom: Math.round(viewportSize.height - (screenY - screenR - 14)) }
-      : { left, top: Math.round(screenY + screenR + 14) };
-  }, [activePopoverNode, transform, viewportSize]);
+  const simRef = useRef<{
+    rootId: string | null;
+    nodes: SimNode[];
+    nodeById: Map<string, SimNode>;
+    links: SimLink[];
+    neighborsById: Map<string, Set<string>>;
+    alpha: number;
+    alphaTarget: number;
+    focusMix: number;
+    hoveredId: string | null;
+    draggedId: string | null;
+    panX: number;
+    panY: number;
+    zoom: number;
+    targetPanX: number | null;
+    targetPanY: number | null;
+    targetZoom: number | null;
+    needsInitialFit: boolean;
+    pulsePhase: number;
+  }>({
+    rootId: null,
+    nodes: [],
+    nodeById: new Map(),
+    links: [],
+    neighborsById: new Map(),
+    alpha: 0.6,
+    alphaTarget: 0,
+    focusMix: 0,
+    hoveredId: null,
+    draggedId: null,
+    panX: 0,
+    panY: 0,
+    zoom: 1,
+    targetPanX: null,
+    targetPanY: null,
+    targetZoom: null,
+    needsInitialFit: true,
+    pulsePhase: 0,
+  });
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    if (
-      (e.target as HTMLElement).closest(
-        '.graph-node-orb, .graph-node-popover, .graph-controls, .graph-legend, .graph-comm-pill',
-      )
-    ) {
+  const pointerRef = useRef<{
+    mode: 'idle' | 'node' | 'pan';
+    nodeId: string | null;
+    moved: boolean;
+    startClientX: number;
+    startClientY: number;
+    startPanX: number;
+    startPanY: number;
+  }>({
+    mode: 'idle',
+    nodeId: null,
+    moved: false,
+    startClientX: 0,
+    startClientY: 0,
+    startPanX: 0,
+    startPanY: 0,
+  });
+
+  // Synchronize graph topology while preserving live physics positions
+  useEffect(() => {
+    const sim = simRef.current;
+    if (!rootChat) {
+      sim.rootId = null;
+      sim.nodes = [];
+      sim.nodeById.clear();
+      sim.links = [];
+      sim.neighborsById.clear();
+      setHoveredId(null);
       return;
     }
-    setPinnedNodeId(null);
-    dragRef.current = {
-      active: true,
-      moved: false,
-      startX: e.clientX,
-      startY: e.clientY,
-      originPanX: transform.x,
-      originPanY: transform.y,
-    };
-  };
 
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!dragRef.current.active) return;
-      const dx = e.clientX - dragRef.current.startX;
-      const dy = e.clientY - dragRef.current.startY;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-        dragRef.current.moved = true;
+    const rootChanged = sim.rootId !== rootChat.id;
+    if (rootChanged) {
+      sim.rootId = rootChat.id;
+      sim.nodes = [];
+      sim.nodeById.clear();
+      sim.hoveredId = null;
+      sim.draggedId = null;
+      sim.needsInitialFit = true;
+      setHoveredId(null);
+    }
+
+    const allChats: ChatSummary[] = [rootChat, ...subagents];
+    const validIds = new Set(allChats.map((c) => c.id));
+
+    // Build deduplicated undirected/semantic links (spawn + cross-branch P2P)
+    const links: SimLink[] = [];
+    const pairKeySet = new Set<string>();
+    const degreeCount = new Map<string, number>();
+    const neighbors = new Map<string, Set<string>>();
+
+    const addNeighbor = (a: string, b: string) => {
+      let sa = neighbors.get(a);
+      if (!sa) {
+        sa = new Set();
+        neighbors.set(a, sa);
       }
-      setTransform((prev) => ({
-        ...prev,
-        x: dragRef.current.originPanX + dx,
-        y: dragRef.current.originPanY + dy,
-      }));
+      sa.add(b);
+      let sb = neighbors.get(b);
+      if (!sb) {
+        sb = new Set();
+        neighbors.set(b, sb);
+      }
+      sb.add(a);
+      degreeCount.set(a, (degreeCount.get(a) ?? 0) + 1);
+      degreeCount.set(b, (degreeCount.get(b) ?? 0) + 1);
     };
 
-    const handleMouseUp = () => {
-      dragRef.current.active = false;
-    };
+    for (const sub of subagents) {
+      const pid =
+        sub.parent_chat_id && validIds.has(sub.parent_chat_id)
+          ? sub.parent_chat_id
+          : rootChat.id;
+      const uKey = pid < sub.id ? `${pid}::${sub.id}` : `${sub.id}::${pid}`;
+      pairKeySet.add(uKey);
+      links.push({
+        key: `spawn-${pid}-${sub.id}`,
+        sourceId: pid,
+        targetId: sub.id,
+        kind: 'spawn',
+        count: 1,
+      });
+      addNeighbor(pid, sub.id);
+    }
 
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
+    const commPairs = new Map<string, { sourceId: string; targetId: string; count: number }>();
+    for (const m of agentMessages) {
+      if (
+        !validIds.has(m.sender_chat_id) ||
+        !validIds.has(m.recipient_chat_id) ||
+        m.sender_chat_id === m.recipient_chat_id
+      ) {
+        continue;
+      }
+      const uKey =
+        m.sender_chat_id < m.recipient_chat_id
+          ? `${m.sender_chat_id}::${m.recipient_chat_id}`
+          : `${m.recipient_chat_id}::${m.sender_chat_id}`;
+      if (pairKeySet.has(uKey)) continue;
+      const existing = commPairs.get(uKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        commPairs.set(uKey, {
+          sourceId: m.sender_chat_id,
+          targetId: m.recipient_chat_id,
+          count: 1,
+        });
+      }
+    }
+
+    for (const [uKey, info] of commPairs.entries()) {
+      pairKeySet.add(uKey);
+      links.push({
+        key: `comm-${uKey}`,
+        sourceId: info.sourceId,
+        targetId: info.targetId,
+        kind: 'comm',
+        count: info.count,
+      });
+      addNeighbor(info.sourceId, info.targetId);
+    }
+
+    let addedCount = 0;
+    const nextNodes: SimNode[] = [];
+    const nextNodeById = new Map<string, SimNode>();
+
+    allChats.forEach((chat, idx) => {
+      const isRoot = chat.id === rootChat.id;
+      const parentId = isRoot
+        ? null
+        : chat.parent_chat_id && validIds.has(chat.parent_chat_id)
+          ? chat.parent_chat_id
+          : rootChat.id;
+      const deg = degreeCount.get(chat.id) ?? 0;
+      const radius = isRoot
+        ? 8.5 + Math.min(3.5, deg * 0.55)
+        : 6 + Math.min(3.2, deg * 0.5);
+
+      const existing = sim.nodeById.get(chat.id);
+      if (existing) {
+        existing.handle = getAgentHandle(chat);
+        existing.parentId = parentId;
+        existing.degree = deg;
+        existing.radius = radius;
+        nextNodes.push(existing);
+        nextNodeById.set(chat.id, existing);
+        return;
+      }
+
+      addedCount += 1;
+      const parentNode = parentId ? nextNodeById.get(parentId) ?? sim.nodeById.get(parentId) : null;
+      const angle = idx * 2.39996323; // Golden angle spread
+      const spawnDist = isRoot ? 0 : 84 + (idx % 3) * 16;
+      const baseX = parentNode ? parentNode.x : 0;
+      const baseY = parentNode ? parentNode.y : 0;
+
+      const created: SimNode = {
+        id: chat.id,
+        handle: getAgentHandle(chat),
+        isRoot,
+        parentId,
+        x: isRoot ? 0 : baseX + Math.cos(angle) * spawnDist,
+        y: isRoot ? 0 : baseY + Math.sin(angle) * spawnDist,
+        vx: isRoot ? 0 : Math.cos(angle) * 1.5,
+        vy: isRoot ? 0 : Math.sin(angle) * 1.5,
+        fx: null,
+        fy: null,
+        degree: deg,
+        radius,
+        hoverMix: 0,
+      };
+      nextNodes.push(created);
+      nextNodeById.set(chat.id, created);
+    });
+
+    sim.nodes = nextNodes;
+    sim.nodeById = nextNodeById;
+    sim.links = links;
+    sim.neighborsById = neighbors;
+
+    if (rootChanged) {
+      // Pre-warm layout so graph opens balanced, then settles gently
+      for (let i = 0; i < 75; i += 1) {
+        stepPhysics(sim.nodes, sim.nodeById, sim.links, 0.7 * Math.pow(0.97, i), 1);
+      }
+      sim.alpha = 0.32;
+      sim.needsInitialFit = true;
+    } else if (addedCount > 0) {
+      sim.alpha = Math.max(sim.alpha, 0.55);
+    }
+  }, [rootChat, subagents, agentMessages]);
+
+  const computeFitTransform = useCallback((smooth: boolean) => {
+    const el = viewportRef.current;
+    const sim = simRef.current;
+    if (!el || sim.nodes.length === 0) return;
+    const w = el.clientWidth;
+    const h = el.clientHeight;
+    if (w <= 0 || h <= 0) return;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of sim.nodes) {
+      const pad = n.radius + 26;
+      if (n.x - pad < minX) minX = n.x - pad;
+      if (n.y - pad < minY) minY = n.y - pad;
+      if (n.x + pad > maxX) maxX = n.x + pad;
+      if (n.y + pad > maxY) maxY = n.y + pad;
+    }
+
+    const spanW = Math.max(150, maxX - minX);
+    const spanH = Math.max(150, maxY - minY);
+    const availW = Math.max(120, w - 72);
+    const availH = Math.max(120, h - 96);
+    const zoom = Math.max(
+      MIN_ZOOM,
+      Math.min(1.25, Math.min(availW / spanW, availH / spanH)),
+    );
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const panX = w / 2 - cx * zoom;
+    const panY = h / 2 - cy * zoom;
+
+    if (smooth) {
+      sim.targetPanX = panX;
+      sim.targetPanY = panY;
+      sim.targetZoom = zoom;
+    } else {
+      sim.panX = panX;
+      sim.panY = panY;
+      sim.zoom = zoom;
+      sim.targetPanX = null;
+      sim.targetPanY = null;
+      sim.targetZoom = null;
+      setZoomPct(Math.round(zoom * 100));
+    }
   }, []);
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
+  const adjustZoom = useCallback((factor: number) => {
     const el = viewportRef.current;
+    const sim = simRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const cursorX = e.clientX - rect.left;
-    const cursorY = e.clientY - rect.top;
+    const cx = el.clientWidth / 2;
+    const cy = el.clientHeight / 2;
+    const baseZoom = sim.targetZoom ?? sim.zoom;
+    const basePanX = sim.targetPanX ?? sim.panX;
+    const basePanY = sim.targetPanY ?? sim.panY;
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, baseZoom * factor));
+    const worldX = (cx - basePanX) / baseZoom;
+    const worldY = (cy - basePanY) / baseZoom;
+    sim.targetZoom = nextZoom;
+    sim.targetPanX = cx - worldX * nextZoom;
+    sim.targetPanY = cy - worldY * nextZoom;
+  }, []);
 
-    setTransform((prev) => {
-      const factor = e.deltaY < 0 ? 1.1 : 0.91;
-      const nextScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.scale * factor));
-      if (nextScale === prev.scale) return prev;
-      const worldX = (cursorX - prev.x) / prev.scale;
-      const worldY = (cursorY - prev.y) / prev.scale;
-      return {
-        scale: nextScale,
-        x: cursorX - worldX * nextScale,
-        y: cursorY - worldY * nextScale,
-      };
-    });
-  };
+  // Main 60/120/144fps Canvas loop
+  useEffect(() => {
+    let rafId = 0;
+    let prevTime = performance.now();
+    let reportedZoom = -1;
 
-  const adjustZoom = (delta: number) => {
-    const el = viewportRef.current;
-    const cx = el ? el.clientWidth / 2 : 200;
-    const cy = el ? el.clientHeight / 2 : 200;
-    setTransform((prev) => {
-      const nextScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prev.scale + delta));
-      const worldX = (cx - prev.x) / prev.scale;
-      const worldY = (cy - prev.y) / prev.scale;
-      return {
-        scale: nextScale,
-        x: cx - worldX * nextScale,
-        y: cy - worldY * nextScale,
-      };
-    });
-  };
+    const hitTestNode = (screenX: number, screenY: number): SimNode | null => {
+      const sim = simRef.current;
+      const worldX = (screenX - sim.panX) / sim.zoom;
+      const worldY = (screenY - sim.panY) / sim.zoom;
+      const minPickScreenPx = 14 / sim.zoom;
+      let best: SimNode | null = null;
+      let bestDist = Infinity;
+      for (let i = sim.nodes.length - 1; i >= 0; i -= 1) {
+        const node = sim.nodes[i];
+        const hitR = Math.max(node.radius + 4 / sim.zoom, minPickScreenPx);
+        const d = Math.hypot(worldX - node.x, worldY - node.y);
+        if (d <= hitR && d < bestDist) {
+          best = node;
+          bestDist = d;
+        }
+      }
+      return best;
+    };
+
+    const canvas = canvasRef.current;
+    const viewport = viewportRef.current;
+    if (!canvas || !viewport) return undefined;
+
+    const handlePointerDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement).closest('.graph-controls')) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const sim = simRef.current;
+      sim.targetPanX = null;
+      sim.targetPanY = null;
+      sim.targetZoom = null;
+
+      const hit = hitTestNode(sx, sy);
+      if (hit) {
+        const wx = (sx - sim.panX) / sim.zoom;
+        const wy = (sy - sim.panY) / sim.zoom;
+        hit.fx = wx;
+        hit.fy = wy;
+        sim.draggedId = hit.id;
+        sim.hoveredId = hit.id;
+        sim.alphaTarget = 0.38;
+        sim.alpha = Math.max(sim.alpha, 0.38);
+        setHoveredId(hit.id);
+        canvas.style.cursor = 'grabbing';
+        pointerRef.current = {
+          mode: 'node',
+          nodeId: hit.id,
+          moved: false,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPanX: sim.panX,
+          startPanY: sim.panY,
+        };
+      } else {
+        canvas.style.cursor = 'grabbing';
+        pointerRef.current = {
+          mode: 'pan',
+          nodeId: null,
+          moved: false,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startPanX: sim.panX,
+          startPanY: sim.panY,
+        };
+      }
+    };
+
+    const handleWindowMove = (e: MouseEvent) => {
+      const sim = simRef.current;
+      const ptr = pointerRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      if (ptr.mode === 'node' && ptr.nodeId) {
+        if (
+          Math.abs(e.clientX - ptr.startClientX) > 3 ||
+          Math.abs(e.clientY - ptr.startClientY) > 3
+        ) {
+          ptr.moved = true;
+        }
+        const dragged = sim.nodeById.get(ptr.nodeId);
+        if (dragged) {
+          dragged.fx = (sx - sim.panX) / sim.zoom;
+          dragged.fy = (sy - sim.panY) / sim.zoom;
+          sim.alpha = Math.max(sim.alpha, 0.35);
+        }
+        return;
+      }
+
+      if (ptr.mode === 'pan') {
+        const dx = e.clientX - ptr.startClientX;
+        const dy = e.clientY - ptr.startClientY;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          ptr.moved = true;
+        }
+        sim.panX = ptr.startPanX + dx;
+        sim.panY = ptr.startPanY + dy;
+        return;
+      }
+
+      // Hover hit-test when inside canvas
+      const inside =
+        sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height && e.target === canvas;
+      const hit = inside ? hitTestNode(sx, sy) : null;
+      const nextId = hit ? hit.id : null;
+      if (sim.hoveredId !== nextId) {
+        sim.hoveredId = nextId;
+        setHoveredId(nextId);
+      }
+      if (inside) {
+        canvas.style.cursor = hit ? 'pointer' : 'grab';
+      }
+    };
+
+    const handleWindowUp = () => {
+      const sim = simRef.current;
+      const ptr = pointerRef.current;
+      if (ptr.mode === 'node' && ptr.nodeId) {
+        const node = sim.nodeById.get(ptr.nodeId);
+        if (node) {
+          node.fx = null;
+          node.fy = null;
+        }
+        sim.draggedId = null;
+        sim.alphaTarget = 0;
+        sim.alpha = Math.max(sim.alpha, 0.28);
+
+        if (!ptr.moved) {
+          if (node?.isRoot) {
+            liveDataRef.current.onFocusMainChat();
+          } else {
+            liveDataRef.current.onSelectSubagent(ptr.nodeId);
+          }
+        }
+      }
+      ptr.mode = 'idle';
+      ptr.nodeId = null;
+      canvas.style.cursor = sim.hoveredId ? 'pointer' : 'grab';
+    };
+
+    const handleMouseLeave = () => {
+      const sim = simRef.current;
+      if (pointerRef.current.mode === 'idle' && sim.hoveredId !== null) {
+        sim.hoveredId = null;
+        setHoveredId(null);
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const sim = simRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      sim.targetPanX = null;
+      sim.targetPanY = null;
+      sim.targetZoom = null;
+
+      const factor = Math.exp(-e.deltaY * 0.0014);
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, sim.zoom * factor));
+      if (nextZoom === sim.zoom) return;
+      const worldX = (sx - sim.panX) / sim.zoom;
+      const worldY = (sy - sim.panY) / sim.zoom;
+      sim.zoom = nextZoom;
+      sim.panX = sx - worldX * nextZoom;
+      sim.panY = sy - worldY * nextZoom;
+    };
+
+    viewport.addEventListener('mousedown', handlePointerDown);
+    canvas.addEventListener('mouseleave', handleMouseLeave);
+    viewport.addEventListener('wheel', handleWheel, { passive: false });
+    window.addEventListener('mousemove', handleWindowMove);
+    window.addEventListener('mouseup', handleWindowUp);
+
+    const renderFrame = (now: number) => {
+      const rawDt = (now - prevTime) / 16.6667;
+      prevTime = now;
+      const dt = Math.max(0.2, Math.min(2.2, rawDt));
+      const sim = simRef.current;
+
+      const width = viewport.clientWidth;
+      const height = viewport.clientHeight;
+      if (width > 0 && height > 0) {
+        if (sim.needsInitialFit && sim.nodes.length > 0) {
+          sim.needsInitialFit = false;
+          computeFitTransform(false);
+        }
+
+        const dpr = window.devicePixelRatio || 1;
+        const targetW = Math.round(width * dpr);
+        const targetH = Math.round(height * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+
+        // Smooth camera interpolation on Fit / button zoom
+        if (
+          sim.targetZoom !== null &&
+          sim.targetPanX !== null &&
+          sim.targetPanY !== null
+        ) {
+          const camLerp = 1 - Math.pow(0.78, dt);
+          sim.zoom += (sim.targetZoom - sim.zoom) * camLerp;
+          sim.panX += (sim.targetPanX - sim.panX) * camLerp;
+          sim.panY += (sim.targetPanY - sim.panY) * camLerp;
+          if (
+            Math.abs(sim.targetZoom - sim.zoom) < 0.001 &&
+            Math.abs(sim.targetPanX - sim.panX) < 0.25 &&
+            Math.abs(sim.targetPanY - sim.panY) < 0.25
+          ) {
+            sim.zoom = sim.targetZoom;
+            sim.panX = sim.targetPanX;
+            sim.panY = sim.targetPanY;
+            sim.targetZoom = null;
+            sim.targetPanX = null;
+            sim.targetPanY = null;
+          }
+        }
+
+        const pct = Math.round(sim.zoom * 100);
+        if (pct !== reportedZoom) {
+          reportedZoom = pct;
+          setZoomPct(pct);
+        }
+
+        // Physics cooling & step
+        sim.alpha += (sim.alphaTarget - sim.alpha) * (1 - Math.pow(0.965, dt));
+        if (sim.alpha > 0.0015) {
+          stepPhysics(sim.nodes, sim.nodeById, sim.links, sim.alpha, dt);
+        }
+
+        // Smooth spotlight transition (Obsidian hover fade)
+        const activeFocusId = sim.draggedId ?? sim.hoveredId;
+        const focusTarget = activeFocusId ? 1 : 0;
+        const mixStep = 1 - Math.pow(0.76, dt);
+        sim.focusMix += (focusTarget - sim.focusMix) * mixStep;
+        if (Math.abs(focusTarget - sim.focusMix) < 0.002) {
+          sim.focusMix = focusTarget;
+        }
+
+        for (let i = 0; i < sim.nodes.length; i += 1) {
+          const n = sim.nodes[i];
+          const nTarget = activeFocusId === n.id ? 1 : 0;
+          n.hoverMix += (nTarget - n.hoverMix) * mixStep;
+        }
+
+        sim.pulsePhase = (sim.pulsePhase + 0.022 * dt) % 1;
+
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, width, height);
+
+          const focusNeighbors = activeFocusId
+            ? sim.neighborsById.get(activeFocusId)
+            : undefined;
+          const { chatsById: liveChats, liveStreamsByChat: streams } = liveDataRef.current;
+
+          // 1. Draw thick straight links in screen space
+          const baseWidth = Math.max(1.4, Math.min(4.8, 3.6 * Math.pow(sim.zoom, 0.35)));
+          ctx.lineCap = 'round';
+
+          for (let i = 0; i < sim.links.length; i += 1) {
+            const link = sim.links[i];
+            const s = sim.nodeById.get(link.sourceId);
+            const t = sim.nodeById.get(link.targetId);
+            if (!s || !t) continue;
+
+            const sx = sim.panX + s.x * sim.zoom;
+            const sy = sim.panY + s.y * sim.zoom;
+            const tx = sim.panX + t.x * sim.zoom;
+            const ty = sim.panY + t.y * sim.zoom;
+
+            const isIncident =
+              activeFocusId !== null &&
+              (link.sourceId === activeFocusId || link.targetId === activeFocusId);
+
+            const targetChat = liveChats.get(link.targetId);
+            const sourceChat = liveChats.get(link.sourceId);
+            const linkBusy =
+              Boolean(streams[link.targetId]) ||
+              targetChat?.status === 'generating' ||
+              Boolean(streams[link.sourceId]) ||
+              sourceChat?.status === 'generating';
+
+            const idleAlpha = linkBusy ? 0.58 : link.kind === 'comm' ? 0.32 : 0.24;
+            const dimAlpha = 0.06;
+            const activeAlpha = 0.94;
+
+            let alpha: number;
+            let rgb: readonly [number, number, number];
+            let lw = baseWidth;
+
+            if (isIncident) {
+              alpha = idleAlpha + (activeAlpha - idleAlpha) * sim.focusMix;
+              rgb = link.kind === 'comm' ? PALETTE.hoverComm : PALETTE.hoverSpawn;
+              lw = baseWidth * (1 + 0.28 * sim.focusMix);
+            } else {
+              alpha = idleAlpha + (dimAlpha - idleAlpha) * sim.focusMix;
+              rgb = linkBusy
+                ? PALETTE.busyLink
+                : link.kind === 'comm'
+                  ? PALETTE.commIdle
+                  : PALETTE.spawnIdle;
+            }
+
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(tx, ty);
+            ctx.strokeStyle = rgba(rgb, alpha);
+            ctx.lineWidth = lw;
+            ctx.stroke();
+          }
+
+          // 2. Draw solid flat circles
+          for (let i = 0; i < sim.nodes.length; i += 1) {
+            const node = sim.nodes[i];
+            const sx = sim.panX + node.x * sim.zoom;
+            const sy = sim.panY + node.y * sim.zoom;
+            const sr = Math.max(2.6, node.radius * sim.zoom * (1 + 0.18 * node.hoverMix));
+
+            const chat = liveChats.get(node.id);
+            const isBusy = Boolean(streams[node.id]) || chat?.status === 'generating';
+            const isReadOnly = !node.isRoot && Boolean(chat?.read_only);
+            const isFocused = activeFocusId === node.id;
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+
+            const nodeAlpha =
+              isFocused || isNeighbor ? 1 : 1 - 0.8 * sim.focusMix;
+
+            if (isBusy) {
+              const pulseR = sr + (4 + sim.pulsePhase * 12) * Math.min(1.2, sim.zoom);
+              ctx.beginPath();
+              ctx.arc(sx, sy, pulseR, 0, Math.PI * 2);
+              ctx.strokeStyle = rgba(
+                PALETTE.busyLink,
+                (1 - sim.pulsePhase) * 0.65 * nodeAlpha,
+              );
+              ctx.lineWidth = 1.8;
+              ctx.stroke();
+            }
+
+            let fill = PALETTE.subDot;
+            if (isFocused) {
+              fill = PALETTE.hoverDot;
+            } else if (isBusy) {
+              fill = PALETTE.busyDot;
+            } else if (node.isRoot) {
+              fill = PALETTE.rootDot;
+            } else if (isReadOnly) {
+              fill = PALETTE.roDot;
+            } else if (isNeighbor && sim.focusMix > 0.3) {
+              fill = PALETTE.neighborDot;
+            }
+
+            ctx.save();
+            ctx.globalAlpha = nodeAlpha;
+            ctx.beginPath();
+            ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+            ctx.fillStyle = fill;
+            ctx.fill();
+            ctx.restore();
+          }
+
+          // 3. Draw labels below circles (with Obsidian zoom-fade threshold & hover spotlight)
+          const zoomTextAlpha = Math.max(0, Math.min(1, (sim.zoom - 0.42) / 0.34));
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+
+          for (let i = 0; i < sim.nodes.length; i += 1) {
+            const node = sim.nodes[i];
+            const isFocused = activeFocusId === node.id;
+            const isNeighbor = Boolean(focusNeighbors?.has(node.id));
+
+            let labelAlpha = zoomTextAlpha * (1 - 0.86 * sim.focusMix);
+            if (isNeighbor) {
+              labelAlpha = Math.max(zoomTextAlpha, 0.88 * sim.focusMix);
+            }
+            if (isFocused) {
+              // Hovered/dragged node always shows crisp label even when zoomed way out
+              labelAlpha = Math.max(zoomTextAlpha, node.hoverMix, sim.focusMix);
+            }
+            if (labelAlpha < 0.02) continue;
+
+            const sx = sim.panX + node.x * sim.zoom;
+            const sy = sim.panY + node.y * sim.zoom;
+            const sr = Math.max(2.6, node.radius * sim.zoom * (1 + 0.18 * node.hoverMix));
+
+            const chat = liveChats.get(node.id);
+            const live = streams[node.id];
+            const isBusy = Boolean(live) || chat?.status === 'generating';
+            const fontSize = isFocused
+              ? 12.5
+              : Math.max(10.5, Math.min(12.5, 11.5 * Math.pow(sim.zoom, 0.25)));
+
+            ctx.font = `${isFocused ? 600 : 400} ${fontSize.toFixed(1)}px Inter, system-ui, sans-serif`;
+            ctx.fillStyle = isFocused || isNeighbor
+              ? rgba(PALETTE.labelText, labelAlpha)
+              : rgba(PALETTE.labelMuted, labelAlpha * 0.9);
+
+            const text = isBusy
+              ? `@${node.handle} · ${stageShortLabel(live?.activeStage)}`
+              : `@${node.handle}`;
+            ctx.fillText(text, sx, sy + sr + 6);
+          }
+        }
+      }
+
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      viewport.removeEventListener('mousedown', handlePointerDown);
+      canvas.removeEventListener('mouseleave', handleMouseLeave);
+      viewport.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('mousemove', handleWindowMove);
+      window.removeEventListener('mouseup', handleWindowUp);
+    };
+  }, [computeFitTransform]);
 
   if (!rootChat) {
     return (
@@ -555,289 +961,76 @@ export const SubagentGraph = memo(function SubagentGraph({
     );
   }
 
+  const hoveredChat = hoveredId ? chatsById.get(hoveredId) ?? null : null;
+  const hoveredLive = hoveredId ? liveStreamsByChat[hoveredId] : undefined;
+  const hoveredBusy = Boolean(
+    hoveredChat && (Boolean(hoveredLive) || hoveredChat.status === 'generating'),
+  );
+  const hoveredIsRoot = hoveredChat?.id === rootChat.id;
+  const hoveredReadOnly = Boolean(hoveredChat && !hoveredIsRoot && hoveredChat.read_only);
+  const hoveredMsgs = hoveredId ? (msgCountsByNode.get(hoveredId) ?? 0) : 0;
+
   return (
-    <div
-      ref={viewportRef}
-      className="subagent-graph-viewport"
-      onMouseDown={handleMouseDown}
-      onWheel={handleWheel}
-    >
-      <div
-        className="subagent-graph-world"
-        style={{
-          transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
-        }}
-      >
-        <svg className="subagent-graph-svg" overflow="visible">
-          <defs>
-            <marker
-              id="arrow-spawn"
-              viewBox="0 0 10 10"
-              refX="7"
-              refY="5"
-              markerWidth="4.2"
-              markerHeight="4.2"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7aa2f7" />
-            </marker>
-            <marker
-              id="arrow-spawn-ro"
-              viewBox="0 0 10 10"
-              refX="7"
-              refY="5"
-              markerWidth="4.2"
-              markerHeight="4.2"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7dcfff" />
-            </marker>
-            <marker
-              id="arrow-spawn-busy"
-              viewBox="0 0 10 10"
-              refX="7"
-              refY="5"
-              markerWidth="4.2"
-              markerHeight="4.2"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e0af68" />
-            </marker>
-            <marker
-              id="arrow-comm"
-              viewBox="0 0 10 10"
-              refX="7"
-              refY="5"
-              markerWidth="4"
-              markerHeight="4"
-              orient="auto-start-reverse"
-            >
-              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#bb9af7" />
-            </marker>
-          </defs>
+    <div ref={viewportRef} className="subagent-graph-viewport">
+      <canvas ref={canvasRef} className="subagent-graph-canvas" />
 
-          {spawnLines.map((line) => (
-            <line
-              key={line.key}
-              x1={line.sx}
-              y1={line.sy}
-              x2={line.tx}
-              y2={line.ty}
-              className={`graph-edge-spawn${line.childBusy ? ' active' : ''}${
-                line.isReadOnly ? ' ro' : ''
+      {hoveredChat && (
+        <div className="graph-hud-card" aria-hidden="true">
+          <div className="graph-hud-top">
+            <span
+              className={`graph-popover-dot${
+                hoveredBusy
+                  ? ' busy'
+                  : hoveredIsRoot
+                    ? ' root'
+                    : hoveredReadOnly
+                      ? ' ro'
+                      : ''
               }`}
-              markerEnd={
-                line.childBusy
-                  ? 'url(#arrow-spawn-busy)'
-                  : line.isReadOnly
-                    ? 'url(#arrow-spawn-ro)'
-                    : 'url(#arrow-spawn)'
-              }
             />
-          ))}
-
-          {peerLines.map((line) => (
-            <line
-              key={line.edge.key}
-              x1={line.sx}
-              y1={line.sy}
-              x2={line.tx}
-              y2={line.ty}
-              className="graph-edge-comm"
-              markerEnd="url(#arrow-comm)"
-            />
-          ))}
-        </svg>
-
-        {peerLines.map((line) => (
-          <div
-            key={`pill-${line.edge.key}`}
-            className="graph-comm-pill tabular-nums"
-            style={{ left: line.midX, top: line.midY }}
-            title={`@${line.from.handle} -> @${line.to.handle} (${line.edge.count}): ${line.edge.lastPreview}`}
-          >
-            <span>{line.edge.count}</span>
-          </div>
-        ))}
-
-        {nodes.map((node) => {
-          const live = liveStreamsByChat[node.id];
-          const isBusy = Boolean(live) || node.chat.status === 'generating';
-          const isSelected = !node.isRoot && selectedSubagentId === node.id;
-          const isPinned = pinnedNodeId === node.id;
-          const isReadOnly = !node.isRoot && Boolean(node.chat.read_only);
-          const isNested = !node.isRoot && node.depth >= 2;
-
-          const orbClass = [
-            'graph-node-orb',
-            node.isRoot ? 'root' : '',
-            isReadOnly ? 'readonly' : '',
-            isNested ? 'nested' : '',
-            isBusy ? 'busy' : '',
-            isSelected || isPinned ? 'selected' : '',
-          ]
-            .filter(Boolean)
-            .join(' ');
-
-          return (
-            <button
-              key={node.id}
-              type="button"
-              style={{
-                left: node.x,
-                top: node.y,
-                width: node.diameter,
-                height: node.diameter,
-              }}
-              className={orbClass}
-              aria-label={`@${node.handle}`}
-              onMouseEnter={() => {
-                clearHoverTimer();
-                setHoveredNodeId(node.id);
-              }}
-              onMouseLeave={scheduleHoverClear}
-              onClick={() => {
-                if (dragRef.current.moved) return;
-                clearHoverTimer();
-                setPinnedNodeId((prev) => (prev === node.id ? null : node.id));
-              }}
-              onDoubleClick={() => {
-                if (node.isRoot) {
-                  onFocusMainChat();
-                } else {
-                  onSelectSubagent(node.id);
-                }
-              }}
-            >
-              <span className="graph-orb-core" aria-hidden="true" />
-            </button>
-          );
-        })}
-      </div>
-
-      {activePopoverNode && popoverPlacement && (() => {
-        const live = liveStreamsByChat[activePopoverNode.id];
-        const isBusy = Boolean(live) || activePopoverNode.chat.status === 'generating';
-        const isReadOnly = !activePopoverNode.isRoot && Boolean(activePopoverNode.chat.read_only);
-        const msgCount = msgCountsByNode.get(activePopoverNode.id) ?? 0;
-        const isPinned = pinnedNodeId === activePopoverNode.id;
-        const roleText = activePopoverNode.isRoot
-          ? 'Main orchestrator'
-          : activePopoverNode.chat.agent_role?.trim() || 'Autonomous subagent';
-
-        return (
-          <div
-            key={activePopoverNode.id}
-            className="graph-node-popover"
-            style={{
-              width: POPOVER_WIDTH,
-              left: popoverPlacement.left,
-              ...(popoverPlacement.top !== undefined
-                ? { top: popoverPlacement.top }
-                : { bottom: popoverPlacement.bottom }),
-            }}
-            onMouseEnter={clearHoverTimer}
-            onMouseLeave={scheduleHoverClear}
-          >
-            <div className="graph-popover-head">
-              <span className="graph-popover-title">
-                <span
-                  className={`graph-popover-dot${
-                    isBusy
-                      ? ' busy'
-                      : activePopoverNode.isRoot
-                        ? ' root'
-                        : isReadOnly
-                          ? ' ro'
-                          : ''
-                  }`}
-                />
-                <span className="graph-popover-handle">@{activePopoverNode.handle}</span>
-              </span>
-
-              <span className="graph-popover-head-right">
-                <span className={`graph-popover-status${isBusy ? ' busy' : ''}`}>
-                  {isBusy ? stageShortLabel(live?.activeStage) : activePopoverNode.isRoot ? 'Root' : 'Ready'}
-                </span>
-                {isPinned && (
-                  <button
-                    type="button"
-                    className="graph-popover-close"
-                    onClick={() => setPinnedNodeId(null)}
-                    aria-label="Close popup"
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </span>
-            </div>
-
-            <div className="graph-popover-role">{roleText}</div>
-
-            <div className="graph-popover-meta">
-              <span className="graph-popover-model">
-                {activePopoverNode.chat.model || 'no-model'}
-              </span>
-              {activePopoverNode.chat.reasoning !== 'off' && (
-                <span className="graph-popover-badge">{activePopoverNode.chat.reasoning}</span>
-              )}
-              {isReadOnly && (
-                <span className="graph-popover-badge ro">
-                  <Shield size={9} />
-                  RO
-                </span>
-              )}
-              {msgCount > 0 && (
-                <span className="graph-popover-badge msgs tabular-nums">
-                  <MessageSquare size={9} />
-                  {msgCount}
-                </span>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="graph-popover-action"
-              onClick={() => {
-                if (activePopoverNode.isRoot) {
-                  onFocusMainChat();
-                } else {
-                  onSelectSubagent(activePopoverNode.id);
-                }
-              }}
-            >
-              <span>{activePopoverNode.isRoot ? 'Focus main chat' : 'Open chat'}</span>
-              <ArrowUpRight size={12} />
-            </button>
-          </div>
-        );
-      })()}
-
-      {subagents.length > 0 && (
-        <div className="graph-legend" aria-hidden="true">
-          <span className="graph-legend-count tabular-nums">{nodes.length} nodes</span>
-          <span className="graph-legend-sep" />
-          <span className="graph-legend-item">
-            <span className="graph-legend-swatch spawn" />
-            Spawn
-          </span>
-          {peerLines.length > 0 && (
-            <span className="graph-legend-item">
-              <span className="graph-legend-swatch comm" />
-              P2P
+            <span className="graph-popover-handle">@{getAgentHandle(hoveredChat)}</span>
+            <span className={`graph-popover-status${hoveredBusy ? ' busy' : ''}`}>
+              {hoveredBusy
+                ? stageShortLabel(hoveredLive?.activeStage)
+                : hoveredIsRoot
+                  ? 'Root'
+                  : 'Ready'}
             </span>
-          )}
+          </div>
+
+          <div className="graph-hud-role">
+            {hoveredIsRoot
+              ? 'Main orchestrator'
+              : hoveredChat.agent_role?.trim() || 'Autonomous subagent'}
+          </div>
+
+          <div className="graph-popover-meta">
+            <span className="graph-popover-model">{hoveredChat.model || 'no-model'}</span>
+            {hoveredChat.reasoning !== 'off' && (
+              <span className="graph-popover-badge">{hoveredChat.reasoning}</span>
+            )}
+            {hoveredReadOnly && (
+              <span className="graph-popover-badge ro">
+                <Shield size={9} />
+                RO
+              </span>
+            )}
+            {hoveredMsgs > 0 && (
+              <span className="graph-popover-badge msgs tabular-nums">
+                <MessageSquare size={9} />
+                {hoveredMsgs}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
       <div className="graph-controls">
-        <span className="graph-zoom-readout tabular-nums">
-          {Math.round(transform.scale * 100)}%
-        </span>
+        <span className="graph-zoom-readout tabular-nums">{zoomPct}%</span>
         <button
           type="button"
           className="graph-ctrl-btn"
-          onClick={() => adjustZoom(-0.14)}
+          onClick={() => adjustZoom(0.84)}
           title="Zoom out"
           aria-label="Zoom out"
         >
@@ -846,7 +1039,7 @@ export const SubagentGraph = memo(function SubagentGraph({
         <button
           type="button"
           className="graph-ctrl-btn"
-          onClick={() => adjustZoom(0.14)}
+          onClick={() => adjustZoom(1.19)}
           title="Zoom in"
           aria-label="Zoom in"
         >
@@ -855,7 +1048,7 @@ export const SubagentGraph = memo(function SubagentGraph({
         <button
           type="button"
           className="graph-ctrl-btn"
-          onClick={fitGraph}
+          onClick={() => computeFitTransform(true)}
           title="Fit graph"
           aria-label="Fit graph"
         >
