@@ -1,11 +1,14 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::attachments::{AttachmentStore, PreparedImage};
 use crate::error::AppError;
 use crate::models::{
-    ChatSummary, MessageDto, ReasoningLevel, RewindResponse, TurnBlock, TurnTimings,
-    UpdateChatRequest,
+    ChatSummary, MessageDto, MessageImageDto, ReasoningLevel, RewindResponse, TurnBlock,
+    TurnTimings, UpdateChatRequest,
 };
 
 #[derive(sqlx::FromRow)]
@@ -37,6 +40,22 @@ struct MessageRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct MessageAttachmentRow {
+    id: String,
+    message_id: String,
+    filename: String,
+    mime_type: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct RewindAttachmentRow {
+    message_seq: i64,
+    filename: String,
+    mime_type: String,
+    storage_rel_path: String,
+}
+
+#[derive(sqlx::FromRow)]
 struct RewindTargetRow {
     role: String,
     content: String,
@@ -58,7 +77,10 @@ impl From<ChatRow> for ChatSummary {
     }
 }
 
-fn row_to_message_dto(row: MessageRow) -> Result<MessageDto, AppError> {
+fn row_to_message_dto(
+    row: MessageRow,
+    images: Vec<MessageImageDto>,
+) -> Result<MessageDto, AppError> {
     let blocks = match row.blocks_json {
         Some(ref raw) if !raw.trim().is_empty() => {
             serde_json::from_str::<Vec<TurnBlock>>(raw).map_err(|e| {
@@ -91,12 +113,41 @@ fn row_to_message_dto(row: MessageRow) -> Result<MessageDto, AppError> {
         role: row.role,
         thinking: row.thinking,
         content: row.content,
+        images,
         blocks,
         wakeup_source: row.wakeup_source,
         timings,
         stopped: row.stopped != 0,
         created_at: row.created_at,
     })
+}
+
+async fn load_chat_images_map(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    chat_id: &str,
+) -> Result<HashMap<String, Vec<MessageImageDto>>, AppError> {
+    let rows = sqlx::query_as::<_, MessageAttachmentRow>(
+        "SELECT ma.id, ma.message_id, ma.filename, ma.mime_type
+         FROM message_attachments ma
+         JOIN messages m ON m.id = ma.message_id
+         WHERE ma.chat_id = ? AND m.role = 'user'
+         ORDER BY ma.message_seq ASC, ma.sort_order ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(executor)
+    .await?;
+
+    let mut map: HashMap<String, Vec<MessageImageDto>> = HashMap::new();
+    for row in rows {
+        let dto = MessageImageDto {
+            url: AttachmentStore::attachment_url(&row.id),
+            id: row.id,
+            filename: row.filename,
+            mime_type: row.mime_type,
+        };
+        map.entry(row.message_id).or_default().push(dto);
+    }
+    Ok(map)
 }
 
 async fn ensure_project_exists(pool: &SqlitePool, project_id: &str) -> Result<(), AppError> {
@@ -302,7 +353,18 @@ pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<Messa
     .fetch_all(pool)
     .await?;
 
-    rows.into_iter().map(row_to_message_dto).collect()
+    let mut images_map = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        load_chat_images_map(pool, chat_id).await?
+    };
+
+    rows.into_iter()
+        .map(|row| {
+            let images = images_map.remove(&row.id).unwrap_or_default();
+            row_to_message_dto(row, images)
+        })
+        .collect()
 }
 
 /// Appends a message with optional structured turn blocks and wakeup metadata inside a transaction.
@@ -313,6 +375,86 @@ pub async fn insert_message_full(
     role: &str,
     thinking: &str,
     content: &str,
+    blocks: Option<&[TurnBlock]>,
+    wakeup_source: Option<&str>,
+    timings: Option<&TurnTimings>,
+    stopped: bool,
+) -> Result<MessageDto, AppError> {
+    insert_message_inner(
+        pool,
+        chat_id,
+        role,
+        thinking,
+        content,
+        &[],
+        blocks,
+        wakeup_source,
+        timings,
+        stopped,
+    )
+    .await
+}
+
+/// Appends an assistant message together with persisted `View_Image` tool attachments inside one transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_assistant_message_with_attachments(
+    pool: &SqlitePool,
+    chat_id: &str,
+    thinking: &str,
+    content: &str,
+    blocks: Option<&[TurnBlock]>,
+    attachments: &[PreparedImage],
+    timings: Option<&TurnTimings>,
+    stopped: bool,
+) -> Result<MessageDto, AppError> {
+    let mut msg = insert_message_inner(
+        pool,
+        chat_id,
+        "assistant",
+        thinking,
+        content,
+        attachments,
+        blocks,
+        None,
+        timings,
+        stopped,
+    )
+    .await?;
+    // Tool images belong inside TurnBlock::ToolCall.image rather than the user-bubble gallery.
+    msg.images.clear();
+    Ok(msg)
+}
+
+/// Appends a user message together with persisted image attachment records inside one transaction.
+pub async fn insert_user_message_with_attachments(
+    pool: &SqlitePool,
+    chat_id: &str,
+    content: &str,
+    attachments: &[PreparedImage],
+) -> Result<MessageDto, AppError> {
+    insert_message_inner(
+        pool,
+        chat_id,
+        "user",
+        "",
+        content,
+        attachments,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_message_inner(
+    pool: &SqlitePool,
+    chat_id: &str,
+    role: &str,
+    thinking: &str,
+    content: &str,
+    attachments: &[PreparedImage],
     blocks: Option<&[TurnBlock]>,
     wakeup_source: Option<&str>,
     timings: Option<&TurnTimings>,
@@ -379,6 +521,36 @@ pub async fn insert_message_full(
     .execute(&mut *tx)
     .await?;
 
+    let mut image_dtos = Vec::with_capacity(attachments.len());
+    for (idx, item) in attachments.iter().enumerate() {
+        let sort_order = idx as i64;
+        let byte_size = item.bytes.len() as i64;
+        sqlx::query(
+            "INSERT INTO message_attachments
+                (id, chat_id, message_id, message_seq, filename, mime_type, storage_rel_path, byte_size, sort_order, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&item.id)
+        .bind(chat_id)
+        .bind(&id)
+        .bind(seq)
+        .bind(&item.filename)
+        .bind(&item.mime_type)
+        .bind(&item.storage_rel_path)
+        .bind(byte_size)
+        .bind(sort_order)
+        .bind(&created_at)
+        .execute(&mut *tx)
+        .await?;
+
+        image_dtos.push(MessageImageDto {
+            id: item.id.clone(),
+            filename: item.filename.clone(),
+            mime_type: item.mime_type.clone(),
+            url: AttachmentStore::attachment_url(&item.id),
+        });
+    }
+
     tx.commit().await?;
 
     Ok(MessageDto {
@@ -388,6 +560,7 @@ pub async fn insert_message_full(
         role: role.to_string(),
         thinking: thinking.to_string(),
         content: content.to_string(),
+        images: image_dtos,
         blocks: blocks.map(|b| b.to_vec()).unwrap_or_default(),
         wakeup_source,
         timings: timings.cloned(),
@@ -397,6 +570,7 @@ pub async fn insert_message_full(
 }
 
 /// Appends a message to a chat inside a transaction and updates `chats.updated_at`.
+#[cfg(test)]
 pub async fn insert_message(
     pool: &SqlitePool,
     chat_id: &str,
@@ -457,6 +631,37 @@ pub async fn validate_rewind_target(
     Ok(())
 }
 
+/// Collects attachment records for `seq >= message_seq`:
+/// returns `(target_entries_for_restore, all_rel_paths_for_cleanup)`.
+pub async fn collect_rewind_attachments(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_seq: i64,
+) -> Result<(Vec<(String, String, String)>, Vec<String>), AppError> {
+    let rows = sqlx::query_as::<_, RewindAttachmentRow>(
+        "SELECT message_seq, filename, mime_type, storage_rel_path
+         FROM message_attachments
+         WHERE chat_id = ? AND message_seq >= ?
+         ORDER BY message_seq ASC, sort_order ASC",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_all(pool)
+    .await?;
+
+    let mut target_entries = Vec::new();
+    let mut all_rel_paths = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        if row.message_seq == message_seq {
+            target_entries.push((row.filename, row.mime_type, row.storage_rel_path.clone()));
+        }
+        all_rel_paths.push(row.storage_rel_path);
+    }
+
+    Ok((target_entries, all_rel_paths))
+}
+
 /// Deletes the target user message and all subsequent messages/snapshots, returning remaining history and restored text.
 pub async fn rewind_messages(
     pool: &SqlitePool,
@@ -493,6 +698,12 @@ pub async fn rewind_messages(
         ));
     }
 
+    sqlx::query("DELETE FROM message_attachments WHERE chat_id = ? AND message_seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query("DELETE FROM messages WHERE chat_id = ? AND seq >= ?")
         .bind(chat_id)
         .bind(message_seq)
@@ -521,6 +732,12 @@ pub async fn rewind_messages(
     .fetch_all(&mut *tx)
     .await?;
 
+    let mut images_map = if remaining_rows.is_empty() {
+        HashMap::new()
+    } else {
+        load_chat_images_map(&mut *tx, chat_id).await?
+    };
+
     if remaining_rows.is_empty() {
         sqlx::query("UPDATE chats SET title = '' WHERE id = ?")
             .bind(chat_id)
@@ -532,11 +749,15 @@ pub async fn rewind_messages(
 
     let messages = remaining_rows
         .into_iter()
-        .map(row_to_message_dto)
+        .map(|row| {
+            let images = images_map.remove(&row.id).unwrap_or_default();
+            row_to_message_dto(row, images)
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(RewindResponse {
         restored_text: target.content,
+        restored_images: Vec::new(),
         messages,
     })
 }
@@ -679,6 +900,7 @@ mod tests {
                 result: Some("ok".to_string()),
                 is_error: false,
                 duration_ms: Some(12),
+                image: None,
             },
             TurnBlock::Content {
                 content: "Done.".to_string(),
@@ -765,5 +987,115 @@ mod tests {
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn attachments_persist_across_list_and_rewind_cleanup() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-4o".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        let img1 = PreparedImage {
+            id: "att-1".to_string(),
+            filename: "first.png".to_string(),
+            mime_type: "image/png".to_string(),
+            storage_rel_path: format!("{}/att-1.png", chat.id),
+            bytes: vec![1, 2, 3],
+        };
+        let img2 = PreparedImage {
+            id: "att-2".to_string(),
+            filename: "second.jpg".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            storage_rel_path: format!("{}/att-2.jpg", chat.id),
+            bytes: vec![4, 5, 6, 7],
+        };
+
+        let m1 = insert_user_message_with_attachments(&pool, &chat.id, "First", &[img1])
+            .await
+            .expect("insert msg 1");
+        assert_eq!(m1.images.len(), 1);
+        assert_eq!(m1.images[0].id, "att-1");
+
+        insert_message(&pool, &chat.id, "assistant", "", "Reply 1", None, false)
+            .await
+            .expect("insert assistant 1");
+
+        let m3 = insert_user_message_with_attachments(&pool, &chat.id, "", &[img2])
+            .await
+            .expect("insert image-only msg 3");
+        assert_eq!(m3.seq, 3);
+        assert_eq!(m3.images.len(), 1);
+        assert_eq!(m3.images[0].id, "att-2");
+
+        let (target_entries, all_rel) = collect_rewind_attachments(&pool, &chat.id, 3)
+            .await
+            .expect("collect rewind");
+        assert_eq!(target_entries.len(), 1);
+        assert_eq!(target_entries[0].0, "second.jpg");
+        assert_eq!(all_rel.len(), 1);
+
+        let rewound = rewind_messages(&pool, &chat.id, 3)
+            .await
+            .expect("rewind");
+        assert_eq!(rewound.restored_text, "");
+        assert_eq!(rewound.messages.len(), 2);
+        assert_eq!(rewound.messages[0].images.len(), 1);
+        assert_eq!(rewound.messages[0].images[0].id, "att-1");
+
+        let listed = list_messages(&pool, &chat.id).await.expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].images.len(), 1);
+        assert_eq!(listed[0].images[0].url, "/api/attachments/att-1");
+
+        // Assistant View_Image attachments stay in TurnBlock::ToolCall.image, not MessageDto.images,
+        // and rewind deletes them without restoring them as user composer images.
+        let tool_img = PreparedImage {
+            id: "tool-att-1".to_string(),
+            filename: "inspect.png".to_string(),
+            mime_type: "image/png".to_string(),
+            storage_rel_path: format!("{}/tool-att-1.png", chat.id),
+            bytes: vec![9, 8, 7],
+        };
+        let tool_blocks = vec![TurnBlock::ToolCall {
+            id: "call_img_1".to_string(),
+            name: "View_Image".to_string(),
+            summary: "inspect.png".to_string(),
+            arguments: "{\"path\":\"inspect.png\"}".to_string(),
+            extra_content: None,
+            result: Some("Loaded image".to_string()),
+            is_error: false,
+            duration_ms: Some(4),
+            image: Some(Box::new(MessageImageDto {
+                id: tool_img.id.clone(),
+                filename: tool_img.filename.clone(),
+                mime_type: tool_img.mime_type.clone(),
+                url: AttachmentStore::attachment_url(&tool_img.id),
+            })),
+        }];
+        let asst_with_img = insert_assistant_message_with_attachments(
+            &pool,
+            &chat.id,
+            "",
+            "Done",
+            Some(&tool_blocks),
+            &[tool_img],
+            None,
+            false,
+        )
+        .await
+        .expect("insert assistant with tool attachment");
+        assert!(asst_with_img.images.is_empty());
+
+        let listed_after_asst = list_messages(&pool, &chat.id).await.expect("list after asst");
+        assert_eq!(listed_after_asst.len(), 3);
+        assert!(listed_after_asst[2].images.is_empty());
+
+        let (target_entries_all, all_rel_all) = collect_rewind_attachments(&pool, &chat.id, 1)
+            .await
+            .expect("collect rewind from seq 1");
+        assert_eq!(target_entries_all.len(), 1);
+        assert_eq!(target_entries_all[0].0, "first.png");
+        assert_eq!(all_rel_all.len(), 2);
     }
 }

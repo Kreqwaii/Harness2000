@@ -6,6 +6,7 @@ results to TestLogs.txt in the project root on every run.
 """
 
 import argparse
+import base64
 import contextlib
 import ctypes
 import http.server
@@ -245,7 +246,15 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         last_user_idx = None
         for idx in range(len(messages) - 1, -1, -1):
             if messages[idx].get("role") == "user":
-                last_user = str(messages[idx].get("content", ""))
+                raw_content = messages[idx].get("content", "")
+                if isinstance(raw_content, list):
+                    last_user = "\n".join(
+                        str(part.get("text", ""))
+                        for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                else:
+                    last_user = str(raw_content or "")
                 last_user_idx = idx
                 break
 
@@ -761,6 +770,21 @@ def http_json(
         return exc.code, parsed
 
 
+def http_bytes(
+    base_url: str,
+    path: str,
+    timeout: float = 20.0,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(base_url + path, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        headers = {k.lower(): v for k, v in exc.headers.items()}
+        return exc.code, headers, exc.read()
+
+
 def http_sse(
     base_url: str,
     path: str,
@@ -1042,6 +1066,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         dir_b = os.path.realpath(raw_dir_b)
         test_db = os.path.join(tmpdir, "test_harness.db")
         test_snapshots_dir = os.path.join(tmpdir, "test_harness_snapshots")
+        test_attachments_dir = os.path.join(tmpdir, "test_harness_attachments")
         test_log = os.path.join(tmpdir, "test_AppLogs.txt")
         test_config_dir = os.path.join(tmpdir, "test_config")
         proc_out_path = os.path.join(tmpdir, "backend_stdout.log")
@@ -1052,6 +1077,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_HOST"] = "127.0.0.1"
         env["HARNESS_PORT"] = str(backend_port)
         env["HARNESS_DB_PATH"] = test_db
+        env["HARNESS_ATTACHMENTS_DIR"] = test_attachments_dir
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
 
@@ -2613,6 +2639,438 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 finally:
                     if proj_custom_id:
                         http_json(base_url, "DELETE", f"/api/projects/{proj_custom_id}")
+
+            # 9b. Image Attachments: multi-image, image-only, LLM payload, rewind & delete cleanup
+            logger.info("\n=== Image Attachments Lifecycle ===")
+            png_b64 = (
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+            )
+            gif_b64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+            png_bytes = base64.b64decode(png_b64)
+            gif_bytes = base64.b64decode(gif_b64)
+
+            _, chat_img = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "medium"},
+            )
+            chat_img_id = chat_img["id"]
+
+            empty_st, events_empty, _ = http_sse(
+                base_url,
+                f"/api/chats/{chat_img_id}/send",
+                {"content": "   ", "images": []},
+            )
+            logger.check(
+                "reject whitespace message with zero images",
+                empty_st == 400 and len(events_empty) == 0,
+                f"status={empty_st}",
+            )
+
+            req_idx_img1 = len(mock_state.snapshot_chats())
+            st_img1, events_img1, err_img1 = http_sse(
+                base_url,
+                f"/api/chats/{chat_img_id}/send",
+                {
+                    "content": "Inspect both screenshots",
+                    "images": [
+                        {
+                            "filename": "screen1.png",
+                            "mime_type": "image/png",
+                            "data_base64": f"data:image/png;base64,{png_b64}",
+                        },
+                        {
+                            "filename": "anim.gif",
+                            "mime_type": "image/gif",
+                            "data_base64": gif_b64,
+                        },
+                    ],
+                },
+            )
+            user_saved_img1 = [p for n, p in events_img1 if n == "user_saved"]
+            user_msg_1 = (
+                user_saved_img1[0].get("message", {})
+                if user_saved_img1 and isinstance(user_saved_img1[0], dict)
+                else {}
+            )
+            saved_imgs_1 = user_msg_1.get("images", []) if isinstance(user_msg_1, dict) else []
+            done_img1 = [p for n, p in events_img1 if n == "done"]
+            img1_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_img1:]
+                if r["body"].get("stream") is True
+            ]
+            img1_user_content = None
+            if img1_reqs:
+                for m in img1_reqs[0]["body"].get("messages", []):
+                    if m.get("role") == "user":
+                        img1_user_content = m.get("content")
+                        break
+
+            img1_get_ok = False
+            if len(saved_imgs_1) == 2:
+                st_b1, hdr_b1, raw_b1 = http_bytes(base_url, saved_imgs_1[0]["url"])
+                st_b2, hdr_b2, raw_b2 = http_bytes(base_url, saved_imgs_1[1]["url"])
+                img1_get_ok = (
+                    st_b1 == 200
+                    and hdr_b1.get("content-type") == "image/png"
+                    and hdr_b1.get("x-content-type-options") == "nosniff"
+                    and raw_b1 == png_bytes
+                    and st_b2 == 200
+                    and hdr_b2.get("content-type") == "image/gif"
+                    and hdr_b2.get("x-content-type-options") == "nosniff"
+                    and raw_b2 == gif_bytes
+                )
+
+            logger.check(
+                "multi-image message saves attachments, serves exact bytes, and sends OpenAI image_url parts",
+                st_img1 == 200
+                and err_img1 is None
+                and len(done_img1) == 1
+                and len(saved_imgs_1) == 2
+                and saved_imgs_1[0].get("filename") == "screen1.png"
+                and saved_imgs_1[0].get("mime_type") == "image/png"
+                and saved_imgs_1[1].get("filename") == "anim.gif"
+                and saved_imgs_1[1].get("mime_type") == "image/gif"
+                and img1_get_ok
+                and isinstance(img1_user_content, list)
+                and len(img1_user_content) == 3
+                and img1_user_content[0] == {"type": "text", "text": "Inspect both screenshots"}
+                and img1_user_content[1]
+                == {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}
+                and img1_user_content[2]
+                == {"type": "image_url", "image_url": {"url": f"data:image/gif;base64,{gif_b64}"}},
+                f"status={st_img1} saved_len={len(saved_imgs_1)} get_ok={img1_get_ok}",
+            )
+
+            # Turn 2: empty-text image-only message
+            req_idx_img2 = len(mock_state.snapshot_chats())
+            st_img2, events_img2, err_img2 = http_sse(
+                base_url,
+                f"/api/chats/{chat_img_id}/send",
+                {
+                    "content": "",
+                    "images": [
+                        {
+                            "filename": "shot2.png",
+                            "mime_type": "image/png",
+                            "data_base64": png_b64,
+                        }
+                    ],
+                },
+            )
+            user_saved_img2 = [p for n, p in events_img2 if n == "user_saved"]
+            user_msg_2 = (
+                user_saved_img2[0].get("message", {})
+                if user_saved_img2 and isinstance(user_saved_img2[0], dict)
+                else {}
+            )
+            saved_imgs_2 = user_msg_2.get("images", []) if isinstance(user_msg_2, dict) else []
+            done_img2 = [p for n, p in events_img2 if n == "done"]
+            img2_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_img2:]
+                if r["body"].get("stream") is True
+            ]
+            img2_user_msgs = (
+                [m for m in img2_reqs[0]["body"].get("messages", []) if m.get("role") == "user"]
+                if img2_reqs
+                else []
+            )
+            _, chat_img_detail = http_json(base_url, "GET", f"/api/chats/{chat_img_id}")
+            detail_msgs = (
+                chat_img_detail.get("messages", [])
+                if isinstance(chat_img_detail, dict)
+                else []
+            )
+
+            logger.check(
+                "image-only message with empty content succeeds and sends single image_url part",
+                st_img2 == 200
+                and err_img2 is None
+                and len(done_img2) == 1
+                and len(saved_imgs_2) == 1
+                and user_msg_2.get("content") == ""
+                and len(img2_user_msgs) == 2
+                and img2_user_msgs[1].get("content")
+                == [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}]
+                and len(detail_msgs) == 4
+                and len(detail_msgs[0].get("images", [])) == 2
+                and len(detail_msgs[2].get("images", [])) == 1,
+                f"status={st_img2} detail_count={len(detail_msgs)}",
+            )
+
+            # Rewind to Turn 2 (seq 3): returns restored_images, deletes turn-2 file, keeps turn-1 files
+            rw_img_code, rw_img_resp = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{chat_img_id}/rewind",
+                {"message_seq": 3},
+            )
+            restored_imgs = (
+                rw_img_resp.get("restored_images", [])
+                if isinstance(rw_img_resp, dict)
+                else []
+            )
+            turn1_still_st, _, _ = (
+                http_bytes(base_url, saved_imgs_1[0]["url"])
+                if saved_imgs_1
+                else (0, {}, b"")
+            )
+            turn2_gone_st, _, _ = (
+                http_bytes(base_url, saved_imgs_2[0]["url"])
+                if saved_imgs_2
+                else (0, {}, b"")
+            )
+            logger.check(
+                "rewind restores turn-2 image payload, removes rewound attachment, and preserves turn-1 attachments",
+                rw_img_code == 200
+                and isinstance(rw_img_resp, dict)
+                and rw_img_resp.get("restored_text") == ""
+                and len(restored_imgs) == 1
+                and restored_imgs[0].get("filename") == "shot2.png"
+                and restored_imgs[0].get("mime_type") == "image/png"
+                and restored_imgs[0].get("data_base64") == png_b64
+                and turn1_still_st == 200
+                and turn2_gone_st == 404,
+                f"rw_code={rw_img_code} t1_st={turn1_still_st} t2_st={turn2_gone_st}",
+            )
+
+            # Fresh chat with image-only first message triggers auto-title & deletes disk folder on DELETE
+            _, chat_img_title = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "medium"},
+            )
+            chat_img_title_id = chat_img_title["id"]
+            req_idx_ititle = len(mock_state.snapshot_chats())
+            st_ititle, events_ititle, err_ititle = http_sse(
+                base_url,
+                f"/api/chats/{chat_img_title_id}/send",
+                {
+                    "content": "",
+                    "images": [
+                        {
+                            "filename": "first_only.png",
+                            "mime_type": "image/png",
+                            "data_base64": png_b64,
+                        }
+                    ],
+                },
+            )
+            title_updated = False
+            for _ in range(20):
+                _, chat_ititle_detail = http_json(base_url, "GET", f"/api/chats/{chat_img_title_id}")
+                if (
+                    isinstance(chat_ititle_detail, dict)
+                    and chat_ititle_detail.get("chat", {}).get("title") == EXPECTED_AUTO_TITLE
+                ):
+                    title_updated = True
+                    break
+                time.sleep(0.1)
+            title_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_ititle:]
+                if r["body"].get("stream") is False
+            ]
+
+            chat_img_dir = os.path.join(test_attachments_dir, chat_img_title_id)
+            dir_existed_before_del = os.path.isdir(chat_img_dir)
+            del_img_code, _ = http_json(base_url, "DELETE", f"/api/chats/{chat_img_title_id}")
+            dir_removed_after_del = not os.path.exists(chat_img_dir)
+
+            title_has_image = False
+            if title_reqs:
+                for m in title_reqs[0]["body"].get("messages", []):
+                    c = m.get("content")
+                    if m.get("role") == "user" and isinstance(c, list):
+                        title_has_image = any(
+                            isinstance(p, dict) and p.get("type") == "image_url" for p in c
+                        )
+
+            logger.check(
+                "image-only first message generates auto-title and DELETE chat cleans attachment directory",
+                st_ititle == 200
+                and err_ititle is None
+                and any(n == "done" for n, _ in events_ititle)
+                and len(title_reqs) >= 1
+                and title_has_image
+                and title_updated
+                and dir_existed_before_del
+                and del_img_code in (200, 204)
+                and dir_removed_after_del,
+                f"title_ok={title_updated} has_img={title_has_image} before={dir_existed_before_del} after_gone={dir_removed_after_del}",
+            )
+
+            # 9c. View_Image Tool: original resolution, SSE image payload, multi-turn history & rewind cleanup
+            logger.info("\n=== View_Image Tool Lifecycle ===")
+            with temp_dir_force(prefix="harness_view_img_") as raw_view_dir:
+                view_img_file = os.path.join(raw_view_dir, "capture.png")
+                view_bad_file = os.path.join(raw_view_dir, "unsupported.bmp")
+                with open(view_img_file, "wb") as f:
+                    f.write(png_bytes)
+                with open(view_bad_file, "wb") as f:
+                    f.write(b"BM\x00\x00\x00\x00")
+
+                _, chat_vimg = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_vimg_id = chat_vimg["id"]
+
+                vimg_spec = {
+                    "steps": [
+                        [
+                            {"name": "View_Image", "args": {"path": view_img_file}},
+                            {"name": "View_Image", "args": {"path": view_bad_file}},
+                        ]
+                    ],
+                    "reply": "Inspected screenshot via View_Image.",
+                }
+                req_idx_vi1 = len(mock_state.snapshot_chats())
+                st_vi1, events_vi1, err_vi1 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_vimg_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(vimg_spec)}"},
+                )
+                vi1_tool_results = [
+                    p for n, p in events_vi1 if n == "tool_call_result" and isinstance(p, dict)
+                ]
+                vi1_ok_res = next(
+                    (p for p in vi1_tool_results if p.get("id") == "call_rw_0_0"), {}
+                )
+                vi1_bad_res = next(
+                    (p for p in vi1_tool_results if p.get("id") == "call_rw_0_1"), {}
+                )
+                vi1_img_dto = vi1_ok_res.get("image") if isinstance(vi1_ok_res, dict) else None
+                vi1_img_url = vi1_img_dto.get("url", "") if isinstance(vi1_img_dto, dict) else ""
+
+                vi1_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_vi1:]
+                    if r["body"].get("stream") is True
+                ]
+                has_view_image_schema = (
+                    len(vi1_reqs) >= 1
+                    and any(
+                        t.get("function", {}).get("name") == "View_Image"
+                        for t in (vi1_reqs[0]["body"].get("tools") or [])
+                    )
+                )
+                step2_msgs = vi1_reqs[1]["body"].get("messages", []) if len(vi1_reqs) >= 2 else []
+                step2_injected_ok = (
+                    len(step2_msgs) >= 6
+                    and step2_msgs[2].get("role") == "assistant"
+                    and step2_msgs[3].get("role") == "tool"
+                    and step2_msgs[4].get("role") == "tool"
+                    and step2_msgs[5].get("role") == "user"
+                    and isinstance(step2_msgs[5].get("content"), list)
+                    and any(
+                        isinstance(p, dict)
+                        and p.get("type") == "image_url"
+                        and p.get("image_url", {}).get("url") == f"data:image/png;base64,{png_b64}"
+                        for p in step2_msgs[5]["content"]
+                    )
+                )
+
+                vi_get_st, _, vi_get_bytes = (
+                    http_bytes(base_url, vi1_img_url) if vi1_img_url else (0, {}, b"")
+                )
+                _, chat_vimg_detail = http_json(base_url, "GET", f"/api/chats/{chat_vimg_id}")
+                vimg_msgs = (
+                    chat_vimg_detail.get("messages", [])
+                    if isinstance(chat_vimg_detail, dict)
+                    else []
+                )
+                asst_vimg_blocks = vimg_msgs[1].get("blocks", []) if len(vimg_msgs) >= 2 else []
+                persisted_tool_block = next(
+                    (
+                        b
+                        for b in asst_vimg_blocks
+                        if isinstance(b, dict)
+                        and b.get("type") == "tool_call"
+                        and b.get("name") == "View_Image"
+                        and not b.get("is_error")
+                    ),
+                    {},
+                )
+                logger.check(
+                    "View_Image loads original image, rejects BMP, injects image_url, and serves attachment",
+                    st_vi1 == 200
+                    and err_vi1 is None
+                    and has_view_image_schema
+                    and vi1_ok_res.get("is_error") is False
+                    and "1x1" in str(vi1_ok_res.get("result", ""))
+                    and isinstance(vi1_img_dto, dict)
+                    and vi1_img_dto.get("filename") == "capture.png"
+                    and vi1_img_dto.get("mime_type") == "image/png"
+                    and vi1_bad_res.get("is_error") is True
+                    and "Unsupported image format" in str(vi1_bad_res.get("result", ""))
+                    and step2_injected_ok
+                    and vi_get_st == 200
+                    and vi_get_bytes == png_bytes
+                    and len(vimg_msgs) == 2
+                    and vimg_msgs[1].get("images") == []
+                    and persisted_tool_block.get("image") == vi1_img_dto,
+                    f"st={st_vi1} step2={step2_injected_ok} get={vi_get_st}",
+                )
+
+                # Delete source file on disk and verify Turn 2 still restores image from AttachmentStore
+                os.remove(view_img_file)
+                req_idx_vi2 = len(mock_state.snapshot_chats())
+                st_vi2, events_vi2, err_vi2 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_vimg_id}/send",
+                    {"content": "Follow up after deleting source file"},
+                )
+                vi2_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_vi2:]
+                    if r["body"].get("stream") is True
+                ]
+                vi2_msgs = vi2_reqs[0]["body"].get("messages", []) if vi2_reqs else []
+                turn2_kept_tool_image = any(
+                    m.get("role") == "user"
+                    and isinstance(m.get("content"), list)
+                    and any(
+                        isinstance(p, dict)
+                        and p.get("type") == "image_url"
+                        and p.get("image_url", {}).get("url") == f"data:image/png;base64,{png_b64}"
+                        for p in m["content"]
+                    )
+                    for m in vi2_msgs
+                )
+                logger.check(
+                    "Turn 2 preserves View_Image context even after source file is removed",
+                    st_vi2 == 200
+                    and err_vi2 is None
+                    and any(n == "done" for n, _ in events_vi2)
+                    and turn2_kept_tool_image,
+                    f"st={st_vi2} kept={turn2_kept_tool_image}",
+                )
+
+                # Rewind to Turn 1: does not restore assistant View_Image into user composer, removes file
+                rw_vi_code, rw_vi_resp = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_vimg_id}/rewind",
+                    {"message_seq": 1},
+                )
+                vi_after_rw_st, _, _ = (
+                    http_bytes(base_url, vi1_img_url) if vi1_img_url else (0, {}, b"")
+                )
+                logger.check(
+                    "Rewind deletes View_Image attachment from DB/disk without restoring to user composer",
+                    rw_vi_code == 200
+                    and isinstance(rw_vi_resp, dict)
+                    and rw_vi_resp.get("restored_images") == []
+                    and vi_after_rw_st == 404,
+                    f"rw={rw_vi_code} after_st={vi_after_rw_st}",
+                )
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

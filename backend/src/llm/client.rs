@@ -25,11 +25,43 @@ pub struct RawToolCall {
     pub extra_content: Option<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LlmImageUrl {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LlmContentPart {
+    Text { text: String },
+    ImageUrl { image_url: LlmImageUrl },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum LlmContent {
+    Text(String),
+    Parts(Vec<LlmContentPart>),
+}
+
+impl LlmContent {
+    #[cfg(test)]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text.as_str()),
+            Self::Parts(parts) => parts.iter().find_map(|part| match part {
+                LlmContentPart::Text { text } => Some(text.as_str()),
+                LlmContentPart::ImageUrl { .. } => None,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LlmMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<LlmContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,7 +74,7 @@ impl LlmMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: "system".to_string(),
-            content: Some(content.into()),
+            content: Some(LlmContent::Text(content.into())),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
@@ -52,7 +84,33 @@ impl LlmMessage {
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: "user".to_string(),
-            content: Some(content.into()),
+            content: Some(LlmContent::Text(content.into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user_with_images(text: &str, image_data_urls: &[String]) -> Self {
+        if image_data_urls.is_empty() {
+            return Self::user(text);
+        }
+
+        let mut parts = Vec::with_capacity(image_data_urls.len() + 1);
+        if !text.trim().is_empty() {
+            parts.push(LlmContentPart::Text {
+                text: text.to_string(),
+            });
+        }
+        for url in image_data_urls {
+            parts.push(LlmContentPart::ImageUrl {
+                image_url: LlmImageUrl { url: url.clone() },
+            });
+        }
+
+        Self {
+            role: "user".to_string(),
+            content: Some(LlmContent::Parts(parts)),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
@@ -62,7 +120,7 @@ impl LlmMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: "assistant".to_string(),
-            content: Some(content.into()),
+            content: Some(LlmContent::Text(content.into())),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
@@ -70,7 +128,9 @@ impl LlmMessage {
     }
 
     pub fn assistant_with_tools(content: Option<String>, calls: &[RawToolCall]) -> Self {
-        let content = content.filter(|text| !text.is_empty());
+        let content = content
+            .filter(|text| !text.is_empty())
+            .map(LlmContent::Text);
         let tool_calls = calls
             .iter()
             .map(|call| {
@@ -105,11 +165,16 @@ impl LlmMessage {
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: "tool".to_string(),
-            content: Some(content.into()),
+            content: Some(LlmContent::Text(content.into())),
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn text_content(&self) -> Option<&str> {
+        self.content.as_ref().and_then(LlmContent::as_str)
     }
 }
 
@@ -563,6 +628,7 @@ pub async fn generate_title(
     api_key: &str,
     model: &str,
     user_prompt: &str,
+    image_data_urls: &[String],
 ) -> Option<String> {
     let normalized = match normalize_base_url(base_url) {
         Ok(url) => url,
@@ -573,19 +639,24 @@ pub async fn generate_title(
     };
 
     let url = build_completions_url(&normalized);
+    let user_msg = if user_prompt.trim().is_empty() && !image_data_urls.is_empty() {
+        let preview_limit = image_data_urls.len().min(2);
+        LlmMessage::user_with_images(
+            "Generate a concise title describing the attached image(s).",
+            &image_data_urls[..preview_limit],
+        )
+    } else {
+        LlmMessage::user(user_prompt)
+    };
     let payload = serde_json::json!({
         "model": model,
         "stream": false,
         "temperature": 0.2,
         "messages": [
-            {
-                "role": "system",
-                "content": "Generate a concise 2 to 5 word title for this chat in the same language as the user's message. Return only the title with no quotes, markdown, or trailing punctuation."
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
+            LlmMessage::system(
+                "Generate a concise 2 to 5 word title for this chat in the same language as the user's message. Return only the title with no quotes, markdown, or trailing punctuation."
+            ),
+            user_msg
         ]
     });
 
@@ -1079,6 +1150,41 @@ mod tests {
 
         let usr = serde_json::to_value(LlmMessage::user("hi")).expect("serialize");
         assert_eq!(usr, serde_json::json!({"role": "user", "content": "hi"}));
+
+        let usr_with_imgs = serde_json::to_value(LlmMessage::user_with_images(
+            "describe",
+            &["data:image/png;base64,AAA".to_string()],
+        ))
+        .expect("serialize multimodal");
+        assert_eq!(
+            usr_with_imgs,
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } }
+                ]
+            })
+        );
+
+        let usr_imgs_only = serde_json::to_value(LlmMessage::user_with_images(
+            "   ",
+            &[
+                "data:image/png;base64,AAA".to_string(),
+                "data:image/jpeg;base64,BBB".to_string(),
+            ],
+        ))
+        .expect("serialize images-only");
+        assert_eq!(
+            usr_imgs_only,
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,BBB" } }
+                ]
+            })
+        );
 
         let asst = serde_json::to_value(LlmMessage::assistant("ok")).expect("serialize");
         assert_eq!(asst, serde_json::json!({"role": "assistant", "content": "ok"}));

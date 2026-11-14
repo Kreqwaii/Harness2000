@@ -1,14 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanelLeft, X } from 'lucide-react';
+import { ImagePlus, PanelLeft, X } from 'lucide-react';
 import { Composer } from './components/Composer';
+import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
 import { harnessActions, useHarnessStore } from './state/store';
-import type { Message, ReasoningLevel } from './types';
+import type { ComposerImage, LightboxImage, Message, ReasoningLevel } from './types';
+import {
+  dataTransferHasFiles,
+  extractImageFilesFromDataTransfer,
+  readImageFilesToComposerImages,
+} from './utils/images';
 
 const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
+
+interface LightboxState {
+  images: LightboxImage[];
+  index: number;
+}
 
 interface PendingDraftConfig {
   providerId: string | null;
@@ -20,6 +32,8 @@ export function App() {
   const state = useHarnessStore();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [pendingConfig, setPendingConfig] = useState<PendingDraftConfig>({
     providerId: null,
     model: '',
@@ -27,6 +41,7 @@ export function App() {
   });
 
   const landingSendInFlightRef = useRef(false);
+  const dragDepthRef = useRef(0);
 
   useEffect(() => {
     void harnessActions.init();
@@ -91,6 +106,58 @@ export function App() {
 
   const draftKey = state.activeChatId ?? '';
   const draft = state.composerDraftByChat[draftKey] ?? '';
+  const draftImages = state.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES;
+  const draftKeyRef = useRef(draftKey);
+  useEffect(() => {
+    draftKeyRef.current = draftKey;
+  }, [draftKey]);
+
+  const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
+    if (files.length === 0) {
+      if ((totalDroppedCount ?? 0) > 0) {
+        harnessActions.setError('Only image files can be attached');
+      }
+      return;
+    }
+
+    const targetDraftKey = draftKeyRef.current;
+    void readImageFilesToComposerImages(files)
+      .then((converted) => {
+        harnessActions.addComposerImages(targetDraftKey, converted);
+      })
+      .catch((err: unknown) => {
+        harnessActions.setError(
+          err instanceof Error ? err.message : 'Failed to read attached image',
+        );
+      });
+  }, []);
+
+  useEffect(() => {
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || state.settingsOpen || lightbox !== null) {
+        return;
+      }
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'TEXTAREA' ||
+          target.tagName === 'INPUT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const { imageFiles } = extractImageFilesFromDataTransfer(event.clipboardData);
+      if (imageFiles.length === 0) return;
+
+      event.preventDefault();
+      handleAddFiles(imageFiles);
+      setFocusTrigger((n) => n + 1);
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [state.settingsOpen, lightbox, handleAddFiles]);
 
   const handleCopy = useCallback((text: string) => {
     if (!navigator.clipboard) return;
@@ -178,16 +245,18 @@ export function App() {
 
   const handleSend = useCallback(() => {
     const content = draft;
-    if (!content.trim()) return;
+    const imagesToSend = draftImages;
+    if (!content.trim() && imagesToSend.length === 0) return;
 
     if (state.activeChatId) {
-      void harnessActions.sendMessage(state.activeChatId, content);
+      void harnessActions.sendMessage(state.activeChatId, content, imagesToSend);
       return;
     }
 
     if (landingSendInFlightRef.current) return;
     landingSendInFlightRef.current = true;
     harnessActions.setComposerDraft('', '');
+    harnessActions.setComposerImages('', []);
 
     void (async () => {
       try {
@@ -199,15 +268,17 @@ export function App() {
         });
         if (!created) {
           harnessActions.setComposerDraft('', content);
+          harnessActions.setComposerImages('', imagesToSend);
           return;
         }
-        await harnessActions.sendMessage(created.id, content);
+        await harnessActions.sendMessage(created.id, content, imagesToSend);
       } finally {
         landingSendInFlightRef.current = false;
       }
     })();
   }, [
     draft,
+    draftImages,
     state.activeChatId,
     state.activeProjectId,
     selectedProviderId,
@@ -283,8 +354,95 @@ export function App() {
     [draftKey],
   );
 
+  const handleRemoveImage = useCallback(
+    (imageId: string) => {
+      harnessActions.removeComposerImage(draftKey, imageId);
+    },
+    [draftKey],
+  );
+
+  const handlePreviewComposerImage = useCallback(
+    (index: number) => {
+      if (draftImages.length === 0) return;
+      setLightbox({
+        images: draftImages.map((img) => ({
+          src: img.previewUrl,
+          alt: img.filename,
+        })),
+        index,
+      });
+    },
+    [draftImages],
+  );
+
+  const handlePreviewHistoryImages = useCallback(
+    (images: LightboxImage[], index: number) => {
+      if (images.length === 0) return;
+      setLightbox({ images, index });
+    },
+    [],
+  );
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightbox(null);
+  }, []);
+
+  const handleMainDragEnter = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  }, []);
+
+  const handleMainDragOver = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (!isDraggingFiles) {
+      setIsDraggingFiles(true);
+    }
+  }, [isDraggingFiles]);
+
+  const handleMainDragLeave = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  }, []);
+
+  const handleMainDrop = useCallback(
+    (event: React.DragEvent<HTMLElement>) => {
+      if (!dataTransferHasFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+      const { imageFiles, totalFileCount } = extractImageFilesFromDataTransfer(
+        event.dataTransfer,
+      );
+      handleAddFiles(imageFiles, totalFileCount);
+      setFocusTrigger((n) => n + 1);
+    },
+    [handleAddFiles],
+  );
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(event) => {
+        if (dataTransferHasFiles(event.dataTransfer)) {
+          event.preventDefault();
+        }
+      }}
+      onDrop={(event) => {
+        if (dataTransferHasFiles(event.dataTransfer)) {
+          event.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDraggingFiles(false);
+        }
+      }}
+    >
       <Sidebar
         projects={state.projects}
         activeProjectId={state.activeProjectId}
@@ -303,7 +461,22 @@ export function App() {
         onOpenSettings={handleOpenSettings}
       />
 
-      <main className="main-area">
+      <main
+        className="main-area"
+        onDragEnter={handleMainDragEnter}
+        onDragOver={handleMainDragOver}
+        onDragLeave={handleMainDragLeave}
+        onDrop={handleMainDrop}
+      >
+        {isDraggingFiles && (
+          <div className="drop-overlay" aria-hidden="true">
+            <div className="drop-overlay-card">
+              <ImagePlus size={24} aria-hidden="true" />
+              <span>Drop images to attach</span>
+            </div>
+          </div>
+        )}
+
         {sidebarCollapsed && (
           <button
             type="button"
@@ -339,6 +512,7 @@ export function App() {
           loading={state.loadingMessages}
           onCopy={handleCopy}
           onRewind={handleRewind}
+          onPreviewImages={handlePreviewHistoryImages}
           hasProviders={state.providers.length > 0}
           onOpenSettings={handleOpenSettings}
         />
@@ -351,7 +525,12 @@ export function App() {
 
         <Composer
           draft={draft}
+          images={draftImages}
+          isDraggingFiles={isDraggingFiles}
           onDraftChange={handleDraftChange}
+          onAddImages={handleAddFiles}
+          onRemoveImage={handleRemoveImage}
+          onPreviewImage={handlePreviewComposerImage}
           onSend={handleSend}
           onStop={handleStop}
           isGenerating={isGenerating}
@@ -372,6 +551,15 @@ export function App() {
           providers={state.providers}
           onClose={handleCloseSettings}
           onProvidersChanged={handleProvidersChanged}
+        />
+      )}
+
+      {lightbox && (
+        <ImageLightbox
+          key={`${lightbox.index}:${lightbox.images.length}`}
+          images={lightbox.images}
+          initialIndex={lightbox.index}
+          onClose={handleCloseLightbox}
         />
       )}
     </div>

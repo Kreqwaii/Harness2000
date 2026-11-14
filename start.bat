@@ -15,7 +15,7 @@ if errorlevel 1 (
 )
 popd
 
-start "Harness2000 Backend" cmd /k "cd /d "%~dp0backend" && cargo run --quiet"
+start "Harness2000 Backend" cmd /k "cd /d "%~dp0backend" && target\debug\harness2000.exe"
 start "Harness2000 Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
 
 echo Backend:  http://127.0.0.1:8377

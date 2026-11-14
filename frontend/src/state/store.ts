@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { api } from '../api/client';
 import type {
   ChatSummary,
+  ComposerImage,
   CreateChatRequest,
   LiveStreamState,
   LiveTurnBlock,
@@ -28,6 +29,7 @@ export interface HarnessState {
   messagesByChat: Record<string, Message[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
   composerDraftByChat: Record<string, string>;
+  composerImagesByChat: Record<string, ComposerImage[]>;
   terminals: TerminalSummary[];
   loadingChats: boolean;
   loadingMessages: boolean;
@@ -62,6 +64,7 @@ let state: HarnessState = {
   messagesByChat: {},
   liveStreamsByChat: {},
   composerDraftByChat: {},
+  composerImagesByChat: {},
   terminals: [],
   loadingChats: false,
   loadingMessages: false,
@@ -174,6 +177,7 @@ function upsertToolCallStart(
     result: null,
     is_error: false,
     duration_ms: null,
+    image: null,
   };
   if (idx !== -1) {
     const next = blocks.slice();
@@ -196,6 +200,7 @@ function applyToolCallResult(
       result: payload.result,
       is_error: payload.is_error,
       duration_ms: payload.duration_ms,
+      image: payload.image ?? null,
     };
   });
   return changed ? next : blocks;
@@ -1122,6 +1127,8 @@ export const harnessActions = {
         delete nextLive[id];
         const nextDrafts = { ...prev.composerDraftByChat };
         delete nextDrafts[id];
+        const nextDraftImages = { ...prev.composerImagesByChat };
+        delete nextDraftImages[id];
 
         let nextActive = prev.activeChatId;
         if (prev.activeChatId === id) {
@@ -1137,6 +1144,7 @@ export const harnessActions = {
           messagesByChat: nextMessages,
           liveStreamsByChat: nextLive,
           composerDraftByChat: nextDrafts,
+          composerImagesByChat: nextDraftImages,
         };
       });
 
@@ -1210,10 +1218,11 @@ export const harnessActions = {
   async sendMessage(
     chatId: string | null,
     content: string,
+    images: ComposerImage[] = [],
     initialConfig?: CreateChatRequest,
   ): Promise<void> {
     const trimmed = content.trim();
-    if (!trimmed) return;
+    if (!trimmed && images.length === 0) return;
 
     let resolvedChatId = chatId ?? state.activeChatId;
     if (!resolvedChatId) {
@@ -1239,8 +1248,11 @@ export const harnessActions = {
     setState((prev) => {
       const nextDrafts = { ...prev.composerDraftByChat };
       nextDrafts[resolvedChatId] = '';
+      const nextDraftImages = { ...prev.composerImagesByChat };
+      delete nextDraftImages[resolvedChatId];
       if (chatId === null) {
         delete nextDrafts[''];
+        delete nextDraftImages[''];
       }
 
       return {
@@ -1250,6 +1262,7 @@ export const harnessActions = {
           c.id === resolvedChatId ? { ...c, status: 'generating' } : c,
         ),
         composerDraftByChat: nextDrafts,
+        composerImagesByChat: nextDraftImages,
         liveStreamsByChat: {
           ...prev.liveStreamsByChat,
           [resolvedChatId]: createInitialLiveStream(now),
@@ -1258,18 +1271,30 @@ export const harnessActions = {
     });
 
     const isCurrentRun = (): boolean => streamRunIds.get(resolvedChatId) === runId;
+    let userSavedReceived = false;
 
     try {
       await api.sendChatStream(
         resolvedChatId,
         {
           content: trimmed,
+          images:
+            images.length > 0
+              ? images.map((img) => ({
+                  filename: img.filename,
+                  mime_type: img.mimeType,
+                  data_base64: img.dataBase64,
+                }))
+              : undefined,
           provider_id: targetChat?.provider_id ?? undefined,
           model: targetChat?.model || undefined,
           reasoning: targetChat?.reasoning,
         },
         {
-          onUserSaved: (message) => applyChatStreamEvent(resolvedChatId, runId, 'user_saved', message),
+          onUserSaved: (message) => {
+            userSavedReceived = true;
+            applyChatStreamEvent(resolvedChatId, runId, 'user_saved', message);
+          },
           onStage: (payload) => applyChatStreamEvent(resolvedChatId, runId, 'stage', payload),
           onThinking: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'thinking', delta),
           onContent: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'content', delta),
@@ -1314,10 +1339,23 @@ export const harnessActions = {
       setState((prev) => {
         const nextLive = { ...prev.liveStreamsByChat };
         delete nextLive[resolvedChatId];
+        const canRestoreDraft =
+          !userSavedReceived &&
+          (prev.composerDraftByChat[resolvedChatId] ?? '') === '' &&
+          (prev.composerImagesByChat[resolvedChatId]?.length ?? 0) === 0;
+        const nextDrafts = canRestoreDraft
+          ? { ...prev.composerDraftByChat, [resolvedChatId]: content }
+          : prev.composerDraftByChat;
+        const nextDraftImages =
+          canRestoreDraft && images.length > 0
+            ? { ...prev.composerImagesByChat, [resolvedChatId]: images }
+            : prev.composerImagesByChat;
         return {
           ...prev,
           error: toErrorMessage(err),
           liveStreamsByChat: nextLive,
+          composerDraftByChat: nextDrafts,
+          composerImagesByChat: nextDraftImages,
           chats: prev.chats.map((c) =>
             c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
           ),
@@ -1347,21 +1385,41 @@ export const harnessActions = {
       if (deletedChatIds.has(chatId)) {
         return false;
       }
-      setState((prev) => ({
-        ...prev,
-        chats:
-          res.messages.length === 0
-            ? prev.chats.map((c) => (c.id === chatId ? { ...c, title: '' } : c))
-            : prev.chats,
-        messagesByChat: {
-          ...prev.messagesByChat,
-          [chatId]: res.messages,
-        },
-        composerDraftByChat: {
-          ...prev.composerDraftByChat,
-          [chatId]: res.restored_text,
-        },
+      const restoredImages: ComposerImage[] = (res.restored_images ?? []).map((img, idx) => ({
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `rewound_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 8)}`,
+        filename: img.filename,
+        mimeType: img.mime_type,
+        dataBase64: img.data_base64,
+        previewUrl: `data:${img.mime_type};base64,${img.data_base64}`,
       }));
+
+      setState((prev) => {
+        const nextDraftImages = { ...prev.composerImagesByChat };
+        if (restoredImages.length > 0) {
+          nextDraftImages[chatId] = restoredImages;
+        } else {
+          delete nextDraftImages[chatId];
+        }
+        return {
+          ...prev,
+          chats:
+            res.messages.length === 0
+              ? prev.chats.map((c) => (c.id === chatId ? { ...c, title: '' } : c))
+              : prev.chats,
+          messagesByChat: {
+            ...prev.messagesByChat,
+            [chatId]: res.messages,
+          },
+          composerDraftByChat: {
+            ...prev.composerDraftByChat,
+            [chatId]: res.restored_text,
+          },
+          composerImagesByChat: nextDraftImages,
+        };
+      });
       return state.activeChatId === chatId;
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
@@ -1402,8 +1460,59 @@ export const harnessActions = {
     });
   },
 
+  setComposerImages(chatId: string, images: ComposerImage[]): void {
+    setState((prev) => {
+      const nextMap = { ...prev.composerImagesByChat };
+      if (images.length === 0) {
+        delete nextMap[chatId];
+      } else {
+        nextMap[chatId] = images;
+      }
+      return {
+        ...prev,
+        composerImagesByChat: nextMap,
+      };
+    });
+  },
+
+  addComposerImages(chatId: string, images: ComposerImage[]): void {
+    if (images.length === 0) return;
+    setState((prev) => {
+      const existing = prev.composerImagesByChat[chatId] ?? [];
+      return {
+        ...prev,
+        composerImagesByChat: {
+          ...prev.composerImagesByChat,
+          [chatId]: [...existing, ...images],
+        },
+      };
+    });
+  },
+
+  removeComposerImage(chatId: string, imageId: string): void {
+    setState((prev) => {
+      const existing = prev.composerImagesByChat[chatId];
+      if (!existing) return prev;
+      const filtered = existing.filter((img) => img.id !== imageId);
+      const nextMap = { ...prev.composerImagesByChat };
+      if (filtered.length === 0) {
+        delete nextMap[chatId];
+      } else {
+        nextMap[chatId] = filtered;
+      }
+      return {
+        ...prev,
+        composerImagesByChat: nextMap,
+      };
+    });
+  },
+
   setSettingsOpen(open: boolean): void {
     setState((prev) => (prev.settingsOpen === open ? prev : { ...prev, settingsOpen: open }));
+  },
+
+  setError(error: string | null): void {
+    setState((prev) => (prev.error === error ? prev : { ...prev, error }));
   },
 
   clearError(): void {

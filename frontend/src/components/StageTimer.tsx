@@ -74,21 +74,26 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
     const totalElapsedMs = Math.max(0, nowMs - live.totalStartedAtMs);
 
     return (
-      <div className="stage-timer-live" aria-live="polite">
-        <div className="stage-timer-pills">
-          {activeVisibleStage && (
-            <span className="stage-pill stage-pill-active">
-              <Loader2 size={12} className="spin" aria-hidden="true" />
-              <span>{STAGE_LABELS[activeVisibleStage]}</span>
+      <div className="timings-bar timings-bar-live" aria-live="polite">
+        <span className="timings-total-wrap">
+          <Loader2 size={12} className="spin" aria-hidden="true" />
+          <span className="timings-total tabular-nums">
+            Total {formatSeconds(totalElapsedMs)}
+          </span>
+        </span>
+        {activeVisibleStage && (
+          <span className="timings-stages">
+            <span
+              className="timings-stage-item"
+              title={STAGE_LABELS[activeVisibleStage]}
+            >
+              <span>{SHORT_STAGE_LABELS[activeVisibleStage]}</span>
               <span className="stage-time tabular-nums">
                 {formatSeconds(activeElapsedMs)}
               </span>
             </span>
-          )}
-        </div>
-        <span className="stage-timer-total tabular-nums">
-          Total {formatSeconds(totalElapsedMs)}
-        </span>
+          </span>
+        )}
       </div>
     );
   }

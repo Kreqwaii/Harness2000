@@ -9,6 +9,7 @@ Cargo.lock.orig
 *.db-wal
 harness2000.db*
 *_snapshots/
+*_attachments/
 *.png
 *.exe
 AppLogs.txt

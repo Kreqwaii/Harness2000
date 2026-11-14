@@ -31,6 +31,7 @@ export type TurnBlock =
       result?: string | null;
       is_error: boolean;
       duration_ms?: number | null;
+      image?: MessageImage | null;
     };
 
 export interface Project {
@@ -89,6 +90,38 @@ export interface UpdateChatRequest {
   reasoning?: ReasoningLevel;
 }
 
+export interface MessageImage {
+  id: string;
+  filename: string;
+  mime_type: string;
+  url: string;
+}
+
+export interface ComposerImage {
+  id: string;
+  filename: string;
+  mimeType: string;
+  dataBase64: string;
+  previewUrl: string;
+}
+
+export interface SendMessageImageRequest {
+  filename: string;
+  mime_type: string;
+  data_base64: string;
+}
+
+export interface RestoredImage {
+  filename: string;
+  mime_type: string;
+  data_base64: string;
+}
+
+export interface LightboxImage {
+  src: string;
+  alt: string;
+}
+
 export interface Message {
   id: string;
   chat_id: string;
@@ -96,6 +129,7 @@ export interface Message {
   role: 'user' | 'assistant';
   thinking: string;
   content: string;
+  images?: MessageImage[];
   blocks: TurnBlock[];
   wakeup_source?: string | null;
   timings: TurnTimings | null;
@@ -110,6 +144,7 @@ export interface ChatDetailResponse {
 
 export interface SendMessageRequest {
   content: string;
+  images?: SendMessageImageRequest[];
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
@@ -117,6 +152,7 @@ export interface SendMessageRequest {
 
 export interface RewindResponse {
   restored_text: string;
+  restored_images?: RestoredImage[];
   messages: Message[];
 }
 
@@ -148,6 +184,7 @@ export type LiveTurnBlock =
       result: string | null;
       is_error: boolean;
       duration_ms: number | null;
+      image?: MessageImage | null;
     };
 
 export interface LiveStreamState {
@@ -189,6 +226,7 @@ export interface SseToolCallResultPayload {
   result: string;
   is_error: boolean;
   duration_ms: number;
+  image?: MessageImage | null;
 }
 
 export interface SseTitleUpdatedPayload {

@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use crate::{
+    attachments::AttachmentStore,
     error::AppError,
     models::GlobalEvent,
     snapshots::SnapshotManager,
@@ -44,6 +45,7 @@ pub struct AppState {
     pub terminals: TerminalManager,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<TerminalExitNotice>>>>,
     pub snapshots: SnapshotManager,
+    pub attachments: AttachmentStore,
     pub config_dir: PathBuf,
 }
 
@@ -55,8 +57,13 @@ pub struct TurnPermit {
 }
 
 impl AppState {
-    /// Creates application state with HTTP client, global event bus, terminal manager, and snapshot manager.
-    pub fn new(db: sqlx::SqlitePool, snapshots_dir: PathBuf, config_dir: PathBuf) -> Self {
+    /// Creates application state with HTTP client, global event bus, terminal manager, snapshot manager, and attachment store.
+    pub fn new(
+        db: sqlx::SqlitePool,
+        snapshots_dir: PathBuf,
+        attachments_dir: PathBuf,
+        config_dir: PathBuf,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -84,6 +91,7 @@ impl AppState {
         });
 
         let snapshots = SnapshotManager::new(db.clone(), snapshots_dir);
+        let attachments = AttachmentStore::new(db.clone(), attachments_dir);
 
         let exit_snapshots = snapshots.clone();
         let on_exit: ExitCallback = Arc::new(move |chat_id, turn_seq| {
@@ -108,6 +116,7 @@ impl AppState {
             terminals,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
+            attachments,
             config_dir,
         };
 
@@ -248,6 +257,7 @@ impl AppState {
         api_key: String,
         model: String,
         user_prompt: String,
+        image_data_urls: Vec<String>,
         mut turn_rx: watch::Receiver<bool>,
         turn_succeeded: Arc<AtomicBool>,
     ) -> watch::Receiver<Option<String>> {
@@ -267,9 +277,15 @@ impl AppState {
         let cid = chat_id.to_string();
 
         let handle = tokio::spawn(async move {
-            let mut generated =
-                crate::llm::client::generate_title(&http, &base_url, &api_key, &model, &user_prompt)
-                    .await;
+            let mut generated = crate::llm::client::generate_title(
+                &http,
+                &base_url,
+                &api_key,
+                &model,
+                &user_prompt,
+                &image_data_urls,
+            )
+            .await;
 
             // If parallel request failed (e.g. single-slot upstream rejected concurrent call),
             // wait for the user's turn to finish and retry once sequentially if the turn succeeded.
@@ -282,6 +298,7 @@ impl AppState {
                         &api_key,
                         &model,
                         &user_prompt,
+                        &image_data_urls,
                     )
                     .await;
                 }
@@ -362,6 +379,7 @@ mod tests {
         AppState::new(
             pool,
             std::env::temp_dir().join(format!("h2k_state_test_{}", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("h2k_att_test_{}", uuid::Uuid::new_v4())),
             std::env::temp_dir().join(format!("h2k_config_test_{}", uuid::Uuid::new_v4())),
         )
     }

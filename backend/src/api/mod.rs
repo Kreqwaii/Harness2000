@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod chat_stream;
 pub mod chats;
 pub mod events;
@@ -6,6 +7,7 @@ pub mod providers;
 pub mod terminals;
 
 use axum::{
+    extract::DefaultBodyLimit,
     routing::{get, patch, post},
     Json, Router,
 };
@@ -13,6 +15,8 @@ use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
 use crate::state::AppState;
+
+const MAX_SEND_MESSAGE_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Builds the HTTP and SSE API router with permissive CORS.
 pub fn router(state: AppState) -> Router {
@@ -65,7 +69,12 @@ pub fn router(state: AppState) -> Router {
                 .patch(chats::update_chat)
                 .delete(chats::delete_chat),
         )
-        .route("/api/chats/:id/send", post(chat_stream::send_message))
+        .route(
+            "/api/chats/:id/send",
+            post(chat_stream::send_message)
+                .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
+        )
+        .route("/api/attachments/:id", get(attachments::get_attachment))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))

@@ -117,6 +117,7 @@ pub async fn delete_chat(
     state.cancel_title_generation(&id);
     db::chats::delete_chat(&state.db, &id).await?;
     state.snapshots.cleanup_chat_artifacts(&id).await;
+    state.attachments.cleanup_chat_dir(&id).await;
     tracing::info!(chat_id = %id, "Deleted chat");
     Ok(Json(json!({ "ok": true })))
 }
@@ -175,10 +176,22 @@ pub async fn rewind_chat(
         .collect_backup_files_from_seq(&id, req.message_seq)
         .await?;
 
-    let response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
+    let (target_att_entries, all_att_rel_paths) =
+        db::chats::collect_rewind_attachments(&state.db, &id, req.message_seq).await?;
+    let restored_images = state
+        .attachments
+        .load_restored_images(target_att_entries)
+        .await;
+
+    let mut response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
+    response.restored_images = restored_images;
     state
         .snapshots
         .cleanup_backup_files(&id, &backup_files)
+        .await;
+    state
+        .attachments
+        .delete_rel_paths(&all_att_rel_paths)
         .await;
 
     if response.messages.is_empty() {

@@ -1,0 +1,455 @@
+use std::path::Path;
+
+use base64::Engine as _;
+use serde_json::Value;
+
+use crate::{
+    attachments::{AttachmentStore, PreparedImage},
+    models::MessageImageDto,
+    tools::job_object::{resolve_tool_path, strip_verbatim_prefix},
+};
+
+const MAX_VIEW_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Attachment payload and inline data URL produced by a successful `View_Image` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImageAttachment {
+    pub prepared: PreparedImage,
+    pub dto: MessageImageDto,
+    pub data_url: String,
+}
+
+/// Complete outcome returned by `exec_view_image` to the tool dispatcher and stream loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewImageOutcome {
+    pub output: String,
+    pub attachment: ToolImageAttachment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageFormatInfo {
+    mime_type: &'static str,
+    ext: &'static str,
+    dimensions: Option<(u32, u32)>,
+}
+
+/// Reads an image file (PNG, JPEG, WEBP, GIF) at original resolution, prepares it as a chat attachment,
+/// writes it to disk when an `AttachmentStore` is provided, and returns its metadata and data URL.
+pub async fn exec_view_image(
+    cwd: &Path,
+    args: &Value,
+    chat_id: &str,
+    attachments: Option<&AttachmentStore>,
+) -> Result<ViewImageOutcome, String> {
+    let raw_path = match args.get("path") {
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("Invalid 'path': expected a string".to_string()),
+        None => return Err("Missing required 'path' argument".to_string()),
+    };
+    if raw_path.trim().is_empty() {
+        return Err("Missing or empty 'path' argument".to_string());
+    }
+
+    let resolved = resolve_tool_path(cwd, &raw_path);
+    let display_path = strip_verbatim_prefix(&resolved);
+
+    let meta = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|e| format!("Cannot access '{display_path}': {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("Cannot view '{display_path}': path is a directory"));
+    }
+    if meta.len() == 0 {
+        return Err(format!("Cannot view '{display_path}': image file is empty"));
+    }
+    if meta.len() > MAX_VIEW_IMAGE_BYTES {
+        return Err(format!(
+            "Cannot view '{display_path}': image size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
+            meta.len()
+        ));
+    }
+
+    let bytes = tokio::fs::read(&resolved)
+        .await
+        .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("Cannot view '{display_path}': image file is empty"));
+    }
+    if (bytes.len() as u64) > MAX_VIEW_IMAGE_BYTES {
+        return Err(format!(
+            "Cannot view '{display_path}': image size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
+            bytes.len()
+        ));
+    }
+
+    let info = detect_image_format(&bytes).ok_or_else(|| {
+        format!(
+            "Unsupported image format for '{display_path}': only PNG, JPEG, WEBP, and GIF are supported"
+        )
+    })?;
+
+    let byte_len = bytes.len();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let data_url = format!("data:{};base64,{b64}", info.mime_type);
+
+    let leaf_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    let prepared = AttachmentStore::create_disk_prepared_image(
+        chat_id,
+        leaf_name,
+        info.mime_type,
+        info.ext,
+        bytes,
+    )
+    .map_err(|err| err.to_string())?;
+
+    if let Some(store) = attachments {
+        store
+            .write_prepared_images(std::slice::from_ref(&prepared))
+            .await
+            .map_err(|err| err.to_string())?;
+        store.register_pending_images(std::slice::from_ref(&prepared));
+    }
+
+    let dto = MessageImageDto {
+        id: prepared.id.clone(),
+        filename: prepared.filename.clone(),
+        mime_type: prepared.mime_type.clone(),
+        url: AttachmentStore::attachment_url(&prepared.id),
+    };
+
+    let dim_text = match info.dimensions {
+        Some((w, h)) => format!("{w}x{h}, "),
+        None => String::new(),
+    };
+    let output = format!(
+        "Loaded image: {display_path} ({}, {dim_text}{byte_len} bytes). Visual content is attached below.",
+        info.mime_type
+    );
+
+    Ok(ViewImageOutcome {
+        output,
+        attachment: ToolImageAttachment {
+            prepared,
+            dto,
+            data_url,
+        },
+    })
+}
+
+fn detect_image_format(bytes: &[u8]) -> Option<ImageFormatInfo> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ImageFormatInfo {
+            mime_type: "image/png",
+            ext: "png",
+            dimensions: parse_png_dimensions(bytes),
+        });
+    }
+
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(ImageFormatInfo {
+            mime_type: "image/gif",
+            ext: "gif",
+            dimensions: parse_gif_dimensions(bytes),
+        });
+    }
+
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormatInfo {
+            mime_type: "image/webp",
+            ext: "webp",
+            dimensions: parse_webp_dimensions(bytes),
+        });
+    }
+
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(ImageFormatInfo {
+            mime_type: "image/jpeg",
+            ext: "jpg",
+            dimensions: parse_jpeg_dimensions(bytes),
+        });
+    }
+
+    None
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let width = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let height = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            Some((width, height))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let width = (bits & 0x3FFF) + 1;
+            let height = ((bits >> 14) & 0x3FFF) + 1;
+            Some((width, height))
+        }
+        b"VP8 " if bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" => {
+            let width = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let height = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            (width > 0 && height > 0).then_some((width, height))
+        }
+        _ => None,
+    }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 2;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+
+        pos += seg_len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("h2k_img_tool_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn view_image_loads_supported_formats_and_parses_dimensions() {
+        let dir = TempDir::new();
+
+        // 1x1 PNG (standard 68-byte test pixel)
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let png_path = dir.path.join("shot.png");
+        tokio::fs::write(&png_path, &png_bytes).await.unwrap();
+
+        let png_res = exec_view_image(&dir.path, &json!({ "path": "shot.png" }), "chat-1", None)
+            .await
+            .expect("load png");
+        assert!(png_res.output.contains("image/png"));
+        assert!(png_res.output.contains("1x1"));
+        assert!(png_res.attachment.data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(png_res.attachment.prepared.bytes, png_bytes);
+        assert_eq!(png_res.attachment.dto.filename, "shot.png");
+
+        // 1x1 GIF
+        let gif_bytes = base64::engine::general_purpose::STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap();
+        tokio::fs::write(dir.path.join("anim.gif"), &gif_bytes)
+            .await
+            .unwrap();
+        let gif_res = exec_view_image(&dir.path, &json!({ "path": "anim.gif" }), "chat-1", None)
+            .await
+            .expect("load gif");
+        assert!(gif_res.output.contains("image/gif"));
+        assert!(gif_res.output.contains("1x1"));
+        assert!(gif_res.attachment.data_url.starts_with("data:image/gif;base64,"));
+
+        // Synthetic WEBP VP8X header (320x240)
+        let mut webp_bytes = Vec::new();
+        webp_bytes.extend_from_slice(b"RIFF");
+        webp_bytes.extend_from_slice(&22u32.to_le_bytes());
+        webp_bytes.extend_from_slice(b"WEBP");
+        webp_bytes.extend_from_slice(b"VP8X");
+        webp_bytes.extend_from_slice(&10u32.to_le_bytes());
+        webp_bytes.extend_from_slice(&[0u8; 4]);
+        let w_minus_1 = 319u32;
+        let h_minus_1 = 239u32;
+        webp_bytes.extend_from_slice(&[
+            (w_minus_1 & 0xFF) as u8,
+            ((w_minus_1 >> 8) & 0xFF) as u8,
+            ((w_minus_1 >> 16) & 0xFF) as u8,
+            (h_minus_1 & 0xFF) as u8,
+            ((h_minus_1 >> 8) & 0xFF) as u8,
+            ((h_minus_1 >> 16) & 0xFF) as u8,
+        ]);
+        tokio::fs::write(dir.path.join("pic.webp"), &webp_bytes)
+            .await
+            .unwrap();
+        let webp_res = exec_view_image(&dir.path, &json!({ "path": "pic.webp" }), "chat-1", None)
+            .await
+            .expect("load webp");
+        assert!(webp_res.output.contains("image/webp"));
+        assert!(webp_res.output.contains("320x240"));
+
+        // Minimal JPEG with SOF0 (640x480)
+        let jpeg_bytes = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0 len=11, precision=8
+            0x01, 0xE0, // height = 480
+            0x02, 0x80, // width = 640
+            0x01, 0x01, 0x11, 0x00, // component
+            0xFF, 0xD9, // EOI
+        ];
+        tokio::fs::write(dir.path.join("photo.jpeg"), &jpeg_bytes)
+            .await
+            .unwrap();
+        let jpg_res = exec_view_image(&dir.path, &json!({ "path": "photo.jpeg" }), "chat-1", None)
+            .await
+            .expect("load jpeg");
+        assert!(jpg_res.output.contains("image/jpeg"));
+        assert!(jpg_res.output.contains("640x480"));
+    }
+
+    #[tokio::test]
+    async fn view_image_rejects_unsupported_missing_dir_and_empty_files() {
+        let dir = TempDir::new();
+
+        let missing = exec_view_image(&dir.path, &json!({ "path": "nope.png" }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(missing.contains("Cannot access"));
+
+        let is_dir = exec_view_image(&dir.path, &json!({ "path": "." }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(is_dir.contains("path is a directory"));
+
+        tokio::fs::write(dir.path.join("empty.png"), b"").await.unwrap();
+        let empty = exec_view_image(&dir.path, &json!({ "path": "empty.png" }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(empty.contains("empty"));
+
+        tokio::fs::write(dir.path.join("fake.png"), b"not really a png")
+            .await
+            .unwrap();
+        let bad = exec_view_image(&dir.path, &json!({ "path": "fake.png" }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(bad.contains("Unsupported image format"));
+
+        tokio::fs::write(dir.path.join("bmp.bmp"), b"BM\x00\x00\x00\x00")
+            .await
+            .unwrap();
+        let bmp_err = exec_view_image(&dir.path, &json!({ "path": "bmp.bmp" }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(bmp_err.contains("Unsupported image format"));
+    }
+
+    #[tokio::test]
+    async fn view_image_writes_and_serves_pending_attachment_then_cleans_up() {
+        let dir = TempDir::new();
+        let db_path = dir.path.join("test.db");
+        let att_dir = dir.path.join("attachments");
+        let pool = crate::db::init_pool(&db_path).await.unwrap();
+        let chat = crate::db::chats::create_chat(
+            &pool,
+            None,
+            "gpt-4o".to_string(),
+            crate::models::ReasoningLevel::Off,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let store = AttachmentStore::new(pool.clone(), att_dir.clone());
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let img_file = dir.path.join("live.png");
+        tokio::fs::write(&img_file, &png_bytes).await.unwrap();
+
+        let outcome = exec_view_image(&dir.path, &json!({ "path": "live.png" }), &chat.id, Some(&store))
+            .await
+            .expect("view image");
+
+        let (mime, fname, served) = store
+            .load_attachment_bytes_by_id(&outcome.attachment.dto.id)
+            .await
+            .expect("pending attachment should be servable immediately");
+        assert_eq!(mime, "image/png");
+        assert_eq!(fname, "live.png");
+        assert_eq!(served, png_bytes);
+
+        store
+            .cleanup_pending_and_files(std::slice::from_ref(&outcome.attachment.prepared))
+            .await;
+        assert!(store
+            .load_attachment_bytes_by_id(&outcome.attachment.dto.id)
+            .await
+            .is_err());
+
+        pool.close().await;
+    }
+}

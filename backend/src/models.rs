@@ -107,6 +107,8 @@ pub enum TurnBlock {
         is_error: bool,
         #[serde(default)]
         duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<Box<MessageImageDto>>,
     },
 }
 
@@ -212,6 +214,15 @@ pub struct UpdateChatRequest {
     pub reasoning: Option<ReasoningLevel>,
 }
 
+/// Image attachment metadata returned on persisted chat messages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageImageDto {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub url: String,
+}
+
 /// Single persisted chat message returned to clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageDto {
@@ -221,6 +232,8 @@ pub struct MessageDto {
     pub role: String,
     pub thinking: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<MessageImageDto>,
     #[serde(default)]
     pub blocks: Vec<TurnBlock>,
     #[serde(default)]
@@ -237,10 +250,22 @@ pub struct ChatDetailResponse {
     pub messages: Vec<MessageDto>,
 }
 
+/// Base64-encoded image attachment included in a send-message request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SendMessageImageRequest {
+    #[serde(default)]
+    pub filename: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 /// Request payload for sending a user message and streaming an assistant reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageRequest {
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<SendMessageImageRequest>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
@@ -252,10 +277,20 @@ pub struct RewindRequest {
     pub message_seq: i64,
 }
 
-/// Response returned after rewinding a chat, including restored prompt text and remaining messages.
+/// Restored image payload returned when rewinding to a user message with image attachments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoredImageDto {
+    pub filename: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+/// Response returned after rewinding a chat, including restored prompt text, images, and remaining messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindResponse {
     pub restored_text: String,
+    #[serde(default)]
+    pub restored_images: Vec<RestoredImageDto>,
     pub messages: Vec<MessageDto>,
 }
 
@@ -366,10 +401,12 @@ mod tests {
             result: None,
             is_error: false,
             duration_ms: None,
+            image: None,
         };
         let tool_json = serde_json::to_value(&tool_without_extra).expect("serialize tool call");
         assert_eq!(tool_json["type"], "tool_call");
         assert!(tool_json.get("extra_content").is_none());
+        assert!(tool_json.get("image").is_none());
 
         let minimal_tool_json = serde_json::json!({
             "type": "tool_call",
@@ -391,6 +428,7 @@ mod tests {
                 result: None,
                 is_error: false,
                 duration_ms: None,
+                image: None,
             }
         );
     }

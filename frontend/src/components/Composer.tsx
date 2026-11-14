@@ -8,12 +8,19 @@ import {
   Cpu,
   Server,
   Square,
+  X,
 } from 'lucide-react';
-import type { Provider, ReasoningLevel } from '../types';
+import type { ComposerImage, Provider, ReasoningLevel } from '../types';
+import { extractImageFilesFromDataTransfer } from '../utils/images';
 
 export interface ComposerProps {
   draft: string;
+  images: ComposerImage[];
+  isDraggingFiles?: boolean;
   onDraftChange: (text: string) => void;
+  onAddImages: (files: File[], totalDroppedCount?: number) => void;
+  onRemoveImage: (imageId: string) => void;
+  onPreviewImage: (index: number) => void;
   onSend: () => void;
   onStop: () => void;
   isGenerating: boolean;
@@ -42,7 +49,12 @@ const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }>
 
 export const Composer = memo(function Composer({
   draft,
+  images,
+  isDraggingFiles = false,
   onDraftChange,
+  onAddImages,
+  onRemoveImage,
+  onPreviewImage,
   onSend,
   onStop,
   isGenerating,
@@ -134,7 +146,7 @@ export const Composer = memo(function Composer({
 
   const canSend =
     !isGenerating &&
-    draft.trim().length > 0 &&
+    (draft.trim().length > 0 || images.length > 0) &&
     selectedProvider !== null &&
     selectedModel.trim().length > 0;
 
@@ -146,6 +158,17 @@ export const Composer = memo(function Composer({
     if (canSend) {
       onSend();
     }
+  };
+
+  const handleTextareaPaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const { imageFiles } = extractImageFilesFromDataTransfer(event.clipboardData);
+    if (imageFiles.length === 0) return;
+
+    const plainText = event.clipboardData.getData('text/plain');
+    if (!plainText) {
+      event.preventDefault();
+    }
+    onAddImages(imageFiles);
   };
 
   const toggleMenu = (menu: Exclude<OpenMenu, null>) => {
@@ -175,7 +198,37 @@ export const Composer = memo(function Composer({
 
   return (
     <div className="composer-wrap">
-      <div className="composer-box">
+      <div className={`composer-box${isDraggingFiles ? ' drag-active' : ''}`}>
+        {images.length > 0 && (
+          <div className="composer-attachments" aria-label="Attached images">
+            {images.map((img, idx) => (
+              <div key={img.id} className="composer-thumb">
+                <button
+                  type="button"
+                  className="composer-thumb-preview"
+                  onClick={() => onPreviewImage(idx)}
+                  title={img.filename}
+                  aria-label={`Preview ${img.filename}`}
+                >
+                  <img src={img.previewUrl} alt={img.filename} />
+                </button>
+                <button
+                  type="button"
+                  className="composer-thumb-remove"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveImage(img.id);
+                  }}
+                  title={`Remove ${img.filename}`}
+                  aria-label={`Remove ${img.filename}`}
+                >
+                  <X size={11} strokeWidth={2.4} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           className="composer-textarea"
@@ -183,6 +236,7 @@ export const Composer = memo(function Composer({
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={handleTextareaKeyDown}
+          onPaste={handleTextareaPaste}
           placeholder={
             !hasProviders
               ? 'Configure a provider in Settings to start chatting...'

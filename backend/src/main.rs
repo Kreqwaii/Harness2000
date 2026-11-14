@@ -1,4 +1,5 @@
 mod api;
+mod attachments;
 mod config;
 mod customizations;
 mod db;
@@ -23,6 +24,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         port = config.port,
         db_path = %config.db_path.display(),
         log_path = %config.log_path.display(),
+        attachments_dir = %config.attachments_dir.display(),
         config_dir = %config.config_dir.display(),
         "Starting Harness2000 backend"
     );
@@ -31,6 +33,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let state = state::AppState::new(
         pool,
         config.snapshots_dir.clone(),
+        config.attachments_dir.clone(),
         config.config_dir.clone(),
     );
     let app = api::router(state);

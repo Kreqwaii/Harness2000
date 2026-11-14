@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     future::Future,
     path::{Path, PathBuf},
@@ -19,6 +19,7 @@ use axum::{
     },
     Json,
 };
+use base64::Engine as _;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -26,12 +27,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::{
+    attachments::{AttachmentStore, PreparedImage},
     db,
     error::AppError,
     llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
     models::{
-        ChatSummary, GlobalEvent, MessageDto, ProviderRecord, SendMessageRequest, StageName,
-        StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
+        ChatSummary, GlobalEvent, MessageDto, MessageImageDto, ProviderRecord, SendMessageRequest,
+        StageName, StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
     },
     state::{AppState, TurnPermit},
     tools::{self, job_object::default_workspace_dir, terminal::TerminalExitNotice, ToolContext},
@@ -172,16 +174,16 @@ enum StepOutcome {
     Aborted,
 }
 
-/// Validates a user prompt, persists it, and streams the assistant turn over SSE.
+/// Validates a user prompt (text and/or images), persists it, and streams the assistant turn over SSE.
 pub async fn send_message(
     State(state): State<AppState>,
     AxumPath(chat_id): AxumPath<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let trimmed_content = req.content.trim().to_string();
-    if trimmed_content.is_empty() {
+    if trimmed_content.is_empty() && req.images.is_empty() {
         return Err(AppError::BadRequest(
-            "Message content cannot be empty".to_string(),
+            "Message content or images cannot be empty".to_string(),
         ));
     }
 
@@ -200,22 +202,42 @@ pub async fn send_message(
     }
 
     let (provider, model) = resolve_provider_and_model(&state.db, &chat).await?;
+    let prepared_images = AttachmentStore::prepare_incoming_images(&chat_id, &req.images).await?;
 
-    db::chats::set_chat_status(&state.db, &chat_id, "generating").await?;
+    let title_image_urls: Vec<String> = if trimmed_content.is_empty() && !prepared_images.is_empty() {
+        prepared_images
+            .iter()
+            .take(2)
+            .map(|img| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+                format!("data:{};base64,{b64}", img.mime_type)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let user_msg = match db::chats::insert_message(
+    state
+        .attachments
+        .write_prepared_images(&prepared_images)
+        .await?;
+
+    if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "generating").await {
+        state.attachments.delete_prepared_files(&prepared_images).await;
+        return Err(err);
+    }
+
+    let user_msg = match db::chats::insert_user_message_with_attachments(
         &state.db,
         &chat_id,
-        "user",
-        "",
         &trimmed_content,
-        None,
-        false,
+        &prepared_images,
     )
     .await
     {
         Ok(msg) => msg,
         Err(err) => {
+            state.attachments.delete_prepared_files(&prepared_images).await;
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             return Err(err);
         }
@@ -234,6 +256,7 @@ pub async fn send_message(
         model,
         user_msg.seq,
         trimmed_content,
+        title_image_urls,
         SseSink::Direct(sse_tx),
     ));
 
@@ -358,6 +381,7 @@ pub fn handle_terminal_wakeup_batch(
             model,
             turn_seq,
             last_wakeup_text,
+            Vec::new(),
             sink,
         )
         .await;
@@ -431,6 +455,7 @@ fn build_llm_messages(
     config_dir: Option<&Path>,
     project_path: Option<&Path>,
     active_cwd: &Path,
+    image_data_urls: &HashMap<String, String>,
 ) -> Vec<LlmMessage> {
     let mut out = vec![LlmMessage::system(tools::build_system_prompt(
         config_dir,
@@ -441,7 +466,14 @@ fn build_llm_messages(
     for msg in history {
         match msg.role.as_str() {
             "user" => {
-                if !msg.content.trim().is_empty() {
+                let msg_images: Vec<String> = msg
+                    .images
+                    .iter()
+                    .filter_map(|img| image_data_urls.get(&img.id).cloned())
+                    .collect();
+                if !msg_images.is_empty() {
+                    out.push(LlmMessage::user_with_images(&msg.content, &msg_images));
+                } else if !msg.content.trim().is_empty() {
                     out.push(LlmMessage::user(msg.content));
                 }
             }
@@ -459,18 +491,29 @@ fn build_llm_messages(
                 }
 
                 let mut pending_text = String::new();
-                let mut pending_calls: Vec<(RawToolCall, String)> = Vec::new();
+                let mut pending_calls: Vec<(RawToolCall, String, Option<Box<MessageImageDto>>)> =
+                    Vec::new();
 
                 for block in msg.blocks {
                     match block {
                         TurnBlock::Thinking { .. } => {
                             if !pending_calls.is_empty() {
-                                flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                                flush_tool_run(
+                                    &mut out,
+                                    &mut pending_text,
+                                    &mut pending_calls,
+                                    image_data_urls,
+                                );
                             }
                         }
                         TurnBlock::Content { content } => {
                             if !pending_calls.is_empty() {
-                                flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                                flush_tool_run(
+                                    &mut out,
+                                    &mut pending_text,
+                                    &mut pending_calls,
+                                    image_data_urls,
+                                );
                             }
                             if !content.is_empty() {
                                 if !pending_text.is_empty() {
@@ -485,6 +528,7 @@ fn build_llm_messages(
                             arguments,
                             extra_content,
                             result,
+                            image,
                             ..
                         } => {
                             pending_calls.push((
@@ -495,13 +539,19 @@ fn build_llm_messages(
                                     extra_content,
                                 },
                                 result.unwrap_or_else(|| STOPPED_TOOL_RESULT.to_string()),
+                                image,
                             ));
                         }
                     }
                 }
 
                 if !pending_calls.is_empty() {
-                    flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                    flush_tool_run(
+                        &mut out,
+                        &mut pending_text,
+                        &mut pending_calls,
+                        image_data_urls,
+                    );
                 }
                 if !pending_text.is_empty() {
                     out.push(LlmMessage::assistant(pending_text));
@@ -514,18 +564,37 @@ fn build_llm_messages(
     out
 }
 
+fn push_tool_images_message(out: &mut Vec<LlmMessage>, images: &[(String, String)]) {
+    if images.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = images.iter().map(|(name, _)| name.as_str()).collect();
+    let label = format!("Attached image(s) from View_Image: {}", names.join(", "));
+    let urls: Vec<String> = images.iter().map(|(_, url)| url.clone()).collect();
+    out.push(LlmMessage::user_with_images(&label, &urls));
+}
+
 fn flush_tool_run(
     out: &mut Vec<LlmMessage>,
     pending_text: &mut String,
-    pending_calls: &mut Vec<(RawToolCall, String)>,
+    pending_calls: &mut Vec<(RawToolCall, String, Option<Box<MessageImageDto>>)>,
+    image_data_urls: &HashMap<String, String>,
 ) {
     let text = std::mem::take(pending_text);
     let content_opt = (!text.is_empty()).then_some(text);
-    let raw_calls: Vec<RawToolCall> = pending_calls.iter().map(|(c, _)| c.clone()).collect();
+    let raw_calls: Vec<RawToolCall> = pending_calls.iter().map(|(c, _, _)| c.clone()).collect();
     out.push(LlmMessage::assistant_with_tools(content_opt, &raw_calls));
-    for (call, result) in pending_calls.drain(..) {
+
+    let mut step_images: Vec<(String, String)> = Vec::new();
+    for (call, result, image) in pending_calls.drain(..) {
         out.push(LlmMessage::tool(call.id, result));
+        if let Some(img) = image {
+            if let Some(data_url) = image_data_urls.get(&img.id) {
+                step_images.push((img.filename, data_url.clone()));
+            }
+        }
     }
+    push_tool_images_message(out, &step_images);
 }
 
 fn append_text_block(blocks: &mut Vec<TurnBlock>, is_thinking: bool, delta: &str) {
@@ -563,6 +632,7 @@ fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], 
             result: Some(STOPPED_TOOL_RESULT.to_string()),
             is_error: true,
             duration_ms: Some(0),
+            image: None,
         });
     }
 }
@@ -576,6 +646,7 @@ async fn run_turn_stream(
     model: String,
     turn_seq: i64,
     user_prompt: String,
+    title_image_urls: Vec<String>,
     sink: SseSink,
 ) {
     let chat_id = chat.id.clone();
@@ -600,6 +671,7 @@ async fn run_turn_stream(
         &provider,
         &model,
         &user_prompt,
+        &title_image_urls,
         &sink,
         project_path.as_deref(),
         &active_cwd,
@@ -631,6 +703,7 @@ async fn run_turn_stream_inner(
     provider: &ProviderRecord,
     model: &str,
     user_prompt: &str,
+    title_image_urls: &[String],
     sink: &SseSink,
     project_path: Option<&Path>,
     active_cwd: &Path,
@@ -655,11 +728,27 @@ async fn run_turn_stream_inner(
         }
     };
 
+    let image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
+        Ok(map) => map,
+        Err(err) => {
+            let timings = tracker.finish();
+            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+            tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
+            sink.send_json(
+                "error",
+                &json!({ "message": err.to_string(), "timings": timings }),
+            )
+            .await;
+            return None;
+        }
+    };
+
     let mut llm_messages = build_llm_messages(
         history,
         Some(state.config_dir.as_path()),
         project_path,
         active_cwd,
+        &image_data_urls,
     );
     let tools_schema = tools::openai_tool_definitions();
 
@@ -670,6 +759,7 @@ async fn run_turn_stream_inner(
     let turn_succeeded = Arc::new(AtomicBool::new(false));
 
     let mut blocks: Vec<TurnBlock> = Vec::new();
+    let mut turn_tool_attachments: Vec<PreparedImage> = Vec::new();
     let mut thinking_buf = String::new();
     let mut content_buf = String::new();
     let mut needs_content_separator = false;
@@ -716,6 +806,10 @@ async fn run_turn_stream_inner(
 
             let Some(stream_event) = event else {
                 state.cancel_title_generation(&chat_id);
+                state
+                    .attachments
+                    .cleanup_pending_and_files(&turn_tool_attachments)
+                    .await;
                 let timings = tracker.finish();
                 let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                 tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
@@ -739,6 +833,7 @@ async fn run_turn_stream_inner(
                             provider.api_key.clone(),
                             model.to_string(),
                             user_prompt.to_string(),
+                            title_image_urls.to_vec(),
                             permit.subscribe(),
                             Arc::clone(&turn_succeeded),
                         ));
@@ -768,6 +863,10 @@ async fn run_turn_stream_inner(
                 }
                 LlmStreamEvent::Failed(err_msg) => {
                     state.cancel_title_generation(&chat_id);
+                    state
+                        .attachments
+                        .cleanup_pending_and_files(&turn_tool_attachments)
+                        .await;
                     let timings = tracker.finish();
                     if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await
                     {
@@ -825,6 +924,7 @@ async fn run_turn_stream_inner(
                             result: None,
                             is_error: false,
                             duration_ms: None,
+                            image: None,
                         });
 
                         sink.send_json(
@@ -845,6 +945,7 @@ async fn run_turn_stream_inner(
                         let chat_id_ref = chat_id.as_str();
                         let terminals_ref = &state.terminals;
                         let snapshots_ref = &state.snapshots;
+                        let attachments_ref = &state.attachments;
                         async move {
                             let tool_ctx = ToolContext {
                                 chat_id: chat_id_ref,
@@ -852,6 +953,7 @@ async fn run_turn_stream_inner(
                                 default_cwd: active_cwd,
                                 terminals: terminals_ref,
                                 snapshots: Some(snapshots_ref),
+                                attachments: Some(attachments_ref),
                                 cancel_rx,
                             };
                             tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await
@@ -859,11 +961,20 @@ async fn run_turn_stream_inner(
                     }))
                     .await;
 
+                    let mut step_images: Vec<(String, String)> = Vec::new();
                     for (call, outcome) in calls.iter().zip(outcomes) {
+                        let tool_image_dto = outcome.image.map(|att| {
+                            let dto = att.dto;
+                            step_images.push((dto.filename.clone(), att.data_url));
+                            turn_tool_attachments.push(att.prepared);
+                            dto
+                        });
+
                         if let Some(TurnBlock::ToolCall {
                             result,
                             is_error,
                             duration_ms,
+                            image,
                             ..
                         }) = blocks
                             .iter_mut()
@@ -873,21 +984,23 @@ async fn run_turn_stream_inner(
                             *result = Some(outcome.output.clone());
                             *is_error = outcome.is_error;
                             *duration_ms = Some(outcome.duration_ms);
+                            *image = tool_image_dto.clone().map(Box::new);
                         }
 
-                        sink.send_json(
-                            "tool_call_result",
-                            &json!({
-                                "id": call.id,
-                                "result": outcome.output,
-                                "is_error": outcome.is_error,
-                                "duration_ms": outcome.duration_ms,
-                            }),
-                        )
-                        .await;
+                        let mut result_payload = json!({
+                            "id": call.id,
+                            "result": outcome.output,
+                            "is_error": outcome.is_error,
+                            "duration_ms": outcome.duration_ms,
+                        });
+                        if let Some(ref dto) = tool_image_dto {
+                            result_payload["image"] = json!(dto);
+                        }
+                        sink.send_json("tool_call_result", &result_payload).await;
 
                         llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
                     }
+                    push_tool_images_message(&mut llm_messages, &step_images);
 
                     if *cancel_rx.borrow() {
                         stopped = true;
@@ -938,6 +1051,10 @@ async fn run_turn_stream_inner(
                                 }
                                 Err(err) => {
                                     state.cancel_title_generation(&chat_id);
+                                    state
+                                        .attachments
+                                        .cleanup_pending_and_files(&turn_tool_attachments)
+                                        .await;
                                     let timings = tracker.finish();
                                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle")
                                         .await;
@@ -1002,21 +1119,27 @@ async fn run_turn_stream_inner(
 
         let saved_message =
             if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
-                match db::chats::insert_message_full(
+                match db::chats::insert_assistant_message_with_attachments(
                     &state.db,
                     &chat_id,
-                    "assistant",
                     &thinking_buf,
                     &content_buf,
                     Some(&blocks),
-                    None,
+                    &turn_tool_attachments,
                     Some(&timings),
                     stopped,
                 )
                 .await
                 {
-                    Ok(msg) => Some(msg),
+                    Ok(msg) => {
+                        state.attachments.clear_pending_images(&turn_tool_attachments);
+                        Some(msg)
+                    }
                     Err(err) => {
+                        state
+                            .attachments
+                            .cleanup_pending_and_files(&turn_tool_attachments)
+                            .await;
                         let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                         tracing::error!(
                             chat_id = %chat_id,
@@ -1032,6 +1155,10 @@ async fn run_turn_stream_inner(
                     }
                 }
             } else {
+                state
+                    .attachments
+                    .cleanup_pending_and_files(&turn_tool_attachments)
+                    .await;
                 None
             };
 
@@ -1069,6 +1196,10 @@ async fn run_turn_stream_inner(
 
         return Some(stopped);
     }
+    state
+        .attachments
+        .cleanup_pending_and_files(&turn_tool_attachments)
+        .await;
     None
 }
 
@@ -1117,6 +1248,7 @@ mod tests {
             role: role.to_string(),
             thinking: String::new(),
             content: content.to_string(),
+            images: Vec::new(),
             blocks,
             wakeup_source: None,
             timings: None,
@@ -1168,6 +1300,7 @@ mod tests {
             result: Some("ok".to_string()),
             is_error: false,
             duration_ms: Some(1),
+            image: None,
         });
         append_text_block(&mut blocks, false, "done");
 
@@ -1217,6 +1350,7 @@ mod tests {
                         result: Some("contents".to_string()),
                         is_error: false,
                         duration_ms: Some(5),
+                        image: None,
                     },
                     TurnBlock::ToolCall {
                         id: "call_2".to_string(),
@@ -1227,6 +1361,7 @@ mod tests {
                         result: None,
                         is_error: true,
                         duration_ms: Some(0),
+                        image: None,
                     },
                     TurnBlock::Content {
                         content: "All done".to_string(),
@@ -1235,28 +1370,149 @@ mod tests {
             ),
         ];
 
-        let messages = build_llm_messages(history, None, Some(cwd), cwd);
+        let empty_images = HashMap::new();
+        let messages = build_llm_messages(history, None, Some(cwd), cwd, &empty_images);
         assert_eq!(messages.len(), 6);
         assert_eq!(messages[0].role, "system");
         assert_eq!(messages[1].role, "user");
-        assert_eq!(messages[1].content.as_deref(), Some("Inspect files"));
+        assert_eq!(messages[1].text_content(), Some("Inspect files"));
 
         assert_eq!(messages[2].role, "assistant");
-        assert_eq!(messages[2].content.as_deref(), Some("Checking"));
+        assert_eq!(messages[2].text_content(), Some("Checking"));
         let tool_calls = messages[2].tool_calls.as_ref().expect("tool_calls");
         assert_eq!(tool_calls.len(), 2);
         assert_eq!(tool_calls[0]["extra_content"], extra);
 
         assert_eq!(messages[3].role, "tool");
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
-        assert_eq!(messages[3].content.as_deref(), Some("contents"));
+        assert_eq!(messages[3].text_content(), Some("contents"));
 
         assert_eq!(messages[4].role, "tool");
         assert_eq!(messages[4].tool_call_id.as_deref(), Some("call_2"));
-        assert_eq!(messages[4].content.as_deref(), Some(STOPPED_TOOL_RESULT));
+        assert_eq!(messages[4].text_content(), Some(STOPPED_TOOL_RESULT));
 
         assert_eq!(messages[5].role, "assistant");
-        assert_eq!(messages[5].content.as_deref(), Some("All done"));
+        assert_eq!(messages[5].text_content(), Some("All done"));
+    }
+
+    #[test]
+    fn build_llm_messages_encodes_user_images_with_and_without_text() {
+        let cwd = Path::new("C:\\work\\proj");
+        let mut msg_with_text = msg("user", "Check both screenshots", Vec::new());
+        msg_with_text.images = vec![crate::models::MessageImageDto {
+            id: "att-1".to_string(),
+            filename: "one.png".to_string(),
+            mime_type: "image/png".to_string(),
+            url: "/api/attachments/att-1".to_string(),
+        }];
+
+        let mut msg_images_only = msg("user", "", Vec::new());
+        msg_images_only.seq = 2;
+        msg_images_only.images = vec![crate::models::MessageImageDto {
+            id: "att-2".to_string(),
+            filename: "two.jpg".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            url: "/api/attachments/att-2".to_string(),
+        }];
+
+        let mut image_urls = HashMap::new();
+        image_urls.insert("att-1".to_string(), "data:image/png;base64,AAA".to_string());
+        image_urls.insert("att-2".to_string(), "data:image/jpeg;base64,BBB".to_string());
+
+        let out = build_llm_messages(
+            vec![msg_with_text, msg_images_only],
+            None,
+            Some(cwd),
+            cwd,
+            &image_urls,
+        );
+        assert_eq!(out.len(), 3);
+
+        let first = serde_json::to_value(&out[1]).expect("serialize first user msg");
+        assert_eq!(
+            first["content"],
+            json!([
+                { "type": "text", "text": "Check both screenshots" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } }
+            ])
+        );
+
+        let second = serde_json::to_value(&out[2]).expect("serialize image-only user msg");
+        assert_eq!(
+            second["content"],
+            json!([
+                { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,BBB" } }
+            ])
+        );
+    }
+
+    #[test]
+    fn build_llm_messages_reattaches_view_image_after_tool_responses() {
+        let cwd = Path::new("C:\\work\\proj");
+        let history = vec![
+            msg("user", "Inspect screenshot and config", Vec::new()),
+            msg(
+                "assistant",
+                "Visible login button.",
+                vec![
+                    TurnBlock::ToolCall {
+                        id: "call_img".to_string(),
+                        name: "View_Image".to_string(),
+                        summary: "shot.png".to_string(),
+                        arguments: "{\"path\":\"shot.png\"}".to_string(),
+                        extra_content: None,
+                        result: Some("Loaded image: shot.png".to_string()),
+                        is_error: false,
+                        duration_ms: Some(3),
+                        image: Some(Box::new(MessageImageDto {
+                            id: "att-tool-1".to_string(),
+                            filename: "shot.png".to_string(),
+                            mime_type: "image/png".to_string(),
+                            url: "/api/attachments/att-tool-1".to_string(),
+                        })),
+                    },
+                    TurnBlock::ToolCall {
+                        id: "call_txt".to_string(),
+                        name: "Read_File".to_string(),
+                        summary: "cfg.json".to_string(),
+                        arguments: "{\"path\":\"cfg.json\"}".to_string(),
+                        extra_content: None,
+                        result: Some("{}".to_string()),
+                        is_error: false,
+                        duration_ms: Some(1),
+                        image: None,
+                    },
+                    TurnBlock::Content {
+                        content: "Visible login button.".to_string(),
+                    },
+                ],
+            ),
+        ];
+
+        let mut image_urls = HashMap::new();
+        image_urls.insert(
+            "att-tool-1".to_string(),
+            "data:image/png;base64,TOOLIMG".to_string(),
+        );
+
+        let out = build_llm_messages(history, None, Some(cwd), cwd, &image_urls);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[2].role, "assistant");
+        assert_eq!(out[3].role, "tool");
+        assert_eq!(out[3].tool_call_id.as_deref(), Some("call_img"));
+        assert_eq!(out[4].role, "tool");
+        assert_eq!(out[4].tool_call_id.as_deref(), Some("call_txt"));
+        assert_eq!(out[5].role, "user");
+        let injected = serde_json::to_value(&out[5]).expect("serialize injected user msg");
+        assert_eq!(
+            injected["content"],
+            json!([
+                { "type": "text", "text": "Attached image(s) from View_Image: shot.png" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,TOOLIMG" } }
+            ])
+        );
+        assert_eq!(out[6].role, "assistant");
+        assert_eq!(out[6].text_content(), Some("Visible login button."));
     }
 
     #[test]

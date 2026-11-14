@@ -5,6 +5,7 @@ const DEFAULT_PORT: u16 = 8377;
 const DEFAULT_DB_FILENAME: &str = "harness2000.db";
 const DEFAULT_LOG_FILENAME: &str = "AppLogs.txt";
 const DEFAULT_SNAPSHOTS_SUFFIX: &str = "_snapshots";
+const DEFAULT_ATTACHMENTS_SUFFIX: &str = "_attachments";
 const DEFAULT_CONFIG_DIRNAME: &str = "config";
 
 const ENV_HOST: &str = "HARNESS_HOST";
@@ -12,6 +13,7 @@ const ENV_PORT: &str = "HARNESS_PORT";
 const ENV_DB_PATH: &str = "HARNESS_DB_PATH";
 const ENV_LOG_PATH: &str = "HARNESS_LOG_PATH";
 const ENV_SNAPSHOTS_DIR: &str = "HARNESS_SNAPSHOTS_DIR";
+const ENV_ATTACHMENTS_DIR: &str = "HARNESS_ATTACHMENTS_DIR";
 const ENV_CONFIG_DIR: &str = "HARNESS_CONFIG_DIR";
 
 /// Runtime configuration loaded from environment variables with workspace defaults.
@@ -22,6 +24,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub log_path: PathBuf,
     pub snapshots_dir: PathBuf,
+    pub attachments_dir: PathBuf,
     pub config_dir: PathBuf,
 }
 
@@ -48,7 +51,10 @@ impl Config {
             .unwrap_or_else(|| root.join(DEFAULT_LOG_FILENAME));
         let snapshots_dir = non_empty_env(&lookup, ENV_SNAPSHOTS_DIR)
             .map(PathBuf::from)
-            .unwrap_or_else(|| default_snapshots_dir(&db_path));
+            .unwrap_or_else(|| default_derived_dir(&db_path, DEFAULT_SNAPSHOTS_SUFFIX));
+        let attachments_dir = non_empty_env(&lookup, ENV_ATTACHMENTS_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_derived_dir(&db_path, DEFAULT_ATTACHMENTS_SUFFIX));
         let config_dir = non_empty_env(&lookup, ENV_CONFIG_DIR)
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(DEFAULT_CONFIG_DIRNAME));
@@ -59,6 +65,7 @@ impl Config {
             db_path,
             log_path,
             snapshots_dir,
+            attachments_dir,
             config_dir,
         }
     }
@@ -71,13 +78,13 @@ impl Config {
     }
 }
 
-fn default_snapshots_dir(db_path: &Path) -> PathBuf {
+fn default_derived_dir(db_path: &Path, suffix: &str) -> PathBuf {
     let stem = db_path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("harness2000");
-    let folder_name = format!("{stem}{DEFAULT_SNAPSHOTS_SUFFIX}");
+    let folder_name = format!("{stem}{suffix}");
     match db_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(folder_name),
         _ => PathBuf::from(folder_name),
@@ -120,6 +127,7 @@ mod tests {
         assert_eq!(cfg.db_path, root.join(DEFAULT_DB_FILENAME));
         assert_eq!(cfg.log_path, root.join(DEFAULT_LOG_FILENAME));
         assert_eq!(cfg.snapshots_dir, root.join("harness2000_snapshots"));
+        assert_eq!(cfg.attachments_dir, root.join("harness2000_attachments"));
         assert_eq!(cfg.config_dir, root.join(DEFAULT_CONFIG_DIRNAME));
     }
 
@@ -131,6 +139,7 @@ mod tests {
             (ENV_DB_PATH, "/tmp/custom.db"),
             (ENV_LOG_PATH, "/tmp/custom.log"),
             (ENV_SNAPSHOTS_DIR, "/tmp/custom_snaps"),
+            (ENV_ATTACHMENTS_DIR, "/tmp/custom_attachments"),
             (ENV_CONFIG_DIR, "/tmp/custom_config"),
         ]);
         let cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
@@ -142,6 +151,7 @@ mod tests {
         assert_eq!(cfg.db_path, PathBuf::from("/tmp/custom.db"));
         assert_eq!(cfg.log_path, PathBuf::from("/tmp/custom.log"));
         assert_eq!(cfg.snapshots_dir, PathBuf::from("/tmp/custom_snaps"));
+        assert_eq!(cfg.attachments_dir, PathBuf::from("/tmp/custom_attachments"));
         assert_eq!(cfg.config_dir, PathBuf::from("/tmp/custom_config"));
 
         let bad_port_cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
@@ -155,6 +165,10 @@ mod tests {
         assert_eq!(
             bad_port_cfg.snapshots_dir,
             PathBuf::from("/workspace").join("harness2000_snapshots")
+        );
+        assert_eq!(
+            bad_port_cfg.attachments_dir,
+            PathBuf::from("/workspace").join("harness2000_attachments")
         );
         assert_eq!(
             bad_port_cfg.config_dir,

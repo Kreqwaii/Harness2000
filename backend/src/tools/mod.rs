@@ -1,4 +1,5 @@
 pub mod files;
+pub mod images;
 pub mod job_object;
 pub mod powershell;
 pub mod terminal;
@@ -9,7 +10,8 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::snapshots::SnapshotManager;
+use crate::{attachments::AttachmentStore, snapshots::SnapshotManager};
+use images::ToolImageAttachment;
 use job_object::{resolve_tool_path, strip_verbatim_prefix};
 use terminal::TerminalManager;
 
@@ -22,6 +24,7 @@ pub struct ToolContext<'a> {
     pub default_cwd: &'a Path,
     pub terminals: &'a TerminalManager,
     pub snapshots: Option<&'a SnapshotManager>,
+    pub attachments: Option<&'a AttachmentStore>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -31,6 +34,7 @@ pub struct ToolOutcome {
     pub output: String,
     pub is_error: bool,
     pub duration_ms: u64,
+    pub image: Option<ToolImageAttachment>,
 }
 
 /// Returns OpenAI-compatible function tool definitions exposed to the model.
@@ -102,6 +106,20 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["path", "target", "replacement"]
+            }),
+        ),
+        tool_schema(
+            "View_Image",
+            "Inspect a local image file (PNG, JPEG, WEBP, or GIF) by path and make its visual contents available in context.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path or path relative to the active working directory."
+                    }
+                },
+                "required": ["path"]
             }),
         ),
         tool_schema(
@@ -211,10 +229,11 @@ pub fn build_system_prompt(
          {workspace_line}\n\n\
          Tool guidance:\n\
          - Files: use `Read_File`, `Write_File`, and `Edit_File`. Prefer `Edit_File` for targeted changes instead of rewriting large files.\n\
+         - Images: use `View_Image` to inspect PNG, JPEG, WEBP, or GIF image files (such as screenshots or UI captures).\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
-         - Efficiency: batch all independent tool calls (such as multiple `Read_File` or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
+         - Efficiency: batch all independent tool calls (such as multiple `Read_File`, `View_Image`, or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
     let loaded = crate::customizations::load_customizations(config_dir, project_path);
@@ -229,7 +248,7 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
     };
 
     match name {
-        "Read_File" | "Write_File" | "Edit_File" => {
+        "Read_File" | "Write_File" | "Edit_File" | "View_Image" => {
             let Some(raw_path) = args
                 .get("path")
                 .and_then(Value::as_str)
@@ -294,11 +313,13 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 output: err,
                 is_error: true,
                 duration_ms: started.elapsed().as_millis() as u64,
+                image: None,
             };
         }
     };
 
     let backup_ref = ctx.snapshots.map(|s| (s, ctx.chat_id, ctx.turn_seq));
+    let mut image: Option<ToolImageAttachment> = None;
     let (output, is_error) = match name {
         "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
         "Write_File" => {
@@ -306,6 +327,17 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         }
         "Edit_File" => {
             result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args, backup_ref).await)
+        }
+        "View_Image" => {
+            match images::exec_view_image(ctx.default_cwd, &args, ctx.chat_id, ctx.attachments)
+                .await
+            {
+                Ok(res) => {
+                    image = Some(res.attachment);
+                    (res.output, false)
+                }
+                Err(err) => (err, true),
+            }
         }
         "Powershell" => match powershell::exec_powershell(
             ctx.default_cwd,
@@ -332,6 +364,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         output,
         is_error,
         duration_ms: started.elapsed().as_millis() as u64,
+        image,
     }
 }
 
@@ -387,7 +420,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 6);
+        assert_eq!(defs.len(), 7);
 
         let names: Vec<&str> = defs
             .iter()
@@ -399,6 +432,7 @@ mod tests {
                 "Read_File",
                 "Write_File",
                 "Edit_File",
+                "View_Image",
                 "Powershell",
                 "Background_Terminal",
                 "Manage_Terminal",
@@ -420,15 +454,16 @@ mod tests {
             defs[2]["function"]["parameters"]["required"],
             json!(["path", "target", "replacement"])
         );
-        assert_eq!(defs[3]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(defs[3]["function"]["parameters"]["required"], json!(["path"]));
         assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(defs[5]["function"]["parameters"]["required"], json!(["command"]));
         assert_eq!(
-            defs[4]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
+            defs[5]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
             json!(true)
         );
-        assert_eq!(defs[5]["function"]["parameters"]["required"], json!(["action"]));
+        assert_eq!(defs[6]["function"]["parameters"]["required"], json!(["action"]));
         assert_eq!(
-            defs[5]["function"]["parameters"]["properties"]["action"]["enum"],
+            defs[6]["function"]["parameters"]["properties"]["action"]["enum"],
             json!(["read", "kill", "stdin", "list"])
         );
     }
@@ -488,6 +523,14 @@ mod tests {
             summarize_tool_call("Manage_Terminal", r#"{"action":"list"}"#, &cwd),
             "list"
         );
+        assert_eq!(
+            Path::new(&summarize_tool_call(
+                "View_Image",
+                r#"{"path":"assets/shot.png"}"#,
+                &cwd
+            )),
+            Path::new("assets").join("shot.png")
+        );
         assert_eq!(summarize_tool_call("Read_File", "{invalid", &cwd), "");
     }
 
@@ -505,6 +548,7 @@ mod tests {
             "Read_File",
             "Write_File",
             "Edit_File",
+            "View_Image",
             "Powershell",
             "Background_Terminal",
             "Manage_Terminal",
@@ -567,6 +611,7 @@ mod tests {
             default_cwd: &cwd,
             terminals: &terminals,
             snapshots: None,
+            attachments: None,
             cancel_rx,
         };
 

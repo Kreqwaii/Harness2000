@@ -6,13 +6,21 @@ import {
   Copy,
   FilePen,
   FileText,
+  Image as ImageIcon,
   Loader2,
   RotateCcw,
   Settings,
   Terminal,
   Wrench,
 } from 'lucide-react';
-import type { LiveStreamState, LiveTurnBlock, Message, TurnBlock } from '../types';
+import type {
+  LightboxImage,
+  LiveStreamState,
+  LiveTurnBlock,
+  Message,
+  MessageImage,
+  TurnBlock,
+} from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { StageTimer } from './StageTimer';
 
@@ -24,6 +32,7 @@ export interface MessageListProps {
   loading: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
   hasProviders: boolean;
   onOpenSettings: () => void;
 }
@@ -73,6 +82,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
     case 'Write_File':
     case 'Edit_File':
       return <FilePen size={13} aria-hidden="true" />;
+    case 'View_Image':
+      return <ImageIcon size={13} aria-hidden="true" />;
     case 'Powershell':
     case 'Background_Terminal':
     case 'Manage_Terminal':
@@ -233,6 +244,8 @@ interface ToolCallBlockProps {
   isError: boolean;
   durationMs?: number | null;
   isRunning?: boolean;
+  image?: MessageImage | null;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
 const ToolCallBlock = memo(function ToolCallBlock({
@@ -243,6 +256,8 @@ const ToolCallBlock = memo(function ToolCallBlock({
   isError,
   durationMs,
   isRunning,
+  image,
+  onPreviewImages,
 }: ToolCallBlockProps) {
   const [isOpen, setIsOpen] = useState(false);
   const running = isRunning ?? result == null;
@@ -275,6 +290,19 @@ const ToolCallBlock = memo(function ToolCallBlock({
       {isOpen && (
         <div className="tool-body">
           <pre className="tool-pre">{formattedArgs}</pre>
+          {image && (
+            <div className="tool-image-row">
+              <button
+                type="button"
+                className="tool-image-thumb-btn"
+                onClick={() => onPreviewImages([{ src: image.url, alt: image.filename }], 0)}
+                title={image.filename}
+                aria-label={`Preview ${image.filename}`}
+              >
+                <img src={image.url} alt={image.filename} loading="lazy" />
+              </button>
+            </div>
+          )}
           {result != null && (
             <pre className={`tool-pre${isError ? ' error' : ''}`}>
               {result.length > 0 ? result : '(empty output)'}
@@ -326,6 +354,7 @@ interface UserMessageRowProps {
   disabledRewind: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
 const UserMessageRow = memo(function UserMessageRow({
@@ -333,12 +362,39 @@ const UserMessageRow = memo(function UserMessageRow({
   disabledRewind,
   onCopy,
   onRewind,
+  onPreviewImages,
 }: UserMessageRowProps) {
+  const images = msg.images ?? [];
+  const lightboxImages: LightboxImage[] = images.map((img) => ({
+    src: img.url,
+    alt: img.filename,
+  }));
+
   return (
     <div className="message-user">
-      <div className="message-user-bubble">{msg.content}</div>
+      <div className="message-user-bubble">
+        {images.length > 0 && (
+          <div className="message-user-images">
+            {images.map((img, idx) => (
+              <button
+                key={img.id}
+                type="button"
+                className="message-user-img-btn"
+                onClick={() => onPreviewImages(lightboxImages, idx)}
+                title={img.filename}
+                aria-label={`Preview ${img.filename}`}
+              >
+                <img src={img.url} alt={img.filename} loading="lazy" />
+              </button>
+            ))}
+          </div>
+        )}
+        {msg.content.length > 0 && (
+          <div className="message-user-text">{msg.content}</div>
+        )}
+      </div>
       <div className="message-user-actions">
-        <CopyActionButton text={msg.content} onCopy={onCopy} />
+        {msg.content.length > 0 && <CopyActionButton text={msg.content} onCopy={onCopy} />}
         <button
           type="button"
           className="msg-action-btn"
@@ -354,7 +410,11 @@ const UserMessageRow = memo(function UserMessageRow({
   );
 });
 
-function renderPersistedBlocks(msgId: string, blocks: TurnBlock[]) {
+function renderPersistedBlocks(
+  msgId: string,
+  blocks: TurnBlock[],
+  onPreviewImages: (images: LightboxImage[], index: number) => void,
+) {
   return blocks.map((block, idx) => {
     if (block.type === 'thinking') {
       if (block.content.trim().length === 0) return null;
@@ -377,6 +437,8 @@ function renderPersistedBlocks(msgId: string, blocks: TurnBlock[]) {
           result={block.result ?? null}
           isError={block.is_error}
           durationMs={block.duration_ms ?? null}
+          image={block.image ?? null}
+          onPreviewImages={onPreviewImages}
         />
       );
     }
@@ -390,7 +452,11 @@ function renderPersistedBlocks(msgId: string, blocks: TurnBlock[]) {
   });
 }
 
-function renderLiveBlocks(liveStream: LiveStreamState, blocks: LiveTurnBlock[]) {
+function renderLiveBlocks(
+  liveStream: LiveStreamState,
+  blocks: LiveTurnBlock[],
+  onPreviewImages: (images: LightboxImage[], index: number) => void,
+) {
   let lastThinkingIdx = -1;
   let lastContentIdx = -1;
   for (let i = 0; i < blocks.length; i += 1) {
@@ -426,6 +492,8 @@ function renderLiveBlocks(liveStream: LiveStreamState, blocks: LiveTurnBlock[]) 
           isError={block.is_error}
           durationMs={block.duration_ms}
           isRunning={block.result === null}
+          image={block.image ?? null}
+          onPreviewImages={onPreviewImages}
         />
       );
     }
@@ -443,11 +511,13 @@ function renderLiveBlocks(liveStream: LiveStreamState, blocks: LiveTurnBlock[]) 
 interface AssistantMessageRowProps {
   msg: Message;
   onCopy: (text: string) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
 const AssistantMessageRow = memo(function AssistantMessageRow({
   msg,
   onCopy,
+  onPreviewImages,
 }: AssistantMessageRowProps) {
   const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.length > 0;
   const copyText =
@@ -464,7 +534,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   return (
     <div className="message-assistant">
       {hasBlocks ? (
-        renderPersistedBlocks(msg.id, msg.blocks)
+        renderPersistedBlocks(msg.id, msg.blocks, onPreviewImages)
       ) : (
         <>
           {msg.thinking.trim().length > 0 && (
@@ -496,6 +566,7 @@ interface MessageHistoryProps {
   disabledRewind: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
 const MessageHistory = memo(function MessageHistory({
@@ -503,6 +574,7 @@ const MessageHistory = memo(function MessageHistory({
   disabledRewind,
   onCopy,
   onRewind,
+  onPreviewImages,
 }: MessageHistoryProps) {
   return (
     <>
@@ -517,10 +589,18 @@ const MessageHistory = memo(function MessageHistory({
               disabledRewind={disabledRewind}
               onCopy={onCopy}
               onRewind={onRewind}
+              onPreviewImages={onPreviewImages}
             />
           );
         }
-        return <AssistantMessageRow key={msg.id} msg={msg} onCopy={onCopy} />;
+        return (
+          <AssistantMessageRow
+            key={msg.id}
+            msg={msg}
+            onCopy={onCopy}
+            onPreviewImages={onPreviewImages}
+          />
+        );
       })}
     </>
   );
@@ -534,6 +614,7 @@ export function MessageList({
   loading,
   onCopy,
   onRewind,
+  onPreviewImages,
   hasProviders,
   onOpenSettings,
 }: MessageListProps) {
@@ -629,12 +710,13 @@ export function MessageList({
           disabledRewind={effectiveGenerating}
           onCopy={onCopy}
           onRewind={onRewind}
+          onPreviewImages={onPreviewImages}
         />
 
         {liveStream && (
           <div className="message-assistant message-assistant-live">
             {hasLiveBlocks ? (
-              renderLiveBlocks(liveStream, liveStream.blocks)
+              renderLiveBlocks(liveStream, liveStream.blocks, onPreviewImages)
             ) : (
               <>
                 {liveStream.displayedThinking.length > 0 && (
