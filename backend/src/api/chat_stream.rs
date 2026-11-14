@@ -51,10 +51,7 @@ use crate::{
 
 const SSE_CHANNEL_CAPACITY: usize = 256;
 const LLM_CHANNEL_CAPACITY: usize = 256;
-const MAX_TOOL_ITERATIONS: usize = 500;
 const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
-const TOOL_LIMIT_SYSTEM_HINT: &str = "[System Notice: Maximum tool iterations reached for this turn. Do not call any tools; briefly summarize completed work and remaining steps so the user can continue in the next message.]";
-const TOOL_LIMIT_FALLBACK_NOTICE: &str = "[Reached maximum tool iterations for this turn - send a follow-up message to continue.]";
 const ENDED_AFTER_TOOLS_FALLBACK: &str = "[Turn ended after tool execution]";
 
 #[derive(Serialize)]
@@ -1149,13 +1146,7 @@ async fn run_turn_stream_inner(
     let mut content_buf = String::new();
     let mut needs_content_separator = false;
 
-    for iteration in 0..=MAX_TOOL_ITERATIONS {
-        let iter_tools = if iteration < MAX_TOOL_ITERATIONS {
-            Some(tools_schema.clone())
-        } else {
-            llm_messages.push(LlmMessage::user(TOOL_LIMIT_SYSTEM_HINT));
-            None
-        };
+    loop {
         let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
         let cancel_rx = permit.subscribe();
 
@@ -1166,7 +1157,7 @@ async fn run_turn_stream_inner(
             model.to_string(),
             chat.reasoning,
             llm_messages.clone(),
-            iter_tools,
+            Some(tools_schema.clone()),
             Some(chat_id.clone()),
             cancel_rx.clone(),
             llm_tx,
@@ -1303,7 +1294,7 @@ async fn run_turn_stream_inner(
             }
         };
 
-        if !stopped && iteration < MAX_TOOL_ITERATIONS {
+        if !stopped {
             if let Some(calls) = pending_calls.take().filter(|c| !c.is_empty()) {
                 tracker.advance(StageName::RunningTool);
                 send_stage_event(sink, &tracker).await;
@@ -1552,24 +1543,6 @@ async fn run_turn_stream_inner(
             }
         }
 
-        if !stopped && iteration == MAX_TOOL_ITERATIONS && iter_content.trim().is_empty() {
-            let sep_delta = if !content_buf.is_empty() {
-                format!("\n\n{TOOL_LIMIT_FALLBACK_NOTICE}")
-            } else {
-                TOOL_LIMIT_FALLBACK_NOTICE.to_string()
-            };
-            content_buf.push_str(&sep_delta);
-            append_turn_text_block(&mut blocks, false, TOOL_LIMIT_FALLBACK_NOTICE);
-            sink.emit_event(
-                "content",
-                &json!({ "delta": TOOL_LIMIT_FALLBACK_NOTICE }),
-                LiveTurnPatch::Content {
-                    delta: TOOL_LIMIT_FALLBACK_NOTICE,
-                },
-            )
-            .await;
-        }
-
         if stopped {
             state.cancel_title_generation(&chat_id);
         } else {
@@ -1676,13 +1649,6 @@ async fn run_turn_stream_inner(
             stopped,
             content: content_buf,
         };
-    }
-    state
-        .attachments
-        .cleanup_pending_and_files(&turn_tool_attachments)
-        .await;
-    TurnRunResult::Failed {
-        error: "Exceeded maximum tool iterations".to_string(),
     }
 }
 
