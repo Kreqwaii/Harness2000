@@ -46,11 +46,11 @@ interface AggregatedCommEdge {
   isHierarchyPair: boolean;
 }
 
-const SLOT_SIZE = 108;
-const ROOT_DIAMETER = 108;
+const SLOT_SIZE = 104;
+const ROOT_DIAMETER = 104;
 const NODE_DIAMETER = 96;
 const H_GAP = 72;
-const V_GAP = 76;
+const V_GAP = 74;
 const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 1.65;
 
@@ -290,18 +290,15 @@ export const SubagentGraph = memo(function SubagentGraph({
 
   const commEdgeKeys = useMemo(() => new Set(commEdges.map((e) => e.key)), [commEdges]);
 
-  const spawnEdges = useMemo(() => {
+  const spawnLines = useMemo(() => {
     const list: Array<{
       key: string;
-      parent: PositionedNode;
-      node: PositionedNode;
       sx: number;
       sy: number;
       tx: number;
       ty: number;
-      d: string;
       childBusy: boolean;
-      gradId: string;
+      isReadOnly: boolean;
     }> = [];
 
     for (const node of nodes) {
@@ -315,43 +312,28 @@ export const SubagentGraph = memo(function SubagentGraph({
       const ux = dx / dist;
       const uy = dy / dist;
 
-      const startPad = parent.isRoot ? parent.radius + 7 : parent.radius + 3;
-      const endPad = node.radius + 7;
-
-      const sx = parent.cx + ux * startPad;
-      const sy = parent.cy + uy * startPad;
-      const tx = node.cx - ux * endPad;
-      const ty = node.cy - uy * endPad;
-
-      const chord = Math.hypot(tx - sx, ty - sy);
-      const handleLen = Math.min(46, chord * 0.34);
-      const c1x = sx + ux * handleLen * 0.45;
-      const c1y = sy + handleLen;
-      const c2x = tx - ux * handleLen * 0.45;
-      const c2y = ty - handleLen;
-
-      const d = `M ${sx} ${sy} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${tx} ${ty}`;
+      const sx = parent.cx + ux * (parent.radius + 2);
+      const sy = parent.cy + uy * (parent.radius + 2);
+      const tx = node.cx - ux * (node.radius + 6);
+      const ty = node.cy - uy * (node.radius + 6);
       const childBusy =
         Boolean(liveStreamsByChat[node.id]) || node.chat.status === 'generating';
 
       list.push({
         key: `spawn-${parent.id}-${node.id}`,
-        parent,
-        node,
         sx,
         sy,
         tx,
         ty,
-        d,
         childBusy,
-        gradId: `spawn-grad-${parent.id}-${node.id}`,
+        isReadOnly: Boolean(node.chat.read_only),
       });
     }
 
     return list;
   }, [nodes, nodeMap, liveStreamsByChat]);
 
-  const peerArcs = useMemo(() => {
+  const peerLines = useMemo(() => {
     const result: Array<{
       edge: AggregatedCommEdge;
       from: PositionedNode;
@@ -360,46 +342,33 @@ export const SubagentGraph = memo(function SubagentGraph({
       sy: number;
       tx: number;
       ty: number;
-      d: string;
       midX: number;
       midY: number;
-      gradId: string;
     }> = [];
 
-    commEdges.forEach((edge, idx) => {
-      if (edge.isHierarchyPair) return;
+    for (const edge of commEdges) {
+      if (edge.isHierarchyPair) continue;
       const from = nodeMap.get(edge.senderId);
       const to = nodeMap.get(edge.recipientId);
-      if (!from || !to) return;
+      if (!from || !to) continue;
 
       const hasReverse = commEdgeKeys.has(`${edge.recipientId}->${edge.senderId}`);
       const dx = to.cx - from.cx;
       const dy = to.cy - from.cy;
       const dist = Math.hypot(dx, dy) || 1;
-      const nx = -dy / dist;
-      const ny = dx / dist;
-      const bow = hasReverse ? Math.max(26, Math.min(42, dist * 0.22)) : 24;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const nx = -uy;
+      const ny = ux;
 
-      const cx = (from.cx + to.cx) / 2 + nx * bow;
-      const cy = (from.cy + to.cy) / 2 + ny * bow;
+      const offset = hasReverse ? 15 : 0;
+      const alongFrom = Math.sqrt(Math.max(0, from.radius * from.radius - offset * offset));
+      const alongTo = Math.sqrt(Math.max(0, to.radius * to.radius - offset * offset));
 
-      const adx = cx - from.cx;
-      const ady = cy - from.cy;
-      const alen = Math.hypot(adx, ady) || 1;
-      const startPad = from.isRoot ? from.radius + 7 : from.radius + 3;
-      const sx = from.cx + (adx / alen) * startPad;
-      const sy = from.cy + (ady / alen) * startPad;
-
-      const bdx = cx - to.cx;
-      const bdy = cy - to.cy;
-      const blen = Math.hypot(bdx, bdy) || 1;
-      const endPad = to.isRoot ? to.radius + 9 : to.radius + 7;
-      const tx = to.cx + (bdx / blen) * endPad;
-      const ty = to.cy + (bdy / blen) * endPad;
-
-      const d = `M ${sx} ${sy} Q ${cx} ${cy} ${tx} ${ty}`;
-      const midX = 0.25 * sx + 0.5 * cx + 0.25 * tx;
-      const midY = 0.25 * sy + 0.5 * cy + 0.25 * ty;
+      const sx = from.cx + ux * (alongFrom + 2) + nx * offset;
+      const sy = from.cy + uy * (alongFrom + 2) + ny * offset;
+      const tx = to.cx - ux * (alongTo + 6) + nx * offset;
+      const ty = to.cy - uy * (alongTo + 6) + ny * offset;
 
       result.push({
         edge,
@@ -409,12 +378,10 @@ export const SubagentGraph = memo(function SubagentGraph({
         sy,
         tx,
         ty,
-        d,
-        midX,
-        midY,
-        gradId: `comm-grad-${idx}`,
+        midX: (sx + tx) / 2,
+        midY: (sy + ty) / 2,
       });
-    });
+    }
 
     return result;
   }, [commEdges, commEdgeKeys, nodeMap]);
@@ -538,124 +505,96 @@ export const SubagentGraph = memo(function SubagentGraph({
           <defs>
             <marker
               id="arrow-spawn"
-              viewBox="0 0 12 12"
-              refX="8.5"
-              refY="6"
-              markerWidth="7"
-              markerHeight="7"
+              viewBox="0 0 10 10"
+              refX="7"
+              refY="5"
+              markerWidth="4.2"
+              markerHeight="4.2"
               orient="auto-start-reverse"
             >
-              <path d="M 2 2 L 10 6 L 2 10 L 4.5 6 z" fill="rgba(122, 162, 247, 0.95)" />
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7aa2f7" />
+            </marker>
+            <marker
+              id="arrow-spawn-ro"
+              viewBox="0 0 10 10"
+              refX="7"
+              refY="5"
+              markerWidth="4.2"
+              markerHeight="4.2"
+              orient="auto-start-reverse"
+            >
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7dcfff" />
             </marker>
             <marker
               id="arrow-spawn-busy"
-              viewBox="0 0 12 12"
-              refX="8.5"
-              refY="6"
-              markerWidth="7"
-              markerHeight="7"
+              viewBox="0 0 10 10"
+              refX="7"
+              refY="5"
+              markerWidth="4.2"
+              markerHeight="4.2"
               orient="auto-start-reverse"
             >
-              <path d="M 2 2 L 10 6 L 2 10 L 4.5 6 z" fill="#e0af68" />
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e0af68" />
             </marker>
             <marker
               id="arrow-comm"
-              viewBox="0 0 12 12"
-              refX="8.5"
-              refY="6"
-              markerWidth="6.5"
-              markerHeight="6.5"
+              viewBox="0 0 10 10"
+              refX="7"
+              refY="5"
+              markerWidth="4"
+              markerHeight="4"
               orient="auto-start-reverse"
             >
-              <path d="M 2 2 L 10 6 L 2 10 L 4.5 6 z" fill="#bb9af7" />
+              <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#bb9af7" />
             </marker>
-
-            {spawnEdges.map((edge) => (
-              <linearGradient
-                key={edge.gradId}
-                id={edge.gradId}
-                gradientUnits="userSpaceOnUse"
-                x1={edge.sx}
-                y1={edge.sy}
-                x2={edge.tx}
-                y2={edge.ty}
-              >
-                {edge.childBusy ? (
-                  <>
-                    <stop offset="0%" stopColor="#7dcfff" />
-                    <stop offset="100%" stopColor="#e0af68" />
-                  </>
-                ) : edge.node.chat.read_only ? (
-                  <>
-                    <stop offset="0%" stopColor="#7dcfff" />
-                    <stop offset="100%" stopColor="#bb9af7" />
-                  </>
-                ) : (
-                  <>
-                    <stop offset="0%" stopColor="#7dcfff" />
-                    <stop offset="100%" stopColor="#7aa2f7" />
-                  </>
-                )}
-              </linearGradient>
-            ))}
-
-            {peerArcs.map((arc) => (
-              <linearGradient
-                key={arc.gradId}
-                id={arc.gradId}
-                gradientUnits="userSpaceOnUse"
-                x1={arc.sx}
-                y1={arc.sy}
-                x2={arc.tx}
-                y2={arc.ty}
-              >
-                <stop offset="0%" stopColor="#bb9af7" />
-                <stop offset="100%" stopColor="#7dcfff" />
-              </linearGradient>
-            ))}
           </defs>
 
-          {/* Thick flat 2D spawn conduits */}
-          {spawnEdges.map((edge) => (
-            <g key={edge.key}>
-              <path
-                d={edge.d}
-                className={`graph-edge-spawn-sheath${edge.childBusy ? ' active' : ''}`}
-              />
-              <path
-                d={edge.d}
-                className={`graph-edge-spawn-core${edge.childBusy ? ' active' : ''}`}
-                stroke={`url(#${edge.gradId})`}
-                markerEnd={edge.childBusy ? 'url(#arrow-spawn-busy)' : 'url(#arrow-spawn)'}
-              />
-            </g>
+          {/* Thick flat 2D straight spawn lines */}
+          {spawnLines.map((line) => (
+            <line
+              key={line.key}
+              x1={line.sx}
+              y1={line.sy}
+              x2={line.tx}
+              y2={line.ty}
+              className={`graph-edge-spawn${line.childBusy ? ' active' : ''}${
+                line.isReadOnly ? ' ro' : ''
+              }`}
+              markerEnd={
+                line.childBusy
+                  ? 'url(#arrow-spawn-busy)'
+                  : line.isReadOnly
+                    ? 'url(#arrow-spawn-ro)'
+                    : 'url(#arrow-spawn)'
+              }
+            />
           ))}
 
-          {/* Thick flat 2D peer bridges */}
-          {peerArcs.map((arc) => (
-            <g key={arc.edge.key}>
-              <path d={arc.d} className="graph-edge-comm-sheath" />
-              <path
-                d={arc.d}
-                className="graph-edge-comm-core"
-                stroke={`url(#${arc.gradId})`}
-                markerEnd="url(#arrow-comm)"
-              >
-                <title>{`@${arc.from.handle} -> @${arc.to.handle} (${arc.edge.count}): ${arc.edge.lastPreview}`}</title>
-              </path>
-            </g>
+          {/* Thick flat 2D straight peer lines */}
+          {peerLines.map((line) => (
+            <line
+              key={line.edge.key}
+              x1={line.sx}
+              y1={line.sy}
+              x2={line.tx}
+              y2={line.ty}
+              className="graph-edge-comm"
+              markerEnd="url(#arrow-comm)"
+            >
+              <title>{`@${line.from.handle} -> @${line.to.handle} (${line.edge.count}): ${line.edge.lastPreview}`}</title>
+            </line>
           ))}
         </svg>
 
-        {peerArcs.map((arc) => (
+        {peerLines.map((line) => (
           <div
-            key={`pill-${arc.edge.key}`}
+            key={`pill-${line.edge.key}`}
             className="graph-comm-pill tabular-nums"
-            style={{ left: arc.midX, top: arc.midY }}
-            title={`@${arc.from.handle} -> @${arc.to.handle} (${arc.edge.count}): ${arc.edge.lastPreview}`}
+            style={{ left: line.midX, top: line.midY }}
+            title={`@${line.from.handle} -> @${line.to.handle} (${line.edge.count}): ${line.edge.lastPreview}`}
           >
             <MessageSquare size={9} />
-            <span>{arc.edge.count}</span>
+            <span>{line.edge.count}</span>
           </div>
         ))}
 
@@ -755,7 +694,7 @@ export const SubagentGraph = memo(function SubagentGraph({
             <span className="graph-legend-swatch spawn" />
             Spawn
           </span>
-          {peerArcs.length > 0 && (
+          {peerLines.length > 0 && (
             <span className="graph-legend-item">
               <span className="graph-legend-swatch comm" />
               P2P
