@@ -1695,10 +1695,17 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 if r["body"].get("stream") is True
             ]
             second_req_msgs = reqs_ft[1]["body"].get("messages", []) if len(reqs_ft) >= 2 else []
+            first_hdrs = {
+                str(k).lower(): v for k, v in (reqs_ft[0].get("headers", {}) if reqs_ft else {}).items()
+            }
+            session_id_ok = first_hdrs.get("x-session-id") == chat_proj_id
             sig_echo_ok = False
             tool_id_match_ok = False
+            reasoning_echo_ok = False
             for idx_m, m_item in enumerate(second_req_msgs):
                 if m_item.get("role") == "assistant" and isinstance(m_item.get("tool_calls"), list):
+                    if m_item.get("reasoning_content") == "Planning UTF-8 multi-step file operations.":
+                        reasoning_echo_ok = True
                     for tc in m_item["tool_calls"]:
                         if (
                             tc.get("id") == "call_sig_write_1"
@@ -1714,14 +1721,16 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                                     tool_id_match_ok = True
 
             logger.check(
-                "2nd LLM request echoes extra_content thought_signature and matching tool_call_id",
+                "2nd LLM request sends X-Session-Id, intra-turn reasoning_content, extra_content, and tool_call_id",
                 st_ft == 200
                 and err_ft is None
                 and "tool_call_start" in ev_ft_names
                 and "tool_call_result" in ev_ft_names
+                and session_id_ok
+                and reasoning_echo_ok
                 and sig_echo_ok
                 and tool_id_match_ok,
-                f"len_reqs={len(reqs_ft)} sig_echo_ok={sig_echo_ok} tool_id_match_ok={tool_id_match_ok}",
+                f"len_reqs={len(reqs_ft)} session_id_ok={session_id_ok} reasoning_echo_ok={reasoning_echo_ok} sig_echo_ok={sig_echo_ok} tool_id_match_ok={tool_id_match_ok}",
             )
 
             _, detail_ft = http_json(base_url, "GET", f"/api/chats/{chat_proj_id}")

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
 import {
   Check,
   ChevronDown,
@@ -30,6 +30,7 @@ export interface MessageListProps {
 
 const COPY_FEEDBACK_MS = 1800;
 const AUTO_SCROLL_THRESHOLD_PX = 48;
+const DETACH_SCROLL_UP_PX = 4;
 
 function parseTimestamp(raw: string): Date | null {
   if (!raw) return null;
@@ -156,24 +157,56 @@ const CopyActionButton = memo(function CopyActionButton({
 interface ThoughtsBlockProps {
   thinking: string;
   isLiveThinking: boolean;
+  autoScroll?: boolean;
   defaultOpen: boolean;
 }
 
 const ThoughtsBlock = memo(function ThoughtsBlock({
   thinking,
   isLiveThinking,
+  autoScroll,
   defaultOpen,
 }: ThoughtsBlockProps) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
+  const prevScrollTopRef = useRef<number>(0);
 
   const isOpen = manualOpen !== null ? manualOpen : defaultOpen;
+  const shouldAutoScroll = autoScroll ?? isLiveThinking;
+
+  const handleBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (el.scrollTop < prevScrollTopRef.current - 1) {
+      stickToBottomRef.current = distanceFromBottom <= DETACH_SCROLL_UP_PX;
+    } else if (distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX) {
+      stickToBottomRef.current = true;
+    }
+    prevScrollTopRef.current = el.scrollTop;
+  };
+
+  useLayoutEffect(() => {
+    if (!shouldAutoScroll || !isOpen) return;
+    const el = bodyRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
+  }, [thinking, isOpen, shouldAutoScroll]);
 
   return (
     <div className="thoughts-box">
       <button
         type="button"
         className={`thoughts-header${isLiveThinking ? ' active' : ''}`}
-        onClick={() => setManualOpen(!isOpen)}
+        onClick={() => {
+          const nextOpen = !isOpen;
+          if (nextOpen && shouldAutoScroll) {
+            stickToBottomRef.current = true;
+          }
+          setManualOpen(nextOpen);
+        }}
         aria-expanded={isOpen}
       >
         <span>{isLiveThinking ? 'Thinking...' : 'Thoughts'}</span>
@@ -183,7 +216,11 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
           <ChevronRight size={14} aria-hidden="true" />
         )}
       </button>
-      {isOpen && <div className="thoughts-body">{thinking}</div>}
+      {isOpen && (
+        <div className="thoughts-body" ref={bodyRef} onScroll={handleBodyScroll}>
+          {thinking}
+        </div>
+      )}
     </div>
   );
 });
@@ -366,11 +403,14 @@ function renderLiveBlocks(liveStream: LiveStreamState, blocks: LiveTurnBlock[]) 
       if (block.displayedContent.length === 0) return null;
       const isLiveThinking =
         liveStream.activeStage === 'thinking' && idx === lastThinkingIdx;
+      const isAnimatingThinking =
+        isLiveThinking || block.displayedContent.length < block.targetContent.length;
       return (
         <ThoughtsBlock
           key={`${liveStream.totalStartedAtMs}-thinking-${idx}`}
           thinking={block.displayedContent}
           isLiveThinking={isLiveThinking}
+          autoScroll={isAnimatingThinking}
           defaultOpen={isLiveThinking}
         />
       );
@@ -499,19 +539,26 @@ export function MessageList({
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
+  const prevOuterScrollTopRef = useRef<number>(0);
   const prevChatIdRef = useRef<string | null | undefined>(chatId);
   const prevMessageCountRef = useRef<number>(messages.length);
   const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
   const effectiveGenerating = isGenerating ?? liveStream !== null;
 
-  const handleScroll = () => {
+  const handleScroll = (e: UIEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX;
+    if (el.scrollTop < prevOuterScrollTopRef.current - 1) {
+      stickToBottomRef.current = distanceFromBottom <= DETACH_SCROLL_UP_PX;
+    } else if (distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX) {
+      stickToBottomRef.current = true;
+    }
+    prevOuterScrollTopRef.current = el.scrollTop;
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const hasLive = Boolean(liveStream);
     const chatChanged = chatId !== prevChatIdRef.current;
     const grewMessages = messages.length > prevMessageCountRef.current;
@@ -528,6 +575,7 @@ export function MessageList({
     const el = scrollRef.current;
     if (el && stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
+      prevOuterScrollTopRef.current = el.scrollTop;
     }
   }, [
     chatId,
@@ -594,6 +642,10 @@ export function MessageList({
                     key={liveStream.totalStartedAtMs}
                     thinking={liveStream.displayedThinking}
                     isLiveThinking={liveStream.activeStage === 'thinking'}
+                    autoScroll={
+                      liveStream.activeStage === 'thinking' ||
+                      liveStream.displayedThinking.length < liveStream.targetThinking.length
+                    }
                     defaultOpen={
                       liveStream.activeStage === 'thinking' ||
                       liveStream.displayedContent.length === 0

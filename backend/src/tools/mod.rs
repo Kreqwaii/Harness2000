@@ -206,7 +206,8 @@ pub fn build_system_prompt(project_path: Option<&Path>, active_cwd: &Path) -> St
          - Files: use `Read_File`, `Write_File`, and `Edit_File`. Prefer `Edit_File` for targeted changes instead of rewriting large files.\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
-         - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals."
+         - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
+         - Efficiency: batch all independent tool calls (such as multiple `Read_File` or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     )
 }
 

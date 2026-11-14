@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 /// Process creation flag to suppress spawning a visible console window on Windows.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const PS_UTF8_PRELUDE: &str = "$utf8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8;\n";
+const PS_UTF8_PRELUDE: &str = "$ProgressPreference = 'SilentlyContinue'; $utf8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8; $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONUTF8 = '1';\n";
 
 #[cfg(windows)]
 mod imp {
@@ -136,6 +136,14 @@ pub fn encode_powershell_utf8_command(script: &str) -> String {
         utf16_le.extend_from_slice(&unit.to_le_bytes());
     }
     base64::engine::general_purpose::STANDARD.encode(&utf16_le)
+}
+
+/// Builds a `-Command` expression wrapping a UTF-8 Base64 ScriptBlock to avoid PowerShell `-EncodedCommand` CLIXML stderr output.
+pub fn build_powershell_command_expr(script: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    format!(
+        "{PS_UTF8_PRELUDE}& ([ScriptBlock]::Create([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))))"
+    )
 }
 
 /// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for readable display.

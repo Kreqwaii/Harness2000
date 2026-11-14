@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::models::{TerminalStatus, TerminalSummaryDto};
 use crate::tools::job_object::{
-    encode_powershell_utf8_command, resolve_tool_path, strip_verbatim_prefix, WindowsJobObject,
+    build_powershell_command_expr, resolve_tool_path, strip_verbatim_prefix, WindowsJobObject,
 };
 #[cfg(windows)]
 use crate::tools::job_object::CREATE_NO_WINDOW;
@@ -253,7 +253,7 @@ impl TerminalManager {
 
         let id = format!("term-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let cwd_display = strip_verbatim_prefix(&resolved_cwd);
-        let encoded = encode_powershell_utf8_command(&command);
+        let cmd_expr = build_powershell_command_expr(&command);
 
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
@@ -262,10 +262,12 @@ impl TerminalManager {
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-EncodedCommand",
-            &encoded,
+            "-Command",
+            &cmd_expr,
         ])
         .current_dir(&resolved_cwd)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

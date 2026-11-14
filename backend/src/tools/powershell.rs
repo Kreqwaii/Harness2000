@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::tools::job_object::{
-    encode_powershell_utf8_command, resolve_tool_path, strip_verbatim_prefix, WindowsJobObject,
+    build_powershell_command_expr, resolve_tool_path, strip_verbatim_prefix, WindowsJobObject,
     CREATE_NO_WINDOW,
 };
 
@@ -260,7 +260,7 @@ pub async fn exec_powershell(
         return Err("[Stopped by user]".to_string());
     }
 
-    let encoded = encode_powershell_utf8_command(command);
+    let cmd_expr = build_powershell_command_expr(command);
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
         "-NoLogo",
@@ -268,10 +268,12 @@ pub async fn exec_powershell(
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
-        "-EncodedCommand",
-        &encoded,
+        "-Command",
+        &cmd_expr,
     ])
     .current_dir(&resolved_cwd)
+    .env("PYTHONIOENCODING", "utf-8")
+    .env("PYTHONUTF8", "1")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -366,6 +368,7 @@ pub async fn exec_powershell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::job_object::encode_powershell_utf8_command;
     use serde_json::json;
     use std::path::PathBuf;
     use uuid::Uuid;
@@ -561,5 +564,25 @@ mod tests {
 
         assert!(err.contains("timed out after 200ms"), "err was: {err}");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn utf8_piped_command_runs_without_clixml() {
+        let cwd = std::env::temp_dir();
+        let (_tx, rx) = watch::channel(false);
+        let cmd = r#"
+$ProgressPreference = 'Continue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$text = -join ([char]0x041F, [char]0x0440, [char]0x0438, [char]0x0432, [char]0x0435, [char]0x0442)
+"2+2`n$text" | py -c "import sys; print(sys.stdout.encoding, sys.stdin.encoding, [l.strip() for l in sys.stdin])"
+"#;
+        let (out, is_err) = exec_powershell(&cwd, &json!({ "command": cmd }), rx)
+            .await
+            .expect("powershell utf8 test");
+
+        assert!(!is_err, "unexpected error exit: {out}");
+        assert!(!out.contains("#< CLIXML"), "CLIXML leaked into output: {out}");
+        assert!(out.contains("utf-8 utf-8"), "expected utf-8 stdio in python: {out}");
+        assert!(out.contains("Привет"), "expected Cyrillic roundtrip: {out}");
     }
 }

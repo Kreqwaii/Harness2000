@@ -31,6 +31,8 @@ pub struct LlmMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -41,6 +43,7 @@ impl LlmMessage {
         Self {
             role: "system".to_string(),
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         }
@@ -50,6 +53,7 @@ impl LlmMessage {
         Self {
             role: "user".to_string(),
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         }
@@ -59,6 +63,7 @@ impl LlmMessage {
         Self {
             role: "assistant".to_string(),
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         }
@@ -86,15 +91,22 @@ impl LlmMessage {
         Self {
             role: "assistant".to_string(),
             content,
+            reasoning_content: None,
             tool_calls: Some(tool_calls),
             tool_call_id: None,
         }
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|text| !text.is_empty());
+        self
     }
 
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             role: "tool".to_string(),
             content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -360,6 +372,35 @@ pub async fn stream_chat_with_tools(
     reasoning: ReasoningLevel,
     messages: Vec<LlmMessage>,
     tools: Option<Vec<Value>>,
+    cancel_rx: watch::Receiver<bool>,
+    tx: mpsc::Sender<LlmStreamEvent>,
+) {
+    stream_chat_with_tools_and_session(
+        http,
+        base_url,
+        api_key,
+        model,
+        reasoning,
+        messages,
+        tools,
+        None,
+        cancel_rx,
+        tx,
+    )
+    .await;
+}
+
+/// Streams an OpenAI-compatible chat completion with optional tool definitions and sticky session header.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_with_tools_and_session(
+    http: Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    reasoning: ReasoningLevel,
+    messages: Vec<LlmMessage>,
+    tools: Option<Vec<Value>>,
+    session_id: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<LlmStreamEvent>,
 ) {
@@ -412,19 +453,22 @@ pub async fn stream_chat_with_tools(
         waiting_sent.clone(),
     ));
 
+    let mut req_builder = http
+        .post(&url)
+        .bearer_auth(&api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_LENGTH, body_len);
+    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req_builder = req_builder.header("X-Session-Id", sid);
+    }
+
     let response = tokio::select! {
         biased;
         _ = wait_for_cancel(&mut cancel_rx) => {
             let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
             return;
         }
-        res = http
-            .post(&url)
-            .bearer_auth(&api_key)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONTENT_LENGTH, body_len)
-            .body(body)
-            .send() => {
+        res = req_builder.body(body).send() => {
             match res {
                 Ok(resp) => resp,
                 Err(err) => {

@@ -591,7 +591,7 @@ async fn run_turn_stream(
         let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
         let cancel_rx = _permit.subscribe();
 
-        tokio::spawn(client::stream_chat_with_tools(
+        tokio::spawn(client::stream_chat_with_tools_and_session(
             state.http.clone(),
             provider.base_url.clone(),
             provider.api_key.clone(),
@@ -599,10 +599,12 @@ async fn run_turn_stream(
             chat.reasoning,
             llm_messages.clone(),
             iter_tools,
+            Some(chat_id.clone()),
             cancel_rx.clone(),
             llm_tx,
         ));
 
+        let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
 
@@ -656,6 +658,7 @@ async fn run_turn_stream(
                 }
                 LlmStreamEvent::ThinkingDelta(delta) => {
                     thinking_buf.push_str(&delta);
+                    iter_thinking.push_str(&delta);
                     append_text_block(&mut blocks, true, &delta);
                     sink.send_json("thinking", &json!({ "delta": delta })).await;
                 }
@@ -710,78 +713,93 @@ async fn run_turn_stream(
                 send_stage_event(&sink, &tracker).await;
 
                 let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content);
-                llm_messages.push(LlmMessage::assistant_with_tools(iter_content_opt, &calls));
+                let iter_thinking_opt = (!provider.base_url.contains("://api.openai.com")
+                    && !iter_thinking.is_empty())
+                .then_some(iter_thinking);
+                llm_messages.push(
+                    LlmMessage::assistant_with_tools(iter_content_opt, &calls)
+                        .with_reasoning(iter_thinking_opt),
+                );
 
-                for (idx, call) in calls.iter().enumerate() {
-                    if *cancel_rx.borrow() {
-                        stopped = true;
-                        push_stopped_tool_blocks(&mut blocks, &calls[idx..], &active_cwd);
-                        break;
+                if *cancel_rx.borrow() {
+                    stopped = true;
+                    push_stopped_tool_blocks(&mut blocks, &calls, &active_cwd);
+                } else {
+                    for call in &calls {
+                        let summary =
+                            tools::summarize_tool_call(&call.name, &call.arguments, &active_cwd);
+                        blocks.push(TurnBlock::ToolCall {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            summary: summary.clone(),
+                            arguments: call.arguments.clone(),
+                            extra_content: call.extra_content.clone(),
+                            result: None,
+                            is_error: false,
+                            duration_ms: None,
+                        });
+
+                        sink.send_json(
+                            "tool_call_start",
+                            &json!({
+                                "id": call.id,
+                                "name": call.name,
+                                "summary": summary,
+                                "arguments": call.arguments,
+                            }),
+                        )
+                        .await;
                     }
 
-                    let summary = tools::summarize_tool_call(&call.name, &call.arguments, &active_cwd);
-                    blocks.push(TurnBlock::ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        summary: summary.clone(),
-                        arguments: call.arguments.clone(),
-                        extra_content: call.extra_content.clone(),
-                        result: None,
-                        is_error: false,
-                        duration_ms: None,
-                    });
-
-                    sink.send_json(
-                        "tool_call_start",
-                        &json!({
-                            "id": call.id,
-                            "name": call.name,
-                            "summary": summary,
-                            "arguments": call.arguments,
-                        }),
-                    )
+                    let outcomes = futures::future::join_all(calls.iter().map(|call| {
+                        let cancel_rx = cancel_rx.clone();
+                        let chat_id_ref = chat_id.as_str();
+                        let active_cwd_ref = active_cwd.as_path();
+                        let terminals_ref = &state.terminals;
+                        async move {
+                            let tool_ctx = ToolContext {
+                                chat_id: chat_id_ref,
+                                default_cwd: active_cwd_ref,
+                                terminals: terminals_ref,
+                                cancel_rx,
+                            };
+                            tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await
+                        }
+                    }))
                     .await;
 
-                    let tool_ctx = ToolContext {
-                        chat_id: &chat_id,
-                        default_cwd: &active_cwd,
-                        terminals: &state.terminals,
-                        cancel_rx: cancel_rx.clone(),
-                    };
-                    let outcome = tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await;
+                    for (call, outcome) in calls.iter().zip(outcomes) {
+                        if let Some(TurnBlock::ToolCall {
+                            result,
+                            is_error,
+                            duration_ms,
+                            ..
+                        }) = blocks
+                            .iter_mut()
+                            .rev()
+                            .find(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == &call.id))
+                        {
+                            *result = Some(outcome.output.clone());
+                            *is_error = outcome.is_error;
+                            *duration_ms = Some(outcome.duration_ms);
+                        }
 
-                    if let Some(TurnBlock::ToolCall {
-                        result,
-                        is_error,
-                        duration_ms,
-                        ..
-                    }) = blocks
-                        .iter_mut()
-                        .rev()
-                        .find(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == &call.id))
-                    {
-                        *result = Some(outcome.output.clone());
-                        *is_error = outcome.is_error;
-                        *duration_ms = Some(outcome.duration_ms);
+                        sink.send_json(
+                            "tool_call_result",
+                            &json!({
+                                "id": call.id,
+                                "result": outcome.output,
+                                "is_error": outcome.is_error,
+                                "duration_ms": outcome.duration_ms,
+                            }),
+                        )
+                        .await;
+
+                        llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
                     }
-
-                    sink.send_json(
-                        "tool_call_result",
-                        &json!({
-                            "id": call.id,
-                            "result": outcome.output,
-                            "is_error": outcome.is_error,
-                            "duration_ms": outcome.duration_ms,
-                        }),
-                    )
-                    .await;
-
-                    llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
 
                     if *cancel_rx.borrow() {
                         stopped = true;
-                        push_stopped_tool_blocks(&mut blocks, &calls[idx + 1..], &active_cwd);
-                        break;
                     }
                 }
 
