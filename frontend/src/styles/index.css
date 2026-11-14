@@ -791,15 +791,10 @@ button:disabled {
   align-items: center;
   gap: 5px;
   align-self: flex-start;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  border: 1px solid rgba(247, 118, 142, 0.35);
-  color: var(--red);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
 }
 
 /* Message Footer & Hover Actions */
