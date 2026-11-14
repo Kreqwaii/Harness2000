@@ -3366,6 +3366,11 @@ button:disabled {
   animation: orbBreathe 1.4s ease-in-out infinite;
 }
 
+.graph-node-orb.busy:hover,
+.graph-node-orb.busy.selected {
+  animation: none;
+}
+
 .graph-node-orb.busy::after {
   content: '';
   position: absolute;
