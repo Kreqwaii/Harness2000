@@ -129,6 +129,7 @@ mod imp {
 pub use imp::WindowsJobObject;
 
 /// Encodes a PowerShell script as Base64 UTF-16LE with UTF-8 console encoding setup prepended.
+#[cfg(test)]
 pub fn encode_powershell_utf8_command(script: &str) -> String {
     let full_script = format!("{PS_UTF8_PRELUDE}{script}");
     let mut utf16_le = Vec::with_capacity(full_script.len() * 2);

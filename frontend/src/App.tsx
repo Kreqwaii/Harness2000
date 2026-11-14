@@ -244,10 +244,6 @@ export function App() {
     harnessActions.selectProject(id);
   }, []);
 
-  const handleCreateProject = useCallback(async (path: string) => {
-    await harnessActions.createProject(path);
-  }, []);
-
   const handlePickProjectFolder = useCallback(async () => {
     await harnessActions.pickAndCreateProject();
   }, []);
@@ -300,7 +296,6 @@ export function App() {
         onNewChat={handleNewChat}
         onSelectChat={handleSelectChat}
         onSelectProject={handleSelectProject}
-        onCreateProject={handleCreateProject}
         onPickProjectFolder={handlePickProjectFolder}
         onDeleteProject={handleDeleteProject}
         onRenameChat={handleRenameChat}

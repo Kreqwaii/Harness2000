@@ -1,7 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -24,7 +22,6 @@ export interface SidebarProps {
   onNewChat: (projectId?: string | null) => void;
   onSelectChat: (id: string) => void;
   onSelectProject: (id: string | null) => void;
-  onCreateProject: (path: string) => Promise<void> | void;
   onPickProjectFolder: () => Promise<void> | void;
   onDeleteProject: (id: string) => void;
   onRenameChat: (id: string, title: string) => void;
@@ -194,7 +191,6 @@ export const Sidebar = memo(function Sidebar({
   onNewChat,
   onSelectChat,
   onSelectProject,
-  onCreateProject,
   onPickProjectFolder,
   onDeleteProject,
   onRenameChat,
@@ -205,11 +201,9 @@ export const Sidebar = memo(function Sidebar({
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
-  const [showAddProject, setShowAddProject] = useState(false);
-  const [newProjectPath, setNewProjectPath] = useState('');
+  const [pickingProject, setPickingProject] = useState(false);
 
   const editInputRef = useRef<HTMLInputElement | null>(null);
-  const projectInputRef = useRef<HTMLInputElement | null>(null);
   const cancelEditRef = useRef(false);
   const knownProjectIdsRef = useRef<Set<string> | null>(null);
 
@@ -228,11 +222,6 @@ export const Sidebar = memo(function Sidebar({
     editInputRef.current?.focus();
     editInputRef.current?.select();
   }, [editingChatId, collapsed]);
-
-  useEffect(() => {
-    if (!showAddProject || collapsed) return;
-    projectInputRef.current?.focus();
-  }, [showAddProject, collapsed]);
 
   useEffect(() => {
     if (knownProjectIdsRef.current === null) {
@@ -256,8 +245,6 @@ export const Sidebar = memo(function Sidebar({
         }
         return next;
       });
-      setShowAddProject(false);
-      setNewProjectPath('');
     }
   }, [projects]);
 
@@ -317,16 +304,15 @@ export const Sidebar = memo(function Sidebar({
     onDeleteChat(id);
   };
 
-  const handleSubmitNewProject = () => {
-    const trimmed = newProjectPath.trim();
-    if (!trimmed) return;
-    void Promise.resolve(onCreateProject(trimmed))
-      .then(() => {
-        setNewProjectPath('');
-        setShowAddProject(false);
-      })
+  const handleAddProjectClick = () => {
+    if (pickingProject) return;
+    setPickingProject(true);
+    void Promise.resolve(onPickProjectFolder())
       .catch(() => {
         // Error state is handled by the caller
+      })
+      .finally(() => {
+        setPickingProject(false);
       });
   };
 
@@ -366,16 +352,7 @@ export const Sidebar = memo(function Sidebar({
       aria-hidden={collapsed}
     >
       <div className="sidebar-inner">
-        <div className="sidebar-header">
-          <button
-            type="button"
-            className="new-chat-btn"
-            onClick={() => onNewChat(activeProjectId)}
-            tabIndex={collapsed ? -1 : undefined}
-          >
-            <Plus size={15} strokeWidth={2} aria-hidden="true" />
-            <span>New Chat</span>
-          </button>
+        <div className="sidebar-topbar">
           <button
             type="button"
             className="icon-btn sidebar-collapse-btn"
@@ -388,60 +365,33 @@ export const Sidebar = memo(function Sidebar({
           </button>
         </div>
 
+        <div className="sidebar-header">
+          <button
+            type="button"
+            className="new-chat-btn"
+            onClick={() => onNewChat(activeProjectId)}
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <Plus size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span>New Chat</span>
+          </button>
+        </div>
+
         <div className="chat-list">
           <div className="sidebar-section-header">
             <span className="sidebar-section-title">Projects</span>
             <button
               type="button"
               className="sidebar-icon-btn"
-              onClick={() => setShowAddProject((open) => !open)}
+              onClick={handleAddProjectClick}
+              disabled={pickingProject}
               title="Add project"
               aria-label="Add project"
-              aria-expanded={showAddProject}
               tabIndex={collapsed ? -1 : undefined}
             >
               <FolderPlus size={14} aria-hidden="true" />
             </button>
           </div>
-
-          {showAddProject && (
-            <div className="project-add-box">
-              <input
-                ref={projectInputRef}
-                type="text"
-                className="project-path-input"
-                placeholder="Paste folder path..."
-                aria-label="Project folder path"
-                value={newProjectPath}
-                tabIndex={collapsed ? -1 : undefined}
-                onChange={(e) => setNewProjectPath(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleSubmitNewProject();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setNewProjectPath('');
-                    setShowAddProject(false);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="sidebar-icon-btn"
-                onClick={() => {
-                  void Promise.resolve(onPickProjectFolder()).catch(() => {
-                    // Error state is handled by the caller
-                  });
-                }}
-                title="Browse folder"
-                aria-label="Browse folder"
-                tabIndex={collapsed ? -1 : undefined}
-              >
-                <FolderOpen size={14} aria-hidden="true" />
-              </button>
-            </div>
-          )}
 
           {projects.map((project) => {
             const projectChats = chatsByProject.get(project.id) ?? [];
@@ -466,11 +416,8 @@ export const Sidebar = memo(function Sidebar({
                     }
                   }}
                 >
-                  <span className="project-row-chevron" aria-hidden="true">
-                    {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  </span>
                   <span className="project-row-icon" aria-hidden="true">
-                    {isExpanded ? <FolderOpen size={14} /> : <Folder size={14} />}
+                    {isExpanded ? <FolderOpen size={15} /> : <Folder size={15} />}
                   </span>
                   <span className="project-row-name">{project.name}</span>
 
