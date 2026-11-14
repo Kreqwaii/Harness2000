@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
@@ -15,7 +16,10 @@ use tokio::{
 use crate::{
     error::AppError,
     models::GlobalEvent,
-    tools::terminal::{EventCallback, TerminalExitNotice, TerminalManager, WakeupCallback},
+    snapshots::SnapshotManager,
+    tools::terminal::{
+        EventCallback, ExitCallback, TerminalExitNotice, TerminalManager, WakeupCallback,
+    },
 };
 
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
@@ -39,6 +43,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<GlobalEvent>,
     pub terminals: TerminalManager,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<TerminalExitNotice>>>>,
+    pub snapshots: SnapshotManager,
 }
 
 /// RAII guard representing an active generation turn for a single chat.
@@ -49,8 +54,8 @@ pub struct TurnPermit {
 }
 
 impl AppState {
-    /// Creates application state with HTTP client, global event bus, and terminal manager.
-    pub fn new(db: sqlx::SqlitePool) -> Self {
+    /// Creates application state with HTTP client, global event bus, terminal manager, and snapshot manager.
+    pub fn new(db: sqlx::SqlitePool, snapshots_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -77,7 +82,21 @@ impl AppState {
             }
         });
 
-        let terminals = TerminalManager::new(on_event, on_wakeup);
+        let snapshots = SnapshotManager::new(db.clone(), snapshots_dir);
+
+        let exit_snapshots = snapshots.clone();
+        let on_exit: ExitCallback = Arc::new(move |chat_id, turn_seq| {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let snaps = exit_snapshots.clone();
+                handle.spawn(async move {
+                    snaps
+                        .finalize_or_refresh_turn_snapshot(&chat_id, turn_seq)
+                        .await;
+                });
+            }
+        });
+
+        let terminals = TerminalManager::new(on_event, on_wakeup, on_exit);
 
         let state = Self {
             db,
@@ -87,6 +106,7 @@ impl AppState {
             events_tx,
             terminals,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
+            snapshots,
         };
 
         let _ = self_cell.set(state.clone());
@@ -123,6 +143,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(chat_id);
+    }
+
+    /// Drops queued terminal exit notices spawned on `turn_seq >= min_turn_seq`, preserving earlier ones.
+    pub fn clear_pending_wakeups_from_seq(&self, chat_id: &str, min_turn_seq: i64) {
+        let mut guard = self
+            .pending_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(list) = guard.get_mut(chat_id) {
+            list.retain(|notice| notice.turn_seq < min_turn_seq);
+            if list.is_empty() {
+                guard.remove(chat_id);
+            }
+        }
     }
 
     /// Registers an active turn for `chat_id`, returning `Conflict` if one is already running.
@@ -323,13 +357,17 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        AppState::new(pool)
+        AppState::new(
+            pool,
+            std::env::temp_dir().join(format!("h2k_state_test_{}", uuid::Uuid::new_v4())),
+        )
     }
 
     fn sample_notice(id: &str, chat_id: &str) -> TerminalExitNotice {
         TerminalExitNotice {
             id: id.to_string(),
             chat_id: chat_id.to_string(),
+            turn_seq: 1,
             command: "echo hi".to_string(),
             cwd: "C:\\work".to_string(),
             exit_code: 0,

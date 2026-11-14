@@ -1,0 +1,762 @@
+mod file_backups;
+mod git_shadow;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use chrono::Utc;
+use sqlx::SqlitePool;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::error::AppError;
+
+const BACKUPS_SUBDIR: &str = "backups";
+const PROJECTS_SUBDIR: &str = "projects";
+
+#[derive(sqlx::FromRow)]
+struct TurnSnapshotRow {
+    project_id: Option<String>,
+    project_path: Option<String>,
+    before_tree: Option<String>,
+    after_tree: Option<String>,
+    touched_paths_json: String,
+    created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct TurnBackupRow {
+    path_key: String,
+    file_path: String,
+    existed: i64,
+    backup_file: Option<String>,
+}
+
+/// Manages per-turn shadow-git project snapshots and per-file tool backups for exact rewind.
+#[derive(Clone)]
+pub struct SnapshotManager {
+    db: SqlitePool,
+    snapshots_dir: PathBuf,
+    project_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    backup_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+}
+
+impl SnapshotManager {
+    /// Creates a new manager storing shadow git repos and file backups under `snapshots_dir`.
+    pub fn new(db: SqlitePool, snapshots_dir: PathBuf) -> Self {
+        Self {
+            db,
+            snapshots_dir,
+            project_locks: Arc::new(Mutex::new(HashMap::new())),
+            backup_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn backups_root(&self) -> PathBuf {
+        self.snapshots_dir.join(BACKUPS_SUBDIR)
+    }
+
+    fn shadow_repo_dir(&self, project_id: &str) -> PathBuf {
+        self.snapshots_dir.join(PROJECTS_SUBDIR).join(project_id)
+    }
+
+    fn lock_for_project(&self, project_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self
+            .project_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(project_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn lock_for_backup_key(&self, chat_id: &str, seq: i64, path_key: &str) -> Arc<AsyncMutex<()>> {
+        let composite = format!("{chat_id}:{seq}:{path_key}");
+        let mut guard = self
+            .backup_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(composite)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Captures the pre-turn shadow-git tree for a project-bound turn.
+    pub async fn begin_turn_snapshot(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        project_id: Option<&str>,
+        project_path: Option<&Path>,
+    ) {
+        let (Some(pid), Some(proj_path)) = (
+            project_id.map(str::trim).filter(|s| !s.is_empty()),
+            project_path,
+        ) else {
+            return;
+        };
+
+        if !git_shadow::is_safe_project_root(proj_path) {
+            tracing::warn!(
+                chat_id = %chat_id,
+                seq = seq,
+                path = %proj_path.display(),
+                "Skipping shadow snapshot for unsafe root directory"
+            );
+            return;
+        }
+
+        let lock = self.lock_for_project(pid);
+        let _guard = lock.lock().await;
+
+        let shadow_dir = self.shadow_repo_dir(pid);
+        let proj_owned = proj_path.to_path_buf();
+        let captured = tokio::task::spawn_blocking(move || {
+            git_shadow::capture_tree(&shadow_dir, &proj_owned)
+        })
+        .await;
+
+        let before_tree = match captured {
+            Ok(Ok(hash)) => Some(hash),
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    seq = seq,
+                    project_id = %pid,
+                    error = %err,
+                    "Failed capturing pre-turn shadow snapshot"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    seq = seq,
+                    error = %err,
+                    "Shadow snapshot task panicked"
+                );
+                None
+            }
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let proj_str = proj_path.to_string_lossy().into_owned();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO turn_snapshots
+                (chat_id, seq, project_id, project_path, before_tree, after_tree, touched_paths_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, NULL, '[]', ?, ?)
+             ON CONFLICT(chat_id, seq) DO UPDATE SET
+                project_id = excluded.project_id,
+                project_path = excluded.project_path,
+                before_tree = COALESCE(turn_snapshots.before_tree, excluded.before_tree),
+                updated_at = excluded.updated_at",
+        )
+        .bind(chat_id)
+        .bind(seq)
+        .bind(pid)
+        .bind(&proj_str)
+        .bind(&before_tree)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.db)
+        .await
+        {
+            tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed saving pre-turn snapshot");
+        }
+    }
+
+    /// Captures the post-turn shadow-git tree and computes per-chat touched paths,
+    /// also invoked when a background terminal from `seq` exits or is killed on rewind.
+    pub async fn finalize_or_refresh_turn_snapshot(&self, chat_id: &str, seq: i64) {
+        let row = match sqlx::query_as::<_, TurnSnapshotRow>(
+            "SELECT project_id, project_path, before_tree, after_tree, touched_paths_json, created_at
+             FROM turn_snapshots
+             WHERE chat_id = ? AND seq = ?",
+        )
+        .bind(chat_id)
+        .bind(seq)
+        .fetch_optional(&self.db)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed loading turn snapshot");
+                return;
+            }
+        };
+
+        let (Some(pid), Some(proj_str), Some(before_tree)) = (
+            row.project_id.as_deref(),
+            row.project_path.as_deref(),
+            row.before_tree.as_deref(),
+        ) else {
+            return;
+        };
+
+        let proj_path = PathBuf::from(proj_str);
+        if !proj_path.is_dir() {
+            return;
+        }
+
+        let lock = self.lock_for_project(pid);
+        let _guard = lock.lock().await;
+
+        let shadow_dir = self.shadow_repo_dir(pid);
+        let shadow_clone = shadow_dir.clone();
+        let proj_clone = proj_path.clone();
+        let baseline_tree = row
+            .after_tree
+            .clone()
+            .unwrap_or_else(|| before_tree.to_string());
+
+        let git_res = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
+            let current_tree = git_shadow::capture_tree(&shadow_clone, &proj_clone)?;
+            let delta = git_shadow::diff_tree_paths(&shadow_clone, &baseline_tree, &current_tree)?;
+            Ok((current_tree, delta))
+        })
+        .await;
+
+        let (current_tree, delta_paths) = match git_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed capturing post-turn shadow snapshot");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Post-turn snapshot task panicked");
+                return;
+            }
+        };
+
+        let existing_touched: Vec<String> =
+            serde_json::from_str(&row.touched_paths_json).unwrap_or_default();
+        let mut merged: HashSet<String> = existing_touched.into_iter().collect();
+
+        if !delta_paths.is_empty() {
+            let other_chat_paths = self
+                .load_concurrent_other_chat_paths(pid, chat_id, &row.created_at)
+                .await;
+            let own_tool_rel_paths = self
+                .load_own_tool_rel_paths(chat_id, seq, &proj_path)
+                .await;
+
+            for rel in delta_paths {
+                let is_claimed_by_other =
+                    other_chat_paths.contains(&rel) && !own_tool_rel_paths.contains(&rel);
+                if !is_claimed_by_other {
+                    merged.insert(rel);
+                }
+            }
+        }
+
+        let mut sorted: Vec<String> = merged.into_iter().collect();
+        sorted.sort();
+        let touched_json = serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".to_string());
+        let now = Utc::now().to_rfc3339();
+
+        if let Err(err) = sqlx::query(
+            "UPDATE turn_snapshots
+             SET after_tree = ?, touched_paths_json = ?, updated_at = ?
+             WHERE chat_id = ? AND seq = ?",
+        )
+        .bind(&current_tree)
+        .bind(&touched_json)
+        .bind(&now)
+        .bind(chat_id)
+        .bind(seq)
+        .execute(&self.db)
+        .await
+        {
+            tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed updating post-turn snapshot");
+        }
+    }
+
+    /// Saves a pre-modification backup for `Write_File` / `Edit_File` once per `(chat_id, seq, file)`.
+    pub async fn backup_file_before_modify(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        resolved_path: &Path,
+    ) -> Result<(), String> {
+        let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
+        let lock = self.lock_for_backup_key(chat_id, seq, &path_key);
+        let _guard = lock.lock().await;
+
+        let already: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM turn_file_backups WHERE chat_id = ? AND seq = ? AND path_key = ?",
+        )
+        .bind(chat_id)
+        .bind(seq)
+        .bind(&path_key)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| format!("Failed checking file backup state: {e}"))?;
+
+        if already.is_some() {
+            return Ok(());
+        }
+
+        let backups_root = self.backups_root();
+        let (existed, backup_file) =
+            file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await?;
+
+        let id = Uuid::new_v4().to_string();
+        let file_str = clean_path.to_string_lossy().into_owned();
+        let now = Utc::now().to_rfc3339();
+
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO turn_file_backups
+                (id, chat_id, seq, path_key, file_path, existed, backup_file, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(chat_id)
+        .bind(seq)
+        .bind(&path_key)
+        .bind(&file_str)
+        .bind(if existed { 1_i64 } else { 0_i64 })
+        .bind(&backup_file)
+        .bind(&now)
+        .execute(&self.db)
+        .await
+        .map_err(|e| format!("Failed saving file backup record: {e}"))?;
+
+        if res.rows_affected() == 0 {
+            if let Some(fname) = backup_file {
+                file_backups::delete_backup_files(&backups_root, chat_id, &[fname]).await;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Restores files touched by `chat_id` on `seq >= target_seq` unconditionally to their pre-turn state.
+    pub async fn restore_for_rewind(&self, chat_id: &str, target_seq: i64) -> Result<(), AppError> {
+        let snapshots = sqlx::query_as::<_, TurnSnapshotRow>(
+            "SELECT project_id, project_path, before_tree, after_tree, touched_paths_json, created_at
+             FROM turn_snapshots
+             WHERE chat_id = ? AND seq >= ?
+             ORDER BY seq ASC",
+        )
+        .bind(chat_id)
+        .bind(target_seq)
+        .fetch_all(&self.db)
+        .await?;
+
+        let backups = sqlx::query_as::<_, TurnBackupRow>(
+            "SELECT path_key, file_path, existed, backup_file
+             FROM turn_file_backups
+             WHERE chat_id = ? AND seq >= ?
+             ORDER BY seq ASC",
+        )
+        .bind(chat_id)
+        .bind(target_seq)
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut restored_keys: HashSet<String> = HashSet::new();
+        let mut stop_root: Option<PathBuf> = None;
+
+        // Group project snapshots by project_id so each project restores from its earliest before_tree.
+        let mut by_project: Vec<(String, PathBuf, String, Vec<String>)> = Vec::new();
+        let mut proj_index: HashMap<String, usize> = HashMap::new();
+
+        for snap in snapshots {
+            let (Some(pid), Some(proj_str), Some(before_tree)) =
+                (snap.project_id, snap.project_path, snap.before_tree)
+            else {
+                continue;
+            };
+            let proj_path = PathBuf::from(&proj_str);
+            if stop_root.is_none() {
+                stop_root = Some(proj_path.clone());
+            }
+            let touched: Vec<String> =
+                serde_json::from_str(&snap.touched_paths_json).unwrap_or_default();
+
+            if let Some(&idx) = proj_index.get(&pid) {
+                by_project[idx].3.extend(touched);
+            } else {
+                proj_index.insert(pid.clone(), by_project.len());
+                by_project.push((pid, proj_path, before_tree, touched));
+            }
+        }
+
+        for (pid, proj_path, target_before_tree, touched) in by_project {
+            if touched.is_empty() {
+                continue;
+            }
+            let lock = self.lock_for_project(&pid);
+            let _guard = lock.lock().await;
+            let shadow_dir = self.shadow_repo_dir(&pid);
+
+            let keys = tokio::task::spawn_blocking(move || {
+                git_shadow::restore_paths_from_tree(
+                    &shadow_dir,
+                    &proj_path,
+                    &target_before_tree,
+                    &touched,
+                )
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("Snapshot restore task failed: {e}")))?
+            .map_err(AppError::Internal)?;
+
+            restored_keys.extend(keys);
+        }
+
+        let backups_root = self.backups_root();
+        let mut seen_backup_keys = HashSet::new();
+        for backup in backups {
+            if !seen_backup_keys.insert(backup.path_key.clone()) {
+                continue;
+            }
+            if restored_keys.contains(&backup.path_key) {
+                continue;
+            }
+
+            let target = PathBuf::from(&backup.file_path);
+            let root_ref = stop_root
+                .as_deref()
+                .filter(|r| target.starts_with(r));
+
+            file_backups::restore_backup_entry(
+                &backups_root,
+                chat_id,
+                &target,
+                backup.existed != 0,
+                backup.backup_file.as_deref(),
+                root_ref,
+            )
+            .await
+            .map_err(AppError::Internal)?;
+        }
+
+        Ok(())
+    }
+
+    /// Lists backup filenames tied to `chat_id` for `seq >= target_seq` so they can be deleted after DB commit.
+    pub async fn collect_backup_files_from_seq(
+        &self,
+        chat_id: &str,
+        target_seq: i64,
+    ) -> Result<Vec<String>, AppError> {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT backup_file FROM turn_file_backups WHERE chat_id = ? AND seq >= ? AND backup_file IS NOT NULL",
+        )
+        .bind(chat_id)
+        .bind(target_seq)
+        .fetch_all(&self.db)
+        .await?;
+
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    /// Removes specific backup blob files from disk after rewind DB commit.
+    pub async fn cleanup_backup_files(&self, chat_id: &str, files: &[String]) {
+        if files.is_empty() {
+            return;
+        }
+        file_backups::delete_backup_files(&self.backups_root(), chat_id, files).await;
+    }
+
+    /// Removes all stored per-file backup blobs for a deleted chat.
+    pub async fn cleanup_chat_artifacts(&self, chat_id: &str) {
+        file_backups::delete_chat_backup_dir(&self.backups_root(), chat_id).await;
+    }
+
+    /// Removes the shadow-git repository directory when a project is deleted from Harness2000.
+    pub async fn cleanup_project_artifacts(&self, project_id: &str) {
+        let lock = self.lock_for_project(project_id);
+        let _guard = lock.lock().await;
+        let shadow_dir = self.shadow_repo_dir(project_id);
+        if shadow_dir.exists() {
+            let _ = tokio::task::spawn_blocking(move || {
+                git_shadow::remove_dir_all_force(&shadow_dir)
+            })
+            .await;
+        }
+    }
+
+    async fn load_concurrent_other_chat_paths(
+        &self,
+        project_id: &str,
+        own_chat_id: &str,
+        turn_created_at: &str,
+    ) -> HashSet<String> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT touched_paths_json
+             FROM turn_snapshots
+             WHERE project_id = ? AND chat_id != ? AND updated_at >= ?",
+        )
+        .bind(project_id)
+        .bind(own_chat_id)
+        .bind(turn_created_at)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+
+        let mut out = HashSet::new();
+        for json_str in rows {
+            if let Ok(paths) = serde_json::from_str::<Vec<String>>(&json_str) {
+                out.extend(paths);
+            }
+        }
+        out
+    }
+
+    async fn load_own_tool_rel_paths(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        project_path: &Path,
+    ) -> HashSet<String> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT file_path FROM turn_file_backups WHERE chat_id = ? AND seq = ?",
+        )
+        .bind(chat_id)
+        .bind(seq)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+
+        let (_, canon_proj) = file_backups::normalize_backup_target(project_path);
+        let mut out = HashSet::new();
+        for raw in rows {
+            if let Ok(rel) = Path::new(&raw).strip_prefix(&canon_proj) {
+                let normalized = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !normalized.is_empty() {
+                    out.insert(normalized);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::models::ReasoningLevel;
+
+    struct TestEnv {
+        root: PathBuf,
+        pool: SqlitePool,
+        snapshots: SnapshotManager,
+    }
+
+    impl TestEnv {
+        async fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("h2k_snap_test_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&root).expect("create test root");
+            let db_path = root.join("test.db");
+            let pool = db::init_pool(&db_path).await.expect("init pool");
+            let snapshots = SnapshotManager::new(pool.clone(), root.join("snapshots"));
+            Self {
+                root,
+                pool,
+                snapshots,
+            }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = git_shadow::remove_dir_all_force(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn project_rewind_isolates_other_chats_and_restores_manual_edits() {
+        let env = TestEnv::new().await;
+        let project_dir = env.root.join("proj");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        std::fs::write(project_dir.join("a.txt"), "v0\n").expect("write a");
+        std::fs::write(project_dir.join("keep.txt"), "stay\n").expect("write keep");
+
+        let proj = db::projects::create_or_get_project(
+            &env.pool,
+            &project_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .expect("create project");
+
+        let chat1 = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .expect("create chat1");
+        let chat2 = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .expect("create chat2");
+
+        // Chat 1 turn 1 edits a.txt and creates chat1_new.txt.
+        env.snapshots
+            .begin_turn_snapshot(&chat1.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+        env.snapshots
+            .backup_file_before_modify(&chat1.id, 1, &project_dir.join("a.txt"))
+            .await
+            .expect("backup a");
+        std::fs::write(project_dir.join("a.txt"), "v1_from_chat1\n").expect("modify a");
+        std::fs::write(project_dir.join("chat1_new.txt"), "new_c1\n").expect("create c1");
+        env.snapshots
+            .finalize_or_refresh_turn_snapshot(&chat1.id, 1)
+            .await;
+
+        // Chat 2 turn 1 creates b.txt (different chat in same project).
+        env.snapshots
+            .begin_turn_snapshot(&chat2.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+        std::fs::write(project_dir.join("b.txt"), "from_chat2\n").expect("create b");
+        env.snapshots
+            .finalize_or_refresh_turn_snapshot(&chat2.id, 1)
+            .await;
+
+        // User manually edits a.txt after Chat 1 finished.
+        std::fs::write(project_dir.join("a.txt"), "manual_after_chat1\n").expect("manual edit");
+
+        // Rewind Chat 1 to seq 1: a.txt goes back to v0, chat1_new.txt deleted, b.txt & keep.txt untouched!
+        env.snapshots
+            .restore_for_rewind(&chat1.id, 1)
+            .await
+            .expect("restore chat1");
+
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("a.txt")).unwrap(),
+            "v0\n"
+        );
+        assert!(!project_dir.join("chat1_new.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("b.txt")).unwrap(),
+            "from_chat2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_dir.join("keep.txt")).unwrap(),
+            "stay\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn layer2_restores_ignored_and_outside_files_without_project() {
+        let env = TestEnv::new().await;
+        let outside_dir = env.root.join("outside");
+        std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let existing = outside_dir.join("notes.txt");
+        let created = outside_dir.join("sub").join("fresh.txt");
+        std::fs::write(&existing, "before").expect("write existing");
+
+        let chat = db::chats::create_chat(&env.pool, None, "".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        env.snapshots
+            .backup_file_before_modify(&chat.id, 1, &existing)
+            .await
+            .expect("backup existing");
+        std::fs::write(&existing, "turn1_edit").expect("edit existing");
+
+        env.snapshots
+            .backup_file_before_modify(&chat.id, 3, &existing)
+            .await
+            .expect("backup turn3 existing");
+        std::fs::write(&existing, "turn3_edit").expect("edit existing turn3");
+
+        env.snapshots
+            .backup_file_before_modify(&chat.id, 3, &created)
+            .await
+            .expect("backup created");
+        std::fs::create_dir_all(created.parent().unwrap()).unwrap();
+        std::fs::write(&created, "brand_new").expect("write created");
+
+        env.snapshots
+            .restore_for_rewind(&chat.id, 1)
+            .await
+            .expect("restore layer2");
+
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before");
+        assert!(!created.exists());
+    }
+
+    #[tokio::test]
+    async fn project_rewind_handles_crlf_cyrillic_and_deletions() {
+        let env = TestEnv::new().await;
+        let project_dir = env.root.join("proj_cyr");
+        let sub_dir = project_dir.join("папка");
+        std::fs::create_dir_all(&sub_dir).expect("create cyrillic dir");
+
+        let lf_file = sub_dir.join("файл_lf.txt");
+        let crlf_file = sub_dir.join("файл_crlf.txt");
+        let del_target = project_dir.join("will_be_deleted.txt");
+        std::fs::write(&lf_file, b"line1\nline2\n").unwrap();
+        std::fs::write(&crlf_file, b"one\r\ntwo\r\n").unwrap();
+        std::fs::write(&del_target, b"original_content").unwrap();
+
+        let proj = db::projects::create_or_get_project(
+            &env.pool,
+            &project_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .expect("create project");
+        let chat = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .expect("create chat");
+
+        env.snapshots
+            .begin_turn_snapshot(&chat.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+
+        std::fs::write(&lf_file, b"changed\r\n").unwrap();
+        std::fs::write(&crlf_file, b"changed\n").unwrap();
+        std::fs::remove_file(&del_target).unwrap();
+        let nested_new = project_dir.join("new_dir").join("привет.txt");
+        std::fs::create_dir_all(nested_new.parent().unwrap()).unwrap();
+        std::fs::write(&nested_new, b"new").unwrap();
+
+        env.snapshots
+            .finalize_or_refresh_turn_snapshot(&chat.id, 1)
+            .await;
+
+        env.snapshots
+            .restore_for_rewind(&chat.id, 1)
+            .await
+            .expect("restore");
+
+        assert_eq!(std::fs::read(&lf_file).unwrap(), b"line1\nline2\n");
+        assert_eq!(std::fs::read(&crlf_file).unwrap(), b"one\r\ntwo\r\n");
+        assert_eq!(std::fs::read(&del_target).unwrap(), b"original_content");
+        assert!(!nested_new.exists());
+        assert!(!project_dir.join("new_dir").exists());
+    }
+}

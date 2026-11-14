@@ -48,6 +48,7 @@ pub async fn delete_project(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     db::projects::delete_project(&state.db, &id).await?;
+    state.snapshots.cleanup_project_artifacts(&id).await;
     state.broadcast_event(GlobalEvent::ProjectsChanged);
     tracing::info!(project_id = %id, "Deleted project");
     Ok(Json(json!({ "ok": true })))

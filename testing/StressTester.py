@@ -6,12 +6,15 @@ results to TestLogs.txt in the project root on every run.
 """
 
 import argparse
+import contextlib
 import ctypes
 import http.server
 import json
 import os
 import re
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -342,6 +345,8 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_manage_terminal(tool_msgs)
             elif "[CASE:BG_LONG_SURVIVE]" in last_user:
                 self._stream_bg_long_survive(tool_msgs)
+            elif "[CASE:RW_SCRIPT]" in last_user:
+                self._stream_rw_script(last_user, after_user_msgs)
             elif "[CASE:PARALLEL:" in last_user:
                 marker = last_user.split("[CASE:PARALLEL:", 1)[1].split("]", 1)[0]
                 self._stream_parallel(marker)
@@ -674,6 +679,57 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         self._write_flush(_sse_chunk_bytes({"content": "Long background terminal started."}))
         self._write_flush(b"data: [DONE]\n\n")
 
+    def _stream_rw_script(self, last_user: str, after_user_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:RW_SCRIPT]")
+        steps = params.get("steps") or []
+        round_idx = sum(1 for m in after_user_msgs if m.get("role") == "assistant")
+        if round_idx < len(steps):
+            batch = steps[round_idx]
+            time.sleep(0.015)
+            for tc_idx, call in enumerate(batch):
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        tc_idx,
+                        call_id=f"call_rw_{round_idx}_{tc_idx}",
+                        name=call["name"],
+                        arguments=json.dumps(call["args"], ensure_ascii=False),
+                        finish_reason="tool_calls" if tc_idx == len(batch) - 1 else None,
+                    )
+                )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.015)
+        self._write_flush(_sse_chunk_bytes({"content": str(params.get("reply", "Script done."))}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+
+def _rmtree_force(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    for root, dirs, files in os.walk(path, topdown=False):
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+        for name in dirs:
+            dp = os.path.join(root, name)
+            try:
+                os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=False)
+
+
+@contextlib.contextmanager
+def temp_dir_force(prefix: str):
+    path = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield path
+    finally:
+        _rmtree_force(path)
+
 
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -978,13 +1034,14 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
     base_url = f"http://127.0.0.1:{backend_port}"
 
     with (
-        tempfile.TemporaryDirectory(prefix="harness2000_test_") as tmpdir,
-        tempfile.TemporaryDirectory(prefix="harness_proj_a_") as raw_dir_a,
-        tempfile.TemporaryDirectory(prefix="harness_outside_b_") as raw_dir_b,
+        temp_dir_force(prefix="harness2000_test_") as tmpdir,
+        temp_dir_force(prefix="harness_proj_a_") as raw_dir_a,
+        temp_dir_force(prefix="harness_outside_b_") as raw_dir_b,
     ):
         dir_a = os.path.realpath(raw_dir_a)
         dir_b = os.path.realpath(raw_dir_b)
         test_db = os.path.join(tmpdir, "test_harness.db")
+        test_snapshots_dir = os.path.join(tmpdir, "test_harness_snapshots")
         test_log = os.path.join(tmpdir, "test_AppLogs.txt")
         proc_out_path = os.path.join(tmpdir, "backend_stdout.log")
         events_sub: GlobalEventsSubscriber | None = None
@@ -2061,6 +2118,328 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and req_count_after_ui_kill == req_count_before_ui_kill,
                 f"kill_status={ui_kill_code} pid_dead={surv_pid_dead} llm_reqs_before={req_count_before_ui_kill} after={req_count_after_ui_kill}",
             )
+
+            # 9g. Rewind Filesystem, Isolation, Ignored/Outside & Background Terminal Rollback
+            logger.info("\n=== Rewind Filesystem & Terminal Rollback ===")
+            with (
+                temp_dir_force(prefix="harness_rewind_proj_") as raw_rw_proj,
+                temp_dir_force(prefix="harness_rewind_out_") as raw_rw_out,
+            ):
+                rw_proj = os.path.realpath(raw_rw_proj)
+                rw_out = os.path.realpath(raw_rw_out)
+                rw_term_cleanup_ids: list[tuple[str, int]] = []
+                try:
+                    with open(os.path.join(rw_proj, ".gitignore"), "w", encoding="utf-8", newline="\n") as f:
+                        f.write("*.env\n")
+                    rw_env_file = os.path.join(rw_proj, ".env")
+                    with open(rw_env_file, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("SECRET=ORIGINAL\n")
+                    rw_base_file = os.path.join(rw_proj, "base.txt")
+                    with open(rw_base_file, "wb") as f:
+                        f.write(b"orig-1\r\norig-2\r\n")
+                    rw_keep_file = os.path.join(rw_proj, "keep.txt")
+                    with open(rw_keep_file, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("untouched\n")
+
+                    code_prw, proj_rw = http_json(base_url, "POST", "/api/projects", {"path": rw_proj})
+                    proj_rw_id = proj_rw["id"]
+                    _, chat_rw1 = http_json(base_url, "POST", "/api/chats", {"project_id": proj_rw_id})
+                    _, chat_rw2 = http_json(base_url, "POST", "/api/chats", {"project_id": proj_rw_id})
+                    chat_rw1_id = chat_rw1["id"]
+                    chat_rw2_id = chat_rw2["id"]
+
+                    rw_t1_file = os.path.join(rw_proj, "chat1_t1.txt")
+                    rw_a_file = os.path.join(rw_proj, "a.txt")
+                    rw_b_file = os.path.join(rw_proj, "b.txt")
+                    rw_ps_nested = os.path.join(rw_proj, "ps_sub", "nested.txt")
+
+                    # Turn 1 (seq=1) in chat_rw1: create chat1_t1.txt and edit base.txt
+                    p_rw1_t1 = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [
+                                [
+                                    {"name": "Write_File", "args": {"path": rw_t1_file, "content": "turn1-content\n"}},
+                                    {"name": "Edit_File", "args": {"path": rw_base_file, "target": "orig-2", "replacement": "t1-2"}},
+                                ]
+                            ],
+                            "reply": "rw1 turn1 ok",
+                        }
+                    )
+                    st_rw1_1, _, err_rw1_1 = http_sse(
+                        base_url, f"/api/chats/{chat_rw1_id}/send", {"content": p_rw1_t1, "reasoning": "off"}
+                    )
+
+                    # Turn 1 (seq=1) in chat_rw2: create b.txt in same shared project
+                    p_rw2_t1 = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [[{"name": "Write_File", "args": {"path": rw_b_file, "content": "from-chat-2\n"}}]],
+                            "reply": "rw2 turn1 ok",
+                        }
+                    )
+                    st_rw2_1, _, err_rw2_1 = http_sse(
+                        base_url, f"/api/chats/{chat_rw2_id}/send", {"content": p_rw2_t1, "reasoning": "off"}
+                    )
+
+                    # Turn 2 (seq=3) in chat_rw1: write a.txt, edit base.txt, overwrite .env, and run Powershell to add ps_sub/nested.txt & delete chat1_t1.txt
+                    ps_t2_cmd = (
+                        "New-Item -ItemType Directory -Force 'ps_sub' | Out-Null; "
+                        "Set-Content -Path 'ps_sub/nested.txt' -Value 'ps_t2' -NoNewline; "
+                        "Remove-Item -Force 'chat1_t1.txt'"
+                    )
+                    p_rw1_t2 = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [
+                                [
+                                    {"name": "Write_File", "args": {"path": rw_a_file, "content": "from-chat1-turn2\n"}},
+                                    {"name": "Edit_File", "args": {"path": rw_base_file, "target": "t1-2", "replacement": "t2-2"}},
+                                    {"name": "Write_File", "args": {"path": rw_env_file, "content": "SECRET=LEAKED\n"}},
+                                ],
+                                [
+                                    {"name": "Powershell", "args": {"command": ps_t2_cmd}},
+                                ],
+                            ],
+                            "reply": "rw1 turn2 ok",
+                        }
+                    )
+                    st_rw1_2, _, err_rw1_2 = http_sse(
+                        base_url, f"/api/chats/{chat_rw1_id}/send", {"content": p_rw1_t2, "reasoning": "off"}
+                    )
+
+                    # Subsequent manual edit on disk must also be unconditionally reverted on rewind
+                    with open(rw_a_file, "w", encoding="utf-8") as f:
+                        f.write("manual-edit-after-turn2")
+                    with open(rw_base_file, "wb") as f:
+                        f.write(b"manual-trash\n")
+
+                    code_rwt2, resp_rwt2 = http_json(
+                        base_url, "POST", f"/api/chats/{chat_rw1_id}/rewind", {"message_seq": 3}
+                    )
+                    base_bytes_t2 = open(rw_base_file, "rb").read() if os.path.isfile(rw_base_file) else b""
+                    t1_restored = (
+                        open(rw_t1_file, "r", encoding="utf-8").read() == "turn1-content\n"
+                        if os.path.isfile(rw_t1_file)
+                        else False
+                    )
+                    env_restored = (
+                        open(rw_env_file, "r", encoding="utf-8").read() == "SECRET=ORIGINAL\n"
+                        if os.path.isfile(rw_env_file)
+                        else False
+                    )
+                    b_intact = (
+                        open(rw_b_file, "r", encoding="utf-8").read() == "from-chat-2\n"
+                        if os.path.isfile(rw_b_file)
+                        else False
+                    )
+                    keep_intact = (
+                        open(rw_keep_file, "r", encoding="utf-8").read() == "untouched\n"
+                        if os.path.isfile(rw_keep_file)
+                        else False
+                    )
+                    logger.check(
+                        "rewind to turn 2 isolates Chat 2 b.txt, reverts Write/Edit/Powershell/ignored/manual edits, restores deleted files",
+                        code_prw in (200, 201)
+                        and st_rw1_1 == 200 and err_rw1_1 is None
+                        and st_rw2_1 == 200 and err_rw2_1 is None
+                        and st_rw1_2 == 200 and err_rw1_2 is None
+                        and code_rwt2 == 200
+                        and isinstance(resp_rwt2, dict)
+                        and [m.get("seq") for m in resp_rwt2.get("messages", [])] == [1, 2]
+                        and not os.path.exists(rw_a_file)
+                        and not os.path.exists(rw_ps_nested)
+                        and not os.path.exists(os.path.join(rw_proj, "ps_sub"))
+                        and t1_restored
+                        and base_bytes_t2 == b"orig-1\r\nt1-2\r\n"
+                        and env_restored
+                        and b_intact
+                        and keep_intact,
+                        f"code={code_rwt2} base={base_bytes_t2!r} a_exists={os.path.exists(rw_a_file)} t1={t1_restored} env={env_restored} b={b_intact}",
+                    )
+
+                    code_rwt1, _ = http_json(
+                        base_url, "POST", f"/api/chats/{chat_rw1_id}/rewind", {"message_seq": 1}
+                    )
+                    base_bytes_t1 = open(rw_base_file, "rb").read() if os.path.isfile(rw_base_file) else b""
+                    logger.check(
+                        "rewind to turn 1 restores initial CRLF bytes and still preserves Chat 2 b.txt",
+                        code_rwt1 == 200
+                        and not os.path.exists(rw_t1_file)
+                        and base_bytes_t1 == b"orig-1\r\norig-2\r\n"
+                        and os.path.isfile(rw_b_file)
+                        and open(rw_b_file, "r", encoding="utf-8").read() == "from-chat-2\n",
+                        f"code={code_rwt1} base={base_bytes_t1!r} t1_exists={os.path.exists(rw_t1_file)} b_exists={os.path.isfile(rw_b_file)}",
+                    )
+
+                    # Project-less chat outside-project Layer 2 rollback & backup cleanup on chat delete
+                    out_existing = os.path.join(rw_out, "outside_existing.txt")
+                    out_created = os.path.join(rw_out, "outside_created.txt")
+                    out_safe = os.path.join(rw_out, "outside_safe.txt")
+                    with open(out_existing, "wb") as f:
+                        f.write(b"BEFORE_OUTSIDE\r\n")
+                    with open(out_safe, "w", encoding="utf-8", newline="\n") as f:
+                        f.write("SAFE\n")
+
+                    _, chat_noproj = http_json(base_url, "POST", "/api/chats", {})
+                    chat_noproj_id = chat_noproj["id"]
+                    p_noproj = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [
+                                [
+                                    {"name": "Write_File", "args": {"path": out_existing, "content": "AFTER_OUTSIDE"}},
+                                    {"name": "Write_File", "args": {"path": out_created, "content": "NEW_OUTSIDE"}},
+                                ]
+                            ],
+                            "reply": "noproj ok",
+                        }
+                    )
+                    st_np, _, err_np = http_sse(
+                        base_url, f"/api/chats/{chat_noproj_id}/send", {"content": p_noproj, "reasoning": "off"}
+                    )
+                    with open(out_existing, "w", encoding="utf-8") as f:
+                        f.write("MANUAL_OUTSIDE")
+
+                    noproj_backup_dir = os.path.join(test_snapshots_dir, "backups", chat_noproj_id)
+                    backup_dir_existed = os.path.isdir(noproj_backup_dir)
+                    code_rw_np, _ = http_json(
+                        base_url, "POST", f"/api/chats/{chat_noproj_id}/rewind", {"message_seq": 1}
+                    )
+                    del_np_code, _ = http_json(base_url, "DELETE", f"/api/chats/{chat_noproj_id}")
+                    logger.check(
+                        "project-less chat reverts outside-project files via Layer 2 and cleans backup dir on DELETE",
+                        st_np == 200 and err_np is None
+                        and backup_dir_existed
+                        and code_rw_np == 200
+                        and open(out_existing, "rb").read() == b"BEFORE_OUTSIDE\r\n"
+                        and not os.path.exists(out_created)
+                        and open(out_safe, "r", encoding="utf-8").read() == "SAFE\n"
+                        and del_np_code in (200, 204)
+                        and not os.path.exists(noproj_backup_dir),
+                        f"rw={code_rw_np} existed={backup_dir_existed} cleanup={not os.path.exists(noproj_backup_dir)}",
+                    )
+
+                    # Background terminal kill on rewind: keeps earlier-turn terminal alive, releases file lock, suppresses wakeup
+                    _, chat_rwt = http_json(base_url, "POST", "/api/chats", {"project_id": proj_rw_id})
+                    chat_rwt_id = chat_rwt["id"]
+                    p_term_t1 = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [
+                                [
+                                    {
+                                        "name": "Background_Terminal",
+                                        "args": {"command": "Start-Sleep -Seconds 60", "wake_on_exit": True},
+                                    }
+                                ]
+                            ],
+                            "reply": "term1 started",
+                        }
+                    )
+                    st_tt1, _, err_tt1 = http_sse(
+                        base_url, f"/api/chats/{chat_rwt_id}/send", {"content": p_term_t1, "reasoning": "off"}
+                    )
+                    _, terms_t1 = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_rwt_id}")
+                    term1_id = terms_t1[0]["id"] if isinstance(terms_t1, list) and terms_t1 else ""
+                    term1_pid = int(terms_t1[0]["pid"]) if isinstance(terms_t1, list) and terms_t1 else 0
+                    if term1_id:
+                        rw_term_cleanup_ids.append((term1_id, term1_pid))
+
+                    locked_file = os.path.join(rw_proj, "locked_by_t2.txt")
+                    locked_ps = locked_file.replace("'", "''")
+                    lock_cmd = (
+                        f"$f = [System.IO.File]::Open('{locked_ps}', 'Create', 'ReadWrite', 'None'); "
+                        f"$f.Write([byte[]](65,66), 0, 2); $f.Flush(); Start-Sleep -Seconds 60"
+                    )
+                    p_term_t2 = "[CASE:RW_SCRIPT] " + json.dumps(
+                        {
+                            "steps": [
+                                [
+                                    {
+                                        "name": "Background_Terminal",
+                                        "args": {"command": lock_cmd, "wake_on_exit": True},
+                                    }
+                                ]
+                            ],
+                            "reply": "term2 started",
+                        }
+                    )
+                    st_tt2, _, err_tt2 = http_sse(
+                        base_url, f"/api/chats/{chat_rwt_id}/send", {"content": p_term_t2, "reasoning": "off"}
+                    )
+
+                    term2_id = ""
+                    term2_pid = 0
+                    lock_ready_deadline = time.monotonic() + 6.0
+                    while time.monotonic() < lock_ready_deadline:
+                        _, terms_both = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_rwt_id}")
+                        if isinstance(terms_both, list):
+                            t2 = next((t for t in terms_both if t.get("id") != term1_id and t.get("status") == "running"), None)
+                            if t2 is not None:
+                                term2_id = t2["id"]
+                                term2_pid = int(t2["pid"])
+                        if term2_id and os.path.isfile(locked_file) and os.path.getsize(locked_file) >= 2:
+                            break
+                        time.sleep(0.05)
+                    if term2_id:
+                        rw_term_cleanup_ids.append((term2_id, term2_pid))
+
+                    llm_reqs_before_rwt = len(mock_state.snapshot_chats())
+                    code_rwt_kill, _ = http_json(
+                        base_url, "POST", f"/api/chats/{chat_rwt_id}/rewind", {"message_seq": 3}
+                    )
+                    removed_ev = (
+                        events_sub.wait_for(
+                            lambda n, p: n == "terminal_removed"
+                            and isinstance(p, dict)
+                            and p.get("id") == term2_id,
+                            timeout=5.0,
+                        )
+                        if events_sub is not None and term2_id
+                        else None
+                    )
+                    t2_dead = wait_pid_dead(term2_pid, timeout=3.0) if term2_pid else False
+                    time.sleep(0.55)
+                    llm_reqs_after_rwt = len(mock_state.snapshot_chats())
+                    _, terms_after_rw = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_rwt_id}")
+                    t1_still_running = (
+                        isinstance(terms_after_rw, list)
+                        and any(t.get("id") == term1_id and t.get("status") == "running" for t in terms_after_rw)
+                    )
+                    logger.check(
+                        "rewind kills later-turn terminal first, emits terminal_removed, suppresses wakeup, deletes locked file, keeps earlier terminal alive",
+                        st_tt1 == 200 and err_tt1 is None
+                        and st_tt2 == 200 and err_tt2 is None
+                        and bool(term1_id) and bool(term2_id)
+                        and code_rwt_kill == 200
+                        and t2_dead
+                        and removed_ev is not None
+                        and not os.path.exists(locked_file)
+                        and t1_still_running
+                        and is_pid_alive(term1_pid)
+                        and llm_reqs_after_rwt == llm_reqs_before_rwt,
+                        f"rw={code_rwt_kill} t2_dead={t2_dead} removed={removed_ev is not None} locked_gone={not os.path.exists(locked_file)} t1_alive={t1_still_running} reqs={llm_reqs_before_rwt}->{llm_reqs_after_rwt}",
+                    )
+
+                    # Cleanup terminals and verify DELETE /api/projects/:id removes shadow git repo
+                    for tid, tpid in rw_term_cleanup_ids:
+                        http_json(base_url, "DELETE", f"/api/terminals/{tid}")
+                        if tpid:
+                            wait_pid_dead(tpid, timeout=2.0)
+                    rw_term_cleanup_ids.clear()
+
+                    proj_repo_path = os.path.join(test_snapshots_dir, "projects", proj_rw_id)
+                    proj_repo_existed = os.path.isdir(proj_repo_path)
+                    del_prw_code, _ = http_json(base_url, "DELETE", f"/api/projects/{proj_rw_id}")
+                    logger.check(
+                        "DELETE /api/projects/:id removes shadow git repo from snapshots_dir",
+                        proj_repo_existed and del_prw_code in (200, 204) and not os.path.exists(proj_repo_path),
+                        f"existed={proj_repo_existed} del_status={del_prw_code} gone={not os.path.exists(proj_repo_path)}",
+                    )
+                finally:
+                    for tid, tpid in rw_term_cleanup_ids:
+                        try:
+                            http_json(base_url, "DELETE", f"/api/terminals/{tid}")
+                            if tpid:
+                                wait_pid_dead(tpid, timeout=2.0)
+                        except Exception:
+                            pass
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

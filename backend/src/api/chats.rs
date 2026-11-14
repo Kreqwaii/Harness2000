@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use axum::{
     extract::{Path, State},
@@ -11,8 +11,8 @@ use crate::{
     db,
     error::AppError,
     models::{
-        ChatDetailResponse, ChatSummary, CreateChatRequest, ReasoningLevel, RewindRequest,
-        RewindResponse, UpdateChatRequest,
+        ChatDetailResponse, ChatSummary, CreateChatRequest, GlobalEvent, ReasoningLevel,
+        RewindRequest, RewindResponse, UpdateChatRequest,
     },
     state::AppState,
 };
@@ -116,6 +116,7 @@ pub async fn delete_chat(
     state.stop_turn(&id);
     state.cancel_title_generation(&id);
     db::chats::delete_chat(&state.db, &id).await?;
+    state.snapshots.cleanup_chat_artifacts(&id).await;
     tracing::info!(chat_id = %id, "Deleted chat");
     Ok(Json(json!({ "ok": true })))
 }
@@ -133,28 +134,74 @@ pub async fn stop_chat(
     Ok(Json(json!({ "stopped": stopped })))
 }
 
-/// Rewinds chat history back to a user message sequence number if idle.
+/// Rewinds chat history, active turn terminals, and file changes back to a user message sequence number if idle.
 pub async fn rewind_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<RewindRequest>,
 ) -> Result<Json<RewindResponse>, AppError> {
-    if state.is_generating(&id) {
-        return Err(AppError::Conflict(
-            "Cannot rewind while chat is generating".into(),
-        ));
+    let _permit = state.try_begin_turn(&id).map_err(|_| {
+        AppError::Conflict("Cannot rewind while chat is generating".into())
+    })?;
+
+    db::chats::validate_rewind_target(&state.db, &id, req.message_seq).await?;
+
+    let removed_terminals = state
+        .terminals
+        .kill_and_remove_from_seq(&id, req.message_seq)
+        .await;
+    state.clear_pending_wakeups_from_seq(&id, req.message_seq);
+
+    let mut refreshed_seqs = HashSet::new();
+    for (term_id, turn_seq) in &removed_terminals {
+        state.broadcast_event(GlobalEvent::TerminalRemoved {
+            id: term_id.clone(),
+        });
+        if refreshed_seqs.insert(*turn_seq) {
+            state
+                .snapshots
+                .finalize_or_refresh_turn_snapshot(&id, *turn_seq)
+                .await;
+        }
     }
 
+    state
+        .snapshots
+        .restore_for_rewind(&id, req.message_seq)
+        .await?;
+
+    let backup_files = state
+        .snapshots
+        .collect_backup_files_from_seq(&id, req.message_seq)
+        .await?;
+
     let response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
+    state
+        .snapshots
+        .cleanup_backup_files(&id, &backup_files)
+        .await;
+
     if response.messages.is_empty() {
         state.cancel_title_generation(&id);
     }
     tracing::info!(
         chat_id = %id,
         message_seq = req.message_seq,
+        killed_terminals = removed_terminals.len(),
         remaining = response.messages.len(),
-        "Rewound chat messages"
+        "Rewound chat messages and files"
     );
+
+    drop(_permit);
+    let earlier_wakeups = state.take_pending_wakeups(&id);
+    if !earlier_wakeups.is_empty() {
+        tokio::spawn(crate::api::chat_stream::handle_terminal_wakeup_batch(
+            state.clone(),
+            id,
+            earlier_wakeups,
+        ));
+    }
+
     Ok(Json(response))
 }
 

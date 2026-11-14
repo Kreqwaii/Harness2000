@@ -4,11 +4,13 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8377;
 const DEFAULT_DB_FILENAME: &str = "harness2000.db";
 const DEFAULT_LOG_FILENAME: &str = "AppLogs.txt";
+const DEFAULT_SNAPSHOTS_SUFFIX: &str = "_snapshots";
 
 const ENV_HOST: &str = "HARNESS_HOST";
 const ENV_PORT: &str = "HARNESS_PORT";
 const ENV_DB_PATH: &str = "HARNESS_DB_PATH";
 const ENV_LOG_PATH: &str = "HARNESS_LOG_PATH";
+const ENV_SNAPSHOTS_DIR: &str = "HARNESS_SNAPSHOTS_DIR";
 
 /// Runtime configuration loaded from environment variables with workspace defaults.
 #[derive(Debug, Clone)]
@@ -17,6 +19,7 @@ pub struct Config {
     pub port: u16,
     pub db_path: PathBuf,
     pub log_path: PathBuf,
+    pub snapshots_dir: PathBuf,
 }
 
 impl Config {
@@ -40,13 +43,30 @@ impl Config {
         let log_path = non_empty_env(&lookup, ENV_LOG_PATH)
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(DEFAULT_LOG_FILENAME));
+        let snapshots_dir = non_empty_env(&lookup, ENV_SNAPSHOTS_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_snapshots_dir(&db_path));
 
         Self {
             host,
             port,
             db_path,
             log_path,
+            snapshots_dir,
         }
+    }
+}
+
+fn default_snapshots_dir(db_path: &Path) -> PathBuf {
+    let stem = db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("harness2000");
+    let folder_name = format!("{stem}{DEFAULT_SNAPSHOTS_SUFFIX}");
+    match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(folder_name),
+        _ => PathBuf::from(folder_name),
     }
 }
 
@@ -85,6 +105,7 @@ mod tests {
         assert_eq!(cfg.port, DEFAULT_PORT);
         assert_eq!(cfg.db_path, root.join(DEFAULT_DB_FILENAME));
         assert_eq!(cfg.log_path, root.join(DEFAULT_LOG_FILENAME));
+        assert_eq!(cfg.snapshots_dir, root.join("harness2000_snapshots"));
     }
 
     #[test]
@@ -94,6 +115,7 @@ mod tests {
             (ENV_PORT, "9090"),
             (ENV_DB_PATH, "/tmp/custom.db"),
             (ENV_LOG_PATH, "/tmp/custom.log"),
+            (ENV_SNAPSHOTS_DIR, "/tmp/custom_snaps"),
         ]);
         let cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             env.get(k).map(|v| (*v).to_string())
@@ -103,6 +125,7 @@ mod tests {
         assert_eq!(cfg.port, 9090);
         assert_eq!(cfg.db_path, PathBuf::from("/tmp/custom.db"));
         assert_eq!(cfg.log_path, PathBuf::from("/tmp/custom.log"));
+        assert_eq!(cfg.snapshots_dir, PathBuf::from("/tmp/custom_snaps"));
 
         let bad_port_cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             if k == ENV_PORT {
@@ -112,5 +135,9 @@ mod tests {
             }
         });
         assert_eq!(bad_port_cfg.port, DEFAULT_PORT);
+        assert_eq!(
+            bad_port_cfg.snapshots_dir,
+            PathBuf::from("/workspace").join("harness2000_snapshots")
+        );
     }
 }

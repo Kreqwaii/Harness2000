@@ -4,6 +4,7 @@ mod db;
 mod error;
 mod llm;
 mod models;
+mod snapshots;
 mod state;
 mod tools;
 
@@ -23,7 +24,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     );
 
     let pool = db::init_pool(&config.db_path).await?;
-    let state = state::AppState::new(pool);
+    let state = state::AppState::new(pool, config.snapshots_dir.clone());
     let app = api::router(state);
 
     let addr = format!("{}:{}", config.host, config.port);

@@ -9,6 +9,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use crate::snapshots::SnapshotManager;
 use job_object::{resolve_tool_path, strip_verbatim_prefix};
 use terminal::TerminalManager;
 
@@ -17,8 +18,10 @@ const SUMMARY_MAX_CHARS: usize = 90;
 /// Execution context shared across all tool invocations within a chat turn.
 pub struct ToolContext<'a> {
     pub chat_id: &'a str,
+    pub turn_seq: i64,
     pub default_cwd: &'a Path,
     pub terminals: &'a TerminalManager,
+    pub snapshots: Option<&'a SnapshotManager>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -287,10 +290,15 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         }
     };
 
+    let backup_ref = ctx.snapshots.map(|s| (s, ctx.chat_id, ctx.turn_seq));
     let (output, is_error) = match name {
         "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
-        "Write_File" => result_to_outcome(files::exec_write_file(ctx.default_cwd, &args).await),
-        "Edit_File" => result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args).await),
+        "Write_File" => {
+            result_to_outcome(files::exec_write_file(ctx.default_cwd, &args, backup_ref).await)
+        }
+        "Edit_File" => {
+            result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args, backup_ref).await)
+        }
         "Powershell" => match powershell::exec_powershell(
             ctx.default_cwd,
             &args,
@@ -303,7 +311,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         },
         "Background_Terminal" => match ctx
             .terminals
-            .start_terminal(ctx.chat_id, ctx.default_cwd, &args)
+            .start_terminal(ctx.chat_id, ctx.turn_seq, ctx.default_cwd, &args)
         {
             Ok((_summary, message)) => (message, false),
             Err(err) => (err, true),
@@ -504,12 +512,14 @@ mod tests {
     #[tokio::test]
     async fn execute_tool_handles_unknown_tool_and_invalid_json() {
         let cwd = test_cwd();
-        let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}));
+        let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
         let (_tx, cancel_rx) = watch::channel(false);
         let ctx = ToolContext {
             chat_id: "chat-test",
+            turn_seq: 1,
             default_cwd: &cwd,
             terminals: &terminals,
+            snapshots: None,
             cancel_rx,
         };
 

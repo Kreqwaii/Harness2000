@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 use uuid::Uuid;
 
@@ -37,6 +37,7 @@ const READ_CHUNK_BYTES: usize = 4096;
 pub struct TerminalExitNotice {
     pub id: String,
     pub chat_id: String,
+    pub turn_seq: i64,
     pub command: String,
     pub cwd: String,
     pub exit_code: i32,
@@ -49,6 +50,9 @@ pub type EventCallback = Arc<dyn Fn(TerminalSummaryDto) + Send + Sync>;
 
 /// Callback invoked when a terminal finishes naturally and requests an autonomous wakeup.
 pub type WakeupCallback = Arc<dyn Fn(TerminalExitNotice) + Send + Sync>;
+
+/// Callback invoked when a non-wakeup terminal finishes naturally so snapshots can capture its disk changes.
+pub type ExitCallback = Arc<dyn Fn(String, i64) + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct OutputBuffer {
@@ -97,6 +101,7 @@ struct StatusState {
 struct TerminalEntry {
     id: String,
     chat_id: String,
+    turn_seq: i64,
     command: String,
     cwd: String,
     pid: u32,
@@ -109,6 +114,8 @@ struct TerminalEntry {
     output_state: Mutex<OutputBuffer>,
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     suppressed_wakeup: AtomicBool,
+    exit_done_tx: watch::Sender<bool>,
+    exit_done_rx: watch::Receiver<bool>,
     last_event_ms: AtomicU64,
     trailing_emit_scheduled: AtomicBool,
 }
@@ -202,16 +209,18 @@ pub struct TerminalManager {
     next_seq: Arc<AtomicU64>,
     on_event: EventCallback,
     on_wakeup: WakeupCallback,
+    on_exit: ExitCallback,
 }
 
 impl TerminalManager {
-    /// Creates a new manager that emits summary updates through `on_event` and exit notices through `on_wakeup`.
-    pub fn new(on_event: EventCallback, on_wakeup: WakeupCallback) -> Self {
+    /// Creates a new manager that emits summary updates through `on_event`, exit notices through `on_wakeup`, and non-wakeup completions through `on_exit`.
+    pub fn new(on_event: EventCallback, on_wakeup: WakeupCallback, on_exit: ExitCallback) -> Self {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicU64::new(1)),
             on_event,
             on_wakeup,
+            on_exit,
         }
     }
 
@@ -219,6 +228,7 @@ impl TerminalManager {
     pub fn start_terminal(
         &self,
         chat_id: &str,
+        turn_seq: i64,
         default_cwd: &Path,
         args: &Value,
     ) -> Result<(TerminalSummaryDto, String), String> {
@@ -314,10 +324,12 @@ impl TerminalManager {
             });
         }
 
+        let (exit_done_tx, exit_done_rx) = watch::channel(false);
         let created_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let entry = Arc::new(TerminalEntry {
             id: id.clone(),
             chat_id: chat_id.to_string(),
+            turn_seq,
             command: command.clone(),
             cwd: cwd_display.clone(),
             pid,
@@ -334,6 +346,8 @@ impl TerminalManager {
             output_state: Mutex::new(OutputBuffer::default()),
             stdin_tx: Mutex::new(Some(stdin_tx)),
             suppressed_wakeup: AtomicBool::new(false),
+            exit_done_tx,
+            exit_done_rx,
             last_event_ms: AtomicU64::new(0),
             trailing_emit_scheduled: AtomicBool::new(false),
         });
@@ -363,6 +377,7 @@ impl TerminalManager {
         let waiter_entry = Arc::clone(&entry);
         let on_event = Arc::clone(&self.on_event);
         let on_wakeup = Arc::clone(&self.on_wakeup);
+        let on_exit = Arc::clone(&self.on_exit);
         tokio::spawn(async move {
             let exit_code = match child.wait().await {
                 Ok(status) => status.code().unwrap_or(-1),
@@ -402,6 +417,8 @@ impl TerminalManager {
                 }
             };
 
+            let _ = waiter_entry.exit_done_tx.send(true);
+
             if !should_emit_exit {
                 return;
             }
@@ -413,6 +430,7 @@ impl TerminalManager {
                 let notice = TerminalExitNotice {
                     id: waiter_entry.id.clone(),
                     chat_id: waiter_entry.chat_id.clone(),
+                    turn_seq: waiter_entry.turn_seq,
                     command: waiter_entry.command.clone(),
                     cwd: waiter_entry.cwd.clone(),
                     exit_code,
@@ -420,6 +438,8 @@ impl TerminalManager {
                     output: waiter_entry.output_tail(WAKEUP_TAIL_BYTES),
                 };
                 (on_wakeup)(notice);
+            } else {
+                (on_exit)(waiter_entry.chat_id.clone(), waiter_entry.turn_seq);
             }
         });
 
@@ -530,6 +550,68 @@ impl TerminalManager {
             }
             Action::Dismissed => Ok(None),
         }
+    }
+
+    /// Terminates running terminals and removes all terminals belonging to `chat_id` started on `turn_seq >= min_turn_seq`.
+    /// Waits briefly for terminated processes to exit so OS file locks are released before file restoration.
+    pub async fn kill_and_remove_from_seq(
+        &self,
+        chat_id: &str,
+        min_turn_seq: i64,
+    ) -> Vec<(String, i64)> {
+        let removed_entries: Vec<Arc<TerminalEntry>> = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let target_ids: Vec<String> = entries
+                .iter()
+                .filter(|(_, entry)| entry.chat_id == chat_id && entry.turn_seq >= min_turn_seq)
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            target_ids
+                .into_iter()
+                .filter_map(|id| entries.remove(&id))
+                .collect()
+        };
+
+        let mut wait_handles = Vec::new();
+        let mut results = Vec::with_capacity(removed_entries.len());
+
+        for entry in removed_entries {
+            results.push((entry.id.clone(), entry.turn_seq));
+            let mut should_kill = false;
+            {
+                let mut state = entry
+                    .status_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.status == TerminalStatus::Running {
+                    entry.suppressed_wakeup.store(true, Ordering::SeqCst);
+                    state.status = TerminalStatus::Killed;
+                    state.duration_ms = Some(elapsed_ms(&entry.started_instant));
+                    should_kill = true;
+                }
+            }
+            if should_kill {
+                entry.close_stdin();
+                entry.job.terminate();
+                wait_handles.push(entry.exit_done_rx.clone());
+            }
+        }
+
+        for mut rx in wait_handles {
+            if !*rx.borrow() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rx.wait_for(|&done| done),
+                )
+                .await;
+            }
+        }
+
+        results
     }
 
     /// Writes `input` (appending a newline if missing) to a running terminal's stdin channel.
@@ -883,12 +965,14 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
+            Arc::new(|_, _| {}),
         );
 
         let cwd = std::env::temp_dir();
         let (summary, message) = manager
             .start_terminal(
                 "chat-wakeup",
+                1,
                 &cwd,
                 &json!({
                     "command": "Write-Output 'LINE_ONE'; Start-Sleep -Milliseconds 120; Write-Output 'LINE_TWO_FINAL'",
@@ -933,12 +1017,14 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
+            Arc::new(|_, _| {}),
         );
 
         let cwd = std::env::temp_dir();
         let (summary, _) = manager
             .start_terminal(
                 "chat-kill",
+                1,
                 &cwd,
                 &json!({
                     "command": "Write-Output 'RUNNING_NOW'; Start-Sleep -Seconds 30",
@@ -977,12 +1063,14 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
+            Arc::new(|_, _| {}),
         );
 
         let cwd = std::env::temp_dir();
         let (summary, _) = manager
             .start_terminal(
                 "chat-read",
+                1,
                 &cwd,
                 &json!({
                     "command": "Write-Output 'FIRST_BATCH'; [Console]::Out.Flush(); $line = [Console]::ReadLine(); Write-Output \"SECOND_BATCH:$line\"",
@@ -1070,5 +1158,55 @@ mod tests {
             !second_read.contains("FIRST_BATCH"),
             "incremental read must not repeat FIRST_BATCH: {second_read}"
         );
+    }
+
+    #[tokio::test]
+    async fn kill_and_remove_from_seq_keeps_earlier_turns_and_stops_later() {
+        let (event_tx, _event_rx) = tokio_mpsc::unbounded_channel::<TerminalSummaryDto>();
+        let (wakeup_tx, mut wakeup_rx) = tokio_mpsc::unbounded_channel::<TerminalExitNotice>();
+
+        let manager = TerminalManager::new(
+            Arc::new(move |summary| {
+                let _ = event_tx.send(summary);
+            }),
+            Arc::new(move |notice| {
+                let _ = wakeup_tx.send(notice);
+            }),
+            Arc::new(|_, _| {}),
+        );
+
+        let cwd = std::env::temp_dir();
+        let (early, _) = manager
+            .start_terminal(
+                "chat-rewind-term",
+                1,
+                &cwd,
+                &json!({ "command": "Start-Sleep -Seconds 20", "wake_on_exit": true }),
+            )
+            .expect("start early terminal");
+
+        let (later, _) = manager
+            .start_terminal(
+                "chat-rewind-term",
+                3,
+                &cwd,
+                &json!({ "command": "Start-Sleep -Seconds 20", "wake_on_exit": true }),
+            )
+            .expect("start later terminal");
+
+        let removed = manager.kill_and_remove_from_seq("chat-rewind-term", 3).await;
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0], (later.id.clone(), 3));
+
+        let remaining = manager.list_summaries(Some("chat-rewind-term"));
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, early.id);
+        assert_eq!(remaining[0].status, TerminalStatus::Running);
+
+        let wakeup = tokio::time::timeout(Duration::from_millis(300), wakeup_rx.recv()).await;
+        assert!(wakeup.is_err(), "rewound terminal must not emit wakeup");
+
+        let _ = manager.kill_and_remove_from_seq("chat-rewind-term", 1).await;
+        assert!(manager.list_summaries(Some("chat-rewind-term")).is_empty());
     }
 }

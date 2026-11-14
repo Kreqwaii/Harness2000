@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::snapshots::SnapshotManager;
 use crate::tools::job_object::{resolve_tool_path, strip_verbatim_prefix};
 
 const BINARY_PROBE_BYTES: usize = 8192;
@@ -90,7 +91,11 @@ pub async fn exec_read_file(cwd: &Path, args: &Value) -> Result<String, String> 
 }
 
 /// Atomically writes UTF-8 content to a file, creating missing parent directories.
-pub async fn exec_write_file(cwd: &Path, args: &Value) -> Result<String, String> {
+pub async fn exec_write_file(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
     if raw_path.trim().is_empty() {
         return Err("Missing or empty 'path' argument".to_string());
@@ -104,6 +109,12 @@ pub async fn exec_write_file(cwd: &Path, args: &Value) -> Result<String, String>
         if meta.is_dir() {
             return Err(format!("Cannot write '{display_path}': path is a directory"));
         }
+    }
+
+    if let Some((snapshots, chat_id, turn_seq)) = backup {
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, &resolved)
+            .await?;
     }
 
     let parent = resolved
@@ -130,7 +141,11 @@ pub async fn exec_write_file(cwd: &Path, args: &Value) -> Result<String, String>
 }
 
 /// Performs an exact or line-ending-tolerant search-and-replace edit atomically.
-pub async fn exec_edit_file(cwd: &Path, args: &Value) -> Result<String, String> {
+pub async fn exec_edit_file(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
     if raw_path.trim().is_empty() {
         return Err("Missing or empty 'path' argument".to_string());
@@ -156,6 +171,12 @@ pub async fn exec_edit_file(cwd: &Path, args: &Value) -> Result<String, String> 
         .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
 
     let (updated, count) = apply_edit(&original, &target, &replacement, replace_all, &display_path)?;
+
+    if let Some((snapshots, chat_id, turn_seq)) = backup {
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, &resolved)
+            .await?;
+    }
 
     let parent = resolved
         .parent()
@@ -589,6 +610,7 @@ mod tests {
                 "path": "nested/sub/note.txt",
                 "content": "line 1\nline 2\n"
             }),
+            None,
         )
         .await
         .unwrap();
@@ -603,6 +625,7 @@ mod tests {
                 "path": "nested/sub/note.txt",
                 "content": "replaced"
             }),
+            None,
         )
         .await
         .unwrap();
@@ -627,6 +650,7 @@ mod tests {
         let empty_target = exec_edit_file(
             &dir.path,
             &json!({ "path": "code.rs", "target": "", "replacement": "x" }),
+            None,
         )
         .await
         .unwrap_err();
@@ -635,6 +659,7 @@ mod tests {
         let missing = exec_edit_file(
             &dir.path,
             &json!({ "path": "code.rs", "target": "not_here", "replacement": "x" }),
+            None,
         )
         .await
         .unwrap_err();
@@ -647,6 +672,7 @@ mod tests {
                 "target": "fn b() {\n    let x = 1;\n}",
                 "replacement": "fn b() {\n    let x = 2;\n}"
             }),
+            None,
         )
         .await
         .unwrap();
@@ -663,6 +689,7 @@ mod tests {
         let dup_err = exec_edit_file(
             &dir.path,
             &json!({ "path": "dup.txt", "target": "foo", "replacement": "baz" }),
+            None,
         )
         .await
         .unwrap_err();
@@ -676,6 +703,7 @@ mod tests {
                 "replacement": "baz",
                 "replace_all": true
             }),
+            None,
         )
         .await
         .unwrap();

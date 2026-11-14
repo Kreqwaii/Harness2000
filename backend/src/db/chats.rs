@@ -338,14 +338,20 @@ pub async fn insert_message_full(
             None => None,
         };
 
+    let id = Uuid::new_v4().to_string();
+    let created_at = Utc::now().to_rfc3339();
+    let stopped_int: i64 = if stopped { 1 } else { 0 };
+
+    // Write first so SQLite acquires the WAL write lock via busy_timeout before pinning a snapshot.
     let mut tx = pool.begin().await?;
 
-    let chat_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chats WHERE id = ?")
+    let updated = sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
+        .bind(&created_at)
         .bind(chat_id)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await?;
 
-    if chat_exists.is_none() {
+    if updated.rows_affected() == 0 {
         return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
     }
 
@@ -354,10 +360,6 @@ pub async fn insert_message_full(
             .bind(chat_id)
             .fetch_one(&mut *tx)
             .await?;
-
-    let id = Uuid::new_v4().to_string();
-    let created_at = Utc::now().to_rfc3339();
-    let stopped_int: i64 = if stopped { 1 } else { 0 };
 
     sqlx::query(
         "INSERT INTO messages (id, chat_id, seq, role, thinking, content, blocks_json, wakeup_source, timings_json, stopped, created_at)
@@ -376,12 +378,6 @@ pub async fn insert_message_full(
     .bind(&created_at)
     .execute(&mut *tx)
     .await?;
-
-    sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
-        .bind(&created_at)
-        .bind(chat_id)
-        .execute(&mut *tx)
-        .await?;
 
     tx.commit().await?;
 
@@ -424,7 +420,44 @@ pub async fn insert_message(
     .await
 }
 
-/// Deletes the target user message and all subsequent messages, returning remaining history and restored text.
+/// Validates that `chat_id` exists and `message_seq` points to a user message eligible for rewind.
+pub async fn validate_rewind_target(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_seq: i64,
+) -> Result<(), AppError> {
+    let chat_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chats WHERE id = ?")
+        .bind(chat_id)
+        .fetch_optional(pool)
+        .await?;
+
+    if chat_exists.is_none() {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    }
+
+    let target = sqlx::query_as::<_, RewindTargetRow>(
+        "SELECT role, content FROM messages WHERE chat_id = ? AND seq = ?",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        AppError::NotFound(format!(
+            "Message with seq {message_seq} not found in chat '{chat_id}'"
+        ))
+    })?;
+
+    if target.role != "user" {
+        return Err(AppError::BadRequest(
+            "Can only rewind to a user message".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Deletes the target user message and all subsequent messages/snapshots, returning remaining history and restored text.
 pub async fn rewind_messages(
     pool: &SqlitePool,
     chat_id: &str,
@@ -432,12 +465,12 @@ pub async fn rewind_messages(
 ) -> Result<RewindResponse, AppError> {
     let mut tx = pool.begin().await?;
 
-    let chat_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chats WHERE id = ?")
+    let updated = sqlx::query("UPDATE chats SET updated_at = updated_at WHERE id = ?")
         .bind(chat_id)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await?;
 
-    if chat_exists.is_none() {
+    if updated.rows_affected() == 0 {
         return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
     }
 
@@ -461,6 +494,18 @@ pub async fn rewind_messages(
     }
 
     sqlx::query("DELETE FROM messages WHERE chat_id = ? AND seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM turn_snapshots WHERE chat_id = ? AND seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq >= ?")
         .bind(chat_id)
         .bind(message_seq)
         .execute(&mut *tx)
@@ -685,5 +730,40 @@ mod tests {
             Some("terminal:term-abc")
         );
         assert_eq!(rewound.messages[1].blocks, blocks);
+    }
+
+    #[tokio::test]
+    async fn parallel_wal_insert_message_never_hits_busy_snapshot() {
+        let root = std::env::temp_dir().join(format!("h2k_wal_busy_{}", Uuid::new_v4()));
+        let db_path = root.join("wal_test.db");
+        let pool = crate::db::init_pool(&db_path).await.expect("init wal pool");
+
+        let mut handles = Vec::new();
+        for worker_idx in 0..8 {
+            let chat = create_chat(&pool, None, "mock-fast-v1".to_string(), ReasoningLevel::Off, None).await.expect("create chat");
+            let pool_clone = pool.clone();
+            handles.push(tokio::spawn(async move {
+                for msg_idx in 0..12 {
+                    insert_message(
+                        &pool_clone,
+                        &chat.id,
+                        if msg_idx % 2 == 0 { "user" } else { "assistant" },
+                        "",
+                        &format!("worker-{worker_idx}-msg-{msg_idx}"),
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("concurrent wal insert must never return SQLITE_BUSY_SNAPSHOT");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("worker panicked");
+        }
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

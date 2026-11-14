@@ -192,12 +192,12 @@ pub async fn replace_selected_models(
 
     let mut tx = pool.begin().await?;
 
-    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM providers WHERE id = ?")
+    let updated = sqlx::query("UPDATE providers SET created_at = created_at WHERE id = ?")
         .bind(provider_id)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await?;
 
-    if exists.is_none() {
+    if updated.rows_affected() == 0 {
         return Err(AppError::NotFound(format!(
             "Provider '{provider_id}' not found"
         )));
