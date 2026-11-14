@@ -795,6 +795,10 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.stage-timer-live {
+  min-height: 36px;
+}
+
 .stage-timer-pills {
   display: flex;
   align-items: center;
@@ -814,19 +818,6 @@ button:disabled {
   border: 1px solid var(--border);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.stage-pill-done {
-  color: var(--text-primary);
-  border-color: rgba(158, 206, 106, 0.28);
-}
-
-.stage-pill-done svg {
-  color: var(--green);
-}
-
-.stage-pill-done .stage-time {
-  color: var(--cyan);
 }
 
 .stage-pill-active {

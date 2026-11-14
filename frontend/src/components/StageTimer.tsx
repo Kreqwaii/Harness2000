@@ -1,26 +1,31 @@
 import { memo, useEffect, useState } from 'react';
-import { CheckCircle2, Clock, Loader2 } from 'lucide-react';
-import type { LiveStreamState, StageName, TurnTimings } from '../types';
+import { Clock, Loader2 } from 'lucide-react';
+import type { LiveStreamState, StageName, StageTiming, TurnTimings } from '../types';
 
 export interface StageTimerProps {
   live?: LiveStreamState;
   timings?: TurnTimings | null;
 }
 
+type VisibleStageName = Exclude<StageName, 'building_prompt' | 'sending_request'>;
+
 const TICK_INTERVAL_MS = 25;
 
-const STAGE_LABELS: Record<StageName, string> = {
-  building_prompt: 'Building prompt',
-  sending_request: 'Sending request',
+const VISIBLE_STAGE_ORDER: readonly VisibleStageName[] = [
+  'waiting_response',
+  'thinking',
+  'running_tool',
+  'streaming',
+];
+
+const STAGE_LABELS: Record<VisibleStageName, string> = {
   waiting_response: 'Waiting for response',
   thinking: 'Thinking',
   running_tool: 'Running tool',
   streaming: 'Streaming',
 };
 
-const SHORT_STAGE_LABELS: Record<StageName, string> = {
-  building_prompt: 'Building',
-  sending_request: 'Sending',
+const SHORT_STAGE_LABELS: Record<VisibleStageName, string> = {
   waiting_response: 'Waiting',
   thinking: 'Thinking',
   running_tool: 'Tool',
@@ -29,6 +34,24 @@ const SHORT_STAGE_LABELS: Record<StageName, string> = {
 
 function formatSeconds(ms: number): string {
   return `${(Math.max(0, ms) / 1000).toFixed(2)}s`;
+}
+
+function isVisibleStage(stage: StageName | null): stage is VisibleStageName {
+  return stage !== null && stage !== 'building_prompt' && stage !== 'sending_request';
+}
+
+function aggregateVisibleStages(
+  stages: StageTiming[],
+): Array<{ stage: VisibleStageName; durationMs: number }> {
+  const totals = new Map<VisibleStageName, number>();
+  for (const item of stages) {
+    if (!isVisibleStage(item.stage)) continue;
+    totals.set(item.stage, (totals.get(item.stage) ?? 0) + Math.max(0, item.duration_ms));
+  }
+  return VISIBLE_STAGE_ORDER.filter((stage) => totals.has(stage)).map((stage) => ({
+    stage,
+    durationMs: totals.get(stage) ?? 0,
+  }));
 }
 
 export const StageTimer = memo(function StageTimer({ live, timings }: StageTimerProps) {
@@ -44,7 +67,8 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
   }, [isLiveRunning]);
 
   if (live) {
-    const activeElapsedMs = live.activeStage
+    const activeVisibleStage = isVisibleStage(live.activeStage) ? live.activeStage : null;
+    const activeElapsedMs = activeVisibleStage
       ? Math.max(0, nowMs - live.stageStartedAtMs)
       : 0;
     const totalElapsedMs = Math.max(0, nowMs - live.totalStartedAtMs);
@@ -52,19 +76,10 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
     return (
       <div className="stage-timer-live" aria-live="polite">
         <div className="stage-timer-pills">
-          {live.completedStages.map((stageItem, idx) => (
-            <span key={`${stageItem.stage}-${idx}`} className="stage-pill stage-pill-done">
-              <CheckCircle2 size={12} aria-hidden="true" />
-              <span>{stageItem.label || STAGE_LABELS[stageItem.stage]}</span>
-              <span className="stage-time tabular-nums">
-                {formatSeconds(stageItem.duration_ms)}
-              </span>
-            </span>
-          ))}
-          {live.activeStage && (
+          {activeVisibleStage && (
             <span className="stage-pill stage-pill-active">
               <Loader2 size={12} className="spin" aria-hidden="true" />
-              <span>{STAGE_LABELS[live.activeStage]}</span>
+              <span>{STAGE_LABELS[activeVisibleStage]}</span>
               <span className="stage-time tabular-nums">
                 {formatSeconds(activeElapsedMs)}
               </span>
@@ -82,6 +97,8 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
     return null;
   }
 
+  const aggregatedStages = aggregateVisibleStages(timings.stages);
+
   return (
     <div className="timings-bar">
       <span className="timings-total-wrap">
@@ -90,18 +107,18 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
           Total {formatSeconds(timings.total_ms)}
         </span>
       </span>
-      {timings.stages.length > 0 && (
+      {aggregatedStages.length > 0 && (
         <span className="timings-stages">
-          {timings.stages.map((stageItem, idx) => (
+          {aggregatedStages.map((item, idx) => (
             <span
-              key={`${stageItem.stage}-${idx}`}
+              key={item.stage}
               className="timings-stage-item"
-              title={`${stageItem.label || STAGE_LABELS[stageItem.stage]}: ${formatSeconds(stageItem.duration_ms)}`}
+              title={`${STAGE_LABELS[item.stage]}: ${formatSeconds(item.durationMs)}`}
             >
               {idx > 0 && <span className="timings-sep" aria-hidden="true">·</span>}
-              <span>{SHORT_STAGE_LABELS[stageItem.stage] ?? stageItem.label}</span>
+              <span>{SHORT_STAGE_LABELS[item.stage]}</span>
               <span className="stage-time tabular-nums">
-                {formatSeconds(stageItem.duration_ms)}
+                {formatSeconds(item.durationMs)}
               </span>
             </span>
           ))}
