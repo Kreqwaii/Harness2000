@@ -3,6 +3,7 @@ pub mod images;
 pub mod job_object;
 pub mod powershell;
 pub mod search;
+pub mod subagents;
 pub mod terminal;
 
 use std::path::Path;
@@ -11,12 +12,27 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use crate::{attachments::AttachmentStore, snapshots::SnapshotManager};
+use crate::{
+    attachments::AttachmentStore,
+    db::subagents::agent_handle_of,
+    models::{ChatSummary, ProviderDto},
+    snapshots::SnapshotManager,
+    state::AppState,
+};
 use images::ToolImageAttachment;
 use job_object::{resolve_tool_path, strip_verbatim_prefix};
 use terminal::TerminalManager;
 
 const SUMMARY_MAX_CHARS: usize = 90;
+
+/// Swarm metadata injected into an agent's system prompt so it knows its identity, models, and teammates.
+#[derive(Default)]
+pub struct AgentPromptContext<'a> {
+    pub self_chat: Option<&'a ChatSummary>,
+    pub parent_handle: Option<&'a str>,
+    pub providers: &'a [ProviderDto],
+    pub teammates: &'a [ChatSummary],
+}
 
 /// Execution context shared across all tool invocations within a chat turn.
 pub struct ToolContext<'a> {
@@ -26,6 +42,8 @@ pub struct ToolContext<'a> {
     pub terminals: &'a TerminalManager,
     pub snapshots: Option<&'a SnapshotManager>,
     pub attachments: Option<&'a AttachmentStore>,
+    pub state: Option<&'a AppState>,
+    pub chat: Option<&'a ChatSummary>,
     pub cancel_rx: watch::Receiver<bool>,
 }
 
@@ -264,7 +282,166 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 "required": ["action"]
             }),
         ),
+        tool_schema(
+            "Spawn_Subagent",
+            "Dynamically spawn a subagent with its own model, reasoning effort, role instructions, and tool permissions. Multiple Spawn_Subagent calls in a single response run in parallel.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short handle for the subagent (e.g. 'reverser', 'ui-coder', 'log-scout'). Auto-disambiguated if taken."
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Initial task or prompt sent to the subagent."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional role and behavioral instructions for this subagent."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model ID (defaults to your own model; see <agent_network> for configured models)."
+                    },
+                    "provider_id": {
+                        "type": "string",
+                        "description": "Optional provider ID or name (auto-resolved from model if omitted)."
+                    },
+                    "reasoning": {
+                        "type": "string",
+                        "enum": ["off", "low", "medium", "high"],
+                        "description": "Optional reasoning effort level (defaults to your own reasoning level)."
+                    },
+                    "read_only": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, restricts the subagent to read/search/image/communication tools only."
+                    },
+                    "can_spawn": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), allows this subagent to spawn its own child subagents."
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional explicit list of tool names to grant (Send_Agent_Message and List_Agents are always kept enabled)."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), waits for the subagent's turn to finish and returns its output directly. Set false to run it asynchronously in the background (it can message you or teammates freely and wakes you when done)."
+                    }
+                },
+                "required": ["task"]
+            }),
+        ),
+        tool_schema(
+            "Send_Agent_Message",
+            "Send a direct message to any agent in this session ('main', parent, sibling, or child subagent) by @name or ID. Automatically wakes idle recipients.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": "Target agent handle (e.g. 'main', 'reverser', '@reverser') or chat ID."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message content to deliver to the target agent."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When false (default), delivers asynchronously to the recipient's inbox and returns immediately. Set true to wait for the target agent's reply turn."
+                    }
+                },
+                "required": ["to", "message"]
+            }),
+        ),
+        tool_schema(
+            "List_Agents",
+            "List all active agents in the current session ('@main' and all spawned subagents), their models, live statuses, lineage, and recent inter-agent messages.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_recent_messages": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include recent inter-agent communication log entries."
+                    }
+                }
+            }),
+        ),
+        tool_schema(
+            "Stop_Subagent",
+            "Stop an active subagent (and optionally its child subagents) by @name or ID.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Subagent handle or chat ID to stop."
+                    },
+                    "cascade": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Also stop any child subagents spawned beneath the target (default: true)."
+                    }
+                },
+                "required": ["target"]
+            }),
+        ),
     ]
+}
+
+/// Checks whether a specific tool is permitted under a chat's `read_only`, `can_spawn`, and `allowed_tools` settings.
+pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -> bool {
+    let Some(chat) = chat else {
+        return true;
+    };
+
+    if matches!(tool_name, "Send_Agent_Message" | "List_Agents") {
+        return true;
+    }
+
+    if !chat.can_spawn && matches!(tool_name, "Spawn_Subagent" | "Stop_Subagent") {
+        return false;
+    }
+
+    if chat.read_only
+        && matches!(
+            tool_name,
+            "Write_File"
+                | "Edit_File"
+                | "Powershell"
+                | "Background_Terminal"
+                | "Manage_Terminal"
+        )
+    {
+        return false;
+    }
+
+    if let Some(ref allowed) = chat.allowed_tools {
+        return allowed
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(tool_name));
+    }
+
+    true
+}
+
+/// Returns filtered OpenAI tool definitions matching `chat`'s configured subagent permissions.
+pub fn openai_tool_definitions_for_chat(chat: Option<&ChatSummary>) -> Vec<Value> {
+    openai_tool_definitions()
+        .into_iter()
+        .filter(|def| {
+            def["function"]["name"]
+                .as_str()
+                .is_some_and(|name| is_tool_permitted_for_chat(chat, name))
+        })
+        .collect()
 }
 
 fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
@@ -279,10 +456,26 @@ fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 /// Builds the system prompt describing the Windows environment, active workspace, tool rules, and loaded customizations.
+#[cfg(test)]
 pub fn build_system_prompt(
     config_dir: Option<&Path>,
     project_path: Option<&Path>,
     active_cwd: &Path,
+) -> String {
+    build_agent_system_prompt(
+        config_dir,
+        project_path,
+        active_cwd,
+        &AgentPromptContext::default(),
+    )
+}
+
+/// Builds the full system prompt including inherited global/project rules and live subagent swarm context.
+pub fn build_agent_system_prompt(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+    agent_ctx: &AgentPromptContext<'_>,
 ) -> String {
     let cwd_display = strip_verbatim_prefix(active_cwd);
     let workspace_line = match project_path {
@@ -306,12 +499,98 @@ pub fn build_system_prompt(
          - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
-         - Efficiency: batch all independent tool calls (such as multiple `Read_File`, `View_Image`, `Grep`, `Find_Files`, or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
+         - Subagents & swarm collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously in the background). Any agent can message any other agent (`@main`, parent, peer, or child) via `Send_Agent_Message` (waking idle agents automatically) and inspect teammates via `List_Agents`.\n\
+         - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Image`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
+
+    append_agent_network_section(&mut prompt, agent_ctx);
 
     let loaded = crate::customizations::load_customizations(config_dir, project_path);
     crate::customizations::append_prompt_sections(&mut prompt, &loaded);
     prompt
+}
+
+fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_>) {
+    if ctx.self_chat.is_none() && ctx.providers.is_empty() && ctx.teammates.is_empty() {
+        return;
+    }
+
+    prompt.push_str("\n\n<agent_network>\n");
+
+    if let Some(chat) = ctx.self_chat {
+        let self_handle = agent_handle_of(chat);
+        if chat.parent_chat_id.is_none() {
+            prompt.push_str(&format!(
+                "Identity: You are `@main` (root orchestrator, id: `{}`, model: `{}`, reasoning: `{}`).\n",
+                chat.id,
+                chat.model,
+                chat.reasoning.as_str()
+            ));
+        } else {
+            let parent = ctx.parent_handle.unwrap_or("main");
+            prompt.push_str(&format!(
+                "Identity: You are subagent `@{self_handle}` (id: `{}`, spawned by `@{parent}`, model: `{}`, reasoning: `{}`).\n",
+                chat.id,
+                chat.model,
+                chat.reasoning.as_str()
+            ));
+            if chat.read_only || !chat.can_spawn {
+                prompt.push_str(&format!(
+                    "Permissions: read_only={}, can_spawn={}.\n",
+                    chat.read_only, chat.can_spawn
+                ));
+            }
+            if !chat.agent_role.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "Assigned role / instructions:\n{}\n",
+                    chat.agent_role.trim()
+                ));
+            }
+            prompt.push_str(
+                "Communication: You can talk directly to `@main`, your parent, or any other subagent using `Send_Agent_Message`. If the user writes to you directly in your side chat, answer them directly.\n",
+            );
+        }
+    }
+
+    if !ctx.providers.is_empty() {
+        prompt.push_str("Configured providers & models available for `Spawn_Subagent`:\n");
+        for prov in ctx.providers {
+            let models_list = if prov.selected_models.is_empty() {
+                "(any model supported by endpoint)".to_string()
+            } else {
+                prov.selected_models.join(", ")
+            };
+            prompt.push_str(&format!(
+                "- Provider `{}` (id: `{}`): {}\n",
+                prov.name, prov.id, models_list
+            ));
+        }
+    }
+
+    if !ctx.teammates.is_empty() {
+        prompt.push_str("Active agents in this session:\n");
+        for mate in ctx.teammates {
+            let handle = agent_handle_of(mate);
+            let is_self = ctx.self_chat.is_some_and(|s| s.id == mate.id);
+            let role_preview = if mate.parent_chat_id.is_none() {
+                "root orchestrator".to_string()
+            } else if mate.agent_role.trim().is_empty() {
+                "subagent".to_string()
+            } else {
+                mate.agent_role.trim().chars().take(72).collect()
+            };
+            prompt.push_str(&format!(
+                "- `@{handle}` (id: `{}`, model: `{}`, status: `{}`, role: {}){}\n",
+                mate.id,
+                mate.model,
+                mate.status,
+                role_preview,
+                if is_self { " [YOU]" } else { "" }
+            ));
+        }
+    }
+
+    prompt.push_str("</agent_network>");
 }
 
 fn format_display_path(cwd: &Path, raw_path: &str) -> String {
@@ -412,6 +691,70 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 (true, true) => String::new(),
             }
         }
+        "Spawn_Subagent" => {
+            let handle = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty());
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+            let mode = if wait { "" } else { " (async)" };
+            match (handle, model) {
+                (Some(h), Some(m)) => truncate_chars(&format!("@{h} · {m}{mode}"), SUMMARY_MAX_CHARS),
+                (Some(h), None) => truncate_chars(&format!("@{h}{mode}"), SUMMARY_MAX_CHARS),
+                (None, Some(m)) => truncate_chars(&format!("{m}{mode}"), SUMMARY_MAX_CHARS),
+                (None, None) => {
+                    let task = args
+                        .get("task")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    truncate_chars(&task, SUMMARY_MAX_CHARS)
+                }
+            }
+        }
+        "Send_Agent_Message" => {
+            let to = args
+                .get("to")
+                .or_else(|| args.get("target"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agent");
+            let preview = args
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if preview.is_empty() {
+                format!("-> @{to}")
+            } else {
+                truncate_chars(&format!("-> @{to}: {preview}"), SUMMARY_MAX_CHARS)
+            }
+        }
+        "List_Agents" => "session swarm".to_string(),
+        "Stop_Subagent" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            if target.is_empty() {
+                String::new()
+            } else {
+                format!("@{target}")
+            }
+        }
         _ => String::new(),
     }
 }
@@ -431,6 +774,15 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             };
         }
     };
+
+    if !is_tool_permitted_for_chat(ctx.chat, name) {
+        return ToolOutcome {
+            output: format!("Tool '{name}' is not permitted for this subagent"),
+            is_error: true,
+            duration_ms: started.elapsed().as_millis() as u64,
+            image: None,
+        };
+    }
 
     let backup_ref = ctx.snapshots.map(|s| (s, ctx.chat_id, ctx.turn_seq));
     let mut image: Option<ToolImageAttachment> = None;
@@ -477,6 +829,46 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             Err(err) => (err, true),
         },
         "Manage_Terminal" => result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args)),
+        "Spawn_Subagent" => match ctx.state {
+            Some(app_state) => match subagents::exec_spawn_subagent(
+                app_state,
+                ctx.chat_id,
+                &args,
+                ctx.cancel_rx.clone(),
+            )
+            .await
+            {
+                Ok((out, is_err)) => (out, is_err),
+                Err(err) => (err, true),
+            },
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        "Send_Agent_Message" => match ctx.state {
+            Some(app_state) => match subagents::exec_send_agent_message(
+                app_state,
+                ctx.chat_id,
+                &args,
+                ctx.cancel_rx.clone(),
+            )
+            .await
+            {
+                Ok((out, is_err)) => (out, is_err),
+                Err(err) => (err, true),
+            },
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        "List_Agents" => match ctx.state {
+            Some(app_state) => {
+                result_to_outcome(subagents::exec_list_agents(app_state, ctx.chat_id, &args).await)
+            }
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        "Stop_Subagent" => match ctx.state {
+            Some(app_state) => {
+                result_to_outcome(subagents::exec_stop_subagent(app_state, ctx.chat_id, &args).await)
+            }
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
         _ => (format!("Unknown tool: {name}"), true),
     };
 
@@ -526,6 +918,7 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ReasoningLevel;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -540,7 +933,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 13);
 
         let names: Vec<&str> = defs
             .iter()
@@ -558,6 +951,10 @@ mod tests {
                 "Powershell",
                 "Background_Terminal",
                 "Manage_Terminal",
+                "Spawn_Subagent",
+                "Send_Agent_Message",
+                "List_Agents",
+                "Stop_Subagent",
             ]
         );
 
@@ -589,6 +986,46 @@ mod tests {
         assert_eq!(
             defs[8]["function"]["parameters"]["properties"]["action"]["enum"],
             json!(["read", "kill", "stdin", "list"])
+        );
+        assert_eq!(defs[9]["function"]["parameters"]["required"], json!(["task"]));
+        assert_eq!(
+            defs[10]["function"]["parameters"]["required"],
+            json!(["to", "message"])
+        );
+        assert!(defs[11]["function"]["parameters"].get("required").is_none());
+        assert_eq!(defs[12]["function"]["parameters"]["required"], json!(["target"]));
+    }
+
+    #[test]
+    fn subagent_tool_permission_filtering_respects_flags_and_preserves_comms() {
+        let restricted = ChatSummary {
+            id: "sub-1".to_string(),
+            title: "@scout".to_string(),
+            project_id: None,
+            provider_id: None,
+            model: "gemini-3.5-flash-lite".to_string(),
+            reasoning: ReasoningLevel::Off,
+            status: "idle".to_string(),
+            root_chat_id: Some("root-1".to_string()),
+            parent_chat_id: Some("root-1".to_string()),
+            agent_name: Some("scout".to_string()),
+            agent_role: "Scout".to_string(),
+            read_only: true,
+            can_spawn: false,
+            allowed_tools: Some(vec!["Read_File".to_string(), "Write_File".to_string()]),
+            spawned_on_root_seq: Some(1),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let filtered = openai_tool_definitions_for_chat(Some(&restricted));
+        let names: Vec<&str> = filtered
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Read_File", "Send_Agent_Message", "List_Agents"]
         );
     }
 
@@ -664,6 +1101,22 @@ mod tests {
             "*.rs"
         );
         assert_eq!(summarize_tool_call("Find_Files", r#"{}"#, &cwd), ".");
+        assert_eq!(
+            summarize_tool_call(
+                "Spawn_Subagent",
+                r#"{"name":"reverser","model":"gemini-4-argon-high","task":"inspect","wait":false}"#,
+                &cwd
+            ),
+            "@reverser · gemini-4-argon-high (async)"
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "Send_Agent_Message",
+                r#"{"to":"@main","message":"Found root cause in parser"}"#,
+                &cwd
+            ),
+            "-> @main: Found root cause in parser"
+        );
         assert_eq!(summarize_tool_call("Read_File", "{invalid", &cwd), "");
     }
 
@@ -687,6 +1140,9 @@ mod tests {
             "Powershell",
             "Background_Terminal",
             "Manage_Terminal",
+            "Spawn_Subagent",
+            "Send_Agent_Message",
+            "List_Agents",
         ] {
             assert!(with_project.contains(name));
         }
@@ -747,6 +1203,8 @@ mod tests {
             terminals: &terminals,
             snapshots: None,
             attachments: None,
+            state: None,
+            chat: None,
             cancel_rx,
         };
 

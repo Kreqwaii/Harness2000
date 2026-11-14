@@ -1,6 +1,7 @@
 pub mod chats;
 pub mod projects;
 pub mod providers;
+pub mod subagents;
 
 use std::path::Path;
 use std::time::Duration;

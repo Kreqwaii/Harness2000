@@ -28,7 +28,8 @@ struct TurnSnapshotRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct TurnBackupRow {
+struct MultiTurnBackupRow {
+    chat_id: String,
     path_key: String,
     file_path: String,
     existed: i64,
@@ -339,28 +340,73 @@ impl SnapshotManager {
     }
 
     /// Restores files touched by `chat_id` on `seq >= target_seq` unconditionally to their pre-turn state.
+    #[cfg(test)]
     pub async fn restore_for_rewind(&self, chat_id: &str, target_seq: i64) -> Result<(), AppError> {
-        let snapshots = sqlx::query_as::<_, TurnSnapshotRow>(
-            "SELECT project_id, project_path, before_tree, after_tree, touched_paths_json, created_at
-             FROM turn_snapshots
-             WHERE chat_id = ? AND seq >= ?
-             ORDER BY seq ASC",
-        )
-        .bind(chat_id)
-        .bind(target_seq)
-        .fetch_all(&self.db)
-        .await?;
+        self.restore_multi_chat_rewind(&[(chat_id.to_string(), target_seq)])
+            .await
+    }
 
-        let backups = sqlx::query_as::<_, TurnBackupRow>(
-            "SELECT path_key, file_path, existed, backup_file
-             FROM turn_file_backups
-             WHERE chat_id = ? AND seq >= ?
-             ORDER BY seq ASC",
-        )
-        .bind(chat_id)
-        .bind(target_seq)
-        .fetch_all(&self.db)
-        .await?;
+    /// Restores files touched across one or more `(chat_id, min_seq)` targets (root chat + rewound/deleted subagents)
+    /// ordered globally by creation timestamp so every file returns to its earliest pre-turn state.
+    pub async fn restore_multi_chat_rewind(
+        &self,
+        targets: &[(String, i64)],
+    ) -> Result<(), AppError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+
+        let mut snapshots = Vec::new();
+        for (cid, min_seq) in targets {
+            let mut rows = sqlx::query_as::<_, TurnSnapshotRow>(
+                "SELECT project_id, project_path, before_tree, after_tree, touched_paths_json, created_at
+                 FROM turn_snapshots
+                 WHERE chat_id = ? AND seq >= ?
+                 ORDER BY seq ASC",
+            )
+            .bind(cid)
+            .bind(*min_seq)
+            .fetch_all(&self.db)
+            .await?;
+            snapshots.append(&mut rows);
+        }
+        snapshots.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+        let mut backups_with_ts: Vec<(String, MultiTurnBackupRow)> = Vec::new();
+        for (cid, min_seq) in targets {
+            #[derive(sqlx::FromRow)]
+            struct TimedBackupRow {
+                chat_id: String,
+                path_key: String,
+                file_path: String,
+                existed: i64,
+                backup_file: Option<String>,
+                created_at: String,
+            }
+            let rows = sqlx::query_as::<_, TimedBackupRow>(
+                "SELECT chat_id, path_key, file_path, existed, backup_file, created_at
+                 FROM turn_file_backups
+                 WHERE chat_id = ? AND seq >= ?
+                 ORDER BY seq ASC",
+            )
+            .bind(cid)
+            .bind(*min_seq)
+            .fetch_all(&self.db)
+            .await?;
+            for r in rows {
+                backups_with_ts.push((
+                    r.created_at,
+                    MultiTurnBackupRow {
+                        chat_id: r.chat_id,
+                        path_key: r.path_key,
+                        file_path: r.file_path,
+                        existed: r.existed,
+                        backup_file: r.backup_file,
+                    },
+                ));
+            }
+        }
+        backups_with_ts.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut restored_keys: HashSet<String> = HashSet::new();
         let mut stop_root: Option<PathBuf> = None;
@@ -415,7 +461,7 @@ impl SnapshotManager {
 
         let backups_root = self.backups_root();
         let mut seen_backup_keys = HashSet::new();
-        for backup in backups {
+        for (_, backup) in backups_with_ts {
             if !seen_backup_keys.insert(backup.path_key.clone()) {
                 continue;
             }
@@ -430,7 +476,7 @@ impl SnapshotManager {
 
             file_backups::restore_backup_entry(
                 &backups_root,
-                chat_id,
+                &backup.chat_id,
                 &target,
                 backup.existed != 0,
                 backup.backup_file.as_deref(),

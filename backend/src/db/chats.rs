@@ -12,16 +12,34 @@ use crate::models::{
 };
 
 #[derive(sqlx::FromRow)]
-struct ChatRow {
-    id: String,
-    title: String,
-    provider_id: Option<String>,
-    model: String,
-    reasoning: String,
-    project_id: Option<String>,
-    status: String,
-    created_at: String,
-    updated_at: String,
+pub(crate) struct ChatRow {
+    pub id: String,
+    pub title: String,
+    pub provider_id: Option<String>,
+    pub model: String,
+    pub reasoning: String,
+    pub project_id: Option<String>,
+    pub status: String,
+    pub root_chat_id: Option<String>,
+    pub parent_chat_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub agent_role: String,
+    pub read_only: i64,
+    pub can_spawn: i64,
+    pub allowed_tools_json: Option<String>,
+    pub spawned_on_root_seq: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub(crate) const CHAT_SELECT_COLUMNS: &str =
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, allowed_tools_json, spawned_on_root_seq, created_at, updated_at";
+
+#[derive(sqlx::FromRow)]
+struct ChatOriginMetaRow {
+    parent_chat_id: Option<String>,
+    root_chat_id: Option<String>,
+    spawned_on_root_seq: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -35,6 +53,7 @@ struct MessageRow {
     segments_json: Option<String>,
     blocks_json: Option<String>,
     wakeup_source: Option<String>,
+    origin_root_seq: Option<i64>,
     timings_json: Option<String>,
     stopped: i64,
     created_at: String,
@@ -65,6 +84,13 @@ struct RewindTargetRow {
 
 impl From<ChatRow> for ChatSummary {
     fn from(row: ChatRow) -> Self {
+        let allowed_tools = row
+            .allowed_tools_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+
         Self {
             id: row.id,
             title: row.title,
@@ -73,6 +99,14 @@ impl From<ChatRow> for ChatSummary {
             reasoning: ReasoningLevel::from_db(&row.reasoning),
             project_id: row.project_id,
             status: row.status,
+            root_chat_id: row.root_chat_id,
+            parent_chat_id: row.parent_chat_id,
+            agent_name: row.agent_name,
+            agent_role: row.agent_role,
+            read_only: row.read_only != 0,
+            can_spawn: row.can_spawn != 0,
+            allowed_tools,
+            spawned_on_root_seq: row.spawned_on_root_seq,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -131,6 +165,7 @@ fn row_to_message_dto(
         images,
         blocks,
         wakeup_source: row.wakeup_source,
+        origin_root_seq: row.origin_root_seq,
         timings,
         stopped: row.stopped != 0,
         created_at: row.created_at,
@@ -180,30 +215,27 @@ async fn ensure_project_exists(pool: &SqlitePool, project_id: &str) -> Result<()
     Ok(())
 }
 
-/// Lists all chats ordered by most recent message activity first.
+/// Lists all root chats ordered by most recent message activity first (excludes subagent chats).
 pub async fn list_chats(pool: &SqlitePool) -> Result<Vec<ChatSummary>, AppError> {
-    let rows = sqlx::query_as::<_, ChatRow>(
-        "SELECT id, title, provider_id, model, reasoning, project_id, status, created_at, updated_at
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
          FROM chats
-         ORDER BY updated_at DESC, created_at DESC",
-    )
-    .fetch_all(pool)
-    .await?;
+         WHERE parent_chat_id IS NULL
+         ORDER BY updated_at DESC, created_at DESC"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query).fetch_all(pool).await?;
 
     Ok(rows.into_iter().map(ChatSummary::from).collect())
 }
 
-/// Fetches a single chat summary by ID.
+/// Fetches a single chat summary (root or subagent) by ID.
 pub async fn get_chat(pool: &SqlitePool, id: &str) -> Result<ChatSummary, AppError> {
-    let row = sqlx::query_as::<_, ChatRow>(
-        "SELECT id, title, provider_id, model, reasoning, project_id, status, created_at, updated_at
-         FROM chats
-         WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("Chat '{id}' not found")))?;
+    let query = format!("SELECT {CHAT_SELECT_COLUMNS} FROM chats WHERE id = ?");
+    let row = sqlx::query_as::<_, ChatRow>(&query)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Chat '{id}' not found")))?;
 
     Ok(ChatSummary::from(row))
 }
@@ -252,6 +284,14 @@ pub async fn create_chat(
         reasoning,
         project_id,
         status: "idle".to_string(),
+        root_chat_id: None,
+        parent_chat_id: None,
+        agent_name: None,
+        agent_role: String::new(),
+        read_only: false,
+        can_spawn: true,
+        allowed_tools: None,
+        spawned_on_root_seq: None,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -359,7 +399,7 @@ pub async fn delete_chat(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
 /// Lists all messages for a chat ordered by ascending sequence number.
 pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<MessageDto>, AppError> {
     let rows = sqlx::query_as::<_, MessageRow>(
-        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at
+        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, origin_root_seq, timings_json, stopped, created_at
          FROM messages
          WHERE chat_id = ?
          ORDER BY seq ASC",
@@ -382,7 +422,39 @@ pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<Messa
         .collect()
 }
 
+/// Appends a message with optional structured turn blocks, wakeup metadata, and explicit `origin_root_seq`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_message_with_origin(
+    pool: &SqlitePool,
+    chat_id: &str,
+    role: &str,
+    thinking: &str,
+    content: &str,
+    blocks: Option<&[TurnBlock]>,
+    wakeup_source: Option<&str>,
+    origin_root_seq: Option<i64>,
+    timings: Option<&TurnTimings>,
+    stopped: bool,
+) -> Result<MessageDto, AppError> {
+    insert_message_inner(
+        pool,
+        chat_id,
+        role,
+        thinking,
+        content,
+        None,
+        &[],
+        blocks,
+        wakeup_source,
+        origin_root_seq,
+        timings,
+        stopped,
+    )
+    .await
+}
+
 /// Appends a message with optional structured turn blocks and wakeup metadata inside a transaction.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_message_full(
     pool: &SqlitePool,
@@ -405,6 +477,7 @@ pub async fn insert_message_full(
         &[],
         blocks,
         wakeup_source,
+        None,
         timings,
         stopped,
     )
@@ -433,11 +506,11 @@ pub async fn insert_assistant_message_with_attachments(
         attachments,
         blocks,
         None,
+        None,
         timings,
         stopped,
     )
     .await?;
-    // Tool images belong inside TurnBlock::ToolCall.image rather than the user-bubble gallery.
     msg.images.clear();
     Ok(msg)
 }
@@ -461,6 +534,7 @@ pub async fn insert_user_message_with_attachments(
         None,
         None,
         None,
+        None,
         false,
     )
     .await
@@ -477,6 +551,7 @@ async fn insert_message_inner(
     attachments: &[PreparedImage],
     blocks: Option<&[TurnBlock]>,
     wakeup_source: Option<&str>,
+    explicit_origin_root_seq: Option<i64>,
     timings: Option<&TurnTimings>,
     stopped: bool,
 ) -> Result<MessageDto, AppError> {
@@ -530,9 +605,54 @@ async fn insert_message_inner(
             .fetch_one(&mut *tx)
             .await?;
 
+    let origin_meta = sqlx::query_as::<_, ChatOriginMetaRow>(
+        "SELECT parent_chat_id, root_chat_id, spawned_on_root_seq FROM chats WHERE id = ?",
+    )
+    .bind(chat_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let origin_root_seq: Option<i64> = if let Some(explicit) = explicit_origin_root_seq {
+        Some(explicit)
+    } else if origin_meta.parent_chat_id.is_none() {
+        if role == "user" && wakeup_source.is_none() {
+            Some(seq)
+        } else {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(seq) FROM messages WHERE chat_id = ? AND role = 'user' AND wakeup_source IS NULL",
+            )
+            .bind(chat_id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    } else {
+        let prev_sub_origin: Option<i64> = sqlx::query_scalar(
+            "SELECT origin_root_seq FROM messages WHERE chat_id = ? AND origin_root_seq IS NOT NULL ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+
+        if prev_sub_origin.is_some() {
+            prev_sub_origin
+        } else if origin_meta.spawned_on_root_seq.is_some() {
+            origin_meta.spawned_on_root_seq
+        } else if let Some(ref root_id) = origin_meta.root_chat_id {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT MAX(seq) FROM messages WHERE chat_id = ? AND role = 'user' AND wakeup_source IS NULL",
+            )
+            .bind(root_id)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            None
+        }
+    };
+
     sqlx::query(
-        "INSERT INTO messages (id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, origin_root_seq, timings_json, stopped, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(chat_id)
@@ -543,6 +663,7 @@ async fn insert_message_inner(
     .bind(&segments_json)
     .bind(&blocks_json)
     .bind(&wakeup_source)
+    .bind(origin_root_seq)
     .bind(&timings_json)
     .bind(stopped_int)
     .bind(&created_at)
@@ -592,6 +713,7 @@ async fn insert_message_inner(
         images: image_dtos,
         blocks: blocks.map(|b| b.to_vec()).unwrap_or_default(),
         wakeup_source,
+        origin_root_seq,
         timings: timings.cloned(),
         stopped,
         created_at,
@@ -763,7 +885,7 @@ pub async fn rewind_messages(
         .await?;
 
     let remaining_rows = sqlx::query_as::<_, MessageRow>(
-        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at
+        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, origin_root_seq, timings_json, stopped, created_at
          FROM messages
          WHERE chat_id = ?
          ORDER BY seq ASC",

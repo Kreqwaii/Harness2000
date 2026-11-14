@@ -75,6 +75,27 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
         GlobalEvent::TitleUpdated { chat_id, title } => {
             build_sse_event("title_updated", &json!({ "chat_id": chat_id, "title": title }))
         }
+        GlobalEvent::SubagentUpdated(summary) => build_sse_event("subagent_updated", &summary),
+        GlobalEvent::SubagentsRemoved {
+            root_chat_id,
+            chat_ids,
+        } => build_sse_event(
+            "subagents_removed",
+            &json!({ "root_chat_id": root_chat_id, "chat_ids": chat_ids }),
+        ),
+        GlobalEvent::SubagentMessagesRewound {
+            root_chat_id,
+            chat_id,
+            from_seq,
+        } => build_sse_event(
+            "subagent_messages_rewound",
+            &json!({
+                "root_chat_id": root_chat_id,
+                "chat_id": chat_id,
+                "from_seq": from_seq,
+            }),
+        ),
+        GlobalEvent::AgentMessageSent(edge) => build_sse_event("agent_message_sent", &edge),
         GlobalEvent::TurnEvent {
             chat_id,
             run_id,

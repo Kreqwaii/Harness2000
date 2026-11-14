@@ -336,6 +336,11 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_reasoning_split_utf8()
             elif "[CASE:NO_DONE]" in last_user:
                 self._stream_no_done()
+            elif "[CASE:RW_SCRIPT]" in last_user and (
+                "[CASE:SLOW_STOP]" not in last_user
+                or last_user.index("[CASE:RW_SCRIPT]") < last_user.index("[CASE:SLOW_STOP]")
+            ):
+                self._stream_rw_script(last_user, after_user_msgs)
             elif "[CASE:SLOW_STOP]" in last_user:
                 self._stream_slow_stop()
             elif "[CASE:MULTI_TURN]" in last_user:
@@ -3284,6 +3289,491 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     )
                 finally:
                     http_json(base_url, "DELETE", f"/api/projects/{proj_srch_id}")
+
+            # 9z. Multi-Agent Swarm: Nested Spawn, Rule Inheritance, Peer Messaging, Side-Chat, Cascade Stop & Swarm Rewind
+            logger.info("\n=== Multi-Agent Swarm, Peer Messaging, Cascade Stop & Swarm Rewind ===")
+            with temp_dir_force(prefix="harness_swarm_proj_") as raw_swarm_dir:
+                swarm_dir = os.path.realpath(raw_swarm_dir)
+                seed_file = os.path.join(swarm_dir, "seed.txt")
+                with open(seed_file, "w", encoding="utf-8") as sf:
+                    sf.write("SEED_VALUE_42\n")
+
+                swarm_rule_path = os.path.join(test_config_dir, "rules", "swarm_rule.md")
+                with open(swarm_rule_path, "w", encoding="utf-8") as rf:
+                    rf.write("---\ntrigger: always_on\ndescription: Global swarm rule\n---\nSWARM_GLOBAL_RULE_99\n")
+
+                _, proj_swarm = http_json(
+                    base_url, "POST", "/api/projects", {"path": swarm_dir, "name": "SwarmProj"}
+                )
+                proj_swarm_id = proj_swarm["id"]
+
+                try:
+                    _, chat_swarm = http_json(
+                        base_url,
+                        "POST",
+                        "/api/chats",
+                        {"project_id": proj_swarm_id, "model": "mock-reasoner-v1", "reasoning": "high"},
+                    )
+                    swarm_root_id = chat_swarm["id"]
+
+                    # Nested sync delegation: @main -> @architect -> @scout (read_only=True, can_spawn=False)
+                    scout_script = {
+                        "steps": [
+                            [
+                                {"name": "Read_File", "args": {"path": "seed.txt"}},
+                                {"name": "List_Agents", "args": {}},
+                                {"name": "Write_File", "args": {"path": "forbidden.txt", "content": "bad"}},
+                                {"name": "Spawn_Subagent", "args": {"name": "illegal", "task": "nope"}},
+                            ]
+                        ],
+                        "reply": "SCOUT_REPORT_OK",
+                    }
+                    architect_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "scout",
+                                        "role": "Read-only file scout",
+                                        "model": "mock-fast-v1",
+                                        "reasoning": "off",
+                                        "read_only": True,
+                                        "can_spawn": False,
+                                        "wait": True,
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(scout_script),
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "ARCHITECT_SYNTHESIS_OK",
+                    }
+                    main_nested_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "architect",
+                                        "role": "Lead system architect",
+                                        "model": "mock-fast-v1",
+                                        "reasoning": "low",
+                                        "wait": True,
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(architect_script),
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "MAIN_DELEGATION_DONE",
+                    }
+
+                    req_before_swarm = len(mock_state.snapshot_chats())
+                    st_sw, ev_sw, err_sw = http_sse(
+                        base_url,
+                        f"/api/chats/{swarm_root_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(main_nested_script)},
+                        timeout=30.0,
+                    )
+                    sw_reqs = [
+                        r for r in mock_state.snapshot_chats()[req_before_swarm:]
+                        if r["body"].get("stream") is True
+                    ]
+                    sw_tool_res = {
+                        p.get("id"): p
+                        for name, p in ev_sw
+                        if name == "tool_call_result" and isinstance(p, dict)
+                    }
+                    main_spawn_out = str(sw_tool_res.get("call_rw_0_0", {}).get("result", ""))
+
+                    # Verify subagent system prompts inherited SWARM_GLOBAL_RULE_99 and <agent_network>
+                    sub_sys_prompts = [
+                        (r["body"].get("messages") or [{}])[0].get("content", "")
+                        for r in sw_reqs
+                        if "Identity: You are subagent" in (r["body"].get("messages") or [{}])[0].get("content", "")
+                    ]
+                    inherited_rules_ok = len(sub_sys_prompts) >= 2 and all(
+                        "SWARM_GLOBAL_RULE_99" in sp and "<agent_network>" in sp
+                        for sp in sub_sys_prompts
+                    )
+
+                    code_sub_api, swarm_topo = http_json(
+                        base_url, "GET", f"/api/chats/{swarm_root_id}/subagents"
+                    )
+                    sub_list = swarm_topo.get("subagents", []) if isinstance(swarm_topo, dict) else []
+                    arch_node = next((s for s in sub_list if s.get("agent_name") == "architect"), None)
+                    scout_node = next((s for s in sub_list if s.get("agent_name") == "scout"), None)
+
+                    _, root_chats_only = http_json(base_url, "GET", "/api/chats")
+                    sub_ids_set = {s.get("id") for s in sub_list}
+                    no_subs_in_root_list = all(
+                        c.get("id") not in sub_ids_set for c in (root_chats_only or [])
+                    )
+
+                    scout_detail = {}
+                    if scout_node:
+                        _, scout_detail = http_json(base_url, "GET", f"/api/chats/{scout_node['id']}")
+                    scout_blocks = (
+                        (scout_detail.get("messages") or [{}, {}])[-1].get("blocks", [])
+                        if isinstance(scout_detail, dict)
+                        else []
+                    )
+                    scout_tool_blocks = [b for b in scout_blocks if b.get("type") == "tool_call"]
+
+                    logger.check(
+                        "nested Spawn_Subagent (@main -> @architect -> @scout), rule inheritance & read_only/can_spawn enforcement",
+                        st_sw == 200
+                        and err_sw is None
+                        and "ARCHITECT_SYNTHESIS_OK" in main_spawn_out
+                        and inherited_rules_ok
+                        and code_sub_api == 200
+                        and arch_node is not None
+                        and scout_node is not None
+                        and arch_node.get("parent_chat_id") == swarm_root_id
+                        and scout_node.get("parent_chat_id") == arch_node.get("id")
+                        and arch_node.get("model") == "mock-fast-v1"
+                        and no_subs_in_root_list
+                        and not os.path.exists(os.path.join(swarm_dir, "forbidden.txt"))
+                        and len(scout_tool_blocks) == 4
+                        and scout_tool_blocks[0].get("is_error") is False
+                        and scout_tool_blocks[1].get("is_error") is False
+                        and scout_tool_blocks[2].get("is_error") is True
+                        and scout_tool_blocks[3].get("is_error") is True,
+                        f"subs={[s.get('agent_name') for s in sub_list]} inherited={inherited_rules_ok}",
+                    )
+
+                    # Manual side-chat message directly from user to @architect
+                    arch_id = arch_node["id"]
+                    st_manual, ev_manual, err_manual = http_sse(
+                        base_url,
+                        f"/api/chats/{arch_id}/send",
+                        {"content": "Direct manual question in side chat"},
+                    )
+                    _, arch_after_manual = http_json(base_url, "GET", f"/api/chats/{arch_id}")
+                    arch_msgs = arch_after_manual.get("messages", []) if isinstance(arch_after_manual, dict) else []
+                    logger.check(
+                        "manual user message in subagent side chat streams and preserves @handle title",
+                        st_manual == 200
+                        and err_manual is None
+                        and arch_after_manual.get("chat", {}).get("title") == "@architect"
+                        and any(
+                            m.get("role") == "user"
+                            and m.get("wakeup_source") is None
+                            and m.get("content") == "Direct manual question in side chat"
+                            for m in arch_msgs
+                        ),
+                        f"arch_msg_count={len(arch_msgs)}",
+                    )
+
+                    # Async background swarm (wait=False) + peer-to-peer Send_Agent_Message (@coder -> @reviewer -> @main)
+                    reviewer_wakeup_script = {
+                        "steps": [
+                            [
+                                {"name": "Read_File", "args": {"path": "peer_artifact.txt"}},
+                                {
+                                    "name": "Send_Agent_Message",
+                                    "args": {
+                                        "to": "main",
+                                        "message": "PEER_CHAIN_VERIFIED_OK",
+                                        "wait": False,
+                                    },
+                                },
+                            ]
+                        ],
+                        "reply": "Reviewer notified main.",
+                    }
+                    coder_async_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Write_File",
+                                    "args": {"path": "peer_artifact.txt", "content": "CODER_DATA_777\n"},
+                                },
+                                {
+                                    "name": "Send_Agent_Message",
+                                    "args": {
+                                        "to": "@reviewer",
+                                        "message": "[CASE:RW_SCRIPT] " + json.dumps(reviewer_wakeup_script),
+                                        "wait": False,
+                                    },
+                                },
+                            ]
+                        ],
+                        "reply": "Coder sent artifact to reviewer.",
+                    }
+                    async_launch_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "reviewer",
+                                        "task": "Stand by for @coder.",
+                                        "wait": True,
+                                    },
+                                },
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "coder",
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(coder_async_script),
+                                        "wait": False,
+                                    },
+                                },
+                            ]
+                        ],
+                        "reply": "Launched async coder and reviewer.",
+                    }
+
+                    st_peer, _, err_peer = http_sse(
+                        base_url,
+                        f"/api/chats/{swarm_root_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(async_launch_script)},
+                        timeout=30.0,
+                    )
+
+                    # Poll until @main receives the autonomous wakeup from @reviewer and finishes its reply
+                    peer_settled = False
+                    deadline_peer = time.monotonic() + 12.0
+                    while time.monotonic() < deadline_peer:
+                        _, root_det = http_json(base_url, "GET", f"/api/chats/{swarm_root_id}")
+                        _, topo_now = http_json(base_url, "GET", f"/api/chats/{swarm_root_id}/subagents")
+                        r_msgs = root_det.get("messages", []) if isinstance(root_det, dict) else []
+                        has_rev_wakeup = any(
+                            m.get("wakeup_source") == "agent:reviewer"
+                            and "PEER_CHAIN_VERIFIED_OK" in m.get("content", "")
+                            for m in r_msgs
+                        )
+                        all_idle = root_det.get("chat", {}).get("status") == "idle" and all(
+                            s.get("status") == "idle"
+                            for s in (topo_now.get("subagents", []) if isinstance(topo_now, dict) else [])
+                        )
+                        if has_rev_wakeup and all_idle and r_msgs and r_msgs[-1].get("role") == "assistant":
+                            peer_settled = True
+                            break
+                        time.sleep(0.08)
+
+                    _, topo_after_peer = http_json(
+                        base_url, "GET", f"/api/chats/{swarm_root_id}/subagents"
+                    )
+                    edge_pairs = {
+                        (e.get("sender_name"), e.get("recipient_name"))
+                        for e in (topo_after_peer.get("messages", []) if isinstance(topo_after_peer, dict) else [])
+                    }
+                    logger.check(
+                        "async peer-to-peer Send_Agent_Message (@coder -> @reviewer -> @main) wakes idle recipients",
+                        st_peer == 200
+                        and err_peer is None
+                        and peer_settled
+                        and ("coder", "reviewer") in edge_pairs
+                        and ("reviewer", "main") in edge_pairs,
+                        f"settled={peer_settled} edges={edge_pairs}",
+                    )
+
+                    # Cascade Stop: spawn a slow background subagent, then stop the root chat
+                    slow_spawn_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "slow-worker",
+                                        "task": "[CASE:SLOW_STOP] Long subagent task",
+                                        "wait": False,
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Spawned slow worker.",
+                    }
+                    http_sse(
+                        base_url,
+                        f"/api/chats/{swarm_root_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(slow_spawn_script)},
+                    )
+
+                    slow_running = False
+                    deadline_slow = time.monotonic() + 8.0
+                    while time.monotonic() < deadline_slow:
+                        _, t_slow = http_json(base_url, "GET", f"/api/chats/{swarm_root_id}/subagents")
+                        sw_node = next(
+                            (
+                                s
+                                for s in (t_slow.get("subagents", []) if isinstance(t_slow, dict) else [])
+                                if s.get("agent_name") == "slow-worker"
+                            ),
+                            None,
+                        )
+                        if sw_node and sw_node.get("status") == "generating":
+                            slow_running = True
+                            break
+                        time.sleep(0.05)
+
+                    rw_while_sub_busy, _ = http_json(
+                        base_url, "POST", f"/api/chats/{swarm_root_id}/rewind", {"message_seq": 1}
+                    )
+                    stop_cas_code, stop_cas_body = http_json(
+                        base_url, "POST", f"/api/chats/{swarm_root_id}/stop", {}
+                    )
+
+                    all_stopped_idle = False
+                    deadline_idle = time.monotonic() + 6.0
+                    while time.monotonic() < deadline_idle:
+                        _, t_after_stop = http_json(
+                            base_url, "GET", f"/api/chats/{swarm_root_id}/subagents"
+                        )
+                        if all(
+                            s.get("status") == "idle"
+                            for s in (
+                                t_after_stop.get("subagents", [])
+                                if isinstance(t_after_stop, dict)
+                                else []
+                            )
+                        ):
+                            all_stopped_idle = True
+                            break
+                        time.sleep(0.05)
+
+                    logger.check(
+                        "cascade POST /stop on root chat halts running subagents and blocks rewind while busy",
+                        slow_running
+                        and rw_while_sub_busy == 409
+                        and stop_cas_code == 200
+                        and isinstance(stop_cas_body, dict)
+                        and stop_cas_body.get("stopped") is True
+                        and all_stopped_idle,
+                        f"slow_running={slow_running} rw_busy={rw_while_sub_busy} stop={stop_cas_body}",
+                    )
+
+                    # Swarm Rewind: Turn 1 spawns @keep-sub (writes turn1.txt); Turn 2 edits turn1.txt via @keep-sub & spawns @temp-sub (writes turn2.txt)
+                    _, chat_sw_rw = http_json(
+                        base_url, "POST", "/api/chats", {"project_id": proj_swarm_id}
+                    )
+                    sw_rw_id = chat_sw_rw["id"]
+
+                    t1_sub_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Write_File",
+                                    "args": {"path": "sub_shared.txt", "content": "TURN_1_STATE\n"},
+                                }
+                            ]
+                        ],
+                        "reply": "Turn 1 sub done.",
+                    }
+                    t1_main_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "keep-sub",
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(t1_sub_script),
+                                        "wait": True,
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Turn 1 root done.",
+                    }
+                    http_sse(
+                        base_url,
+                        f"/api/chats/{sw_rw_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(t1_main_script)},
+                    )
+
+                    t2_keep_msg_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Write_File",
+                                    "args": {"path": "sub_shared.txt", "content": "TURN_2_MUTATED\n"},
+                                }
+                            ]
+                        ],
+                        "reply": "Mutated in turn 2.",
+                    }
+                    t2_temp_sub_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Write_File",
+                                    "args": {"path": "sub_temp_turn2.txt", "content": "TEMP_TURN_2\n"},
+                                }
+                            ]
+                        ],
+                        "reply": "Created temp file in turn 2.",
+                    }
+                    t2_main_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Send_Agent_Message",
+                                    "args": {
+                                        "to": "@keep-sub",
+                                        "message": "[CASE:RW_SCRIPT] " + json.dumps(t2_keep_msg_script),
+                                        "wait": True,
+                                    },
+                                },
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "temp-sub",
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(t2_temp_sub_script),
+                                        "wait": True,
+                                    },
+                                },
+                            ]
+                        ],
+                        "reply": "Turn 2 root done.",
+                    }
+                    http_sse(
+                        base_url,
+                        f"/api/chats/{sw_rw_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(t2_main_script)},
+                    )
+
+                    shared_path = os.path.join(swarm_dir, "sub_shared.txt")
+                    temp_t2_path = os.path.join(swarm_dir, "sub_temp_turn2.txt")
+                    pre_rewind_ok = (
+                        os.path.isfile(temp_t2_path)
+                        and open(shared_path, "r", encoding="utf-8").read() == "TURN_2_MUTATED\n"
+                    )
+
+                    rw_sw_code, _ = http_json(
+                        base_url, "POST", f"/api/chats/{sw_rw_id}/rewind", {"message_seq": 3}
+                    )
+                    _, topo_after_rw = http_json(
+                        base_url, "GET", f"/api/chats/{sw_rw_id}/subagents"
+                    )
+                    rem_subs = topo_after_rw.get("subagents", []) if isinstance(topo_after_rw, dict) else []
+                    keep_after = rem_subs[0] if len(rem_subs) == 1 else None
+                    keep_msgs_after = []
+                    if keep_after:
+                        _, kd = http_json(base_url, "GET", f"/api/chats/{keep_after['id']}")
+                        keep_msgs_after = kd.get("messages", []) if isinstance(kd, dict) else []
+
+                    restored_shared = (
+                        open(shared_path, "r", encoding="utf-8").read()
+                        if os.path.isfile(shared_path)
+                        else ""
+                    )
+
+                    logger.check(
+                        "Rewind rolls back subagent file edits, prunes turn-2 subagents, and trims earlier subagent history",
+                        pre_rewind_ok
+                        and rw_sw_code == 200
+                        and not os.path.exists(temp_t2_path)
+                        and restored_shared == "TURN_1_STATE\n"
+                        and len(rem_subs) == 1
+                        and rem_subs[0].get("agent_name") == "keep-sub"
+                        and len(keep_msgs_after) == 2,
+                        f"rw_code={rw_sw_code} restored={restored_shared!r} rem_subs={[s.get('agent_name') for s in rem_subs]} keep_msgs={len(keep_msgs_after)}",
+                    )
+                finally:
+                    if os.path.exists(swarm_rule_path):
+                        os.remove(swarm_rule_path)
+                    http_json(base_url, "DELETE", f"/api/projects/{proj_swarm_id}")
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

@@ -1,4 +1,5 @@
 import type {
+  AgentMessage,
   ChatDetailResponse,
   ChatSummary,
   CreateChatRequest,
@@ -17,6 +18,7 @@ import type {
   SseToolCallStartPayload,
   SseTurnEventPayload,
   SseWakeupTurnEventPayload,
+  SubagentSwarmResponse,
   TerminalSummary,
   UpdateChatRequest,
   UpdateProviderRequest,
@@ -46,6 +48,14 @@ export interface GlobalEventHandlers {
   onTerminalRemoved?: (payload: { id: string }) => void;
   onProjectsChanged?: () => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload) => void;
+  onSubagentUpdated?: (subagent: ChatSummary) => void;
+  onSubagentsRemoved?: (payload: { root_chat_id: string; chat_ids: string[] }) => void;
+  onSubagentMessagesRewound?: (payload: {
+    root_chat_id: string;
+    chat_id: string;
+    from_seq: number;
+  }) => void;
+  onAgentMessageSent?: (edge: AgentMessage) => void;
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
@@ -200,6 +210,43 @@ function dispatchGlobalEvent(
     case 'title_updated': {
       if (!isObjectRecord(parsed)) return;
       handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload);
+      return;
+    }
+    case 'subagent_updated': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onSubagentUpdated?.(parsed as unknown as ChatSummary);
+      return;
+    }
+    case 'subagents_removed': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.root_chat_id !== 'string' ||
+        !Array.isArray(parsed.chat_ids)
+      ) {
+        return;
+      }
+      handlers.onSubagentsRemoved?.(
+        parsed as unknown as { root_chat_id: string; chat_ids: string[] },
+      );
+      return;
+    }
+    case 'subagent_messages_rewound': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.root_chat_id !== 'string' ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.from_seq !== 'number'
+      ) {
+        return;
+      }
+      handlers.onSubagentMessagesRewound?.(
+        parsed as unknown as { root_chat_id: string; chat_id: string; from_seq: number },
+      );
+      return;
+    }
+    case 'agent_message_sent': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onAgentMessageSent?.(parsed as unknown as AgentMessage);
       return;
     }
     case 'active_turns_sync': {
@@ -419,6 +466,10 @@ export const api = {
     return request<ChatDetailResponse>(`/chats/${encodeURIComponent(id)}`);
   },
 
+  getChatSubagents(id: string): Promise<SubagentSwarmResponse> {
+    return request<SubagentSwarmResponse>(`/chats/${encodeURIComponent(id)}/subagents`);
+  },
+
   updateChat(id: string, body: UpdateChatRequest): Promise<ChatSummary> {
     return request<ChatSummary>(`/chats/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -439,10 +490,13 @@ export const api = {
     });
   },
 
-  stopChat(id: string): Promise<{ stopped: boolean }> {
-    return request<{ stopped: boolean }>(`/chats/${encodeURIComponent(id)}/stop`, {
-      method: 'POST',
-    });
+  stopChat(id: string): Promise<{ stopped: boolean; stopped_count?: number }> {
+    return request<{ stopped: boolean; stopped_count?: number }>(
+      `/chats/${encodeURIComponent(id)}/stop`,
+      {
+        method: 'POST',
+      },
+    );
   },
 
   waitChatTitle(id: string): Promise<SseTitleUpdatedPayload> {

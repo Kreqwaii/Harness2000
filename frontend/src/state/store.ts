@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { api, type SseEventMeta } from '../api/client';
 import type {
+  AgentMessage,
   ChatDetailResponse,
   ChatSummary,
   ComposerImage,
@@ -13,6 +14,7 @@ import type {
   Project,
   Provider,
   ReasoningLevel,
+  RightPanelView,
   SseActiveTurnsSyncPayload,
   SseDonePayload,
   SseErrorPayload,
@@ -39,6 +41,13 @@ export interface HarnessState {
   activeProjectId: string | null;
   chats: ChatSummary[];
   activeChatId: string | null;
+  subagentsByRoot: Record<string, ChatSummary[]>;
+  agentMessagesByRoot: Record<string, AgentMessage[]>;
+  rightPanelOpen: boolean;
+  rightPanelExpanded: boolean;
+  rightPanelView: RightPanelView;
+  activeSubagentIdByRoot: Record<string, string | null>;
+  loadingSubagentMessages: boolean;
   messagesByChat: Record<string, Message[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
   composerDraftByChat: Record<string, ComposerSegment[]>;
@@ -69,6 +78,25 @@ const STREAM_FINISH_WINDOW_MS = 150;
 const MIN_CHARS_PER_FRAME = 2;
 const COMPLETED_RUN_IDS_LIMIT = 256;
 const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
+const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
+
+function readPersistedRightPanelOpen(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(RIGHT_PANEL_OPEN_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function persistRightPanelOpen(open: boolean): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(RIGHT_PANEL_OPEN_STORAGE_KEY, open ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 let state: HarnessState = {
   providers: [],
@@ -76,6 +104,13 @@ let state: HarnessState = {
   activeProjectId: null,
   chats: [],
   activeChatId: null,
+  subagentsByRoot: {},
+  agentMessagesByRoot: {},
+  rightPanelOpen: readPersistedRightPanelOpen(),
+  rightPanelExpanded: false,
+  rightPanelView: 'home',
+  activeSubagentIdByRoot: {},
+  loadingSubagentMessages: false,
   messagesByChat: {},
   liveStreamsByChat: {},
   composerDraftByChat: {},
@@ -99,6 +134,7 @@ const pendingTitleWaiters = new Set<string>();
 
 let nextRunId = 1;
 let selectRequestSeq = 0;
+let subagentSelectReqSeq = 0;
 let creatingChat = false;
 let rafId: number | null = null;
 let globalEventsController: AbortController | null = null;
@@ -128,6 +164,58 @@ function persistActiveChatId(chatId: string | null): void {
   } catch {
     // Ignore storage errors (e.g. privacy mode / disabled storage)
   }
+}
+
+function isSubagentViewed(prev: HarnessState, chatId: string): boolean {
+  if (!prev.activeChatId) return false;
+  return prev.activeSubagentIdByRoot[prev.activeChatId] === chatId;
+}
+
+function findChatOrSubagent(prev: HarnessState, chatId: string): ChatSummary | undefined {
+  const rootMatch = prev.chats.find((c) => c.id === chatId);
+  if (rootMatch) return rootMatch;
+  for (const list of Object.values(prev.subagentsByRoot)) {
+    const subMatch = list.find((s) => s.id === chatId);
+    if (subMatch) return subMatch;
+  }
+  return undefined;
+}
+
+function updateSubagentStatusInMap(
+  map: Record<string, ChatSummary[]>,
+  chatId: string,
+  status: 'idle' | 'generating',
+): Record<string, ChatSummary[]> {
+  for (const [rootId, list] of Object.entries(map)) {
+    const idx = list.findIndex((s) => s.id === chatId);
+    if (idx !== -1) {
+      if (list[idx].status === status) return map;
+      const nextList = list.slice();
+      nextList[idx] = { ...list[idx], status };
+      return { ...map, [rootId]: nextList };
+    }
+  }
+  return map;
+}
+
+function upsertSubagentInMap(
+  map: Record<string, ChatSummary[]>,
+  subagent: ChatSummary,
+  isLiveStreaming: boolean,
+): Record<string, ChatSummary[]> {
+  const rootId = subagent.root_chat_id;
+  if (!rootId) return map;
+  const normalized: ChatSummary = isLiveStreaming
+    ? { ...subagent, status: 'generating' }
+    : subagent;
+  const list = map[rootId] ?? [];
+  const idx = list.findIndex((s) => s.id === normalized.id);
+  if (idx === -1) {
+    return { ...map, [rootId]: [...list, normalized] };
+  }
+  const nextList = list.slice();
+  nextList[idx] = normalized;
+  return { ...map, [rootId]: nextList };
 }
 
 function markRunCompleted(runId: string): void {
@@ -162,11 +250,15 @@ function notify(): void {
 function setState(updater: (prev: HarnessState) => HarnessState): void {
   if (isHmrDisposed) return;
   const prevActiveChatId = state.activeChatId;
+  const prevRightOpen = state.rightPanelOpen;
   const next = updater(state);
   if (next === state) return;
   state = next;
   if (next.activeChatId !== prevActiveChatId) {
     persistActiveChatId(next.activeChatId);
+  }
+  if (next.rightPanelOpen !== prevRightOpen) {
+    persistRightPanelOpen(next.rightPanelOpen);
   }
   notify();
 }
@@ -324,7 +416,6 @@ function applyToolCallResult(
 function advanceText(target: string, currentLen: number, step: number): string {
   let nextLen = Math.min(target.length, currentLen + step);
   if (nextLen < target.length && nextLen > 0) {
-    // Avoid splitting a UTF-16 surrogate pair mid-frame
     const code = target.charCodeAt(nextLen - 1);
     if (code >= 0xd800 && code <= 0xdbff) {
       nextLen += 1;
@@ -364,6 +455,17 @@ function appendUniqueMessage(existing: Message[] | undefined, msg: Message): Mes
   return [...list, msg];
 }
 
+function appendUniqueAgentMessage(
+  existing: AgentMessage[] | undefined,
+  edge: AgentMessage,
+): AgentMessage[] {
+  const list = existing ?? [];
+  if (list.some((e) => e.id === edge.id)) {
+    return list;
+  }
+  return [...list, edge];
+}
+
 function moveChatToTop(
   chats: ChatSummary[],
   chatId: string,
@@ -390,7 +492,9 @@ function applyCompletedStream(
   delete nextLive[chatId];
 
   const canAppendMessage =
-    prev.messagesByChat[chatId] !== undefined || prev.activeChatId === chatId;
+    prev.messagesByChat[chatId] !== undefined ||
+    prev.activeChatId === chatId ||
+    isSubagentViewed(prev, chatId);
   const nextMessagesByChat =
     message && canAppendMessage
       ? {
@@ -400,15 +504,19 @@ function applyCompletedStream(
       : prev.messagesByChat;
 
   const currentChat = prev.chats.find((c) => c.id === chatId);
-  const nextUpdatedAt = message?.created_at ?? currentChat?.updated_at ?? new Date().toISOString();
-  const nextChats = moveChatToTop(prev.chats, chatId, {
-    status: 'idle',
-    updated_at: nextUpdatedAt,
-  });
+  const nextChats = currentChat
+    ? moveChatToTop(prev.chats, chatId, {
+        status: 'idle',
+        updated_at: message?.created_at ?? currentChat.updated_at ?? new Date().toISOString(),
+      })
+    : prev.chats;
+
+  const nextSubagents = updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle');
 
   return {
     ...prev,
     chats: nextChats,
+    subagentsByRoot: nextSubagents,
     messagesByChat: nextMessagesByChat,
     liveStreamsByChat: nextLive,
   };
@@ -634,6 +742,7 @@ function applyFetchedChatDetail(
     requireExistingChat?: boolean;
     updateActiveProject?: boolean;
     clearLoadingReqSeq?: number;
+    clearSubagentLoadingSeq?: number;
   } = {},
 ): boolean {
   if (deletedChatIds.has(chatId)) {
@@ -642,6 +751,14 @@ function applyFetchedChatDetail(
       setState((prev) => ({
         ...prev,
         loadingMessages: targetSeq === selectRequestSeq ? false : prev.loadingMessages,
+      }));
+    }
+    if (options.clearSubagentLoadingSeq !== undefined) {
+      const targetSubSeq = options.clearSubagentLoadingSeq;
+      setState((prev) => ({
+        ...prev,
+        loadingSubagentMessages:
+          targetSubSeq === subagentSelectReqSeq ? false : prev.loadingSubagentMessages,
       }));
     }
     return false;
@@ -678,19 +795,37 @@ function applyFetchedChatDetail(
     clearServerRunTracking(chatId);
   }
 
+  const isSubagent = Boolean(detail.chat.parent_chat_id);
   const now = performance.now();
+
   setState((prev) => {
     const clearLoading =
       options.clearLoadingReqSeq !== undefined &&
       options.clearLoadingReqSeq === selectRequestSeq;
+    const clearSubLoading =
+      options.clearSubagentLoadingSeq !== undefined &&
+      options.clearSubagentLoadingSeq === subagentSelectReqSeq;
 
     if (deletedChatIds.has(chatId)) {
-      return clearLoading ? { ...prev, loadingMessages: false } : prev;
+      if (!clearLoading && !clearSubLoading) return prev;
+      return {
+        ...prev,
+        loadingMessages: clearLoading ? false : prev.loadingMessages,
+        loadingSubagentMessages: clearSubLoading ? false : prev.loadingSubagentMessages,
+      };
     }
 
-    const chatExists = prev.chats.some((c) => c.id === chatId);
+    const chatExists = isSubagent
+      ? Boolean(findChatOrSubagent(prev, chatId))
+      : prev.chats.some((c) => c.id === chatId);
+
     if (options.requireExistingChat && !chatExists) {
-      return clearLoading ? { ...prev, loadingMessages: false } : prev;
+      if (!clearLoading && !clearSubLoading) return prev;
+      return {
+        ...prev,
+        loadingMessages: clearLoading ? false : prev.loadingMessages,
+        loadingSubagentMessages: clearSubLoading ? false : prev.loadingSubagentMessages,
+      };
     }
 
     let nextLive = prev.liveStreamsByChat;
@@ -719,20 +854,30 @@ function applyFetchedChatDetail(
       ? { ...detail.chat, status: 'generating' }
       : detail.chat;
 
+    const nextChats = isSubagent
+      ? prev.chats
+      : chatExists
+        ? prev.chats.map((c) => (c.id === chatId ? syncedChat : c))
+        : [syncedChat, ...prev.chats];
+
+    const nextSubagents = isSubagent
+      ? upsertSubagentInMap(prev.subagentsByRoot, syncedChat, isStreaming)
+      : prev.subagentsByRoot;
+
     return {
       ...prev,
       activeProjectId: options.updateActiveProject
         ? (detail.chat.project_id ?? null)
         : prev.activeProjectId,
-      chats: chatExists
-        ? prev.chats.map((c) => (c.id === chatId ? syncedChat : c))
-        : [syncedChat, ...prev.chats],
+      chats: nextChats,
+      subagentsByRoot: nextSubagents,
       messagesByChat: {
         ...prev.messagesByChat,
         [chatId]: detail.messages,
       },
       liveStreamsByChat: nextLive,
       loadingMessages: clearLoading ? false : prev.loadingMessages,
+      loadingSubagentMessages: clearSubLoading ? false : prev.loadingSubagentMessages,
     };
   });
 
@@ -797,7 +942,11 @@ function applyChatStreamEvent(
       ) as Message | undefined;
       if (!userMsg || typeof userMsg.id !== 'string') return;
       setState((prev) => {
-        if (prev.messagesByChat[chatId] === undefined && prev.activeChatId !== chatId) {
+        if (
+          prev.messagesByChat[chatId] === undefined &&
+          prev.activeChatId !== chatId &&
+          !isSubagentViewed(prev, chatId)
+        ) {
           return prev;
         }
         return {
@@ -1014,6 +1163,7 @@ function applyChatStreamEvent(
           error: message || 'Generation failed',
           liveStreamsByChat: nextLive,
           chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' } : c)),
+          subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
         };
       });
       void refreshChatQuietly(chatId);
@@ -1048,6 +1198,7 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
       return {
         ...prev,
         chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'generating' } : c)),
+        subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'generating'),
         liveStreamsByChat: {
           ...prev.liveStreamsByChat,
           [chatId]: createInitialLiveStream(now),
@@ -1098,6 +1249,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
 
   setState((prev) => {
     let chatsChanged = false;
+    let subsChanged = false;
     let liveChanged = false;
     const nextLive = { ...prev.liveStreamsByChat };
 
@@ -1137,18 +1289,45 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
       return chat;
     });
 
-    if (!chatsChanged && !liveChanged) {
+    const nextSubs: Record<string, ChatSummary[]> = {};
+    for (const [rootId, list] of Object.entries(prev.subagentsByRoot)) {
+      let rowChanged = false;
+      const updatedList = list.map((sub) => {
+        if (activeChatIds.has(sub.id)) {
+          if (sub.status !== 'generating') {
+            rowChanged = true;
+            return { ...sub, status: 'generating' as const };
+          }
+          return sub;
+        }
+        if (sub.status === 'generating' && !nextLive[sub.id]) {
+          rowChanged = true;
+          chatsToReconcile.push(sub.id);
+          return { ...sub, status: 'idle' as const };
+        }
+        return sub;
+      });
+      nextSubs[rootId] = rowChanged ? updatedList : list;
+      if (rowChanged) subsChanged = true;
+    }
+
+    if (!chatsChanged && !subsChanged && !liveChanged) {
       return prev;
     }
     return {
       ...prev,
       chats: chatsChanged ? nextChats : prev.chats,
+      subagentsByRoot: subsChanged ? nextSubs : prev.subagentsByRoot,
       liveStreamsByChat: liveChanged ? nextLive : prev.liveStreamsByChat,
     };
   });
 
   for (const chatId of new Set(chatsToReconcile)) {
-    if (chatId === state.activeChatId || state.messagesByChat[chatId] !== undefined) {
+    if (
+      chatId === state.activeChatId ||
+      state.messagesByChat[chatId] !== undefined ||
+      isSubagentViewed(state, chatId)
+    ) {
       void refreshChatQuietly(chatId);
     }
   }
@@ -1189,6 +1368,95 @@ function startGlobalEventSubscription(): void {
         },
         onTitleUpdated: (payload) => {
           applyChatTitleUpdate(payload.chat_id, payload.title);
+        },
+        onSubagentUpdated: (subagent) => {
+          if (deletedChatIds.has(subagent.id)) return;
+          setState((prev) => ({
+            ...prev,
+            subagentsByRoot: upsertSubagentInMap(
+              prev.subagentsByRoot,
+              subagent,
+              Boolean(prev.liveStreamsByChat[subagent.id]),
+            ),
+          }));
+        },
+        onSubagentsRemoved: ({ root_chat_id: rootId, chat_ids: removedIds }) => {
+          const removedSet = new Set(removedIds);
+          for (const rid of removedIds) {
+            deletedChatIds.add(rid);
+            const ctrl = streamControllers.get(rid);
+            if (ctrl) {
+              ctrl.abort();
+              streamControllers.delete(rid);
+            }
+            streamRunIds.delete(rid);
+            clearServerRunTracking(rid);
+            pendingDoneByChat.delete(rid);
+          }
+
+          setState((prev) => {
+            const prevSubs = prev.subagentsByRoot[rootId] ?? [];
+            const nextSubsForRoot = prevSubs.filter((s) => !removedSet.has(s.id));
+            const prevEdges = prev.agentMessagesByRoot[rootId] ?? [];
+            const nextEdgesForRoot = prevEdges.filter(
+              (e) => !removedSet.has(e.sender_chat_id) && !removedSet.has(e.recipient_chat_id),
+            );
+
+            const nextMessages = { ...prev.messagesByChat };
+            const nextLive = { ...prev.liveStreamsByChat };
+            const nextDrafts = { ...prev.composerDraftByChat };
+            const nextDraftImages = { ...prev.composerImagesByChat };
+            for (const rid of removedIds) {
+              delete nextMessages[rid];
+              delete nextLive[rid];
+              delete nextDrafts[rid];
+              delete nextDraftImages[rid];
+            }
+
+            const currentSubView = prev.activeSubagentIdByRoot[rootId] ?? null;
+            const nextActiveSubByRoot =
+              currentSubView && removedSet.has(currentSubView)
+                ? { ...prev.activeSubagentIdByRoot, [rootId]: null }
+                : prev.activeSubagentIdByRoot;
+
+            return {
+              ...prev,
+              subagentsByRoot: { ...prev.subagentsByRoot, [rootId]: nextSubsForRoot },
+              agentMessagesByRoot: { ...prev.agentMessagesByRoot, [rootId]: nextEdgesForRoot },
+              activeSubagentIdByRoot: nextActiveSubByRoot,
+              messagesByChat: nextMessages,
+              liveStreamsByChat: nextLive,
+              composerDraftByChat: nextDrafts,
+              composerImagesByChat: nextDraftImages,
+            };
+          });
+        },
+        onSubagentMessagesRewound: ({ root_chat_id: rootId, chat_id: subId, from_seq: fromSeq }) => {
+          setState((prev) => {
+            const existingMsgs = prev.messagesByChat[subId];
+            if (!existingMsgs) return prev;
+            return {
+              ...prev,
+              messagesByChat: {
+                ...prev.messagesByChat,
+                [subId]: existingMsgs.filter((m) => m.seq < fromSeq),
+              },
+            };
+          });
+          void harnessActions.loadChatSubagents(rootId);
+        },
+        onAgentMessageSent: (edge) => {
+          if (!edge.root_chat_id) return;
+          setState((prev) => ({
+            ...prev,
+            agentMessagesByRoot: {
+              ...prev.agentMessagesByRoot,
+              [edge.root_chat_id]: appendUniqueAgentMessage(
+                prev.agentMessagesByRoot[edge.root_chat_id],
+                edge,
+              ),
+            },
+          }));
         },
         onActiveTurnsSync: (payload) => {
           handleActiveTurnsSync(payload);
@@ -1282,7 +1550,10 @@ export const harnessActions = {
 
         if (chatToOpen !== null) {
           if (refreshExistingActive) {
-            await refreshChatQuietly(chatToOpen);
+            await Promise.all([
+              refreshChatQuietly(chatToOpen),
+              harnessActions.loadChatSubagents(chatToOpen),
+            ]);
           } else {
             await harnessActions.selectChat(chatToOpen);
           }
@@ -1302,6 +1573,117 @@ export const harnessActions = {
       }
     });
     return activeInitPromise;
+  },
+
+  async loadChatSubagents(rootChatId: string): Promise<void> {
+    if (!rootChatId || deletedChatIds.has(rootChatId)) return;
+    try {
+      const swarm = await api.getChatSubagents(rootChatId);
+      if (deletedChatIds.has(rootChatId)) return;
+      setState((prev) => {
+        const syncedSubs = swarm.subagents.map((sub) =>
+          prev.liveStreamsByChat[sub.id] && sub.status !== 'generating'
+            ? { ...sub, status: 'generating' as const }
+            : sub,
+        );
+        return {
+          ...prev,
+          subagentsByRoot: {
+            ...prev.subagentsByRoot,
+            [swarm.root_chat_id]: syncedSubs,
+          },
+          agentMessagesByRoot: {
+            ...prev.agentMessagesByRoot,
+            [swarm.root_chat_id]: swarm.messages,
+          },
+        };
+      });
+    } catch {
+      // Ignore transient swarm load errors
+    }
+  },
+
+  setRightPanelOpen(open: boolean): void {
+    setState((prev) => (prev.rightPanelOpen === open ? prev : { ...prev, rightPanelOpen: open }));
+  },
+
+  toggleRightPanel(): void {
+    setState((prev) => ({ ...prev, rightPanelOpen: !prev.rightPanelOpen }));
+  },
+
+  setRightPanelExpanded(expanded: boolean): void {
+    setState((prev) =>
+      prev.rightPanelExpanded === expanded ? prev : { ...prev, rightPanelExpanded: expanded },
+    );
+  },
+
+  toggleRightPanelExpanded(): void {
+    setState((prev) => ({ ...prev, rightPanelExpanded: !prev.rightPanelExpanded }));
+  },
+
+  setRightPanelView(view: RightPanelView): void {
+    setState((prev) => (prev.rightPanelView === view ? prev : { ...prev, rightPanelView: view }));
+  },
+
+  openSubagentsGraph(): void {
+    setState((prev) => {
+      const rootId = prev.activeChatId;
+      const nextSubByRoot = rootId
+        ? { ...prev.activeSubagentIdByRoot, [rootId]: null }
+        : prev.activeSubagentIdByRoot;
+      return {
+        ...prev,
+        rightPanelOpen: true,
+        rightPanelView: 'subagents',
+        activeSubagentIdByRoot: nextSubByRoot,
+      };
+    });
+  },
+
+  async openSubagentSideChat(subagentId: string): Promise<void> {
+    if (!subagentId || deletedChatIds.has(subagentId)) return;
+    const reqSeq = ++subagentSelectReqSeq;
+    const rootId = state.activeChatId;
+
+    setState((prev) => ({
+      ...prev,
+      rightPanelOpen: true,
+      rightPanelView: 'subagents',
+      activeSubagentIdByRoot: rootId
+        ? { ...prev.activeSubagentIdByRoot, [rootId]: subagentId }
+        : prev.activeSubagentIdByRoot,
+      loadingSubagentMessages: prev.messagesByChat[subagentId] === undefined,
+      error: null,
+    }));
+
+    try {
+      const detail = await api.getChat(subagentId);
+      applyFetchedChatDetail(subagentId, detail, {
+        clearSubagentLoadingSeq: reqSeq,
+      });
+    } catch (err) {
+      if (deletedChatIds.has(subagentId)) return;
+      setState((prev) => ({
+        ...prev,
+        loadingSubagentMessages:
+          reqSeq === subagentSelectReqSeq ? false : prev.loadingSubagentMessages,
+        error: toErrorMessage(err),
+      }));
+    }
+  },
+
+  closeSubagentSideChat(): void {
+    setState((prev) => {
+      const rootId = prev.activeChatId;
+      if (!rootId || !prev.activeSubagentIdByRoot[rootId]) return prev;
+      return {
+        ...prev,
+        activeSubagentIdByRoot: {
+          ...prev.activeSubagentIdByRoot,
+          [rootId]: null,
+        },
+      };
+    });
   },
 
   async refreshProviders(): Promise<void> {
@@ -1464,6 +1846,14 @@ export const harnessActions = {
         chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
         activeChatId: created.id,
         activeProjectId: created.project_id ?? null,
+        subagentsByRoot: {
+          ...prev.subagentsByRoot,
+          [created.id]: [],
+        },
+        agentMessagesByRoot: {
+          ...prev.agentMessagesByRoot,
+          [created.id]: [],
+        },
         messagesByChat: {
           ...prev.messagesByChat,
           [created.id]: prev.messagesByChat[created.id] ?? [],
@@ -1489,12 +1879,18 @@ export const harnessActions = {
       error: null,
     }));
 
+    void harnessActions.loadChatSubagents(id);
+
     try {
       const detail = await api.getChat(id);
       applyFetchedChatDetail(id, detail, {
         updateActiveProject: true,
         clearLoadingReqSeq: reqSeq,
       });
+      const openSubId = state.activeSubagentIdByRoot[id];
+      if (openSubId && state.messagesByChat[openSubId] === undefined) {
+        void harnessActions.openSubagentSideChat(openSubId);
+      }
     } catch (err) {
       if (deletedChatIds.has(id)) return;
       setState((prev) => ({
@@ -1506,15 +1902,19 @@ export const harnessActions = {
   },
 
   async deleteChat(id: string): Promise<void> {
-    deletedChatIds.add(id);
-    const controller = streamControllers.get(id);
-    if (controller) {
-      controller.abort();
-      streamControllers.delete(id);
+    const childSubIds = (state.subagentsByRoot[id] ?? []).map((s) => s.id);
+    const allRemoved = [id, ...childSubIds];
+    for (const rid of allRemoved) {
+      deletedChatIds.add(rid);
+      const controller = streamControllers.get(rid);
+      if (controller) {
+        controller.abort();
+        streamControllers.delete(rid);
+      }
+      streamRunIds.delete(rid);
+      clearServerRunTracking(rid);
+      pendingDoneByChat.delete(rid);
     }
-    streamRunIds.delete(id);
-    clearServerRunTracking(id);
-    pendingDoneByChat.delete(id);
 
     try {
       await api.deleteChat(id);
@@ -1524,13 +1924,21 @@ export const harnessActions = {
       setState((prev) => {
         const remainingChats = prev.chats.filter((c) => c.id !== id);
         const nextMessages = { ...prev.messagesByChat };
-        delete nextMessages[id];
         const nextLive = { ...prev.liveStreamsByChat };
-        delete nextLive[id];
         const nextDrafts = { ...prev.composerDraftByChat };
-        delete nextDrafts[id];
         const nextDraftImages = { ...prev.composerImagesByChat };
-        delete nextDraftImages[id];
+        for (const rid of allRemoved) {
+          delete nextMessages[rid];
+          delete nextLive[rid];
+          delete nextDrafts[rid];
+          delete nextDraftImages[rid];
+        }
+        const nextSubsByRoot = { ...prev.subagentsByRoot };
+        delete nextSubsByRoot[id];
+        const nextAgentMsgs = { ...prev.agentMessagesByRoot };
+        delete nextAgentMsgs[id];
+        const nextActiveSub = { ...prev.activeSubagentIdByRoot };
+        delete nextActiveSub[id];
 
         let nextActive = prev.activeChatId;
         if (prev.activeChatId === id) {
@@ -1543,6 +1951,9 @@ export const harnessActions = {
           ...prev,
           chats: remainingChats,
           activeChatId: nextActive,
+          subagentsByRoot: nextSubsByRoot,
+          agentMessagesByRoot: nextAgentMsgs,
+          activeSubagentIdByRoot: nextActiveSub,
           messagesByChat: nextMessages,
           liveStreamsByChat: nextLive,
           composerDraftByChat: nextDrafts,
@@ -1554,33 +1965,44 @@ export const harnessActions = {
         await harnessActions.selectChat(nextChatId);
       }
     } catch (err) {
-      deletedChatIds.delete(id);
+      for (const rid of allRemoved) {
+        deletedChatIds.delete(rid);
+      }
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
     }
   },
 
   async updateChatConfig(chatId: string, patch: ChatConfigPatch): Promise<void> {
-    const previousChat = state.chats.find((c) => c.id === chatId);
+    const previousChat = findChatOrSubagent(state, chatId);
     if (!previousChat) return;
+    const isSubagent = Boolean(previousChat.parent_chat_id);
+
+    const applyPatch = (c: ChatSummary): ChatSummary => ({
+      ...c,
+      title: patch.title !== undefined ? patch.title : c.title,
+      project_id: patch.project_id !== undefined ? patch.project_id : c.project_id,
+      provider_id:
+        patch.provider_id !== undefined
+          ? patch.provider_id === ''
+            ? null
+            : patch.provider_id
+          : c.provider_id,
+      model: patch.model !== undefined ? patch.model : c.model,
+      reasoning: patch.reasoning !== undefined ? patch.reasoning : c.reasoning,
+    });
 
     setState((prev) => ({
       ...prev,
-      chats: prev.chats.map((c) => {
-        if (c.id !== chatId) return c;
-        return {
-          ...c,
-          title: patch.title !== undefined ? patch.title : c.title,
-          project_id: patch.project_id !== undefined ? patch.project_id : c.project_id,
-          provider_id:
-            patch.provider_id !== undefined
-              ? patch.provider_id === ''
-                ? null
-                : patch.provider_id
-              : c.provider_id,
-          model: patch.model !== undefined ? patch.model : c.model,
-          reasoning: patch.reasoning !== undefined ? patch.reasoning : c.reasoning,
-        };
-      }),
+      chats: isSubagent
+        ? prev.chats
+        : prev.chats.map((c) => (c.id === chatId ? applyPatch(c) : c)),
+      subagentsByRoot: isSubagent
+        ? upsertSubagentInMap(
+            prev.subagentsByRoot,
+            applyPatch(previousChat),
+            Boolean(prev.liveStreamsByChat[chatId]),
+          )
+        : prev.subagentsByRoot,
     }));
 
     try {
@@ -1600,18 +2022,32 @@ export const harnessActions = {
       if (patch.reasoning !== undefined) apiPatch.reasoning = patch.reasoning;
 
       const updated = await api.updateChat(chatId, apiPatch);
-      setState((prev) => ({
-        ...prev,
-        chats: prev.chats.map((c) => {
-          if (c.id !== chatId) return c;
-          const isStreaming = Boolean(prev.liveStreamsByChat[chatId]);
-          return isStreaming ? { ...updated, status: 'generating' } : updated;
-        }),
-      }));
+      setState((prev) => {
+        const isStreaming = Boolean(prev.liveStreamsByChat[chatId]);
+        const synced = isStreaming ? { ...updated, status: 'generating' as const } : updated;
+        return {
+          ...prev,
+          chats: isSubagent
+            ? prev.chats
+            : prev.chats.map((c) => (c.id === chatId ? synced : c)),
+          subagentsByRoot: isSubagent
+            ? upsertSubagentInMap(prev.subagentsByRoot, synced, isStreaming)
+            : prev.subagentsByRoot,
+        };
+      });
     } catch (err) {
       setState((prev) => ({
         ...prev,
-        chats: prev.chats.map((c) => (c.id === chatId ? previousChat : c)),
+        chats: isSubagent
+          ? prev.chats
+          : prev.chats.map((c) => (c.id === chatId ? previousChat : c)),
+        subagentsByRoot: isSubagent
+          ? upsertSubagentInMap(
+              prev.subagentsByRoot,
+              previousChat,
+              Boolean(prev.liveStreamsByChat[chatId]),
+            )
+          : prev.subagentsByRoot,
         error: toErrorMessage(err),
       }));
     }
@@ -1651,7 +2087,7 @@ export const harnessActions = {
     streamControllers.set(resolvedChatId, controller);
 
     const now = performance.now();
-    const targetChat = state.chats.find((c) => c.id === resolvedChatId);
+    const targetChat = findChatOrSubagent(state, resolvedChatId);
 
     setState((prev) => {
       const nextDrafts = { ...prev.composerDraftByChat };
@@ -1668,6 +2104,11 @@ export const harnessActions = {
         error: null,
         chats: prev.chats.map((c) =>
           c.id === resolvedChatId ? { ...c, status: 'generating' } : c,
+        ),
+        subagentsByRoot: updateSubagentStatusInMap(
+          prev.subagentsByRoot,
+          resolvedChatId,
+          'generating',
         ),
         composerDraftByChat: nextDrafts,
         composerImagesByChat: nextDraftImages,
@@ -1736,7 +2177,6 @@ export const harnessActions = {
         controller.signal,
       );
 
-      // Safeguard in case the SSE stream closes without emitting done/error
       if (
         isCurrentRun() &&
         state.liveStreamsByChat[resolvedChatId] &&
@@ -1757,6 +2197,11 @@ export const harnessActions = {
               liveStreamsByChat: nextLive,
               chats: prev.chats.map((c) =>
                 c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
+              ),
+              subagentsByRoot: updateSubagentStatusInMap(
+                prev.subagentsByRoot,
+                resolvedChatId,
+                'idle',
               ),
             };
           });
@@ -1802,6 +2247,11 @@ export const harnessActions = {
           chats: prev.chats.map((c) =>
             c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
           ),
+          subagentsByRoot: updateSubagentStatusInMap(
+            prev.subagentsByRoot,
+            resolvedChatId,
+            'idle',
+          ),
         };
       });
       void refreshChatQuietly(resolvedChatId);
@@ -1816,6 +2266,9 @@ export const harnessActions = {
     try {
       await api.stopChat(chatId);
       await refreshChatQuietly(chatId);
+      const target = findChatOrSubagent(state, chatId);
+      const rootId = target?.root_chat_id ?? chatId;
+      void harnessActions.loadChatSubagents(rootId);
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
     }
@@ -1865,6 +2318,8 @@ export const harnessActions = {
           composerImagesByChat: nextDraftImages,
         };
       });
+
+      void harnessActions.loadChatSubagents(chatId);
       return state.activeChatId === chatId;
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
@@ -2000,6 +2455,7 @@ if (hmr) {
       }
     }
     state = {
+      ...state,
       ...hotData.state,
       composerDraftByChat: normalizedDrafts,
     };

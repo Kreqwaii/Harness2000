@@ -75,6 +75,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
         )
         .route("/api/attachments/:id", get(attachments::get_attachment))
+        .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, PanelLeft, X } from 'lucide-react';
+import { GitFork, ImagePlus, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
 import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
+import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
 import { harnessActions, useHarnessStore } from './state/store';
 import type {
+  AgentMessage,
+  ChatSummary,
   ComposerImage,
   ComposerSegment,
   LightboxImage,
@@ -22,6 +25,8 @@ import {
 import { hasSendableDraftContent } from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_SUBAGENTS: ChatSummary[] = [];
+const EMPTY_AGENT_MESSAGES: AgentMessage[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
 const EMPTY_COMPOSER_SEGMENTS: ComposerSegment[] = [];
 
@@ -60,6 +65,42 @@ export function App() {
     [state.chats, state.activeChatId],
   );
 
+  const activeSubagents = state.activeChatId
+    ? (state.subagentsByRoot[state.activeChatId] ?? EMPTY_SUBAGENTS)
+    : EMPTY_SUBAGENTS;
+
+  const activeAgentMessages = state.activeChatId
+    ? (state.agentMessagesByRoot[state.activeChatId] ?? EMPTY_AGENT_MESSAGES)
+    : EMPTY_AGENT_MESSAGES;
+
+  const activeSubagentId = state.activeChatId
+    ? (state.activeSubagentIdByRoot[state.activeChatId] ?? null)
+    : null;
+
+  const subagentMessages = activeSubagentId
+    ? (state.messagesByChat[activeSubagentId] ?? EMPTY_MESSAGES)
+    : EMPTY_MESSAGES;
+
+  const subagentLiveStream = activeSubagentId
+    ? (state.liveStreamsByChat[activeSubagentId] ?? null)
+    : null;
+
+  const subagentDraft = activeSubagentId
+    ? (state.composerDraftByChat[activeSubagentId] ?? EMPTY_COMPOSER_SEGMENTS)
+    : EMPTY_COMPOSER_SEGMENTS;
+
+  const subagentDraftImages = activeSubagentId
+    ? (state.composerImagesByChat[activeSubagentId] ?? EMPTY_COMPOSER_IMAGES)
+    : EMPTY_COMPOSER_IMAGES;
+
+  const runningSubagentsCount = useMemo(
+    () =>
+      activeSubagents.filter(
+        (s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating',
+      ).length,
+    [activeSubagents, state.liveStreamsByChat],
+  );
+
   const effectivePendingProvider = useMemo(() => {
     if (state.providers.length === 0) return null;
     if (pendingConfig.providerId) {
@@ -95,7 +136,8 @@ export function App() {
   const liveStream = state.activeChatId
     ? (state.liveStreamsByChat[state.activeChatId] ?? null)
     : null;
-  const isGenerating = Boolean(liveStream) || activeChat?.status === 'generating';
+  const isGenerating =
+    Boolean(liveStream) || activeChat?.status === 'generating' || runningSubagentsCount > 0;
 
   const liveChatIdsKey = useMemo(() => {
     const ids = new Set<string>(Object.keys(state.liveStreamsByChat));
@@ -104,13 +146,27 @@ export function App() {
         ids.add(chat.id);
       }
     }
+    for (const [rootId, subs] of Object.entries(state.subagentsByRoot)) {
+      if (subs.some((s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating')) {
+        ids.add(rootId);
+      }
+    }
     return Array.from(ids).sort().join('\0');
-  }, [state.liveStreamsByChat, state.chats]);
+  }, [state.liveStreamsByChat, state.chats, state.subagentsByRoot]);
 
   const liveChatIds = useMemo(
     () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : new Set<string>()),
     [liveChatIdsKey],
   );
+
+  const activeTerminals = useMemo(() => {
+    if (!state.activeChatId) return state.terminals;
+    const validIds = new Set<string>([state.activeChatId]);
+    for (const s of activeSubagents) {
+      validIds.add(s.id);
+    }
+    return state.terminals.filter((t) => validIds.has(t.chat_id));
+  }, [state.terminals, state.activeChatId, activeSubagents]);
 
   const draftKey = state.activeChatId ?? '';
   const draft = state.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS;
@@ -124,6 +180,21 @@ export function App() {
   const handleQuoteText = useCallback((text: string) => {
     composerRef.current?.insertQuote(text);
   }, []);
+
+  const handleOpenMainAgentByHandle = useCallback(
+    (handle: string) => {
+      const clean = handle.replace(/^@/, '').trim().toLowerCase();
+      const matched = activeSubagents.find(
+        (s) =>
+          (s.agent_name?.trim().toLowerCase() ?? s.title.replace(/^@/, '').trim().toLowerCase()) ===
+          clean,
+      );
+      if (matched) {
+        void harnessActions.openSubagentSideChat(matched.id);
+      }
+    },
+    [activeSubagents],
+  );
 
   const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
     if (files.length === 0) {
@@ -407,14 +478,17 @@ export function App() {
     setIsDraggingFiles(true);
   }, []);
 
-  const handleMainDragOver = useCallback((event: React.DragEvent<HTMLElement>) => {
-    if (!dataTransferHasFiles(event.dataTransfer)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    if (!isDraggingFiles) {
-      setIsDraggingFiles(true);
-    }
-  }, [isDraggingFiles]);
+  const handleMainDragOver = useCallback(
+    (event: React.DragEvent<HTMLElement>) => {
+      if (!dataTransferHasFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      if (!isDraggingFiles) {
+        setIsDraggingFiles(true);
+      }
+    },
+    [isDraggingFiles],
+  );
 
   const handleMainDragLeave = useCallback((event: React.DragEvent<HTMLElement>) => {
     if (!dataTransferHasFiles(event.dataTransfer)) return;
@@ -502,6 +576,39 @@ export function App() {
           </button>
         )}
 
+        {!state.rightPanelOpen && (
+          <div className="floating-right-controls">
+            {activeSubagents.length > 0 && (
+              <button
+                type="button"
+                className={`floating-subagents-pill${runningSubagentsCount > 0 ? ' busy' : ''}`}
+                onClick={() => harnessActions.openSubagentsGraph()}
+                title="Open Subagent Graph"
+              >
+                {runningSubagentsCount > 0 ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <GitFork size={13} />
+                )}
+                <span className="tabular-nums">
+                  {runningSubagentsCount > 0
+                    ? `${runningSubagentsCount}/${activeSubagents.length}`
+                    : activeSubagents.length}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="floating-right-toggle"
+              onClick={() => harnessActions.toggleRightPanel()}
+              title="Open side panel"
+              aria-label="Open side panel"
+            >
+              <PanelRight size={16} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {state.error !== null && (
           <div className="error-banner" role="alert">
             <span className="error-banner-text">{state.error}</span>
@@ -521,18 +628,19 @@ export function App() {
           chatId={state.activeChatId}
           messages={messages}
           liveStream={liveStream}
-          isGenerating={isGenerating}
+          isGenerating={Boolean(liveStream) || activeChat?.status === 'generating'}
           loading={state.loadingMessages}
           onCopy={handleCopy}
           onRewind={handleRewind}
           onQuoteText={handleQuoteText}
           onPreviewImages={handlePreviewHistoryImages}
+          onOpenAgentByHandle={handleOpenMainAgentByHandle}
           hasProviders={state.providers.length > 0}
           onOpenSettings={handleOpenSettings}
         />
 
         <TerminalBar
-          terminals={state.terminals}
+          terminals={activeTerminals}
           onKillOrDismiss={handleKillTerminal}
           onSendStdin={handleSendStdin}
         />
@@ -561,6 +669,42 @@ export function App() {
           focusTrigger={focusTrigger}
         />
       </main>
+
+      <RightPanel
+        open={state.rightPanelOpen}
+        expanded={state.rightPanelExpanded}
+        view={state.rightPanelView}
+        rootChat={activeChat}
+        subagents={activeSubagents}
+        agentMessages={activeAgentMessages}
+        activeSubagentId={activeSubagentId}
+        subagentMessages={subagentMessages}
+        subagentLiveStream={subagentLiveStream}
+        loadingSubagentMessages={state.loadingSubagentMessages}
+        liveStreamsByChat={state.liveStreamsByChat}
+        providers={state.providers}
+        draft={subagentDraft}
+        draftImages={subagentDraftImages}
+        onClosePanel={() => harnessActions.setRightPanelOpen(false)}
+        onToggleExpand={() => harnessActions.toggleRightPanelExpanded()}
+        onSetView={(v) => harnessActions.setRightPanelView(v)}
+        onOpenSubagent={(subId) => void harnessActions.openSubagentSideChat(subId)}
+        onBackToGraph={() => harnessActions.closeSubagentSideChat()}
+        onFocusMainChat={() => setFocusTrigger((n) => n + 1)}
+        onDraftChange={(cid, segs) => harnessActions.setComposerDraft(cid, segs)}
+        onAddDraftImages={(cid, imgs) => harnessActions.addComposerImages(cid, imgs)}
+        onRemoveDraftImage={(cid, imgId) => harnessActions.removeComposerImage(cid, imgId)}
+        onSendMessage={(cid, segs, imgs) => void harnessActions.sendMessage(cid, segs, imgs)}
+        onStopChat={(cid) => void harnessActions.stopGeneration(cid)}
+        onDeleteSubagent={(sid) => void harnessActions.deleteChat(sid)}
+        onUpdateSubagentConfig={(sid, patch) =>
+          void harnessActions.updateChatConfig(sid, patch)
+        }
+        onCopy={handleCopy}
+        onPreviewImages={handlePreviewHistoryImages}
+        onOpenSettings={handleOpenSettings}
+        onError={(msg) => harnessActions.setError(msg)}
+      />
 
       {state.settingsOpen && (
         <SettingsModal

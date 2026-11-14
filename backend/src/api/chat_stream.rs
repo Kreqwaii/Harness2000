@@ -28,23 +28,34 @@ use uuid::Uuid;
 
 use crate::{
     attachments::{AttachmentStore, PreparedImage},
-    db,
+    db::{
+        self,
+        subagents::{agent_handle_of, insert_agent_message, list_swarm_subagents, root_id_of},
+    },
     error::AppError,
     llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
     models::{
         append_turn_text_block, format_segments_for_llm, format_segments_for_title,
-        has_quote_segments, normalize_message_segments, ChatSummary, MessageDto, MessageImageDto,
-        MessageSegment, ProviderRecord, SendMessageRequest, StageName, StageTiming, TurnBlock,
-        TurnTimings, UpdateChatRequest,
+        has_quote_segments, normalize_message_segments, ChatSummary, GlobalEvent, MessageDto,
+        MessageImageDto, MessageSegment, ProviderRecord, SendMessageRequest, StageName,
+        StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
     },
-    state::{AppState, LiveTurnPatch, TurnPermit},
-    tools::{self, job_object::default_workspace_dir, terminal::TerminalExitNotice, ToolContext},
+    state::{
+        AgentInboxNotice, AgentWaitOutcome, AppState, LiveTurnPatch, TurnPermit, WakeupNotice,
+    },
+    tools::{
+        self, job_object::default_workspace_dir, terminal::TerminalExitNotice, AgentPromptContext,
+        ToolContext,
+    },
 };
 
 const SSE_CHANNEL_CAPACITY: usize = 256;
 const LLM_CHANNEL_CAPACITY: usize = 256;
-const MAX_TOOL_ITERATIONS: usize = 40;
+const MAX_TOOL_ITERATIONS: usize = 500;
 const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
+const TOOL_LIMIT_SYSTEM_HINT: &str = "[System Notice: Maximum tool iterations reached for this turn. Do not call any tools; briefly summarize completed work and remaining steps so the user can continue in the next message.]";
+const TOOL_LIMIT_FALLBACK_NOTICE: &str = "[Reached maximum tool iterations for this turn - send a follow-up message to continue.]";
+const ENDED_AFTER_TOOLS_FALLBACK: &str = "[Turn ended after tool execution]";
 
 #[derive(Serialize)]
 struct StageEventPayload<'a> {
@@ -239,6 +250,11 @@ enum StepOutcome {
     Aborted,
 }
 
+enum TurnRunResult {
+    Completed { stopped: bool, content: String },
+    Failed { error: String },
+}
+
 fn resolve_incoming_prompt(req: &SendMessageRequest) -> (String, String, Option<Vec<MessageSegment>>) {
     let normalized_segments = normalize_message_segments(&req.segments);
     if has_quote_segments(&normalized_segments) {
@@ -279,6 +295,7 @@ pub async fn send_message(
 
     let mut chat = db::chats::get_chat(&state.db, &chat_id).await?;
     let permit = state.try_begin_turn(&chat_id)?;
+    state.reset_turn_comm(&chat_id);
 
     if req.provider_id.is_some() || req.model.is_some() || req.reasoning.is_some() {
         let update = UpdateChatRequest {
@@ -315,6 +332,11 @@ pub async fn send_message(
     if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "generating").await {
         state.attachments.delete_prepared_files(&prepared_images).await;
         return Err(err);
+    }
+    if chat.parent_chat_id.is_some() {
+        let mut live_sub = chat.clone();
+        live_sub.status = "generating".to_string();
+        state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
     }
 
     let user_msg = match db::chats::insert_user_message_with_attachments(
@@ -368,14 +390,24 @@ pub async fn send_message(
 /// Runs an autonomous turn when a background terminal finishes with `wake_on_exit = true`.
 pub async fn handle_terminal_wakeup(state: AppState, notice: TerminalExitNotice) {
     let chat_id = notice.chat_id.clone();
-    handle_terminal_wakeup_batch(state, chat_id, vec![notice]).await;
+    handle_wakeup_batch(state, chat_id, vec![WakeupNotice::Terminal(notice)]).await;
 }
 
-/// Runs an autonomous turn for one or more queued terminal exit notices on `chat_id`.
-pub fn handle_terminal_wakeup_batch(
+/// Delivers an incoming inter-agent message (`Spawn_Subagent` task or `Send_Agent_Message`), waking the recipient if idle.
+pub fn deliver_agent_wakeup(state: AppState, notice: AgentInboxNotice) {
+    let chat_id = notice.recipient_chat_id.clone();
+    tokio::spawn(handle_wakeup_batch(
+        state,
+        chat_id,
+        vec![WakeupNotice::Agent(notice)],
+    ));
+}
+
+/// Runs an autonomous turn for one or more queued wakeup items (terminal exits and/or incoming agent messages) on `chat_id`.
+pub fn handle_wakeup_batch(
     state: AppState,
     chat_id: String,
-    mut notices: Vec<TerminalExitNotice>,
+    mut notices: Vec<WakeupNotice>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         if notices.is_empty() {
@@ -389,7 +421,6 @@ pub fn handle_terminal_wakeup_batch(
                     for notice in notices.drain(..) {
                         state.enqueue_wakeup(&chat_id, notice);
                     }
-                    // Guard against the turn dropping its permit right before we enqueued.
                     if state.is_generating(&chat_id) {
                         return;
                     }
@@ -399,15 +430,26 @@ pub fn handle_terminal_wakeup_batch(
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(chat_id = %chat_id, error = %err, "Failed to start terminal wakeup turn");
+                    tracing::warn!(chat_id = %chat_id, error = %err, "Failed to start wakeup turn");
                     return;
                 }
             }
         };
 
+        state.reset_turn_comm(&chat_id);
+        let initial_agent_notices: Vec<AgentInboxNotice> = notices
+            .iter()
+            .filter_map(|item| match item {
+                WakeupNotice::Agent(a) => Some(a.clone()),
+                WakeupNotice::Terminal(_) => None,
+            })
+            .collect();
+        state.attach_agent_notices_to_turn(&chat_id, &initial_agent_notices);
+
         let chat = match db::chats::get_chat(&state.db, &chat_id).await {
             Ok(chat) => chat,
             Err(err) => {
+                let _ = state.take_turn_comm(&chat_id);
                 tracing::warn!(chat_id = %chat_id, error = %err, "Skipping wakeup: chat not found");
                 return;
             }
@@ -416,14 +458,21 @@ pub fn handle_terminal_wakeup_batch(
         let (provider, model) = match resolve_provider_and_model(&state.db, &chat).await {
             Ok(pair) => pair,
             Err(err) => {
+                resolve_turn_comm_on_abort(&state, &chat, &err.to_string());
                 tracing::warn!(chat_id = %chat_id, error = %err, "Skipping wakeup: provider/model missing");
                 return;
             }
         };
 
         if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "generating").await {
+            resolve_turn_comm_on_abort(&state, &chat, &err.to_string());
             tracing::warn!(chat_id = %chat_id, error = %err, "Failed to mark chat generating for wakeup");
             return;
+        }
+        if chat.parent_chat_id.is_some() {
+            let mut live_sub = chat.clone();
+            live_sub.status = "generating".to_string();
+            state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
         }
 
         let run_id = Uuid::new_v4().to_string();
@@ -442,27 +491,42 @@ pub fn handle_terminal_wakeup_batch(
         };
 
         let mut refreshed_seqs = HashSet::new();
-        for notice in &notices {
-            if refreshed_seqs.insert(notice.turn_seq) {
-                state
-                    .snapshots
-                    .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
-                    .await;
+        for item in &notices {
+            if let WakeupNotice::Terminal(notice) = item {
+                if refreshed_seqs.insert(notice.turn_seq) {
+                    state
+                        .snapshots
+                        .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
+                        .await;
+                }
             }
         }
 
         let mut last_wakeup_text = String::new();
         let mut first_wakeup_seq: Option<i64> = None;
-        for notice in notices {
-            let wakeup_text = format_terminal_wakeup_text(&notice);
-            match db::chats::insert_message_full(
+        for item in notices {
+            let (wakeup_text, wakeup_src, explicit_origin) = match item {
+                WakeupNotice::Terminal(notice) => (
+                    format_terminal_wakeup_text(&notice),
+                    notice.id,
+                    None,
+                ),
+                WakeupNotice::Agent(notice) => (
+                    format_agent_wakeup_text(&notice),
+                    format!("agent:{}", notice.sender_name),
+                    notice.origin_root_seq,
+                ),
+            };
+
+            match db::chats::insert_message_with_origin(
                 &state.db,
                 &chat_id,
                 "user",
                 "",
                 &wakeup_text,
                 None,
-                Some(&notice.id),
+                Some(&wakeup_src),
+                explicit_origin,
                 None,
                 false,
             )
@@ -482,6 +546,12 @@ pub fn handle_terminal_wakeup_batch(
                 }
                 Err(err) => {
                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                    if chat.parent_chat_id.is_some() {
+                        let mut idle_sub = chat.clone();
+                        idle_sub.status = "idle".to_string();
+                        state.broadcast_event(GlobalEvent::SubagentUpdated(idle_sub));
+                    }
+                    resolve_turn_comm_on_abort(&state, &chat, &err.to_string());
                     tracing::error!(chat_id = %chat_id, error = %err, "Failed to persist wakeup message");
                     sink.finish_and_emit("error", &json!({ "message": err.to_string() }))
                         .await;
@@ -504,6 +574,28 @@ pub fn handle_terminal_wakeup_batch(
         )
         .await;
     })
+}
+
+fn resolve_turn_comm_on_abort(state: &AppState, chat: &ChatSummary, error_msg: &str) {
+    let comm = state.take_turn_comm(&chat.id);
+    let agent_name = agent_handle_of(chat);
+    for senders in comm.sync_waiters.into_values() {
+        for shared_tx in senders {
+            if let Some(tx) = shared_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                let _ = tx.send(AgentWaitOutcome {
+                    agent_id: chat.id.clone(),
+                    agent_name: agent_name.clone(),
+                    output: error_msg.to_string(),
+                    stopped: false,
+                    is_error: true,
+                });
+            }
+        }
+    }
 }
 
 async fn resolve_provider_and_model(
@@ -568,6 +660,21 @@ fn format_terminal_wakeup_text(notice: &TerminalExitNotice) -> String {
     )
 }
 
+fn format_agent_wakeup_text(notice: &AgentInboxNotice) -> String {
+    if notice.is_auto_finish {
+        format!(
+            "[Subagent @{} Finished Task]\nSender ID: {}\nReport:\n{}",
+            notice.sender_name, notice.sender_chat_id, notice.content
+        )
+    } else {
+        format!(
+            "[Agent Message from @{}]\nSender ID: {}\nMessage:\n{}",
+            notice.sender_name, notice.sender_chat_id, notice.content
+        )
+    }
+}
+
+#[cfg(test)]
 fn build_llm_messages(
     history: Vec<MessageDto>,
     config_dir: Option<&Path>,
@@ -575,10 +682,29 @@ fn build_llm_messages(
     active_cwd: &Path,
     image_data_urls: &HashMap<String, String>,
 ) -> Vec<LlmMessage> {
-    let mut out = vec![LlmMessage::system(tools::build_system_prompt(
+    build_llm_messages_with_context(
+        history,
         config_dir,
         project_path,
         active_cwd,
+        image_data_urls,
+        &AgentPromptContext::default(),
+    )
+}
+
+fn build_llm_messages_with_context(
+    history: Vec<MessageDto>,
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+    image_data_urls: &HashMap<String, String>,
+    agent_ctx: &AgentPromptContext<'_>,
+) -> Vec<LlmMessage> {
+    let mut out = vec![LlmMessage::system(tools::build_agent_system_prompt(
+        config_dir,
+        project_path,
+        active_cwd,
+        agent_ctx,
     ))];
 
     for msg in history {
@@ -678,6 +804,13 @@ fn build_llm_messages(
                 }
                 if !pending_text.is_empty() {
                     out.push(LlmMessage::assistant(pending_text));
+                } else {
+                    let fallback = if msg.stopped {
+                        STOPPED_TOOL_RESULT
+                    } else {
+                        ENDED_AFTER_TOOLS_FALLBACK
+                    };
+                    out.push(LlmMessage::assistant(fallback));
                 }
             }
             _ => {}
@@ -784,18 +917,121 @@ async fn run_turn_stream(
     )
     .await;
 
-    if outcome.is_none() {
+    if matches!(outcome, TurnRunResult::Failed { .. }) {
         state
             .snapshots
             .finalize_or_refresh_turn_snapshot(&chat_id, current_turn_seq)
             .await;
     }
 
+    let comm = state.take_turn_comm(&chat_id);
+    let self_handle = agent_handle_of(&chat);
+
+    match &outcome {
+        TurnRunResult::Completed { stopped, content } => {
+            for (waiter_id, senders) in comm.sync_waiters {
+                let explicit = comm
+                    .explicit_replies_for_waiters
+                    .get(&waiter_id)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.join("\n\n"));
+                let reply_text = explicit.unwrap_or_else(|| content.clone());
+                for shared_tx in senders {
+                    if let Some(tx) = shared_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        let _ = tx.send(AgentWaitOutcome {
+                            agent_id: chat_id.clone(),
+                            agent_name: self_handle.clone(),
+                            output: reply_text.clone(),
+                            stopped: *stopped,
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+
+            if !*stopped {
+                let root_chat_id = root_id_of(&chat).to_string();
+                let report_text = if content.trim().is_empty() {
+                    "(completed task with no additional text)".to_string()
+                } else {
+                    content.clone()
+                };
+                for (target_id, target_name, origin_seq) in comm.auto_notify_targets {
+                    if comm.sent_to.contains(&target_id) || target_id == chat_id {
+                        continue;
+                    }
+                    if let Ok(edge) = insert_agent_message(
+                        &state.db,
+                        &root_chat_id,
+                        &chat_id,
+                        &self_handle,
+                        &target_id,
+                        &target_name,
+                        &report_text,
+                        origin_seq,
+                    )
+                    .await
+                    {
+                        state.broadcast_event(GlobalEvent::AgentMessageSent(edge));
+                    }
+                    deliver_agent_wakeup(
+                        state.clone(),
+                        AgentInboxNotice {
+                            sender_chat_id: chat_id.clone(),
+                            sender_name: self_handle.clone(),
+                            recipient_chat_id: target_id,
+                            content: report_text.clone(),
+                            origin_root_seq: origin_seq,
+                            is_auto_finish: true,
+                            notify_sender_on_finish: false,
+                            reply_tx: None,
+                        },
+                    );
+                }
+            }
+        }
+        TurnRunResult::Failed { error } => {
+            for senders in comm.sync_waiters.into_values() {
+                for shared_tx in senders {
+                    if let Some(tx) = shared_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        let _ = tx.send(AgentWaitOutcome {
+                            agent_id: chat_id.clone(),
+                            agent_name: self_handle.clone(),
+                            output: error.clone(),
+                            stopped: false,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     drop(permit);
-    if outcome == Some(false) {
+    if chat.parent_chat_id.is_some() {
+        let mut updated_sub = db::chats::get_chat(&state.db, &chat_id)
+            .await
+            .unwrap_or_else(|_| chat.clone());
+        updated_sub.status = if state.is_generating(&chat_id) {
+            "generating".to_string()
+        } else {
+            "idle".to_string()
+        };
+        state.broadcast_event(GlobalEvent::SubagentUpdated(updated_sub));
+    }
+
+    if matches!(outcome, TurnRunResult::Completed { stopped: false, .. }) {
         let queued = state.take_pending_wakeups(&chat_id);
         if !queued.is_empty() {
-            tokio::spawn(handle_terminal_wakeup_batch(state, chat_id, queued));
+            tokio::spawn(handle_wakeup_batch(state, chat_id, queued));
         }
     }
 }
@@ -813,7 +1049,7 @@ async fn run_turn_stream_inner(
     project_path: Option<&Path>,
     active_cwd: &Path,
     current_turn_seq: &mut i64,
-) -> Option<bool> {
+) -> TurnRunResult {
     let chat_id = chat.id.clone();
     let mut tracker = StageTracker::new(StageName::BuildingPrompt);
     send_stage_event(sink, &tracker).await;
@@ -824,12 +1060,13 @@ async fn run_turn_stream_inner(
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
+            let err_str = err.to_string();
             sink.finish_and_emit(
                 "error",
-                &json!({ "message": err.to_string(), "timings": timings }),
+                &json!({ "message": err_str, "timings": timings }),
             )
             .await;
-            return None;
+            return TurnRunResult::Failed { error: err_str };
         }
     };
 
@@ -839,26 +1076,69 @@ async fn run_turn_stream_inner(
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
+            let err_str = err.to_string();
             sink.finish_and_emit(
                 "error",
-                &json!({ "message": err.to_string(), "timings": timings }),
+                &json!({ "message": err_str, "timings": timings }),
             )
             .await;
-            return None;
+            return TurnRunResult::Failed { error: err_str };
         }
     };
 
-    let mut llm_messages = build_llm_messages(
+    let configured_providers = db::providers::list_providers(&state.db)
+        .await
+        .unwrap_or_default();
+    let root_id = root_id_of(chat);
+    let mut swarm_roster: Vec<ChatSummary> = Vec::new();
+    let mut parent_handle_owned: Option<String> = None;
+    if let Ok(subs) = list_swarm_subagents(&state.db, root_id).await {
+        if !subs.is_empty() || chat.parent_chat_id.is_some() {
+            if let Ok(mut root_row) = db::chats::get_chat(&state.db, root_id).await {
+                root_row.status = if state.is_generating(&root_row.id) {
+                    "generating".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                swarm_roster.push(root_row);
+            }
+            for mut s in subs {
+                s.status = if state.is_generating(&s.id) {
+                    "generating".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                if chat.parent_chat_id.as_deref() == Some(s.id.as_str()) {
+                    parent_handle_owned = Some(agent_handle_of(&s));
+                }
+                swarm_roster.push(s);
+            }
+        }
+    }
+    if chat.parent_chat_id.is_some() && parent_handle_owned.is_none() {
+        parent_handle_owned = Some("main".to_string());
+    }
+
+    let agent_prompt_ctx = AgentPromptContext {
+        self_chat: Some(chat),
+        parent_handle: parent_handle_owned.as_deref(),
+        providers: &configured_providers,
+        teammates: &swarm_roster,
+    };
+
+    let mut llm_messages = build_llm_messages_with_context(
         history,
         Some(state.config_dir.as_path()),
         project_path,
         active_cwd,
         &image_data_urls,
+        &agent_prompt_ctx,
     );
-    let tools_schema = tools::openai_tool_definitions();
+    let tools_schema = tools::openai_tool_definitions_for_chat(Some(chat));
 
-    let mut needs_title =
-        chat.title.trim().is_empty() && !state.is_generating_title(&chat_id);
+    let mut needs_title = chat.parent_chat_id.is_none()
+        && chat.title.trim().is_empty()
+        && !state.is_generating_title(&chat_id);
     let mut title_rx: Option<watch::Receiver<Option<String>>> = None;
     let mut title_emitted = false;
     let turn_succeeded = Arc::new(AtomicBool::new(false));
@@ -870,7 +1150,12 @@ async fn run_turn_stream_inner(
     let mut needs_content_separator = false;
 
     for iteration in 0..=MAX_TOOL_ITERATIONS {
-        let iter_tools = (iteration < MAX_TOOL_ITERATIONS).then(|| tools_schema.clone());
+        let iter_tools = if iteration < MAX_TOOL_ITERATIONS {
+            Some(tools_schema.clone())
+        } else {
+            llm_messages.push(LlmMessage::user(TOOL_LIMIT_SYSTEM_HINT));
+            None
+        };
         let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
         let cancel_rx = permit.subscribe();
 
@@ -890,6 +1175,7 @@ async fn run_turn_stream_inner(
         let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
+        let mut abort_error: Option<String> = None;
 
         let step_outcome = loop {
             let event = tokio::select! {
@@ -919,11 +1205,13 @@ async fn run_turn_stream_inner(
                 let timings = tracker.finish();
                 let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                 tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
+                let msg_err = "Stream terminated unexpectedly".to_string();
                 sink.finish_and_emit(
                     "error",
-                    &json!({ "message": "Stream terminated unexpectedly", "timings": timings }),
+                    &json!({ "message": msg_err, "timings": timings }),
                 )
                 .await;
+                abort_error = Some(msg_err);
                 break StepOutcome::Aborted;
             };
 
@@ -1000,6 +1288,7 @@ async fn run_turn_stream_inner(
                         &json!({ "message": err_msg, "timings": timings }),
                     )
                     .await;
+                    abort_error = Some(err_msg);
                     break StepOutcome::Aborted;
                 }
             }
@@ -1007,7 +1296,11 @@ async fn run_turn_stream_inner(
 
         let mut stopped = match step_outcome {
             StepOutcome::Finished { stopped } => stopped,
-            StepOutcome::Aborted => return None,
+            StepOutcome::Aborted => {
+                return TurnRunResult::Failed {
+                    error: abort_error.unwrap_or_else(|| "Turn aborted".to_string()),
+                };
+            }
         };
 
         if !stopped && iteration < MAX_TOOL_ITERATIONS {
@@ -1015,7 +1308,7 @@ async fn run_turn_stream_inner(
                 tracker.advance(StageName::RunningTool);
                 send_stage_event(sink, &tracker).await;
 
-                let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content);
+                let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content.clone());
                 let iter_thinking_opt = (!provider.base_url.contains("://api.openai.com")
                     && !iter_thinking.is_empty())
                 .then_some(iter_thinking);
@@ -1076,6 +1369,8 @@ async fn run_turn_stream_inner(
                                 terminals: terminals_ref,
                                 snapshots: Some(snapshots_ref),
                                 attachments: Some(attachments_ref),
+                                state: Some(state),
+                                chat: Some(chat),
                                 cancel_rx,
                             };
                             tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await
@@ -1145,32 +1440,55 @@ async fn run_turn_stream_inner(
                 if !stopped {
                     let queued = state.take_pending_wakeups(&chat_id);
                     if !queued.is_empty() {
+                        let mid_agent_notices: Vec<AgentInboxNotice> = queued
+                            .iter()
+                            .filter_map(|item| match item {
+                                WakeupNotice::Agent(a) => Some(a.clone()),
+                                WakeupNotice::Terminal(_) => None,
+                            })
+                            .collect();
+                        state.attach_agent_notices_to_turn(&chat_id, &mid_agent_notices);
+
                         state
                             .snapshots
                             .finalize_or_refresh_turn_snapshot(&chat_id, *current_turn_seq)
                             .await;
                         let mut refreshed = HashSet::new();
                         refreshed.insert(*current_turn_seq);
-                        for notice in &queued {
-                            if refreshed.insert(notice.turn_seq) {
-                                state
-                                    .snapshots
-                                    .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
-                                    .await;
+                        for item in &queued {
+                            if let WakeupNotice::Terminal(notice) = item {
+                                if refreshed.insert(notice.turn_seq) {
+                                    state
+                                        .snapshots
+                                        .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
+                                        .await;
+                                }
                             }
                         }
 
                         let mut next_turn_seq: Option<i64> = None;
-                        for notice in queued {
-                            let wakeup_text = format_terminal_wakeup_text(&notice);
-                            match db::chats::insert_message_full(
+                        for item in queued {
+                            let (wakeup_text, wakeup_src, explicit_origin) = match item {
+                                WakeupNotice::Terminal(notice) => (
+                                    format_terminal_wakeup_text(&notice),
+                                    notice.id,
+                                    None,
+                                ),
+                                WakeupNotice::Agent(notice) => (
+                                    format_agent_wakeup_text(&notice),
+                                    format!("agent:{}", notice.sender_name),
+                                    notice.origin_root_seq,
+                                ),
+                            };
+                            match db::chats::insert_message_with_origin(
                                 &state.db,
                                 &chat_id,
                                 "user",
                                 "",
                                 &wakeup_text,
                                 None,
-                                Some(&notice.id),
+                                Some(&wakeup_src),
+                                explicit_origin,
                                 None,
                                 false,
                             )
@@ -1197,17 +1515,18 @@ async fn run_turn_stream_inner(
                                     let timings = tracker.finish();
                                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle")
                                         .await;
+                                    let err_str = err.to_string();
                                     tracing::error!(
                                         chat_id = %chat_id,
-                                        error = %err,
+                                        error = %err_str,
                                         "Failed to persist queued wakeup message"
                                     );
                                     sink.finish_and_emit(
                                         "error",
-                                        &json!({ "message": err.to_string(), "timings": timings }),
+                                        &json!({ "message": err_str, "timings": timings }),
                                     )
                                     .await;
-                                    return None;
+                                    return TurnRunResult::Failed { error: err_str };
                                 }
                             }
                         }
@@ -1231,6 +1550,24 @@ async fn run_turn_stream_inner(
                     continue;
                 }
             }
+        }
+
+        if !stopped && iteration == MAX_TOOL_ITERATIONS && iter_content.trim().is_empty() {
+            let sep_delta = if !content_buf.is_empty() {
+                format!("\n\n{TOOL_LIMIT_FALLBACK_NOTICE}")
+            } else {
+                TOOL_LIMIT_FALLBACK_NOTICE.to_string()
+            };
+            content_buf.push_str(&sep_delta);
+            append_turn_text_block(&mut blocks, false, TOOL_LIMIT_FALLBACK_NOTICE);
+            sink.emit_event(
+                "content",
+                &json!({ "delta": TOOL_LIMIT_FALLBACK_NOTICE }),
+                LiveTurnPatch::Content {
+                    delta: TOOL_LIMIT_FALLBACK_NOTICE,
+                },
+            )
+            .await;
         }
 
         if stopped {
@@ -1281,17 +1618,18 @@ async fn run_turn_stream_inner(
                             .cleanup_pending_and_files(&turn_tool_attachments)
                             .await;
                         let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                        let err_str = err.to_string();
                         tracing::error!(
                             chat_id = %chat_id,
-                            error = %err,
+                            error = %err_str,
                             "Failed to persist assistant message"
                         );
                         sink.finish_and_emit(
                             "error",
-                            &json!({ "message": err.to_string(), "timings": timings }),
+                            &json!({ "message": err_str, "timings": timings }),
                         )
                         .await;
-                        return None;
+                        return TurnRunResult::Failed { error: err_str };
                     }
                 }
             } else {
@@ -1334,13 +1672,18 @@ async fn run_turn_stream_inner(
         )
         .await;
 
-        return Some(stopped);
+        return TurnRunResult::Completed {
+            stopped,
+            content: content_buf,
+        };
     }
     state
         .attachments
         .cleanup_pending_and_files(&turn_tool_attachments)
         .await;
-    None
+    TurnRunResult::Failed {
+        error: "Exceeded maximum tool iterations".to_string(),
+    }
 }
 
 async fn wait_for_title(rx: &mut Option<watch::Receiver<Option<String>>>) -> Option<String> {
@@ -1410,6 +1753,7 @@ mod tests {
             images: Vec::new(),
             blocks,
             wakeup_source: None,
+            origin_root_seq: None,
             timings: None,
             stopped: false,
             created_at: "2026-11-14T10:00:00Z".to_string(),
@@ -1714,5 +2058,83 @@ mod tests {
             out[1].text_content(),
             Some("Look at [Quote #1]\n\nReferenced quotes:\n[Quote #1]:\n> fn main() {}")
         );
+    }
+
+    #[test]
+    fn build_llm_messages_closes_assistant_turn_ending_after_tool_calls_without_content() {
+        let cwd = Path::new("C:\\work\\proj");
+        let tool_block = || TurnBlock::ToolCall {
+            id: "call_1".to_string(),
+            name: "Read_File".to_string(),
+            summary: "a.rs".to_string(),
+            arguments: "{\"path\":\"a.rs\"}".to_string(),
+            extra_content: None,
+            result: Some("contents".to_string()),
+            is_error: false,
+            duration_ms: Some(2),
+            image: None,
+        };
+
+        let mut completed_assistant = msg(
+            "assistant",
+            "",
+            vec![
+                tool_block(),
+                TurnBlock::Thinking {
+                    content: "finished silently".to_string(),
+                },
+            ],
+        );
+        completed_assistant.seq = 2;
+
+        let mut next_user = msg("user", "continue", Vec::new());
+        next_user.seq = 3;
+
+        let out_completed = build_llm_messages(
+            vec![
+                msg("user", "start", Vec::new()),
+                completed_assistant,
+                next_user.clone(),
+            ],
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+        );
+        assert_eq!(out_completed.len(), 6);
+        assert_eq!(out_completed[2].role, "assistant");
+        assert_eq!(out_completed[3].role, "tool");
+        assert_eq!(out_completed[4].role, "assistant");
+        assert_eq!(
+            out_completed[4].text_content(),
+            Some(ENDED_AFTER_TOOLS_FALLBACK)
+        );
+        assert_eq!(out_completed[5].role, "user");
+        assert_eq!(out_completed[5].text_content(), Some("continue"));
+
+        let mut stopped_assistant = msg(
+            "assistant",
+            "",
+            vec![
+                tool_block(),
+                TurnBlock::Thinking {
+                    content: "interrupted".to_string(),
+                },
+            ],
+        );
+        stopped_assistant.seq = 2;
+        stopped_assistant.stopped = true;
+
+        let out_stopped = build_llm_messages(
+            vec![msg("user", "start", Vec::new()), stopped_assistant, next_user],
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+        );
+        assert_eq!(out_stopped.len(), 6);
+        assert_eq!(out_stopped[4].role, "assistant");
+        assert_eq!(out_stopped[4].text_content(), Some(STOPPED_TOOL_RESULT));
+        assert_eq!(out_stopped[5].role, "user");
     }
 }

@@ -9,6 +9,7 @@ import {
   type UIEvent,
 } from 'react';
 import {
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -16,12 +17,16 @@ import {
   FilePen,
   FileSearch,
   FileText,
+  GitFork,
   Image as ImageIcon,
   Loader2,
+  OctagonX,
   RotateCcw,
   Search,
+  Send,
   Settings,
   Terminal,
+  Users,
   Wrench,
   X,
 } from 'lucide-react';
@@ -47,10 +52,14 @@ export interface MessageListProps {
   liveStream: LiveStreamState | null;
   isGenerating?: boolean;
   loading: boolean;
+  hideRewind?: boolean;
+  emptyTitle?: string;
+  emptySubtitle?: string;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onQuoteText: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenAgentByHandle?: (handle: string) => void;
   hasProviders: boolean;
   onOpenSettings: () => void;
 }
@@ -253,9 +262,39 @@ function renderToolIcon(name: string, isRunning: boolean) {
     case 'Background_Terminal':
     case 'Manage_Terminal':
       return <Terminal size={13} aria-hidden="true" />;
+    case 'Spawn_Subagent':
+      return <GitFork size={13} aria-hidden="true" />;
+    case 'Send_Agent_Message':
+      return <Send size={13} aria-hidden="true" />;
+    case 'List_Agents':
+      return <Users size={13} aria-hidden="true" />;
+    case 'Stop_Subagent':
+      return <OctagonX size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }
+}
+
+function extractAgentWakeupParts(
+  wakeupSource: string,
+  content: string,
+): { senderHandle: string; isAutoFinish: boolean; body: string; preview: string } {
+  const senderHandle = wakeupSource.slice('agent:'.length).trim() || 'agent';
+  const isAutoFinish = content.startsWith('[Subagent @');
+  const lines = content.split(/\r?\n/);
+  let bodyStartIdx = 0;
+  for (let i = 0; i < Math.min(lines.length, 4); i += 1) {
+    if (lines[i].startsWith('Message:') || lines[i].startsWith('Report:')) {
+      bodyStartIdx = i + 1;
+      break;
+    }
+  }
+  const body =
+    bodyStartIdx > 0 ? lines.slice(bodyStartIdx).join('\n').trim() : content.trim();
+  const collapsed = body.replace(/\s+/g, ' ').trim();
+  const preview =
+    collapsed.length > 84 ? `${collapsed.slice(0, 81)}...` : collapsed || 'Message received';
+  return { senderHandle, isAutoFinish, body, preview };
 }
 
 function parseWakeupSummary(content: string): string {
@@ -514,9 +553,66 @@ const TerminalWakeupRow = memo(function TerminalWakeupRow({ msg }: TerminalWakeu
   );
 });
 
+interface AgentWakeupRowProps {
+  msg: Message;
+  onOpenAgentByHandle?: (handle: string) => void;
+}
+
+const AgentWakeupRow = memo(function AgentWakeupRow({
+  msg,
+  onOpenAgentByHandle,
+}: AgentWakeupRowProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const { senderHandle, isAutoFinish, body, preview } = extractAgentWakeupParts(
+    msg.wakeup_source ?? 'agent:subagent',
+    msg.content,
+  );
+
+  return (
+    <div className="wakeup-row agent-wakeup-row">
+      <div className="agent-wakeup-bar">
+        <button
+          type="button"
+          className="wakeup-header"
+          onClick={() => setIsOpen((prev) => !prev)}
+          aria-expanded={isOpen}
+        >
+          <Bot size={13} className="agent-wakeup-icon" aria-hidden="true" />
+          <span
+            className={`agent-wakeup-handle${onOpenAgentByHandle ? ' clickable' : ''}`}
+            onClick={(e) => {
+              if (onOpenAgentByHandle) {
+                e.stopPropagation();
+                onOpenAgentByHandle(senderHandle);
+              }
+            }}
+            title={onOpenAgentByHandle ? `Open @${senderHandle}` : undefined}
+          >
+            @{senderHandle}
+          </span>
+          <span className="tool-summary" title={preview}>
+            {isAutoFinish ? `finished: ${preview}` : preview}
+          </span>
+          {isOpen ? (
+            <ChevronDown size={14} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={14} aria-hidden="true" />
+          )}
+        </button>
+      </div>
+      {isOpen && (
+        <div className="wakeup-body">
+          <pre className="tool-pre">{body}</pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface UserMessageRowProps {
   msg: Message;
   disabledRewind: boolean;
+  hideRewind?: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
@@ -525,6 +621,7 @@ interface UserMessageRowProps {
 const UserMessageRow = memo(function UserMessageRow({
   msg,
   disabledRewind,
+  hideRewind,
   onCopy,
   onRewind,
   onPreviewImages,
@@ -672,16 +769,18 @@ const UserMessageRow = memo(function UserMessageRow({
 
       <div className="message-user-actions">
         {hasTextContent && <CopyActionButton text={copyText} onCopy={onCopy} />}
-        <button
-          type="button"
-          className="msg-action-btn"
-          onClick={() => onRewind(msg.seq)}
-          disabled={disabledRewind}
-          title="Rewind to this message"
-        >
-          <RotateCcw size={13} />
-          <span>Rewind</span>
-        </button>
+        {!hideRewind && (
+          <button
+            type="button"
+            className="msg-action-btn"
+            onClick={() => onRewind(msg.seq)}
+            disabled={disabledRewind}
+            title="Rewind to this message"
+          >
+            <RotateCcw size={13} />
+            <span>Rewind</span>
+          </button>
+        )}
       </div>
     </div>
   );
@@ -841,22 +940,35 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
 interface MessageHistoryProps {
   messages: Message[];
   disabledRewind: boolean;
+  hideRewind?: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenAgentByHandle?: (handle: string) => void;
 }
 
 const MessageHistory = memo(function MessageHistory({
   messages,
   disabledRewind,
+  hideRewind,
   onCopy,
   onRewind,
   onPreviewImages,
+  onOpenAgentByHandle,
 }: MessageHistoryProps) {
   return (
     <>
       {messages.map((msg) => {
         if (msg.role === 'user') {
+          if (msg.wakeup_source?.startsWith('agent:')) {
+            return (
+              <AgentWakeupRow
+                key={msg.id}
+                msg={msg}
+                onOpenAgentByHandle={onOpenAgentByHandle}
+              />
+            );
+          }
           return msg.wakeup_source ? (
             <TerminalWakeupRow key={msg.id} msg={msg} />
           ) : (
@@ -864,6 +976,7 @@ const MessageHistory = memo(function MessageHistory({
               key={msg.id}
               msg={msg}
               disabledRewind={disabledRewind}
+              hideRewind={hideRewind}
               onCopy={onCopy}
               onRewind={onRewind}
               onPreviewImages={onPreviewImages}
@@ -889,10 +1002,14 @@ export function MessageList({
   liveStream,
   isGenerating,
   loading,
+  hideRewind,
+  emptyTitle,
+  emptySubtitle,
   onCopy,
   onRewind,
   onQuoteText,
   onPreviewImages,
+  onOpenAgentByHandle,
   hasProviders,
   onOpenSettings,
 }: MessageListProps) {
@@ -1075,9 +1192,10 @@ export function MessageList({
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
-          <h1 className="empty-state-title">HARNESS2000</h1>
+          <h1 className="empty-state-title">{emptyTitle ?? 'HARNESS2000'}</h1>
           <p className="empty-state-subtitle">
-            Select a model below or configure a provider to start chatting.
+            {emptySubtitle ??
+              'Select a model below or configure a provider to start chatting.'}
           </p>
           {!hasProviders && (
             <button type="button" className="empty-state-btn" onClick={onOpenSettings}>
@@ -1098,9 +1216,11 @@ export function MessageList({
         <MessageHistory
           messages={messages}
           disabledRewind={effectiveGenerating}
+          hideRewind={hideRewind}
           onCopy={onCopy}
           onRewind={onRewind}
           onPreviewImages={onPreviewImages}
+          onOpenAgentByHandle={onOpenAgentByHandle}
         />
 
         {liveStream && (

@@ -12,7 +12,7 @@ use crate::{
     error::AppError,
     models::{
         ChatDetailResponse, ChatSummary, CreateChatRequest, GlobalEvent, ReasoningLevel,
-        RewindRequest, RewindResponse, UpdateChatRequest,
+        RewindRequest, RewindResponse, SubagentSwarmResponse, UpdateChatRequest,
     },
     state::AppState,
 };
@@ -129,68 +129,172 @@ pub async fn update_chat(
     Ok(Json(overlay_status(&state, chat)))
 }
 
-/// Stops any active turn on the chat and deletes it without killing background terminals.
+/// Returns the full subagent graph and communication history for the root session containing `id`.
+pub async fn get_chat_subagents(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SubagentSwarmResponse>, AppError> {
+    let chat = db::chats::get_chat(&state.db, &id).await?;
+    let root_chat_id = db::subagents::root_id_of(&chat).to_string();
+    let subagents = db::subagents::list_swarm_subagents(&state.db, &root_chat_id)
+        .await?
+        .into_iter()
+        .map(|sub| overlay_status(&state, sub))
+        .collect();
+    let messages = db::subagents::list_agent_messages(&state.db, &root_chat_id).await?;
+
+    Ok(Json(SubagentSwarmResponse {
+        root_chat_id,
+        subagents,
+        messages,
+    }))
+}
+
+/// Stops any active turns across the chat's subtree and deletes it along with disk artifacts.
 pub async fn delete_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    state.clear_pending_wakeups(&id);
-    state.stop_turn(&id);
-    state.cancel_title_generation(&id);
+    let chat = db::chats::get_chat(&state.db, &id).await?;
+    let root_chat_id = db::subagents::root_id_of(&chat).to_string();
+    let subtree_ids = db::subagents::list_subtree_chat_ids(&state.db, &id).await?;
+
+    for cid in &subtree_ids {
+        state.clear_pending_wakeups(cid);
+        state.stop_turn(cid);
+        state.cancel_title_generation(cid);
+    }
+
     db::chats::delete_chat(&state.db, &id).await?;
-    state.snapshots.cleanup_chat_artifacts(&id).await;
-    state.attachments.cleanup_chat_dir(&id).await;
+
+    for cid in &subtree_ids {
+        state.snapshots.cleanup_chat_artifacts(cid).await;
+        state.attachments.cleanup_chat_dir(cid).await;
+    }
+
+    if chat.parent_chat_id.is_some() {
+        state.broadcast_event(GlobalEvent::SubagentsRemoved {
+            root_chat_id,
+            chat_ids: subtree_ids,
+        });
+    }
+
     tracing::info!(chat_id = %id, "Deleted chat");
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Signals cancellation for an active generation turn on the chat.
+/// Signals cascading cancellation for active turns on the target chat and all descendant subagents.
 pub async fn stop_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let stopped = state.stop_turn(&id);
-    if stopped {
-        state.cancel_title_generation(&id);
-        tracing::info!(chat_id = %id, "Requested stop for active chat turn");
+    let subtree_ids = match db::subagents::list_subtree_chat_ids(&state.db, &id).await {
+        Ok(ids) => ids,
+        Err(AppError::NotFound(_)) => vec![id.clone()],
+        Err(err) => return Err(err),
+    };
+
+    let mut stopped_count = 0_usize;
+    for cid in &subtree_ids {
+        state.clear_pending_wakeups(cid);
+        if state.stop_turn(cid) {
+            stopped_count += 1;
+            state.cancel_title_generation(cid);
+        }
     }
-    Ok(Json(json!({ "stopped": stopped })))
+
+    let stopped = stopped_count > 0;
+    if stopped {
+        tracing::info!(
+            chat_id = %id,
+            stopped_count,
+            subtree_len = subtree_ids.len(),
+            "Requested cascading stop for chat subtree"
+        );
+    }
+    Ok(Json(json!({ "stopped": stopped, "stopped_count": stopped_count })))
 }
 
-/// Rewinds chat history, active turn terminals, and file changes back to a user message sequence number if idle.
+/// Rewinds chat history, terminals, spawned subagent branches, and file changes back to `req.message_seq` if idle.
 pub async fn rewind_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<RewindRequest>,
 ) -> Result<Json<RewindResponse>, AppError> {
-    let _permit = state.try_begin_turn(&id).map_err(|_| {
-        AppError::Conflict("Cannot rewind while chat is generating".into())
-    })?;
+    let chat = db::chats::get_chat(&state.db, &id).await?;
+    let lock_ids = if chat.parent_chat_id.is_none() {
+        db::subagents::list_subtree_chat_ids(&state.db, &id).await?
+    } else {
+        vec![id.clone()]
+    };
+
+    let mut permits = Vec::with_capacity(lock_ids.len());
+    for cid in &lock_ids {
+        let permit = state.try_begin_turn(cid).map_err(|_| {
+            AppError::Conflict("Cannot rewind while chat or subagents are generating".into())
+        })?;
+        permits.push((cid.clone(), permit));
+    }
 
     db::chats::validate_rewind_target(&state.db, &id, req.message_seq).await?;
 
-    let removed_terminals = state
-        .terminals
-        .kill_and_remove_from_seq(&id, req.message_seq)
-        .await;
-    state.clear_pending_wakeups_from_seq(&id, req.message_seq);
+    let is_root = chat.parent_chat_id.is_none();
+    let swarm_plan = if is_root {
+        db::subagents::plan_swarm_rewind(&state.db, &id, req.message_seq).await?
+    } else {
+        db::subagents::SwarmRewindPlan::default()
+    };
 
-    let mut refreshed_seqs = HashSet::new();
-    for (term_id, turn_seq) in &removed_terminals {
-        state.broadcast_event(GlobalEvent::TerminalRemoved {
-            id: term_id.clone(),
-        });
-        if refreshed_seqs.insert(*turn_seq) {
-            state
-                .snapshots
-                .finalize_or_refresh_turn_snapshot(&id, *turn_seq)
-                .await;
+    let mut rewind_targets: Vec<(String, i64)> = vec![(id.clone(), req.message_seq)];
+    for del_id in &swarm_plan.deleted_subagent_ids {
+        rewind_targets.push((del_id.clone(), 1));
+    }
+    for (sub_id, min_seq) in &swarm_plan.partial_subagent_rewinds {
+        rewind_targets.push((sub_id.clone(), *min_seq));
+    }
+
+    let mut total_killed_terminals = 0_usize;
+    for (target_cid, min_seq) in &rewind_targets {
+        let removed_terminals = state
+            .terminals
+            .kill_and_remove_from_seq(target_cid, *min_seq)
+            .await;
+        total_killed_terminals += removed_terminals.len();
+
+        let mut refreshed_seqs = HashSet::new();
+        for (term_id, turn_seq) in &removed_terminals {
+            state.broadcast_event(GlobalEvent::TerminalRemoved {
+                id: term_id.clone(),
+            });
+            if refreshed_seqs.insert(*turn_seq) {
+                state
+                    .snapshots
+                    .finalize_or_refresh_turn_snapshot(target_cid, *turn_seq)
+                    .await;
+            }
+        }
+    }
+
+    state.clear_pending_wakeups_from_seq(&id, req.message_seq, is_root.then_some(req.message_seq));
+    if is_root {
+        for cid in lock_ids.iter().skip(1) {
+            if swarm_plan.deleted_subagent_ids.contains(cid) {
+                state.clear_pending_wakeups(cid);
+            } else if let Some((_, min_seq)) = swarm_plan
+                .partial_subagent_rewinds
+                .iter()
+                .find(|(sid, _)| sid == cid)
+            {
+                state.clear_pending_wakeups_from_seq(cid, *min_seq, Some(req.message_seq));
+            } else {
+                state.clear_pending_wakeups_from_seq(cid, i64::MAX, Some(req.message_seq));
+            }
         }
     }
 
     state
         .snapshots
-        .restore_for_rewind(&id, req.message_seq)
+        .restore_multi_chat_rewind(&rewind_targets)
         .await?;
 
     let backup_files = state
@@ -198,39 +302,83 @@ pub async fn rewind_chat(
         .collect_backup_files_from_seq(&id, req.message_seq)
         .await?;
 
-    let (target_att_entries, all_att_rel_paths) =
+    let mut partial_sub_backups: Vec<(String, Vec<String>)> = Vec::new();
+    for (sub_id, min_seq) in &swarm_plan.partial_subagent_rewinds {
+        let files = state
+            .snapshots
+            .collect_backup_files_from_seq(sub_id, *min_seq)
+            .await?;
+        if !files.is_empty() {
+            partial_sub_backups.push((sub_id.clone(), files));
+        }
+    }
+
+    let (target_att_entries, mut all_att_rel_paths) =
         db::chats::collect_rewind_attachments(&state.db, &id, req.message_seq).await?;
+    all_att_rel_paths.extend(swarm_plan.attachment_rel_paths_to_delete.iter().cloned());
+
     let restored_images = state
         .attachments
         .load_restored_images(target_att_entries)
         .await;
 
+    if is_root {
+        db::subagents::apply_swarm_rewind_records(&state.db, &id, req.message_seq, &swarm_plan)
+            .await?;
+    }
+
     let mut response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
     response.restored_images = restored_images;
+
     state
         .snapshots
         .cleanup_backup_files(&id, &backup_files)
         .await;
+    for (sub_id, files) in &partial_sub_backups {
+        state.snapshots.cleanup_backup_files(sub_id, files).await;
+    }
+    for del_id in &swarm_plan.deleted_subagent_ids {
+        state.snapshots.cleanup_chat_artifacts(del_id).await;
+        state.attachments.cleanup_chat_dir(del_id).await;
+    }
     state
         .attachments
         .delete_rel_paths(&all_att_rel_paths)
         .await;
 
-    if response.messages.is_empty() {
+    if is_root {
+        if !swarm_plan.deleted_subagent_ids.is_empty() {
+            state.broadcast_event(GlobalEvent::SubagentsRemoved {
+                root_chat_id: id.clone(),
+                chat_ids: swarm_plan.deleted_subagent_ids.clone(),
+            });
+        }
+        for (sub_id, min_seq) in &swarm_plan.partial_subagent_rewinds {
+            state.broadcast_event(GlobalEvent::SubagentMessagesRewound {
+                root_chat_id: id.clone(),
+                chat_id: sub_id.clone(),
+                from_seq: *min_seq,
+            });
+        }
+    }
+
+    if response.messages.is_empty() && is_root {
         state.cancel_title_generation(&id);
     }
     tracing::info!(
         chat_id = %id,
         message_seq = req.message_seq,
-        killed_terminals = removed_terminals.len(),
+        killed_terminals = total_killed_terminals,
+        deleted_subagents = swarm_plan.deleted_subagent_ids.len(),
+        partial_rewound_subagents = swarm_plan.partial_subagent_rewinds.len(),
         remaining = response.messages.len(),
-        "Rewound chat messages and files"
+        "Rewound chat messages, subagent branches, and files"
     );
 
-    drop(_permit);
+    drop(permits);
     let earlier_wakeups = state.take_pending_wakeups(&id);
     if !earlier_wakeups.is_empty() {
-        tokio::spawn(crate::api::chat_stream::handle_terminal_wakeup_batch(
+        tokio::spawn(crate::api::chat_stream::handle_wakeup_batch(
             state.clone(),
             id,
             earlier_wakeups,

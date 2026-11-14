@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{broadcast, oneshot, watch},
     task::AbortHandle,
 };
 
@@ -29,6 +29,76 @@ use crate::{
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 const GLOBAL_EVENTS_CAPACITY: usize = 4096;
+
+/// Result delivered to a caller awaiting a synchronous `Spawn_Subagent` or `Send_Agent_Message` reply.
+#[derive(Debug, Clone)]
+pub struct AgentWaitOutcome {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub output: String,
+    pub stopped: bool,
+    pub is_error: bool,
+}
+
+/// Shared oneshot reply channel resolved when the target agent completes the turn handling an inbox message.
+pub type SharedReplySender = Arc<Mutex<Option<oneshot::Sender<AgentWaitOutcome>>>>;
+
+/// Queued incoming inter-agent message delivered via autonomous wakeup or mid-turn inbox injection.
+#[derive(Debug, Clone)]
+pub struct AgentInboxNotice {
+    pub sender_chat_id: String,
+    pub sender_name: String,
+    pub recipient_chat_id: String,
+    pub content: String,
+    pub origin_root_seq: Option<i64>,
+    pub is_auto_finish: bool,
+    pub notify_sender_on_finish: bool,
+    pub reply_tx: Option<SharedReplySender>,
+}
+
+/// Unified wakeup item queued when a chat is busy or idle.
+#[derive(Debug, Clone)]
+pub enum WakeupNotice {
+    Terminal(TerminalExitNotice),
+    Agent(AgentInboxNotice),
+}
+
+/// Per-turn communication tracking for deduplicating sync/async replies and firing completion waiters.
+#[derive(Default)]
+pub struct TurnCommState {
+    pub sent_to: HashSet<String>,
+    pub sync_waiters: HashMap<String, Vec<SharedReplySender>>,
+    pub explicit_replies_for_waiters: HashMap<String, Vec<String>>,
+    pub auto_notify_targets: Vec<(String, String, Option<i64>)>,
+}
+
+/// RAII guard tracking a synchronous `waiter -> target` dependency so mutual wait cycles never deadlock.
+pub struct AgentWaitGuard {
+    waiter_id: String,
+    target_id: String,
+    edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
+}
+
+impl Drop for AgentWaitGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .edges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(targets) = guard.get_mut(&self.waiter_id) {
+            if let Some(count) = targets.get_mut(&self.target_id) {
+                if *count <= 1 {
+                    targets.remove(&self.target_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if targets.is_empty() {
+                guard.remove(&self.waiter_id);
+            }
+        }
+    }
+}
 
 /// Tracks an in-flight background chat title generation task.
 pub struct TitleTaskEntry {
@@ -112,7 +182,9 @@ pub struct AppState {
     pub active_titles: Arc<Mutex<HashMap<String, TitleTaskEntry>>>,
     pub events_tx: broadcast::Sender<GlobalEvent>,
     pub terminals: TerminalManager,
-    pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<TerminalExitNotice>>>>,
+    pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<WakeupNotice>>>>,
+    pub active_turn_comms: Arc<Mutex<HashMap<String, TurnCommState>>>,
+    pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
     pub snapshots: SnapshotManager,
     pub attachments: AttachmentStore,
     pub config_dir: PathBuf,
@@ -185,6 +257,8 @@ impl AppState {
             events_tx,
             terminals,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
+            active_turn_comms: Arc::new(Mutex::new(HashMap::new())),
+            agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
             attachments,
             config_dir,
@@ -405,8 +479,8 @@ impl AppState {
         let _ = self.events_tx.send(event);
     }
 
-    /// Queues a terminal exit notice to run once the active turn for `chat_id` yields.
-    pub fn enqueue_wakeup(&self, chat_id: &str, notice: TerminalExitNotice) {
+    /// Queues a wakeup item (terminal exit or agent message) to run once the active turn for `chat_id` yields.
+    pub fn enqueue_wakeup(&self, chat_id: &str, notice: WakeupNotice) {
         let mut guard = self
             .pending_wakeups
             .lock()
@@ -414,8 +488,8 @@ impl AppState {
         guard.entry(chat_id.to_string()).or_default().push(notice);
     }
 
-    /// Drains and returns all queued terminal exit notices for `chat_id` in FIFO order.
-    pub fn take_pending_wakeups(&self, chat_id: &str) -> Vec<TerminalExitNotice> {
+    /// Drains and returns all queued wakeup items for `chat_id` in FIFO order.
+    pub fn take_pending_wakeups(&self, chat_id: &str) -> Vec<WakeupNotice> {
         let mut guard = self
             .pending_wakeups
             .lock()
@@ -423,7 +497,7 @@ impl AppState {
         guard.remove(chat_id).unwrap_or_default()
     }
 
-    /// Drops any queued terminal exit notices for `chat_id` (e.g. when the chat is deleted).
+    /// Drops any queued wakeup items for `chat_id` (e.g. when stopped or deleted).
     pub fn clear_pending_wakeups(&self, chat_id: &str) {
         let mut guard = self
             .pending_wakeups
@@ -432,18 +506,151 @@ impl AppState {
         guard.remove(chat_id);
     }
 
-    /// Drops queued terminal exit notices spawned on `turn_seq >= min_turn_seq`, preserving earlier ones.
-    pub fn clear_pending_wakeups_from_seq(&self, chat_id: &str, min_turn_seq: i64) {
+    /// Drops queued terminal exit notices spawned on `turn_seq >= min_turn_seq` and agent notices with `origin_root_seq >= min_origin_root_seq`.
+    pub fn clear_pending_wakeups_from_seq(
+        &self,
+        chat_id: &str,
+        min_turn_seq: i64,
+        min_origin_root_seq: Option<i64>,
+    ) {
         let mut guard = self
             .pending_wakeups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(list) = guard.get_mut(chat_id) {
-            list.retain(|notice| notice.turn_seq < min_turn_seq);
+            list.retain(|item| match item {
+                WakeupNotice::Terminal(notice) => notice.turn_seq < min_turn_seq,
+                WakeupNotice::Agent(notice) => match (min_origin_root_seq, notice.origin_root_seq) {
+                    (Some(cutoff), Some(origin)) => origin < cutoff,
+                    _ => false,
+                },
+            });
             if list.is_empty() {
                 guard.remove(chat_id);
             }
         }
+    }
+
+    /// Resets per-turn communication state at the start of an active turn on `chat_id`.
+    pub fn reset_turn_comm(&self, chat_id: &str) {
+        let mut guard = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(chat_id.to_string(), TurnCommState::default());
+    }
+
+    /// Registers incoming `AgentInboxNotice` callbacks into the active turn's communication state.
+    pub fn attach_agent_notices_to_turn(&self, chat_id: &str, notices: &[AgentInboxNotice]) {
+        if notices.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(chat_id.to_string()).or_default();
+        for notice in notices {
+            if let Some(ref tx) = notice.reply_tx {
+                entry
+                    .sync_waiters
+                    .entry(notice.sender_chat_id.clone())
+                    .or_default()
+                    .push(Arc::clone(tx));
+            }
+            if notice.notify_sender_on_finish {
+                let already = entry
+                    .auto_notify_targets
+                    .iter()
+                    .any(|(sid, _, _)| sid == &notice.sender_chat_id);
+                if !already {
+                    entry.auto_notify_targets.push((
+                        notice.sender_chat_id.clone(),
+                        notice.sender_name.clone(),
+                        notice.origin_root_seq,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Records an outgoing `Send_Agent_Message` during `sender_chat_id`'s active turn.
+    /// Returns `true` if `recipient_chat_id` is already synchronously awaiting this turn.
+    pub fn record_outgoing_agent_message(
+        &self,
+        sender_chat_id: &str,
+        recipient_chat_id: &str,
+        content: &str,
+        caller_is_waiting_for_reply: bool,
+    ) -> bool {
+        let mut guard = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(sender_chat_id.to_string()).or_default();
+        entry.sent_to.insert(recipient_chat_id.to_string());
+
+        if !caller_is_waiting_for_reply && entry.sync_waiters.contains_key(recipient_chat_id) {
+            entry
+                .explicit_replies_for_waiters
+                .entry(recipient_chat_id.to_string())
+                .or_default()
+                .push(content.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// Takes and clears the active turn's communication state when the turn finishes.
+    pub fn take_turn_comm(&self, chat_id: &str) -> TurnCommState {
+        let mut guard = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id).unwrap_or_default()
+    }
+
+    /// Registers a `waiter -> target` edge if it does not introduce a cycle in the active wait graph.
+    pub fn try_begin_agent_wait(
+        &self,
+        waiter_id: &str,
+        target_id: &str,
+    ) -> Option<AgentWaitGuard> {
+        if waiter_id == target_id {
+            return None;
+        }
+        let mut guard = self
+            .agent_wait_edges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut visited = HashSet::new();
+        let mut queue = vec![target_id.to_string()];
+        visited.insert(target_id.to_string());
+        while let Some(node) = queue.pop() {
+            if let Some(neighbors) = guard.get(&node) {
+                for next in neighbors.keys() {
+                    if next == waiter_id {
+                        return None;
+                    }
+                    if visited.insert(next.clone()) {
+                        queue.push(next.clone());
+                    }
+                }
+            }
+        }
+
+        *guard
+            .entry(waiter_id.to_string())
+            .or_default()
+            .entry(target_id.to_string())
+            .or_insert(0) += 1;
+
+        Some(AgentWaitGuard {
+            waiter_id: waiter_id.to_string(),
+            target_id: target_id.to_string(),
+            edges: Arc::clone(&self.agent_wait_edges),
+        })
     }
 
     /// Registers an active turn for `chat_id`, returning `Conflict` if one is already running.
@@ -564,8 +771,6 @@ impl AppState {
             )
             .await;
 
-            // If parallel request failed (e.g. single-slot upstream rejected concurrent call),
-            // wait for the user's turn to finish and retry once sequentially if the turn succeeded.
             if generated.is_none() && !*turn_rx.borrow() {
                 while turn_rx.changed().await.is_ok() {}
                 if !*turn_rx.borrow() && turn_succeeded.load(Ordering::Acquire) {
@@ -692,8 +897,8 @@ mod tests {
         )
     }
 
-    fn sample_notice(id: &str, chat_id: &str) -> TerminalExitNotice {
-        TerminalExitNotice {
+    fn sample_notice(id: &str, chat_id: &str) -> WakeupNotice {
+        WakeupNotice::Terminal(TerminalExitNotice {
             id: id.to_string(),
             chat_id: chat_id.to_string(),
             turn_seq: 1,
@@ -702,7 +907,7 @@ mod tests {
             exit_code: 0,
             duration_ms: 12,
             output: "hi".to_string(),
-        }
+        })
     }
 
     #[tokio::test]
@@ -737,12 +942,30 @@ mod tests {
 
         let taken = state.take_pending_wakeups("chat-1");
         assert_eq!(taken.len(), 2);
-        assert_eq!(taken[0].id, "t1");
-        assert_eq!(taken[1].id, "t2");
+        assert!(matches!(&taken[0], WakeupNotice::Terminal(t) if t.id == "t1"));
+        assert!(matches!(&taken[1], WakeupNotice::Terminal(t) if t.id == "t2"));
         assert!(state.take_pending_wakeups("chat-1").is_empty());
 
         state.clear_pending_wakeups("chat-2");
         assert!(state.take_pending_wakeups("chat-2").is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_wait_graph_allows_fanout_and_rejects_cycles() {
+        let state = test_state().await;
+        let g_ab = state.try_begin_agent_wait("a", "b").expect("a -> b ok");
+        let g_ac = state.try_begin_agent_wait("a", "c").expect("a -> c parallel fanout ok");
+        let g_bc = state.try_begin_agent_wait("b", "c").expect("b -> c diamond ok");
+
+        assert!(state.try_begin_agent_wait("b", "a").is_none());
+        assert!(state.try_begin_agent_wait("c", "a").is_none());
+
+        drop(g_ab);
+        drop(g_bc);
+        assert!(state.try_begin_agent_wait("c", "a").is_none());
+
+        drop(g_ac);
+        assert!(state.try_begin_agent_wait("c", "a").is_some());
     }
 
     #[tokio::test]

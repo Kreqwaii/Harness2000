@@ -71,9 +71,37 @@ export interface ChatSummary {
   model: string;
   reasoning: ReasoningLevel;
   status: 'idle' | 'generating';
+  root_chat_id?: string | null;
+  parent_chat_id?: string | null;
+  agent_name?: string | null;
+  agent_role?: string;
+  read_only?: boolean;
+  can_spawn?: boolean;
+  allowed_tools?: string[] | null;
+  spawned_on_root_seq?: number | null;
   created_at: string;
   updated_at: string;
 }
+
+export interface AgentMessage {
+  id: string;
+  root_chat_id: string;
+  sender_chat_id: string;
+  sender_name: string;
+  recipient_chat_id: string;
+  recipient_name: string;
+  content: string;
+  origin_root_seq?: number | null;
+  created_at: string;
+}
+
+export interface SubagentSwarmResponse {
+  root_chat_id: string;
+  subagents: ChatSummary[];
+  messages: AgentMessage[];
+}
+
+export type RightPanelView = 'home' | 'subagents';
 
 export interface CreateChatRequest {
   project_id?: string | null;

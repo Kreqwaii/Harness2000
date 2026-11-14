@@ -219,7 +219,11 @@ pub struct UpdateProjectRequest {
     pub name: String,
 }
 
-/// Chat metadata summary returned in list and detail responses.
+fn default_true() -> bool {
+    true
+}
+
+/// Chat metadata summary returned in list and detail responses (covers both root chats and subagents).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSummary {
     pub id: String,
@@ -230,8 +234,47 @@ pub struct ChatSummary {
     pub model: String,
     pub reasoning: ReasoningLevel,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_role: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub can_spawn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_on_root_seq: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Inter-agent communication record linking two agents inside a root chat swarm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMessageDto {
+    pub id: String,
+    pub root_chat_id: String,
+    pub sender_chat_id: String,
+    pub sender_name: String,
+    pub recipient_chat_id: String,
+    pub recipient_name: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_root_seq: Option<i64>,
+    pub created_at: String,
+}
+
+/// Complete subagent graph topology and message edges for a root chat session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentSwarmResponse {
+    pub root_chat_id: String,
+    pub subagents: Vec<ChatSummary>,
+    pub messages: Vec<AgentMessageDto>,
 }
 
 /// Request payload for creating a new chat.
@@ -466,6 +509,8 @@ pub struct MessageDto {
     pub blocks: Vec<TurnBlock>,
     #[serde(default)]
     pub wakeup_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_root_seq: Option<i64>,
     pub timings: Option<TurnTimings>,
     pub stopped: bool,
     pub created_at: String,
@@ -570,6 +615,17 @@ pub enum GlobalEvent {
         chat_id: String,
         title: String,
     },
+    SubagentUpdated(ChatSummary),
+    SubagentsRemoved {
+        root_chat_id: String,
+        chat_ids: Vec<String>,
+    },
+    SubagentMessagesRewound {
+        root_chat_id: String,
+        chat_id: String,
+        from_seq: i64,
+    },
+    AgentMessageSent(AgentMessageDto),
     TurnEvent {
         chat_id: String,
         run_id: String,
