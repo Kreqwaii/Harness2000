@@ -188,8 +188,12 @@ fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
     })
 }
 
-/// Builds the system prompt describing the Windows environment, active workspace, and tool usage rules.
-pub fn build_system_prompt(project_path: Option<&Path>, active_cwd: &Path) -> String {
+/// Builds the system prompt describing the Windows environment, active workspace, tool rules, and loaded customizations.
+pub fn build_system_prompt(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+) -> String {
     let cwd_display = strip_verbatim_prefix(active_cwd);
     let workspace_line = match project_path {
         Some(project) => format!(
@@ -201,7 +205,7 @@ pub fn build_system_prompt(project_path: Option<&Path>, active_cwd: &Path) -> St
         ),
     };
 
-    format!(
+    let mut prompt = format!(
         "You are a coding and systems assistant running natively on Windows with PowerShell.\n\
          Filesystem access is unrestricted: any valid absolute path on the machine is allowed, and relative paths resolve from `{cwd_display}`.\n\
          {workspace_line}\n\n\
@@ -211,7 +215,11 @@ pub fn build_system_prompt(project_path: Option<&Path>, active_cwd: &Path) -> St
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
          - Efficiency: batch all independent tool calls (such as multiple `Read_File` or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
-    )
+    );
+
+    let loaded = crate::customizations::load_customizations(config_dir, project_path);
+    crate::customizations::append_prompt_sections(&mut prompt, &loaded);
+    prompt
 }
 
 /// Extracts a concise single-line label (path, command, or terminal action) for the UI tool header.
@@ -487,7 +495,7 @@ mod tests {
     fn build_system_prompt_includes_windows_and_active_directories() {
         let cwd = test_cwd();
 
-        let with_project = build_system_prompt(Some(&cwd), &cwd);
+        let with_project = build_system_prompt(None, Some(&cwd), &cwd);
         assert!(with_project.contains("Windows"));
         assert!(with_project.contains("PowerShell"));
         assert!(with_project.contains("unrestricted"));
@@ -504,9 +512,48 @@ mod tests {
             assert!(with_project.contains(name));
         }
 
-        let without_project = build_system_prompt(None, &cwd);
+        let without_project = build_system_prompt(None, None, &cwd);
         assert!(without_project.contains("Default working directory"));
         assert!(without_project.contains(&strip_verbatim_prefix(&cwd)));
+    }
+
+    #[test]
+    fn build_system_prompt_hot_reloads_rules_and_skills() {
+        let root = std::env::temp_dir().join(format!("h2k_prompt_cfg_{}", uuid::Uuid::new_v4()));
+        let cfg = root.join("config");
+        let rules_dir = cfg.join("rules");
+        let skill_dir = cfg.join("skills").join("demo-skill");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::create_dir_all(&skill_dir).unwrap();
+
+        let rule_path = rules_dir.join("rule1.md");
+        std::fs::write(
+            &rule_path,
+            "---\ntrigger: always_on\ndescription: Rule v1\n---\nVERSION_ONE_RULE",
+        )
+        .unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill desc\n---\nSkill body",
+        )
+        .unwrap();
+
+        let prompt_v1 = build_system_prompt(Some(&cfg), None, &root);
+        assert!(prompt_v1.contains("VERSION_ONE_RULE"));
+        assert!(prompt_v1.contains("demo-skill"));
+        assert!(prompt_v1.contains("Demo skill desc"));
+
+        std::fs::write(
+            &rule_path,
+            "---\ntrigger: always_on\ndescription: Rule v2\n---\nVERSION_TWO_RULE",
+        )
+        .unwrap();
+
+        let prompt_v2 = build_system_prompt(Some(&cfg), None, &root);
+        assert!(!prompt_v2.contains("VERSION_ONE_RULE"));
+        assert!(prompt_v2.contains("VERSION_TWO_RULE"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

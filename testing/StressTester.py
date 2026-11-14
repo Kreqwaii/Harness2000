@@ -1043,6 +1043,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         test_db = os.path.join(tmpdir, "test_harness.db")
         test_snapshots_dir = os.path.join(tmpdir, "test_harness_snapshots")
         test_log = os.path.join(tmpdir, "test_AppLogs.txt")
+        test_config_dir = os.path.join(tmpdir, "test_config")
         proc_out_path = os.path.join(tmpdir, "backend_stdout.log")
         events_sub: GlobalEventsSubscriber | None = None
 
@@ -1052,6 +1053,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_PORT"] = str(backend_port)
         env["HARNESS_DB_PATH"] = test_db
         env["HARNESS_LOG_PATH"] = test_log
+        env["HARNESS_CONFIG_DIR"] = test_config_dir
 
         proc_out_file = open(proc_out_path, "w", encoding="utf-8")
         proc = subprocess.Popen(
@@ -1072,6 +1074,13 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     out = f.read()
                 logger.info(f"Backend failed to start. Output:\n{out}")
                 return
+
+            logger.check(
+                "startup auto-creates config/rules and config/skills directories",
+                os.path.isdir(os.path.join(test_config_dir, "rules"))
+                and os.path.isdir(os.path.join(test_config_dir, "skills")),
+                f"config_dir={test_config_dir}",
+            )
 
             # 1. Provider CRUD + URL validation + /models + PUT /models
             logger.info("\n=== Provider CRUD & Models ===")
@@ -2440,6 +2449,170 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                                 wait_pid_dead(tpid, timeout=2.0)
                         except Exception:
                             pass
+
+            # 9b. Config Rules, Skills, Project Overrides & Hot-Reload
+            logger.info("\n=== Config Rules, Skills & Hot-Reload ===")
+            with temp_dir_force(prefix="harness_proj_custom_") as raw_proj_custom:
+                proj_custom_dir = os.path.realpath(raw_proj_custom)
+                rules_global_dir = os.path.join(test_config_dir, "rules")
+                skills_global_dir = os.path.join(test_config_dir, "skills")
+                os.makedirs(os.path.join(skills_global_dir, "alpha-skill"), exist_ok=True)
+                os.makedirs(os.path.join(skills_global_dir, "override-skill"), exist_ok=True)
+                os.makedirs(os.path.join(proj_custom_dir, ".agents", "rules"), exist_ok=True)
+                os.makedirs(
+                    os.path.join(proj_custom_dir, ".agents", "skills", "override-skill"),
+                    exist_ok=True,
+                )
+
+                global_always_path = os.path.join(rules_global_dir, "[1]global_always.md")
+                global_cond_path = os.path.join(rules_global_dir, "global_cond.md")
+                alpha_skill_path = os.path.join(skills_global_dir, "alpha-skill", "SKILL.md")
+
+                with open(global_always_path, "w", encoding="utf-8") as f:
+                    f.write("---\ntrigger: always_on\ndescription: Global always\n---\nGLOBAL_ALWAYS_V1\n")
+                with open(global_cond_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "---\ntrigger: model_decision\ndescription: Conditional global guidance\n---\nCONDITIONAL_RULE_SECRET_BODY\n"
+                    )
+                with open(os.path.join(rules_global_dir, "disabled.mdOFF"), "w", encoding="utf-8") as f:
+                    f.write("---\ntrigger: always_on\n---\nDISABLED_RULE_SHOULD_NOT_LOAD\n")
+                with open(alpha_skill_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "---\nname: alpha-skill\ndescription: >-\n  Alpha folded\n  skill description\n---\nALPHA_SKILL_INSTRUCTIONS\n"
+                    )
+                with open(
+                    os.path.join(skills_global_dir, "override-skill", "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write("---\nname: override-skill\ndescription: Global override desc\n---\nGlobal body\n")
+
+                with open(os.path.join(proj_custom_dir, "AGENTS.md"), "w", encoding="utf-8") as f:
+                    f.write("PROJECT_AGENTS_MD_BODY\n")
+                with open(
+                    os.path.join(proj_custom_dir, ".agents", "rules", "proj_local.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write("PROJECT_LOCAL_RULE_BODY\n")
+                with open(
+                    os.path.join(proj_custom_dir, ".agents", "skills", "override-skill", "SKILL.md"),
+                    "w",
+                    encoding="utf-8",
+                ) as f:
+                    f.write("---\nname: override-skill\ndescription: Project local override desc\n---\nProject body\n")
+
+                pc_code, proj_custom = http_json(
+                    base_url, "POST", "/api/projects", {"path": proj_custom_dir}
+                )
+                proj_custom_id = proj_custom["id"] if isinstance(proj_custom, dict) else ""
+                _, chat_custom = http_json(
+                    base_url, "POST", "/api/chats", {"project_id": proj_custom_id}
+                )
+                chat_custom_id = chat_custom["id"]
+
+                try:
+                    req_idx_cust1 = len(mock_state.snapshot_chats())
+                    cust1_spec = {
+                        "steps": [
+                            [
+                                {"name": "Read_File", "args": {"path": global_cond_path}},
+                                {"name": "Read_File", "args": {"path": alpha_skill_path}},
+                            ]
+                        ],
+                        "reply": "Customizations turn 1 ok.",
+                    }
+                    st_c1, events_c1, err_c1 = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_custom_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(cust1_spec)}"},
+                    )
+                    done_c1 = [p for n, p in events_c1 if n == "done"]
+                    c1_reqs = [
+                        r
+                        for r in mock_state.snapshot_chats()[req_idx_cust1:]
+                        if r["body"].get("stream") is True
+                    ]
+                    sys_prompt_1 = (
+                        str(c1_reqs[0]["body"]["messages"][0].get("content", ""))
+                        if c1_reqs and c1_reqs[0]["body"].get("messages")
+                        else ""
+                    )
+                    tool_outputs_1 = "\n".join(
+                        str(m.get("content", ""))
+                        for r in c1_reqs
+                        for m in r["body"].get("messages", [])
+                        if m.get("role") == "tool"
+                    )
+                    logger.check(
+                        "turn 1 injects always_on rules, project AGENTS.md/.agents, and overrides skill without disabled files",
+                        pc_code in (200, 201)
+                        and st_c1 == 200
+                        and err_c1 is None
+                        and len(done_c1) == 1
+                        and "<always_on_rules>" in sys_prompt_1
+                        and "GLOBAL_ALWAYS_V1" in sys_prompt_1
+                        and "PROJECT_AGENTS_MD_BODY" in sys_prompt_1
+                        and "PROJECT_LOCAL_RULE_BODY" in sys_prompt_1
+                        and "DISABLED_RULE_SHOULD_NOT_LOAD" not in sys_prompt_1
+                        and "<available_rules>" in sys_prompt_1
+                        and "Conditional global guidance" in sys_prompt_1
+                        and "CONDITIONAL_RULE_SECRET_BODY" not in sys_prompt_1
+                        and "<available_skills>" in sys_prompt_1
+                        and "Alpha folded skill description" in sys_prompt_1
+                        and "Project local override desc" in sys_prompt_1
+                        and "Global override desc" not in sys_prompt_1,
+                        f"len(c1_reqs)={len(c1_reqs)}",
+                    )
+                    logger.check(
+                        "Read_File accesses model_decision rule and SKILL.md via injected paths",
+                        "CONDITIONAL_RULE_SECRET_BODY" in tool_outputs_1
+                        and "ALPHA_SKILL_INSTRUCTIONS" in tool_outputs_1,
+                        f"tool_outputs_len={len(tool_outputs_1)}",
+                    )
+
+                    # Modify global rule and add a new skill on disk without restarting backend
+                    with open(global_always_path, "w", encoding="utf-8") as f:
+                        f.write("---\ntrigger: always_on\n---\nGLOBAL_ALWAYS_V2_HOT_RELOAD\n")
+                    os.makedirs(os.path.join(skills_global_dir, "beta-hot"), exist_ok=True)
+                    with open(
+                        os.path.join(skills_global_dir, "beta-hot", "SKILL.md"),
+                        "w",
+                        encoding="utf-8",
+                    ) as f:
+                        f.write("---\nname: beta-hot\ndescription: Newly added hot skill\n---\nBeta body\n")
+
+                    req_idx_cust2 = len(mock_state.snapshot_chats())
+                    st_c2, events_c2, err_c2 = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_custom_id}/send",
+                        {"content": "Verify hot reload on next turn"},
+                    )
+                    done_c2 = [p for n, p in events_c2 if n == "done"]
+                    c2_reqs = [
+                        r
+                        for r in mock_state.snapshot_chats()[req_idx_cust2:]
+                        if r["body"].get("stream") is True
+                    ]
+                    sys_prompt_2 = (
+                        str(c2_reqs[0]["body"]["messages"][0].get("content", ""))
+                        if c2_reqs and c2_reqs[0]["body"].get("messages")
+                        else ""
+                    )
+                    logger.check(
+                        "hot-reload picks up edited rule and new skill on next turn without restart",
+                        st_c2 == 200
+                        and err_c2 is None
+                        and len(done_c2) == 1
+                        and "GLOBAL_ALWAYS_V2_HOT_RELOAD" in sys_prompt_2
+                        and "GLOBAL_ALWAYS_V1" not in sys_prompt_2
+                        and "beta-hot" in sys_prompt_2
+                        and "Newly added hot skill" in sys_prompt_2,
+                        f"len(c2_reqs)={len(c2_reqs)}",
+                    )
+                finally:
+                    if proj_custom_id:
+                        http_json(base_url, "DELETE", f"/api/projects/{proj_custom_id}")
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

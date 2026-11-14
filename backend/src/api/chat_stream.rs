@@ -428,10 +428,12 @@ fn format_terminal_wakeup_text(notice: &TerminalExitNotice) -> String {
 
 fn build_llm_messages(
     history: Vec<MessageDto>,
+    config_dir: Option<&Path>,
     project_path: Option<&Path>,
     active_cwd: &Path,
 ) -> Vec<LlmMessage> {
     let mut out = vec![LlmMessage::system(tools::build_system_prompt(
+        config_dir,
         project_path,
         active_cwd,
     ))];
@@ -653,7 +655,12 @@ async fn run_turn_stream_inner(
         }
     };
 
-    let mut llm_messages = build_llm_messages(history, project_path, active_cwd);
+    let mut llm_messages = build_llm_messages(
+        history,
+        Some(state.config_dir.as_path()),
+        project_path,
+        active_cwd,
+    );
     let tools_schema = tools::openai_tool_definitions();
 
     let mut needs_title =
@@ -1228,7 +1235,7 @@ mod tests {
             ),
         ];
 
-        let messages = build_llm_messages(history, Some(cwd), cwd);
+        let messages = build_llm_messages(history, None, Some(cwd), cwd);
         assert_eq!(messages.len(), 6);
         assert_eq!(messages[0].role, "system");
         assert_eq!(messages[1].role, "user");

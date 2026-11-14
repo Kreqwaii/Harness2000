@@ -44,6 +44,7 @@ pub struct AppState {
     pub terminals: TerminalManager,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<TerminalExitNotice>>>>,
     pub snapshots: SnapshotManager,
+    pub config_dir: PathBuf,
 }
 
 /// RAII guard representing an active generation turn for a single chat.
@@ -55,7 +56,7 @@ pub struct TurnPermit {
 
 impl AppState {
     /// Creates application state with HTTP client, global event bus, terminal manager, and snapshot manager.
-    pub fn new(db: sqlx::SqlitePool, snapshots_dir: PathBuf) -> Self {
+    pub fn new(db: sqlx::SqlitePool, snapshots_dir: PathBuf, config_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -107,6 +108,7 @@ impl AppState {
             terminals,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
+            config_dir,
         };
 
         let _ = self_cell.set(state.clone());
@@ -360,6 +362,7 @@ mod tests {
         AppState::new(
             pool,
             std::env::temp_dir().join(format!("h2k_state_test_{}", uuid::Uuid::new_v4())),
+            std::env::temp_dir().join(format!("h2k_config_test_{}", uuid::Uuid::new_v4())),
         )
     }
 
