@@ -1,14 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
+  ArrowUpRight,
   GitFork,
-  Loader2,
   Maximize,
   MessageSquare,
   Minus,
   Plus,
   Shield,
-  Sparkles,
+  X,
 } from 'lucide-react';
 import type { AgentMessage, ChatSummary, LiveStreamState, StageName } from '../types';
 
@@ -46,13 +45,14 @@ interface AggregatedCommEdge {
   isHierarchyPair: boolean;
 }
 
-const SLOT_SIZE = 104;
-const ROOT_DIAMETER = 104;
-const NODE_DIAMETER = 96;
-const H_GAP = 72;
-const V_GAP = 74;
+const SLOT_SIZE = 54;
+const ROOT_DIAMETER = 48;
+const NODE_DIAMETER = 38;
+const H_GAP = 86;
+const V_GAP = 86;
 const MIN_ZOOM = 0.45;
-const MAX_ZOOM = 1.65;
+const MAX_ZOOM = 1.85;
+const POPOVER_WIDTH = 238;
 
 function stageShortLabel(stage: StageName | null | undefined): string {
   switch (stage) {
@@ -176,6 +176,7 @@ export const SubagentGraph = memo(function SubagentGraph({
   onFocusMainChat,
 }: SubagentGraphProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -197,6 +198,29 @@ export const SubagentGraph = memo(function SubagentGraph({
     y: 28,
     scale: 1,
   });
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 430,
+    height: 600,
+  });
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [pinnedNodeId, setPinnedNodeId] = useState<string | null>(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const scheduleHoverClear = useCallback(() => {
+    clearHoverTimer();
+    hoverTimerRef.current = window.setTimeout(() => {
+      setHoveredNodeId(null);
+      hoverTimerRef.current = null;
+    }, 150);
+  }, [clearHoverTimer]);
 
   const nodes = useMemo(() => {
     if (!rootChat) return [];
@@ -210,6 +234,30 @@ export const SubagentGraph = memo(function SubagentGraph({
     }
     return map;
   }, [nodes]);
+
+  useEffect(() => {
+    if (pinnedNodeId && !nodeMap.has(pinnedNodeId)) {
+      setPinnedNodeId(null);
+    }
+    if (hoveredNodeId && !nodeMap.has(hoveredNodeId)) {
+      setHoveredNodeId(null);
+    }
+  }, [nodeMap, pinnedNodeId, hoveredNodeId]);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize({ width: rect.width, height: rect.height });
+      }
+    };
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const bounds = useMemo(() => {
     if (nodes.length === 0) {
@@ -239,15 +287,15 @@ export const SubagentGraph = memo(function SubagentGraph({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const padX = 28;
-    const padY = 48;
+    const padX = 36;
+    const padY = 56;
     const availW = Math.max(120, rect.width - padX * 2);
     const availH = Math.max(120, rect.height - padY * 2);
     const rawScale = Math.min(availW / bounds.width, availH / bounds.height, 1);
     const scale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, rawScale));
     const centeredX = Math.round((rect.width - bounds.width * scale) / 2 - bounds.minX * scale);
     const centeredY = Math.round(
-      Math.max(padY, (rect.height - bounds.height * scale) / 2.6) - bounds.minY * scale,
+      Math.max(padY, (rect.height - bounds.height * scale) / 2.5) - bounds.minY * scale,
     );
 
     setTransform({ x: centeredX, y: centeredY, scale });
@@ -312,10 +360,10 @@ export const SubagentGraph = memo(function SubagentGraph({
       const ux = dx / dist;
       const uy = dy / dist;
 
-      const sx = parent.cx + ux * (parent.radius + 2);
-      const sy = parent.cy + uy * (parent.radius + 2);
-      const tx = node.cx - ux * (node.radius + 6);
-      const ty = node.cy - uy * (node.radius + 6);
+      const sx = parent.cx + ux * (parent.radius + 3);
+      const sy = parent.cy + uy * (parent.radius + 3);
+      const tx = node.cx - ux * (node.radius + 7);
+      const ty = node.cy - uy * (node.radius + 7);
       const childBusy =
         Boolean(liveStreamsByChat[node.id]) || node.chat.status === 'generating';
 
@@ -361,14 +409,14 @@ export const SubagentGraph = memo(function SubagentGraph({
       const nx = -uy;
       const ny = ux;
 
-      const offset = hasReverse ? 15 : 0;
+      const offset = hasReverse ? 10 : 0;
       const alongFrom = Math.sqrt(Math.max(0, from.radius * from.radius - offset * offset));
       const alongTo = Math.sqrt(Math.max(0, to.radius * to.radius - offset * offset));
 
-      const sx = from.cx + ux * (alongFrom + 2) + nx * offset;
-      const sy = from.cy + uy * (alongFrom + 2) + ny * offset;
-      const tx = to.cx - ux * (alongTo + 6) + nx * offset;
-      const ty = to.cy - uy * (alongTo + 6) + ny * offset;
+      const sx = from.cx + ux * (alongFrom + 3) + nx * offset;
+      const sy = from.cy + uy * (alongFrom + 3) + ny * offset;
+      const tx = to.cx - ux * (alongTo + 7) + nx * offset;
+      const ty = to.cy - uy * (alongTo + 7) + ny * offset;
 
       result.push({
         edge,
@@ -395,15 +443,34 @@ export const SubagentGraph = memo(function SubagentGraph({
     return counts;
   }, [agentMessages]);
 
+  const activePopoverId = pinnedNodeId ?? hoveredNodeId;
+  const activePopoverNode = activePopoverId ? (nodeMap.get(activePopoverId) ?? null) : null;
+
+  const popoverPlacement = useMemo(() => {
+    if (!activePopoverNode) return null;
+    const screenX = transform.x + activePopoverNode.cx * transform.scale;
+    const screenY = transform.y + activePopoverNode.cy * transform.scale;
+    const screenR = activePopoverNode.radius * transform.scale;
+    const left = Math.max(
+      12,
+      Math.min(viewportSize.width - POPOVER_WIDTH - 12, Math.round(screenX - POPOVER_WIDTH / 2)),
+    );
+    const placeAbove = screenY - screenR > 148;
+    return placeAbove
+      ? { left, bottom: Math.round(viewportSize.height - (screenY - screenR - 14)) }
+      : { left, top: Math.round(screenY + screenR + 14) };
+  }, [activePopoverNode, transform, viewportSize]);
+
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if (
       (e.target as HTMLElement).closest(
-        '.graph-node-orb, .graph-controls, .graph-legend, .graph-comm-pill',
+        '.graph-node-orb, .graph-node-popover, .graph-controls, .graph-legend, .graph-comm-pill',
       )
     ) {
       return;
     }
+    setPinnedNodeId(null);
     dragRef.current = {
       active: true,
       moved: false,
@@ -549,7 +616,6 @@ export const SubagentGraph = memo(function SubagentGraph({
             </marker>
           </defs>
 
-          {/* Thick flat 2D straight spawn lines */}
           {spawnLines.map((line) => (
             <line
               key={line.key}
@@ -570,7 +636,6 @@ export const SubagentGraph = memo(function SubagentGraph({
             />
           ))}
 
-          {/* Thick flat 2D straight peer lines */}
           {peerLines.map((line) => (
             <line
               key={line.edge.key}
@@ -580,9 +645,7 @@ export const SubagentGraph = memo(function SubagentGraph({
               y2={line.ty}
               className="graph-edge-comm"
               markerEnd="url(#arrow-comm)"
-            >
-              <title>{`@${line.from.handle} -> @${line.to.handle} (${line.edge.count}): ${line.edge.lastPreview}`}</title>
-            </line>
+            />
           ))}
         </svg>
 
@@ -593,7 +656,6 @@ export const SubagentGraph = memo(function SubagentGraph({
             style={{ left: line.midX, top: line.midY }}
             title={`@${line.from.handle} -> @${line.to.handle} (${line.edge.count}): ${line.edge.lastPreview}`}
           >
-            <MessageSquare size={9} />
             <span>{line.edge.count}</span>
           </div>
         ))}
@@ -602,9 +664,9 @@ export const SubagentGraph = memo(function SubagentGraph({
           const live = liveStreamsByChat[node.id];
           const isBusy = Boolean(live) || node.chat.status === 'generating';
           const isSelected = !node.isRoot && selectedSubagentId === node.id;
+          const isPinned = pinnedNodeId === node.id;
           const isReadOnly = !node.isRoot && Boolean(node.chat.read_only);
           const isNested = !node.isRoot && node.depth >= 2;
-          const msgCount = msgCountsByNode.get(node.id) ?? 0;
 
           const orbClass = [
             'graph-node-orb',
@@ -612,14 +674,10 @@ export const SubagentGraph = memo(function SubagentGraph({
             isReadOnly ? 'readonly' : '',
             isNested ? 'nested' : '',
             isBusy ? 'busy' : '',
-            isSelected ? 'selected' : '',
+            isSelected || isPinned ? 'selected' : '',
           ]
             .filter(Boolean)
             .join(' ');
-
-          const roleSummary = node.isRoot
-            ? 'Root orchestrator'
-            : node.chat.agent_role?.trim() || 'Autonomous subagent';
 
           return (
             <button
@@ -632,59 +690,128 @@ export const SubagentGraph = memo(function SubagentGraph({
                 height: node.diameter,
               }}
               className={orbClass}
+              aria-label={`@${node.handle}`}
+              onMouseEnter={() => {
+                clearHoverTimer();
+                setHoveredNodeId(node.id);
+              }}
+              onMouseLeave={scheduleHoverClear}
               onClick={() => {
                 if (dragRef.current.moved) return;
+                clearHoverTimer();
+                setPinnedNodeId((prev) => (prev === node.id ? null : node.id));
+              }}
+              onDoubleClick={() => {
                 if (node.isRoot) {
                   onFocusMainChat();
                 } else {
                   onSelectSubagent(node.id);
                 }
               }}
-              title={`@${node.handle} · ${node.chat.model || 'no-model'}${
-                isReadOnly ? ' · Read-only' : ''
-              }\n${roleSummary}`}
             >
-              <span className="graph-orb-icon">
-                {isBusy ? (
-                  <Loader2 size={15} className="spin" />
-                ) : node.isRoot ? (
-                  <Sparkles size={15} />
-                ) : isReadOnly ? (
-                  <Shield size={15} />
-                ) : (
-                  <Bot size={15} />
-                )}
-              </span>
-
-              <span className="graph-orb-handle">@{node.handle}</span>
-
-              <span className="graph-orb-meta">
-                {isBusy ? (
-                  <span className="graph-orb-stage">{stageShortLabel(live?.activeStage)}</span>
-                ) : (
-                  <>
-                    <span className="graph-orb-dot" />
-                    {isReadOnly && <span className="graph-orb-tag ro">RO</span>}
-                    {msgCount > 0 && (
-                      <span className="graph-orb-tag msgs tabular-nums">{msgCount}m</span>
-                    )}
-                    {!isReadOnly && msgCount === 0 && (
-                      <span className="graph-orb-tag">{node.isRoot ? 'Root' : 'Idle'}</span>
-                    )}
-                  </>
-                )}
-              </span>
+              <span className="graph-orb-core" aria-hidden="true" />
             </button>
           );
         })}
       </div>
 
-      {subagents.length === 0 && (
-        <div className="subagent-graph-hint">
-          No subagents spawned in this chat yet. Ask the agent to delegate work via{' '}
-          <code>Spawn_Subagent</code>.
-        </div>
-      )}
+      {activePopoverNode && popoverPlacement && (() => {
+        const live = liveStreamsByChat[activePopoverNode.id];
+        const isBusy = Boolean(live) || activePopoverNode.chat.status === 'generating';
+        const isReadOnly = !activePopoverNode.isRoot && Boolean(activePopoverNode.chat.read_only);
+        const msgCount = msgCountsByNode.get(activePopoverNode.id) ?? 0;
+        const isPinned = pinnedNodeId === activePopoverNode.id;
+        const roleText = activePopoverNode.isRoot
+          ? 'Main orchestrator'
+          : activePopoverNode.chat.agent_role?.trim() || 'Autonomous subagent';
+
+        return (
+          <div
+            key={activePopoverNode.id}
+            className="graph-node-popover"
+            style={{
+              width: POPOVER_WIDTH,
+              left: popoverPlacement.left,
+              ...(popoverPlacement.top !== undefined
+                ? { top: popoverPlacement.top }
+                : { bottom: popoverPlacement.bottom }),
+            }}
+            onMouseEnter={clearHoverTimer}
+            onMouseLeave={scheduleHoverClear}
+          >
+            <div className="graph-popover-head">
+              <span className="graph-popover-title">
+                <span
+                  className={`graph-popover-dot${
+                    isBusy
+                      ? ' busy'
+                      : activePopoverNode.isRoot
+                        ? ' root'
+                        : isReadOnly
+                          ? ' ro'
+                          : ''
+                  }`}
+                />
+                <span className="graph-popover-handle">@{activePopoverNode.handle}</span>
+              </span>
+
+              <span className="graph-popover-head-right">
+                <span className={`graph-popover-status${isBusy ? ' busy' : ''}`}>
+                  {isBusy ? stageShortLabel(live?.activeStage) : activePopoverNode.isRoot ? 'Root' : 'Ready'}
+                </span>
+                {isPinned && (
+                  <button
+                    type="button"
+                    className="graph-popover-close"
+                    onClick={() => setPinnedNodeId(null)}
+                    aria-label="Close popup"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </span>
+            </div>
+
+            <div className="graph-popover-role">{roleText}</div>
+
+            <div className="graph-popover-meta">
+              <span className="graph-popover-model">
+                {activePopoverNode.chat.model || 'no-model'}
+              </span>
+              {activePopoverNode.chat.reasoning !== 'off' && (
+                <span className="graph-popover-badge">{activePopoverNode.chat.reasoning}</span>
+              )}
+              {isReadOnly && (
+                <span className="graph-popover-badge ro">
+                  <Shield size={9} />
+                  RO
+                </span>
+              )}
+              {msgCount > 0 && (
+                <span className="graph-popover-badge msgs tabular-nums">
+                  <MessageSquare size={9} />
+                  {msgCount}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="graph-popover-action"
+              onClick={() => {
+                if (activePopoverNode.isRoot) {
+                  onFocusMainChat();
+                } else {
+                  onSelectSubagent(activePopoverNode.id);
+                }
+              }}
+            >
+              <span>{activePopoverNode.isRoot ? 'Focus main chat' : 'Open chat'}</span>
+              <ArrowUpRight size={12} />
+            </button>
+          </div>
+        );
+      })()}
 
       {subagents.length > 0 && (
         <div className="graph-legend" aria-hidden="true">
