@@ -5,6 +5,7 @@ import {
   GitFork,
   Loader2,
   Maximize,
+  MessageSquare,
   Minus,
   Plus,
   Shield,
@@ -26,6 +27,7 @@ interface PositionedNode {
   id: string;
   handle: string;
   isRoot: boolean;
+  hasChildren: boolean;
   chat: ChatSummary;
   parentId: string | null;
   depth: number;
@@ -42,10 +44,10 @@ interface AggregatedCommEdge {
   isHierarchyPair: boolean;
 }
 
-const NODE_WIDTH = 212;
-const NODE_HEIGHT = 86;
-const H_GAP = 34;
-const V_GAP = 72;
+const NODE_WIDTH = 228;
+const NODE_HEIGHT = 96;
+const H_GAP = 42;
+const V_GAP = 76;
 const MIN_ZOOM = 0.45;
 const MAX_ZOOM = 1.65;
 
@@ -123,11 +125,13 @@ function computeTreeLayout(
     const span = subtreeWidth.get(chat.id) ?? NODE_WIDTH;
     const centerX = leftX + span / 2;
     const topY = depth * (NODE_HEIGHT + V_GAP);
+    const kids = childrenMap.get(chat.id) ?? [];
 
     positioned.push({
       id: chat.id,
       handle: getAgentHandle(chat),
       isRoot: parentId === null,
+      hasChildren: kids.length > 0,
       chat,
       parentId,
       depth,
@@ -135,7 +139,6 @@ function computeTreeLayout(
       y: Math.round(topY),
     });
 
-    const kids = childrenMap.get(chat.id) ?? [];
     if (kids.length === 0) return;
 
     const kidsTotalWidth = kids.reduce(
@@ -228,7 +231,7 @@ export const SubagentGraph = memo(function SubagentGraph({
     if (rect.width <= 0 || rect.height <= 0) return;
 
     const padX = 36;
-    const padY = 42;
+    const padY = 44;
     const availW = Math.max(120, rect.width - padX * 2);
     const availH = Math.max(120, rect.height - padY * 2);
     const rawScale = Math.min(availW / bounds.width, availH / bounds.height, 1);
@@ -276,9 +279,101 @@ export const SubagentGraph = memo(function SubagentGraph({
     return Array.from(map.values());
   }, [agentMessages, nodeMap]);
 
+  const commEdgeKeys = useMemo(() => new Set(commEdges.map((e) => e.key)), [commEdges]);
+
+  const peerArcs = useMemo(() => {
+    const result: Array<{
+      edge: AggregatedCommEdge;
+      from: PositionedNode;
+      to: PositionedNode;
+      sx: number;
+      sy: number;
+      tx: number;
+      ty: number;
+      d: string;
+      midX: number;
+      midY: number;
+      gradId: string;
+    }> = [];
+
+    commEdges.forEach((edge, idx) => {
+      if (edge.isHierarchyPair) return;
+      const from = nodeMap.get(edge.senderId);
+      const to = nodeMap.get(edge.recipientId);
+      if (!from || !to) return;
+
+      const hasReverse = commEdgeKeys.has(`${edge.recipientId}->${edge.senderId}`);
+      const sameRow = from.depth === to.depth;
+      const sx = from.x + NODE_WIDTH / 2;
+      const sy = sameRow
+        ? from.y + NODE_HEIGHT
+        : from.y < to.y
+          ? from.y + NODE_HEIGHT
+          : from.y;
+      const tx = to.x + NODE_WIDTH / 2;
+      const ty = sameRow
+        ? to.y + NODE_HEIGHT
+        : to.y < from.y
+          ? to.y + NODE_HEIGHT
+          : to.y;
+
+      const dx = tx - sx;
+      const dy = ty - sy;
+      const span = Math.hypot(dx, dy) || 1;
+      const baseDip = Math.min(58, Math.max(28, span * 0.18));
+
+      let cx: number;
+      let cy: number;
+      if (sameRow) {
+        const extraDip = hasReverse && edge.senderId > edge.recipientId ? 28 : 0;
+        cx = (sx + tx) / 2;
+        cy = Math.max(sy, ty) + baseDip + extraDip;
+      } else {
+        const nx = -dy / span;
+        const ny = dx / span;
+        const bow = hasReverse ? 28 : 16;
+        cx = (sx + tx) / 2 + nx * bow;
+        cy = (sy + ty) / 2 + ny * bow;
+      }
+
+      const d = `M ${sx} ${sy} Q ${cx} ${cy} ${tx} ${ty}`;
+      const midX = 0.25 * sx + 0.5 * cx + 0.25 * tx;
+      const midY = 0.25 * sy + 0.5 * cy + 0.25 * ty;
+
+      result.push({
+        edge,
+        from,
+        to,
+        sx,
+        sy,
+        tx,
+        ty,
+        d,
+        midX,
+        midY,
+        gradId: `comm-grad-${idx}`,
+      });
+    });
+
+    return result;
+  }, [commEdges, commEdgeKeys, nodeMap]);
+
+  const msgCountsByNode = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of agentMessages) {
+      counts.set(m.sender_chat_id, (counts.get(m.sender_chat_id) ?? 0) + 1);
+      counts.set(m.recipient_chat_id, (counts.get(m.recipient_chat_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [agentMessages]);
+
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('.graph-node-card, .graph-controls')) {
+    if (
+      (e.target as HTMLElement).closest(
+        '.graph-node-card, .graph-controls, .graph-legend, .graph-comm-pill',
+      )
+    ) {
       return;
     }
     dragRef.current = {
@@ -385,23 +480,111 @@ export const SubagentGraph = memo(function SubagentGraph({
               viewBox="0 0 10 10"
               refX="8"
               refY="5"
-              markerWidth="6"
-              markerHeight="6"
+              markerWidth="5.5"
+              markerHeight="5.5"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="rgba(122, 162, 247, 0.65)" />
+              <path
+                d="M 1 2 L 8 5 L 1 8"
+                fill="none"
+                stroke="rgba(125, 207, 255, 0.78)"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </marker>
+            <marker
+              id="arrow-spawn-busy"
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="5.5"
+              markerHeight="5.5"
+              orient="auto-start-reverse"
+            >
+              <path
+                d="M 1 2 L 8 5 L 1 8"
+                fill="none"
+                stroke="rgba(224, 175, 104, 0.95)"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
             </marker>
             <marker
               id="arrow-comm"
               viewBox="0 0 10 10"
               refX="8"
               refY="5"
-              markerWidth="6"
-              markerHeight="6"
+              markerWidth="5.5"
+              markerHeight="5.5"
               orient="auto-start-reverse"
             >
-              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="rgba(187, 154, 247, 0.85)" />
+              <path
+                d="M 1 2 L 8 5 L 1 8"
+                fill="none"
+                stroke="rgba(187, 154, 247, 0.92)"
+                strokeWidth="1.7"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
             </marker>
+
+            {nodes.map((node) => {
+              if (!node.parentId) return null;
+              const parent = nodeMap.get(node.parentId);
+              if (!parent) return null;
+              const startX = parent.x + NODE_WIDTH / 2;
+              const startY = parent.y + NODE_HEIGHT;
+              const endX = node.x + NODE_WIDTH / 2;
+              const endY = node.y;
+              const childBusy =
+                Boolean(liveStreamsByChat[node.id]) || node.chat.status === 'generating';
+              const gradId = `spawn-grad-${parent.id}-${node.id}`;
+              return (
+                <linearGradient
+                  key={gradId}
+                  id={gradId}
+                  gradientUnits="userSpaceOnUse"
+                  x1={startX}
+                  y1={startY}
+                  x2={endX}
+                  y2={endY}
+                >
+                  {childBusy ? (
+                    <>
+                      <stop offset="0%" stopColor="rgba(125, 207, 255, 0.85)" />
+                      <stop offset="100%" stopColor="rgba(224, 175, 104, 0.95)" />
+                    </>
+                  ) : node.chat.read_only ? (
+                    <>
+                      <stop offset="0%" stopColor="rgba(122, 162, 247, 0.58)" />
+                      <stop offset="100%" stopColor="rgba(187, 154, 247, 0.72)" />
+                    </>
+                  ) : (
+                    <>
+                      <stop offset="0%" stopColor="rgba(125, 207, 255, 0.68)" />
+                      <stop offset="100%" stopColor="rgba(122, 162, 247, 0.52)" />
+                    </>
+                  )}
+                </linearGradient>
+              );
+            })}
+
+            {peerArcs.map((arc) => (
+              <linearGradient
+                key={arc.gradId}
+                id={arc.gradId}
+                gradientUnits="userSpaceOnUse"
+                x1={arc.sx}
+                y1={arc.sy}
+                x2={arc.tx}
+                y2={arc.ty}
+              >
+                <stop offset="0%" stopColor="rgba(187, 154, 247, 0.92)" />
+                <stop offset="100%" stopColor="rgba(125, 207, 255, 0.88)" />
+              </linearGradient>
+            ))}
           </defs>
 
           {/* Spawn hierarchy edges */}
@@ -411,67 +594,77 @@ export const SubagentGraph = memo(function SubagentGraph({
             if (!parent) return null;
 
             const startX = parent.x + NODE_WIDTH / 2;
-            const startY = parent.y + NODE_HEIGHT;
+            const startY = parent.y + NODE_HEIGHT + 4;
             const endX = node.x + NODE_WIDTH / 2;
-            const endY = node.y;
+            const endY = node.y - 5;
             const midY = (startY + endY) / 2;
             const childBusy =
               Boolean(liveStreamsByChat[node.id]) || node.chat.status === 'generating';
-
+            const gradId = `spawn-grad-${parent.id}-${node.id}`;
             const d = `M ${startX} ${startY} C ${startX} ${midY}, ${endX} ${midY}, ${endX} ${endY}`;
+
             return (
-              <path
-                key={`spawn-${parent.id}-${node.id}`}
-                d={d}
-                className={`graph-edge-spawn${childBusy ? ' active' : ''}`}
-                markerEnd="url(#arrow-spawn)"
-              />
+              <g key={`spawn-${parent.id}-${node.id}`}>
+                <path
+                  d={d}
+                  className={`graph-edge-spawn-glow${childBusy ? ' active' : ''}`}
+                />
+                <path
+                  d={d}
+                  className={`graph-edge-spawn${childBusy ? ' active' : ''}`}
+                  stroke={`url(#${gradId})`}
+                  markerEnd={childBusy ? 'url(#arrow-spawn-busy)' : 'url(#arrow-spawn)'}
+                />
+              </g>
             );
           })}
 
           {/* Peer / cross-branch communication edges */}
-          {commEdges.map((edge) => {
-            if (edge.isHierarchyPair) return null;
-            const from = nodeMap.get(edge.senderId);
-            const to = nodeMap.get(edge.recipientId);
-            if (!from || !to) return null;
-
-            const sameRow = from.depth === to.depth;
-            const sx = from.x + NODE_WIDTH / 2;
-            const sy = sameRow
-              ? from.y + NODE_HEIGHT
-              : from.y < to.y
-                ? from.y + NODE_HEIGHT
-                : from.y;
-            const tx = to.x + NODE_WIDTH / 2;
-            const ty = sameRow
-              ? to.y + NODE_HEIGHT
-              : to.y < from.y
-                ? to.y + NODE_HEIGHT
-                : to.y;
-            const span = Math.hypot(tx - sx, ty - sy);
-            const dip = Math.min(54, Math.max(26, span * 0.16));
-            const cx = (sx + tx) / 2;
-            const cy = sameRow ? Math.max(sy, ty) + dip : (sy + ty) / 2;
-
-            const d = `M ${sx} ${sy} Q ${cx} ${cy} ${tx} ${ty}`;
-            return (
-              <g key={edge.key}>
-                <path d={d} className="graph-edge-comm" markerEnd="url(#arrow-comm)">
-                  <title>{`@${from.handle} -> @${to.handle} (${edge.count}): ${edge.lastPreview}`}</title>
-                </path>
-              </g>
-            );
-          })}
+          {peerArcs.map((arc) => (
+            <g key={arc.edge.key}>
+              <path d={arc.d} className="graph-edge-comm-glow" />
+              <path
+                d={arc.d}
+                className="graph-edge-comm"
+                stroke={`url(#${arc.gradId})`}
+                markerEnd="url(#arrow-comm)"
+              >
+                <title>{`@${arc.from.handle} -> @${arc.to.handle} (${arc.edge.count}): ${arc.edge.lastPreview}`}</title>
+              </path>
+            </g>
+          ))}
         </svg>
+
+        {peerArcs.map((arc) => (
+          <div
+            key={`pill-${arc.edge.key}`}
+            className="graph-comm-pill tabular-nums"
+            style={{ left: arc.midX, top: arc.midY }}
+            title={`@${arc.from.handle} -> @${arc.to.handle} (${arc.edge.count}): ${arc.edge.lastPreview}`}
+          >
+            <MessageSquare size={9} />
+            <span>{arc.edge.count}</span>
+          </div>
+        ))}
 
         {nodes.map((node) => {
           const live = liveStreamsByChat[node.id];
           const isBusy = Boolean(live) || node.chat.status === 'generating';
           const isSelected = !node.isRoot && selectedSubagentId === node.id;
-          const msgCount = agentMessages.filter(
-            (m) => m.sender_chat_id === node.id || m.recipient_chat_id === node.id,
-          ).length;
+          const isReadOnly = !node.isRoot && Boolean(node.chat.read_only);
+          const isNested = !node.isRoot && node.depth >= 2;
+          const msgCount = msgCountsByNode.get(node.id) ?? 0;
+
+          const cardClass = [
+            'graph-node-card',
+            node.isRoot ? 'root' : '',
+            isReadOnly ? 'readonly' : '',
+            isNested ? 'nested' : '',
+            isBusy ? 'busy' : '',
+            isSelected ? 'selected' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
 
           return (
             <button
@@ -483,9 +676,7 @@ export const SubagentGraph = memo(function SubagentGraph({
                 width: NODE_WIDTH,
                 height: NODE_HEIGHT,
               }}
-              className={`graph-node-card${node.isRoot ? ' root' : ''}${isBusy ? ' busy' : ''}${
-                isSelected ? ' selected' : ''
-              }`}
+              className={cardClass}
               onClick={() => {
                 if (dragRef.current.moved) return;
                 if (node.isRoot) {
@@ -500,55 +691,72 @@ export const SubagentGraph = memo(function SubagentGraph({
                   : `Click to open @${node.handle} side chat`
               }
             >
+              {!node.isRoot && <span className="graph-node-port top" aria-hidden="true" />}
+              {node.hasChildren && (
+                <span className="graph-node-port bottom" aria-hidden="true" />
+              )}
+
               <div className="graph-node-top">
                 <span className="graph-node-ident">
-                  {node.isRoot ? (
-                    <Sparkles size={13} className="graph-node-root-icon" />
-                  ) : (
-                    <Bot size={13} className="graph-node-bot-icon" />
-                  )}
+                  <span className="graph-node-avatar">
+                    {node.isRoot ? (
+                      <Sparkles size={12} />
+                    ) : isReadOnly ? (
+                      <Shield size={12} />
+                    ) : (
+                      <Bot size={12} />
+                    )}
+                  </span>
                   <span className="graph-node-handle">@{node.handle}</span>
                 </span>
 
                 <span className={`graph-node-status${isBusy ? ' busy' : ''}`}>
                   {isBusy ? (
                     <>
-                      <Loader2 size={11} className="spin" />
+                      <Loader2 size={10} className="spin" />
                       <span>{stageShortLabel(live?.activeStage)}</span>
                     </>
                   ) : (
-                    <span className="graph-node-dot" />
+                    <>
+                      <span className="graph-node-dot" />
+                      <span>{node.isRoot ? 'Root' : 'Ready'}</span>
+                    </>
                   )}
                 </span>
               </div>
 
-              <div className="graph-node-model">
-                <Cpu size={11} />
-                <span className="graph-node-model-name">
-                  {node.chat.model || 'no-model'}
-                </span>
-                {node.chat.reasoning !== 'off' && (
-                  <span className="graph-node-badge">{node.chat.reasoning}</span>
-                )}
-                {node.chat.read_only && (
-                  <span className="graph-node-badge ro" title="Read-only">
-                    <Shield size={9} />
-                    RO
-                  </span>
-                )}
+              <div className="graph-node-role">
+                {node.isRoot
+                  ? 'Main orchestrator'
+                  : node.chat.agent_role?.trim() || 'Autonomous subagent'}
               </div>
 
               <div className="graph-node-footer">
-                <span className="graph-node-role">
-                  {node.isRoot
-                    ? 'Root orchestrator'
-                    : node.chat.agent_role?.trim() || 'Autonomous subagent'}
-                </span>
-                {msgCount > 0 && (
-                  <span className="graph-node-msgs tabular-nums" title="Messages exchanged">
-                    {msgCount}m
+                <span className="graph-node-model">
+                  <Cpu size={10} />
+                  <span className="graph-node-model-name">
+                    {node.chat.model || 'no-model'}
                   </span>
-                )}
+                </span>
+
+                <span className="graph-node-badges">
+                  {node.chat.reasoning !== 'off' && (
+                    <span className={`graph-node-badge r-${node.chat.reasoning}`}>
+                      {node.chat.reasoning}
+                    </span>
+                  )}
+                  {isReadOnly && (
+                    <span className="graph-node-badge ro" title="Read-only">
+                      RO
+                    </span>
+                  )}
+                  {msgCount > 0 && (
+                    <span className="graph-node-msgs tabular-nums" title="Messages exchanged">
+                      <MessageSquare size={9} />
+                      {msgCount}
+                    </span>
+                  )}
+                </span>
               </div>
             </button>
           );
@@ -562,16 +770,27 @@ export const SubagentGraph = memo(function SubagentGraph({
         </div>
       )}
 
+      {subagents.length > 0 && (
+        <div className="graph-legend" aria-hidden="true">
+          <span className="graph-legend-count tabular-nums">{nodes.length} agents</span>
+          <span className="graph-legend-sep" />
+          <span className="graph-legend-item">
+            <span className="graph-legend-swatch spawn" />
+            Spawn
+          </span>
+          {peerArcs.length > 0 && (
+            <span className="graph-legend-item">
+              <span className="graph-legend-swatch comm" />
+              P2P
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="graph-controls">
-        <button
-          type="button"
-          className="graph-ctrl-btn"
-          onClick={() => adjustZoom(0.14)}
-          title="Zoom in"
-          aria-label="Zoom in"
-        >
-          <Plus size={13} />
-        </button>
+        <span className="graph-zoom-readout tabular-nums">
+          {Math.round(transform.scale * 100)}%
+        </span>
         <button
           type="button"
           className="graph-ctrl-btn"
@@ -579,7 +798,16 @@ export const SubagentGraph = memo(function SubagentGraph({
           title="Zoom out"
           aria-label="Zoom out"
         >
-          <Minus size={13} />
+          <Minus size={12} />
+        </button>
+        <button
+          type="button"
+          className="graph-ctrl-btn"
+          onClick={() => adjustZoom(0.14)}
+          title="Zoom in"
+          aria-label="Zoom in"
+        >
+          <Plus size={12} />
         </button>
         <button
           type="button"
