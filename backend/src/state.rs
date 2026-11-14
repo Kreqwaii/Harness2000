@@ -2,17 +2,25 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
 
-use tokio::{sync::watch, task::AbortHandle};
+use tokio::{
+    sync::{broadcast, watch},
+    task::AbortHandle,
+};
 
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    models::GlobalEvent,
+    tools::terminal::{EventCallback, TerminalExitNotice, TerminalManager, WakeupCallback},
+};
 
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+const GLOBAL_EVENTS_CAPACITY: usize = 512;
 
 /// Tracks an in-flight background chat title generation task.
 pub struct TitleTaskEntry {
@@ -28,6 +36,9 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub active_titles: Arc<Mutex<HashMap<String, TitleTaskEntry>>>,
+    pub events_tx: broadcast::Sender<GlobalEvent>,
+    pub terminals: TerminalManager,
+    pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<TerminalExitNotice>>>>,
 }
 
 /// RAII guard representing an active generation turn for a single chat.
@@ -38,7 +49,7 @@ pub struct TurnPermit {
 }
 
 impl AppState {
-    /// Creates application state with a configured HTTP client and empty turn registry.
+    /// Creates application state with HTTP client, global event bus, and terminal manager.
     pub fn new(db: sqlx::SqlitePool) -> Self {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
@@ -47,12 +58,71 @@ impl AppState {
             .build()
             .expect("Failed to construct reqwest HTTP client");
 
-        Self {
+        let (events_tx, _) = broadcast::channel::<GlobalEvent>(GLOBAL_EVENTS_CAPACITY);
+        let self_cell: Arc<OnceLock<AppState>> = Arc::new(OnceLock::new());
+
+        let event_bus = events_tx.clone();
+        let on_event: EventCallback = Arc::new(move |summary| {
+            let _ = event_bus.send(GlobalEvent::TerminalUpdated(summary));
+        });
+
+        let wakeup_cell = Arc::clone(&self_cell);
+        let on_wakeup: WakeupCallback = Arc::new(move |notice| {
+            if let Some(state) = wakeup_cell.get().cloned() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(crate::api::chat_stream::handle_terminal_wakeup(
+                        state, notice,
+                    ));
+                }
+            }
+        });
+
+        let terminals = TerminalManager::new(on_event, on_wakeup);
+
+        let state = Self {
             db,
             http,
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             active_titles: Arc::new(Mutex::new(HashMap::new())),
-        }
+            events_tx,
+            terminals,
+            pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let _ = self_cell.set(state.clone());
+        state
+    }
+
+    /// Broadcasts a global event to any subscribed `/api/events` SSE clients.
+    pub fn broadcast_event(&self, event: GlobalEvent) {
+        let _ = self.events_tx.send(event);
+    }
+
+    /// Queues a terminal exit notice to run once the active turn for `chat_id` yields.
+    pub fn enqueue_wakeup(&self, chat_id: &str, notice: TerminalExitNotice) {
+        let mut guard = self
+            .pending_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(chat_id.to_string()).or_default().push(notice);
+    }
+
+    /// Drains and returns all queued terminal exit notices for `chat_id` in FIFO order.
+    pub fn take_pending_wakeups(&self, chat_id: &str) -> Vec<TerminalExitNotice> {
+        let mut guard = self
+            .pending_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id).unwrap_or_default()
+    }
+
+    /// Drops any queued terminal exit notices for `chat_id` (e.g. when the chat is deleted).
+    pub fn clear_pending_wakeups(&self, chat_id: &str) {
+        let mut guard = self
+            .pending_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
     }
 
     /// Registers an active turn for `chat_id`, returning `Conflict` if one is already running.
@@ -256,6 +326,18 @@ mod tests {
         AppState::new(pool)
     }
 
+    fn sample_notice(id: &str, chat_id: &str) -> TerminalExitNotice {
+        TerminalExitNotice {
+            id: id.to_string(),
+            chat_id: chat_id.to_string(),
+            command: "echo hi".to_string(),
+            cwd: "C:\\work".to_string(),
+            exit_code: 0,
+            duration_ms: 12,
+            output: "hi".to_string(),
+        }
+    }
+
     #[tokio::test]
     async fn turn_permit_enforces_single_turn_and_cleans_up_on_drop() {
         let state = test_state().await;
@@ -277,5 +359,31 @@ mod tests {
         drop(permit);
         assert!(!state.is_generating("chat-1"));
         assert!(state.try_begin_turn("chat-1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_wakeups_queue_take_and_clear_preserve_order() {
+        let state = test_state().await;
+        state.enqueue_wakeup("chat-1", sample_notice("t1", "chat-1"));
+        state.enqueue_wakeup("chat-1", sample_notice("t2", "chat-1"));
+        state.enqueue_wakeup("chat-2", sample_notice("t3", "chat-2"));
+
+        let taken = state.take_pending_wakeups("chat-1");
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].id, "t1");
+        assert_eq!(taken[1].id, "t2");
+        assert!(state.take_pending_wakeups("chat-1").is_empty());
+
+        state.clear_pending_wakeups("chat-2");
+        assert!(state.take_pending_wakeups("chat-2").is_empty());
+    }
+
+    #[tokio::test]
+    async fn broadcast_event_reaches_subscribers() {
+        let state = test_state().await;
+        let mut rx = state.events_tx.subscribe();
+        state.broadcast_event(GlobalEvent::ProjectsChanged);
+        let event = rx.recv().await.expect("receive event");
+        assert!(matches!(event, GlobalEvent::ProjectsChanged));
     }
 }

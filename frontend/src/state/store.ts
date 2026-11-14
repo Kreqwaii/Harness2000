@@ -4,21 +4,31 @@ import type {
   ChatSummary,
   CreateChatRequest,
   LiveStreamState,
+  LiveTurnBlock,
   Message,
+  Project,
   Provider,
   ReasoningLevel,
-  StageName,
-  StageTiming,
-  TurnTimings,
+  SseDonePayload,
+  SseErrorPayload,
+  SseStagePayload,
+  SseTitleUpdatedPayload,
+  SseToolCallResultPayload,
+  SseToolCallStartPayload,
+  SseWakeupTurnEventPayload,
+  TerminalSummary,
 } from '../types';
 
 export interface HarnessState {
   providers: Provider[];
+  projects: Project[];
+  activeProjectId: string | null;
   chats: ChatSummary[];
   activeChatId: string | null;
   messagesByChat: Record<string, Message[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
   composerDraftByChat: Record<string, string>;
+  terminals: TerminalSummary[];
   loadingChats: boolean;
   loadingMessages: boolean;
   settingsOpen: boolean;
@@ -27,6 +37,7 @@ export interface HarnessState {
 
 export interface ChatConfigPatch {
   title?: string;
+  project_id?: string | null;
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
@@ -44,11 +55,14 @@ const MIN_CHARS_PER_FRAME = 2;
 
 let state: HarnessState = {
   providers: [],
+  projects: [],
+  activeProjectId: null,
   chats: [],
   activeChatId: null,
   messagesByChat: {},
   liveStreamsByChat: {},
   composerDraftByChat: {},
+  terminals: [],
   loadingChats: false,
   loadingMessages: false,
   settingsOpen: false,
@@ -58,6 +72,7 @@ let state: HarnessState = {
 const listeners = new Set<() => void>();
 const streamControllers = new Map<string, AbortController>();
 const streamRunIds = new Map<string, number>();
+const wakeupRunIds = new Map<string, string>();
 const pendingDoneByChat = new Map<string, PendingDoneInfo>();
 const deletedChatIds = new Set<string>();
 const pendingTitleWaiters = new Set<string>();
@@ -66,6 +81,11 @@ let nextRunId = 1;
 let selectRequestSeq = 0;
 let creatingChat = false;
 let rafId: number | null = null;
+let globalEventsController: AbortController | null = null;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
 
 function notify(): void {
   for (const listener of listeners) {
@@ -101,6 +121,86 @@ function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
 }
 
+function createInitialLiveStream(now: number): LiveStreamState {
+  return {
+    activeStage: 'building_prompt',
+    stageStartedAtMs: now,
+    totalStartedAtMs: now,
+    completedStages: [],
+    targetThinking: '',
+    displayedThinking: '',
+    targetContent: '',
+    displayedContent: '',
+    blocks: [],
+    isFinishing: false,
+  };
+}
+
+function appendLiveTextBlock(
+  blocks: LiveTurnBlock[],
+  kind: 'thinking' | 'content',
+  delta: string,
+): LiveTurnBlock[] {
+  const last = blocks[blocks.length - 1];
+  if (last && last.type === kind) {
+    const next = blocks.slice();
+    next[next.length - 1] = {
+      ...last,
+      targetContent: last.targetContent + delta,
+    };
+    return next;
+  }
+  return [
+    ...blocks,
+    {
+      type: kind,
+      targetContent: delta,
+      displayedContent: '',
+    },
+  ];
+}
+
+function upsertToolCallStart(
+  blocks: LiveTurnBlock[],
+  payload: SseToolCallStartPayload,
+): LiveTurnBlock[] {
+  const idx = blocks.findIndex((b) => b.type === 'tool_call' && b.id === payload.id);
+  const block: LiveTurnBlock = {
+    type: 'tool_call',
+    id: payload.id,
+    name: payload.name,
+    summary: payload.summary,
+    arguments: payload.arguments,
+    result: null,
+    is_error: false,
+    duration_ms: null,
+  };
+  if (idx !== -1) {
+    const next = blocks.slice();
+    next[idx] = block;
+    return next;
+  }
+  return [...blocks, block];
+}
+
+function applyToolCallResult(
+  blocks: LiveTurnBlock[],
+  payload: SseToolCallResultPayload,
+): LiveTurnBlock[] {
+  let changed = false;
+  const next = blocks.map((b) => {
+    if (b.type !== 'tool_call' || b.id !== payload.id) return b;
+    changed = true;
+    return {
+      ...b,
+      result: payload.result,
+      is_error: payload.is_error,
+      duration_ms: payload.duration_ms,
+    };
+  });
+  return changed ? next : blocks;
+}
+
 function advanceText(target: string, currentLen: number, step: number): string {
   let nextLen = Math.min(target.length, currentLen + step);
   if (nextLen < target.length && nextLen > 0) {
@@ -119,6 +219,21 @@ function computeStep(remaining: number, isFinishing: boolean): number {
     return Math.max(4, Math.ceil(remaining / 6));
   }
   return Math.max(MIN_CHARS_PER_FRAME, Math.ceil(remaining / 8));
+}
+
+function isStreamCaughtUp(stream: LiveStreamState): boolean {
+  if (
+    stream.displayedThinking.length < stream.targetThinking.length ||
+    stream.displayedContent.length < stream.targetContent.length
+  ) {
+    return false;
+  }
+  for (const block of stream.blocks) {
+    if (block.type !== 'tool_call' && block.displayedContent.length < block.targetContent.length) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function appendUniqueMessage(existing: Message[] | undefined, msg: Message): Message[] {
@@ -181,6 +296,46 @@ function ensureAnimationLoop(): void {
   rafId = requestAnimationFrame(tickAnimations);
 }
 
+function advanceLiveBlocks(
+  blocks: LiveTurnBlock[],
+  isFinishing: boolean,
+  forceSnap: boolean,
+): { nextBlocks: LiveTurnBlock[]; changed: boolean; caughtUp: boolean } {
+  let changed = false;
+  let caughtUp = true;
+  let nextBlocks = blocks;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.type === 'tool_call') continue;
+
+    const rem = block.targetContent.length - block.displayedContent.length;
+    if (rem <= 0) continue;
+
+    const nextDisplayed = forceSnap
+      ? block.targetContent
+      : advanceText(
+          block.targetContent,
+          block.displayedContent.length,
+          computeStep(rem, isFinishing),
+        );
+
+    if (nextDisplayed !== block.displayedContent) {
+      if (!changed) {
+        nextBlocks = blocks.slice();
+        changed = true;
+      }
+      nextBlocks[i] = { ...block, displayedContent: nextDisplayed };
+    }
+
+    if (nextDisplayed.length < block.targetContent.length) {
+      caughtUp = false;
+    }
+  }
+
+  return { nextBlocks, changed, caughtUp };
+}
+
 function tickAnimations(now: number): void {
   rafId = null;
 
@@ -227,9 +382,12 @@ function tickAnimations(now: number): void {
         }
       }
 
+      const blocksStep = advanceLiveBlocks(stream.blocks, stream.isFinishing, forceSnap);
+
       const caughtUp =
         nextDisplayedThinking.length >= stream.targetThinking.length &&
-        nextDisplayedContent.length >= stream.targetContent.length;
+        nextDisplayedContent.length >= stream.targetContent.length &&
+        blocksStep.caughtUp;
 
       if (
         stream.isFinishing &&
@@ -253,7 +411,8 @@ function tickAnimations(now: number): void {
 
       if (
         nextDisplayedThinking !== stream.displayedThinking ||
-        nextDisplayedContent !== stream.displayedContent
+        nextDisplayedContent !== stream.displayedContent ||
+        blocksStep.changed
       ) {
         if (!liveMapCloned) {
           liveMap = { ...liveMap };
@@ -263,6 +422,7 @@ function tickAnimations(now: number): void {
           ...stream,
           displayedThinking: nextDisplayedThinking,
           displayedContent: nextDisplayedContent,
+          blocks: blocksStep.nextBlocks,
         };
       }
 
@@ -342,11 +502,338 @@ async function refreshChatQuietly(chatId: string): Promise<void> {
   }
 }
 
+function applyChatStreamEvent(
+  chatId: string,
+  runId: number,
+  event: string,
+  data: unknown,
+): void {
+  if (streamRunIds.get(chatId) !== runId) return;
+
+  switch (event) {
+    case 'user_saved': {
+      if (!isRecord(data)) return;
+      const userMsg = (
+        'id' in data ? data : (data.message as Message | undefined)
+      ) as Message | undefined;
+      if (!userMsg || typeof userMsg.id !== 'string') return;
+      setState((prev) => ({
+        ...prev,
+        messagesByChat: {
+          ...prev.messagesByChat,
+          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], userMsg),
+        },
+      }));
+      return;
+    }
+
+    case 'stage': {
+      if (!isRecord(data)) return;
+      const payload = data as unknown as SseStagePayload;
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        const stageChanged = current.activeStage !== payload.stage;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              activeStage: payload.stage,
+              stageStartedAtMs: stageChanged ? performance.now() : current.stageStartedAtMs,
+              completedStages: payload.completed ?? current.completedStages,
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    case 'thinking': {
+      const delta =
+        typeof data === 'string'
+          ? data
+          : isRecord(data) && typeof data.delta === 'string'
+            ? data.delta
+            : '';
+      if (!delta) return;
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              targetThinking: current.targetThinking + delta,
+              blocks: appendLiveTextBlock(current.blocks, 'thinking', delta),
+            },
+          },
+        };
+      });
+      ensureAnimationLoop();
+      return;
+    }
+
+    case 'content': {
+      const delta =
+        typeof data === 'string'
+          ? data
+          : isRecord(data) && typeof data.delta === 'string'
+            ? data.delta
+            : '';
+      if (!delta) return;
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        const afterTool =
+          current.targetContent.length > 0 &&
+          current.blocks[current.blocks.length - 1]?.type === 'tool_call';
+        const nextTargetContent = afterTool
+          ? `${current.targetContent}\n\n${delta}`
+          : current.targetContent + delta;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              targetContent: nextTargetContent,
+              blocks: appendLiveTextBlock(current.blocks, 'content', delta),
+            },
+          },
+        };
+      });
+      ensureAnimationLoop();
+      return;
+    }
+
+    case 'tool_call_start': {
+      if (!isRecord(data)) return;
+      const payload = data as unknown as SseToolCallStartPayload;
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              blocks: upsertToolCallStart(current.blocks, payload),
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    case 'tool_call_result': {
+      if (!isRecord(data)) return;
+      const payload = data as unknown as SseToolCallResultPayload;
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              blocks: applyToolCallResult(current.blocks, payload),
+            },
+          },
+        };
+      });
+      return;
+    }
+
+    case 'title_updated': {
+      const title =
+        typeof data === 'string'
+          ? data
+          : isRecord(data) && typeof data.title === 'string'
+            ? data.title
+            : '';
+      const targetId =
+        isRecord(data) && typeof data.chat_id === 'string' ? data.chat_id : chatId;
+      if (!title) return;
+      setState((prev) => ({
+        ...prev,
+        chats: prev.chats.map((c) => (c.id === targetId ? { ...c, title } : c)),
+      }));
+      return;
+    }
+
+    case 'done': {
+      const payload = (isRecord(data) ? data : {}) as Partial<SseDonePayload>;
+      if (payload.title_pending) {
+        void awaitPendingTitle(chatId);
+      }
+      const message = payload.message ?? null;
+      const stopped = Boolean(payload.stopped);
+      const stream = state.liveStreamsByChat[chatId];
+      const alreadyCaughtUp = !stream || isStreamCaughtUp(stream);
+
+      if (stopped || alreadyCaughtUp) {
+        pendingDoneByChat.delete(chatId);
+        setState((prev) => applyCompletedStream(prev, chatId, message));
+        return;
+      }
+
+      pendingDoneByChat.set(chatId, {
+        runId,
+        message,
+        stopped,
+        snapAtMs: performance.now() + STREAM_FINISH_WINDOW_MS,
+      });
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) {
+          pendingDoneByChat.delete(chatId);
+          return applyCompletedStream(prev, chatId, message);
+        }
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              isFinishing: true,
+            },
+          },
+        };
+      });
+      ensureAnimationLoop();
+      return;
+    }
+
+    case 'error': {
+      const message =
+        typeof data === 'string'
+          ? data
+          : isRecord(data) && typeof data.message === 'string'
+            ? data.message
+            : 'Generation failed';
+      pendingDoneByChat.delete(chatId);
+      setState((prev) => {
+        const nextLive = { ...prev.liveStreamsByChat };
+        delete nextLive[chatId];
+        return {
+          ...prev,
+          error: message || 'Generation failed',
+          liveStreamsByChat: nextLive,
+          chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' } : c)),
+        };
+      });
+      void refreshChatQuietly(chatId);
+      return;
+    }
+
+    default:
+      return;
+  }
+}
+
+function handleWakeupTurnEvent(payload: SseWakeupTurnEventPayload): void {
+  const { chat_id: chatId, run_id: wakeupRunId, event, data } = payload;
+  if (!chatId || deletedChatIds.has(chatId)) return;
+
+  const isNewWakeupRun = wakeupRunIds.get(chatId) !== wakeupRunId;
+  let runId = streamRunIds.get(chatId);
+
+  if (isNewWakeupRun) {
+    wakeupRunIds.set(chatId, wakeupRunId);
+    runId = nextRunId++;
+    streamRunIds.set(chatId, runId);
+    pendingDoneByChat.delete(chatId);
+  }
+
+  if (runId === undefined) {
+    runId = nextRunId++;
+    streamRunIds.set(chatId, runId);
+  }
+
+  const shouldInitLiveStream =
+    (event === 'user_saved' || event === 'stage' || !state.liveStreamsByChat[chatId]) &&
+    event !== 'done' &&
+    event !== 'error';
+
+  if (shouldInitLiveStream && (isNewWakeupRun || !state.liveStreamsByChat[chatId])) {
+    const now = performance.now();
+    setState((prev) => {
+      if (prev.liveStreamsByChat[chatId] && !isNewWakeupRun) {
+        return prev;
+      }
+      return {
+        ...prev,
+        chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'generating' } : c)),
+        liveStreamsByChat: {
+          ...prev.liveStreamsByChat,
+          [chatId]: createInitialLiveStream(now),
+        },
+      };
+    });
+  }
+
+  applyChatStreamEvent(chatId, runId, event, data);
+}
+
+function startGlobalEventSubscription(): void {
+  if (globalEventsController) return;
+  const controller = new AbortController();
+  globalEventsController = controller;
+
+  void api
+    .subscribeGlobalEvents(
+      {
+        onTerminalUpdated: (terminal) => {
+          setState((prev) => {
+            const exists = prev.terminals.some((t) => t.id === terminal.id);
+            const nextTerminals = exists
+              ? prev.terminals.map((t) => (t.id === terminal.id ? terminal : t))
+              : [...prev.terminals, terminal];
+            return { ...prev, terminals: nextTerminals };
+          });
+        },
+        onTerminalRemoved: ({ id }) => {
+          setState((prev) => {
+            if (!prev.terminals.some((t) => t.id === id)) return prev;
+            return {
+              ...prev,
+              terminals: prev.terminals.filter((t) => t.id !== id),
+            };
+          });
+        },
+        onProjectsChanged: () => {
+          void harnessActions.refreshProjects();
+        },
+        onWakeupTurnEvent: (payload) => {
+          handleWakeupTurnEvent(payload);
+        },
+      },
+      controller.signal,
+    )
+    .catch(() => {
+      if (globalEventsController === controller) {
+        globalEventsController = null;
+      }
+    });
+}
+
 export const harnessActions = {
   async init(): Promise<void> {
+    startGlobalEventSubscription();
     setState((prev) => ({ ...prev, loadingChats: true, error: null }));
     try {
-      const [providers, chats] = await Promise.all([api.listProviders(), api.listChats()]);
+      const [providers, projects, chats, terminals] = await Promise.all([
+        api.listProviders(),
+        api.listProjects(),
+        api.listChats(),
+        api.listTerminals(),
+      ]);
       let chatToOpen: string | null = null;
       setState((prev) => {
         const visibleChats = chats.filter((c) => !deletedChatIds.has(c.id));
@@ -364,7 +851,9 @@ export const harnessActions = {
         return {
           ...prev,
           providers,
+          projects,
           chats: mergedChats,
+          terminals,
           loadingChats: false,
         };
       });
@@ -443,6 +932,91 @@ export const harnessActions = {
     }
   },
 
+  async refreshProjects(): Promise<void> {
+    try {
+      const projects = await api.listProjects();
+      setState((prev) => ({
+        ...prev,
+        projects,
+        activeProjectId:
+          prev.activeProjectId && !projects.some((p) => p.id === prev.activeProjectId)
+            ? null
+            : prev.activeProjectId,
+      }));
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+    }
+  },
+
+  async createProject(path: string, name?: string): Promise<Project | null> {
+    const trimmed = path.trim();
+    if (!trimmed) return null;
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      const created = await api.createProject({ path: trimmed, name });
+      setState((prev) => {
+        const exists = prev.projects.some((p) => p.id === created.id);
+        return {
+          ...prev,
+          projects: exists
+            ? prev.projects.map((p) => (p.id === created.id ? created : p))
+            : [...prev.projects, created],
+          activeProjectId: created.id,
+        };
+      });
+      return created;
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+      return null;
+    }
+  },
+
+  async pickAndCreateProject(): Promise<Project | null> {
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      const res = await api.pickProjectFolder();
+      if (!res.path) return null;
+      return await harnessActions.createProject(res.path);
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+      return null;
+    }
+  },
+
+  async renameProject(id: string, name: string): Promise<void> {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      const updated = await api.updateProject(id, { name: trimmed });
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => (p.id === id ? updated : p)),
+      }));
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+    }
+  },
+
+  async deleteProject(id: string): Promise<void> {
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      await api.deleteProject(id);
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.filter((p) => p.id !== id),
+        activeProjectId: prev.activeProjectId === id ? null : prev.activeProjectId,
+        chats: prev.chats.map((c) => (c.project_id === id ? { ...c, project_id: null } : c)),
+      }));
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+    }
+  },
+
+  selectProject(id: string | null): void {
+    setState((prev) => (prev.activeProjectId === id ? prev : { ...prev, activeProjectId: id }));
+  },
+
   async createNewChat(req?: CreateChatRequest): Promise<ChatSummary | null> {
     if (creatingChat) return null;
     creatingChat = true;
@@ -454,6 +1028,7 @@ export const harnessActions = {
         ...prev,
         chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
         activeChatId: created.id,
+        activeProjectId: created.project_id ?? null,
         messagesByChat: {
           ...prev.messagesByChat,
           [created.id]: prev.messagesByChat[created.id] ?? [],
@@ -502,6 +1077,7 @@ export const harnessActions = {
         const chatExists = prev.chats.some((c) => c.id === id);
         return {
           ...prev,
+          activeProjectId: detail.chat.project_id ?? null,
           chats: chatExists
             ? prev.chats.map((c) => (c.id === id ? syncedChat : c))
             : [syncedChat, ...prev.chats],
@@ -530,6 +1106,7 @@ export const harnessActions = {
       streamControllers.delete(id);
     }
     streamRunIds.delete(id);
+    wakeupRunIds.delete(id);
     pendingDoneByChat.delete(id);
 
     try {
@@ -583,6 +1160,7 @@ export const harnessActions = {
         return {
           ...c,
           title: patch.title !== undefined ? patch.title : c.title,
+          project_id: patch.project_id !== undefined ? patch.project_id : c.project_id,
           provider_id:
             patch.provider_id !== undefined
               ? patch.provider_id === ''
@@ -598,11 +1176,13 @@ export const harnessActions = {
     try {
       const apiPatch: {
         title?: string;
+        project_id?: string | null;
         provider_id?: string;
         model?: string;
         reasoning?: ReasoningLevel;
       } = {};
       if (patch.title !== undefined) apiPatch.title = patch.title;
+      if (patch.project_id !== undefined) apiPatch.project_id = patch.project_id;
       if (patch.provider_id !== undefined) {
         apiPatch.provider_id = patch.provider_id ?? '';
       }
@@ -672,17 +1252,7 @@ export const harnessActions = {
         composerDraftByChat: nextDrafts,
         liveStreamsByChat: {
           ...prev.liveStreamsByChat,
-          [resolvedChatId]: {
-            activeStage: 'building_prompt',
-            stageStartedAtMs: now,
-            totalStartedAtMs: now,
-            completedStages: [],
-            targetThinking: '',
-            displayedThinking: '',
-            targetContent: '',
-            displayedContent: '',
-            isFinishing: false,
-          },
+          [resolvedChatId]: createInitialLiveStream(now),
         },
       };
     });
@@ -699,165 +1269,20 @@ export const harnessActions = {
           reasoning: targetChat?.reasoning,
         },
         {
-          onUserSaved: (payload: Message | { message: Message }) => {
-            if (!isCurrentRun()) return;
-            const userMsg = 'id' in payload ? payload : payload.message;
-            setState((prev) => ({
-              ...prev,
-              messagesByChat: {
-                ...prev.messagesByChat,
-                [resolvedChatId]: appendUniqueMessage(
-                  prev.messagesByChat[resolvedChatId],
-                  userMsg,
-                ),
-              },
-            }));
-          },
-
-          onStage: (payload: { stage: StageName; completed: StageTiming[] }) => {
-            if (!isCurrentRun()) return;
-            setState((prev) => {
-              const current = prev.liveStreamsByChat[resolvedChatId];
-              if (!current) return prev;
-              const stageChanged = current.activeStage !== payload.stage;
-              return {
-                ...prev,
-                liveStreamsByChat: {
-                  ...prev.liveStreamsByChat,
-                  [resolvedChatId]: {
-                    ...current,
-                    activeStage: payload.stage,
-                    stageStartedAtMs: stageChanged
-                      ? performance.now()
-                      : current.stageStartedAtMs,
-                    completedStages: payload.completed,
-                  },
-                },
-              };
-            });
-          },
-
-          onThinking: (payload: string | { delta: string }) => {
-            if (!isCurrentRun()) return;
-            const delta = typeof payload === 'string' ? payload : payload.delta;
-            if (!delta) return;
-            setState((prev) => {
-              const current = prev.liveStreamsByChat[resolvedChatId];
-              if (!current) return prev;
-              return {
-                ...prev,
-                liveStreamsByChat: {
-                  ...prev.liveStreamsByChat,
-                  [resolvedChatId]: {
-                    ...current,
-                    targetThinking: current.targetThinking + delta,
-                  },
-                },
-              };
-            });
-            ensureAnimationLoop();
-          },
-
-          onContent: (payload: string | { delta: string }) => {
-            if (!isCurrentRun()) return;
-            const delta = typeof payload === 'string' ? payload : payload.delta;
-            if (!delta) return;
-            setState((prev) => {
-              const current = prev.liveStreamsByChat[resolvedChatId];
-              if (!current) return prev;
-              return {
-                ...prev,
-                liveStreamsByChat: {
-                  ...prev.liveStreamsByChat,
-                  [resolvedChatId]: {
-                    ...current,
-                    targetContent: current.targetContent + delta,
-                  },
-                },
-              };
-            });
-            ensureAnimationLoop();
-          },
-
-          onTitleUpdated: (payload: { chat_id?: string; title: string } | string) => {
-            if (!isCurrentRun()) return;
-            const title = typeof payload === 'string' ? payload : payload.title;
-            const targetId =
-              typeof payload === 'string' ? resolvedChatId : (payload.chat_id ?? resolvedChatId);
-            if (!title) return;
-            setState((prev) => ({
-              ...prev,
-              chats: prev.chats.map((c) => (c.id === targetId ? { ...c, title } : c)),
-            }));
-          },
-
-          onDone: (payload: {
-            message: Message | null;
-            timings?: TurnTimings;
-            stopped?: boolean;
-            title_pending?: boolean;
-          }) => {
-            if (!isCurrentRun()) return;
-            if (payload.title_pending) {
-              void awaitPendingTitle(resolvedChatId);
-            }
-            const stopped = Boolean(payload.stopped);
-            const stream = state.liveStreamsByChat[resolvedChatId];
-            const alreadyCaughtUp =
-              !stream ||
-              (stream.displayedThinking.length >= stream.targetThinking.length &&
-                stream.displayedContent.length >= stream.targetContent.length);
-
-            if (stopped || alreadyCaughtUp) {
-              pendingDoneByChat.delete(resolvedChatId);
-              setState((prev) => applyCompletedStream(prev, resolvedChatId, payload.message));
-              return;
-            }
-
-            pendingDoneByChat.set(resolvedChatId, {
-              runId,
-              message: payload.message,
-              stopped,
-              snapAtMs: performance.now() + STREAM_FINISH_WINDOW_MS,
-            });
-            setState((prev) => {
-              const current = prev.liveStreamsByChat[resolvedChatId];
-              if (!current) {
-                pendingDoneByChat.delete(resolvedChatId);
-                return applyCompletedStream(prev, resolvedChatId, payload.message);
-              }
-              return {
-                ...prev,
-                liveStreamsByChat: {
-                  ...prev.liveStreamsByChat,
-                  [resolvedChatId]: {
-                    ...current,
-                    isFinishing: true,
-                  },
-                },
-              };
-            });
-            ensureAnimationLoop();
-          },
-
-          onError: (payload: string | { message: string }) => {
-            if (!isCurrentRun()) return;
-            const message = typeof payload === 'string' ? payload : payload.message;
-            pendingDoneByChat.delete(resolvedChatId);
-            setState((prev) => {
-              const nextLive = { ...prev.liveStreamsByChat };
-              delete nextLive[resolvedChatId];
-              return {
-                ...prev,
-                error: message || 'Generation failed',
-                liveStreamsByChat: nextLive,
-                chats: prev.chats.map((c) =>
-                  c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
-                ),
-              };
-            });
-            void refreshChatQuietly(resolvedChatId);
-          },
+          onUserSaved: (message) => applyChatStreamEvent(resolvedChatId, runId, 'user_saved', message),
+          onStage: (payload) => applyChatStreamEvent(resolvedChatId, runId, 'stage', payload),
+          onThinking: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'thinking', delta),
+          onContent: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'content', delta),
+          onToolCallStart: (payload: SseToolCallStartPayload) =>
+            applyChatStreamEvent(resolvedChatId, runId, 'tool_call_start', payload),
+          onToolCallResult: (payload: SseToolCallResultPayload) =>
+            applyChatStreamEvent(resolvedChatId, runId, 'tool_call_result', payload),
+          onTitleUpdated: (payload: SseTitleUpdatedPayload) =>
+            applyChatStreamEvent(resolvedChatId, runId, 'title_updated', payload),
+          onDone: (payload: SseDonePayload) =>
+            applyChatStreamEvent(resolvedChatId, runId, 'done', payload),
+          onError: (payload: SseErrorPayload) =>
+            applyChatStreamEvent(resolvedChatId, runId, 'error', payload),
         },
         controller.signal,
       );
@@ -941,6 +1366,24 @@ export const harnessActions = {
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
       return false;
+    }
+  },
+
+  async killOrDismissTerminal(id: string): Promise<void> {
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      await api.killOrDismissTerminal(id);
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+    }
+  },
+
+  async sendTerminalStdin(id: string, input: string): Promise<void> {
+    setState((prev) => ({ ...prev, error: null }));
+    try {
+      await api.sendTerminalStdin(id, input);
+    } catch (err) {
+      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
     }
   },
 

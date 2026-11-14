@@ -6,6 +6,7 @@ results to TestLogs.txt in the project root on every run.
 """
 
 import argparse
+import ctypes
 import http.server
 import json
 import os
@@ -136,6 +137,45 @@ def _sse_chunk_bytes(delta: dict, finish_reason: str | None = None) -> bytes:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
+def _sse_tool_call_bytes(
+    index: int,
+    call_id: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+    extra_content: dict | None = None,
+    finish_reason: str | None = None,
+) -> bytes:
+    item: dict = {"index": index}
+    if call_id is not None:
+        item["id"] = call_id
+        item["type"] = "function"
+    fn: dict = {}
+    if name is not None:
+        fn["name"] = name
+    if arguments is not None:
+        fn["arguments"] = arguments
+    if fn:
+        item["function"] = fn
+    if extra_content is not None:
+        item["extra_content"] = extra_content
+    return _sse_chunk_bytes({"tool_calls": [item]}, finish_reason=finish_reason)
+
+
+def _extract_case_json(text: str, marker: str) -> dict:
+    idx = text.find(marker)
+    if idx < 0:
+        return {}
+    rest = text[idx + len(marker) :].strip()
+    start = rest.find("{")
+    if start < 0:
+        return {}
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(rest[start:])
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
 class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     """Handles /v1/models and /v1/chat/completions with deterministic edge cases."""
 
@@ -199,10 +239,15 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
 
         messages = body.get("messages") or []
         last_user = ""
-        for msg in reversed(messages):
-            if msg.get("role") == "user":
-                last_user = str(msg.get("content", ""))
+        last_user_idx = None
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].get("role") == "user":
+                last_user = str(messages[idx].get("content", ""))
+                last_user_idx = idx
                 break
+
+        after_user_msgs = messages[last_user_idx + 1 :] if last_user_idx is not None else []
+        tool_msgs = [m for m in after_user_msgs if m.get("role") == "tool"]
 
         if not body.get("stream", False):
             if "[CASE:PARALLEL_429_FALLBACK]" in last_user and self.server.state.has_active_single_slot_stream():
@@ -283,6 +328,20 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_slow_stop()
             elif "[CASE:MULTI_TURN]" in last_user:
                 self._stream_multi_turn(messages)
+            elif "[CASE:PROJECT_CWD_AND_OUTSIDE]" in last_user:
+                self._stream_project_cwd_outside(last_user, tool_msgs)
+            elif "[CASE:FILE_TOOLS_AND_SIG]" in last_user:
+                self._stream_file_tools_and_sig(last_user, tool_msgs)
+            elif "[CASE:PS_STOP_GRANDCHILD]" in last_user:
+                self._stream_ps_stop_grandchild(last_user, tool_msgs)
+            elif "[Background Terminal Finished]" in last_user and "WAKEUP_PAYLOAD_OK" in last_user:
+                self._stream_wakeup_turn2()
+            elif "[CASE:BG_WAKEUP]" in last_user:
+                self._stream_bg_wakeup(tool_msgs)
+            elif "[CASE:MANAGE_TERMINAL]" in last_user:
+                self._stream_manage_terminal(tool_msgs)
+            elif "[CASE:BG_LONG_SURVIVE]" in last_user:
+                self._stream_bg_long_survive(tool_msgs)
             elif "[CASE:PARALLEL:" in last_user:
                 marker = last_user.split("[CASE:PARALLEL:", 1)[1].split("]", 1)[0]
                 self._stream_parallel(marker)
@@ -360,6 +419,259 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     def _stream_simple_reply(self, prompt: str) -> None:
         time.sleep(0.02)
         self._write_flush(_sse_chunk_bytes({"content": f"Echo: {prompt[:40]}"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_project_cwd_outside(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:PROJECT_CWD_AND_OUTSIDE]")
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"reasoning_content": "Inspecting project CWD and outside files."}))
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_proj_pwd",
+                    name="Powershell",
+                    arguments=json.dumps({"command": "(Get-Location).Path"}),
+                )
+            )
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    1,
+                    call_id="call_outside_w",
+                    name="Write_File",
+                    arguments=json.dumps({"path": params.get("outside_write", ""), "content": "OUTSIDE_WRITE_OK\n"}),
+                )
+            )
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    2,
+                    call_id="call_outside_r",
+                    name="Read_File",
+                    arguments=json.dumps({"path": params.get("outside_read", "")}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Project CWD and outside access verified."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_file_tools_and_sig(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:FILE_TOOLS_AND_SIG]")
+        target_file = params.get("file", "")
+        bin_file = params.get("bin", "")
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"reasoning_content": "Planning UTF-8 multi-step file operations."}))
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_sig_write_1",
+                    name="Write_File",
+                    arguments='{"path":',
+                    extra_content={"google": {"thought_signature": "sig_123"}},
+                )
+            )
+            time.sleep(0.015)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    arguments=json.dumps(target_file) + ',"content":',
+                )
+            )
+            time.sleep(0.015)
+            file_body = f"line1\n{CYRILLIC_SAMPLE}\nline3\nline4\n"
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    arguments=json.dumps(file_body, ensure_ascii=False) + "}",
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if len(tool_msgs) == 1:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_edit_2",
+                    name="Edit_File",
+                    arguments=json.dumps(
+                        {"path": target_file, "target": "line3", "replacement": "line3_edited"}
+                    ),
+                )
+            )
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    1,
+                    call_id="call_bin_3",
+                    name="Read_File",
+                    arguments=json.dumps({"path": bin_file}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if len(tool_msgs) == 3:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_read_4",
+                    name="Read_File",
+                    arguments=json.dumps({"path": target_file, "start_line": 2, "end_line": 3}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Multi-step file tools completed."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_ps_stop_grandchild(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:PS_STOP_GRANDCHILD]")
+        pid_file = params.get("pid_file", "")
+        pid_tmp = pid_file + ".tmp"
+        if len(tool_msgs) == 0:
+            pf_esc = pid_file.replace("'", "''")
+            pt_esc = pid_tmp.replace("'", "''")
+            ps_cmd = (
+                "$p = Start-Process -FilePath 'powershell.exe' "
+                "-ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' "
+                "-PassThru -WindowStyle Hidden; "
+                f"[System.IO.File]::WriteAllText('{pt_esc}', $p.Id.ToString()); "
+                f"[System.IO.File]::Move('{pt_esc}', '{pf_esc}'); "
+                "Start-Sleep -Seconds 30"
+            )
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"reasoning_content": "Spawning grandchild powershell for stop test."}))
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_ps_stop_1",
+                    name="Powershell",
+                    arguments=json.dumps({"command": ps_cmd, "timeout_ms": 60000}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Powershell stop test completed."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_bg_wakeup(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_bg_wake_1",
+                    name="Background_Terminal",
+                    arguments=json.dumps(
+                        {
+                            "command": "Write-Output 'WAKEUP_PAYLOAD_OK'; Start-Sleep -Milliseconds 300",
+                            "wake_on_exit": True,
+                        }
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Background wakeup task started."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_wakeup_turn2(self) -> None:
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Autonomous wakeup handled: WAKEUP_PAYLOAD_OK"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_manage_terminal(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_mgmt_start_1",
+                    name="Background_Terminal",
+                    arguments=json.dumps(
+                        {
+                            "command": "Write-Output 'LINE_ONE'; Start-Sleep -Seconds 30",
+                            "wake_on_exit": True,
+                        }
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        first_out = str(tool_msgs[0].get("content", ""))
+        m = re.search(r"term-[0-9a-fA-F]{8}", first_out)
+        term_id = m.group(0) if m else "term-missing"
+
+        if len(tool_msgs) == 1:
+            time.sleep(0.45)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_mgmt_list_2",
+                    name="Manage_Terminal",
+                    arguments=json.dumps({"action": "list"}),
+                )
+            )
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    1,
+                    call_id="call_mgmt_read_3",
+                    name="Manage_Terminal",
+                    arguments=json.dumps({"action": "read", "terminal_id": term_id}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if len(tool_msgs) == 3:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_mgmt_kill_4",
+                    name="Manage_Terminal",
+                    arguments=json.dumps({"action": "kill", "terminal_id": term_id}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Manage_Terminal lifecycle verified."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_bg_long_survive(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_bg_long_1",
+                    name="Background_Terminal",
+                    arguments=json.dumps({"command": "Start-Sleep -Seconds 60", "wake_on_exit": True}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Long background terminal started."}))
         self._write_flush(b"data: [DONE]\n\n")
 
 
@@ -485,11 +797,131 @@ def resolve_backend_command(exe_path: str, logger: SuiteLogger) -> list[str]:
     return [exe_path]
 
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong(0)
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        if not ok:
+            return False
+        return exit_code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not is_pid_alive(pid)
+
+
+class GlobalEventsSubscriber:
+    """Background SSE listener for GET /api/events."""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self.events: list[tuple[str, dict | str]] = []
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._connected = threading.Event()
+        self._resp = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, timeout: float = 5.0) -> bool:
+        self._thread.start()
+        return self._connected.wait(timeout=timeout)
+
+    def stop(self) -> None:
+        self._stop.set()
+        resp = self._resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                req = urllib.request.Request(self.base_url + "/api/events", method="GET")
+                req.add_header("Accept", "text/event-stream")
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    self._resp = resp
+                    self._connected.set()
+                    event_name = "message"
+                    data_lines: list[str] = []
+                    while not self._stop.is_set():
+                        raw_line = resp.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if line == "":
+                            if data_lines:
+                                joined = "\n".join(data_lines)
+                                try:
+                                    parsed: dict | str = json.loads(joined)
+                                except json.JSONDecodeError:
+                                    parsed = joined
+                                with self._cond:
+                                    self.events.append((event_name, parsed))
+                                    self._cond.notify_all()
+                                event_name = "message"
+                                data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("event:"):
+                            event_name = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+            except Exception:
+                if not self._stop.is_set():
+                    time.sleep(0.1)
+            finally:
+                self._resp = None
+
+    def wait_for(self, predicate, timeout: float = 8.0):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                for ev_name, payload in self.events:
+                    if predicate(ev_name, payload):
+                        return ev_name, payload
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(timeout=remaining)
+
+    def snapshot(self) -> list[tuple[str, dict | str]]:
+        with self._cond:
+            return list(self.events)
+
+
 def verify_stage_timings(
     logger: SuiteLogger,
     prefix: str,
     timings: dict | None,
     require_thinking: bool,
+    require_running_tool: bool = False,
 ) -> None:
     if not isinstance(timings, dict):
         logger.check(f"{prefix} timings present", False, f"timings={timings!r}")
@@ -505,6 +937,8 @@ def verify_stage_timings(
     expected_stages = ["building_prompt", "sending_request", "waiting_response"]
     if require_thinking:
         expected_stages.append("thinking")
+    if require_running_tool:
+        expected_stages.append("running_tool")
     expected_stages.append("streaming")
 
     missing = [name for name in expected_stages if name not in stage_map]
@@ -543,10 +977,17 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
     backend_port = requested_port or pick_free_port()
     base_url = f"http://127.0.0.1:{backend_port}"
 
-    with tempfile.TemporaryDirectory(prefix="harness2000_test_") as tmpdir:
+    with (
+        tempfile.TemporaryDirectory(prefix="harness2000_test_") as tmpdir,
+        tempfile.TemporaryDirectory(prefix="harness_proj_a_") as raw_dir_a,
+        tempfile.TemporaryDirectory(prefix="harness_outside_b_") as raw_dir_b,
+    ):
+        dir_a = os.path.realpath(raw_dir_a)
+        dir_b = os.path.realpath(raw_dir_b)
         test_db = os.path.join(tmpdir, "test_harness.db")
         test_log = os.path.join(tmpdir, "test_AppLogs.txt")
         proc_out_path = os.path.join(tmpdir, "backend_stdout.log")
+        events_sub: GlobalEventsSubscriber | None = None
 
         cmd = resolve_backend_command(exe_path, logger)
         env = os.environ.copy()
@@ -791,18 +1232,19 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             sent_messages = stream_reqs[-1]["body"].get("messages", []) if stream_reqs else []
             has_reasoning_effort = "reasoning_effort" in (stream_reqs[-1]["body"] if stream_reqs else {})
             logger.check(
-                "turn 2 receives prior user + assistant without thinking",
+                "turn 2 receives system prompt + prior user + assistant without thinking",
                 status == 200
                 and err2 is None
                 and len(done2) == 1
-                and len(sent_messages) == 3
-                and sent_messages[0].get("role") == "user"
-                and sent_messages[1].get("role") == "assistant"
-                and sent_messages[1].get("content") == EXPECTED_MARKDOWN_CYRILLIC
-                and "thinking" not in sent_messages[1]
-                and sent_messages[2].get("role") == "user"
+                and len(sent_messages) == 4
+                and sent_messages[0].get("role") == "system"
+                and sent_messages[1].get("role") == "user"
+                and sent_messages[2].get("role") == "assistant"
+                and sent_messages[2].get("content") == EXPECTED_MARKDOWN_CYRILLIC
+                and "thinking" not in sent_messages[2]
+                and sent_messages[3].get("role") == "user"
                 and not has_reasoning_effort,
-                f"sent_count={len(sent_messages)} reasoning_effort_present={has_reasoning_effort}",
+                f"sent_count={len(sent_messages)} roles={[m.get('role') for m in sent_messages]} reasoning_effort_present={has_reasoning_effort}",
             )
 
             # 5. Rewind test
@@ -1090,6 +1532,527 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"send_status={st_fb} wait_status={fb_wait_code} payload={fb_wait_payload}",
             )
 
+            # 9c. Projects CRUD + CWD Propagation + Unrestricted Disk Access
+            logger.info("\n=== Projects CRUD, CWD & Outside Disk Access ===")
+            code, proj_created = http_json(base_url, "POST", "/api/projects", {"path": dir_a})
+            proj_id = proj_created.get("id", "") if isinstance(proj_created, dict) else ""
+            logger.check(
+                "POST /api/projects creates project with normalized dir A path",
+                code in (200, 201)
+                and isinstance(proj_created, dict)
+                and bool(proj_id)
+                and os.path.normcase(os.path.abspath(proj_created.get("path", "")))
+                == os.path.normcase(os.path.abspath(dir_a)),
+                f"status={code} proj={proj_created}",
+            )
+
+            code_dup, proj_dup = http_json(
+                base_url,
+                "POST",
+                "/api/projects",
+                {"path": f" {dir_a}{os.sep} "},
+            )
+            logger.check(
+                "POST /api/projects deduplicates existing path cleanly",
+                code_dup in (200, 201)
+                and isinstance(proj_dup, dict)
+                and proj_dup.get("id") == proj_id,
+                f"status={code_dup} dup_id={proj_dup.get('id') if isinstance(proj_dup, dict) else None}",
+            )
+
+            code_patch_p, proj_renamed = http_json(
+                base_url,
+                "PATCH",
+                f"/api/projects/{proj_id}",
+                {"name": "Workspace A"},
+            )
+            logger.check(
+                "PATCH /api/projects/:id renames project",
+                code_patch_p == 200
+                and isinstance(proj_renamed, dict)
+                and proj_renamed.get("name") == "Workspace A",
+                f"status={code_patch_p} proj={proj_renamed}",
+            )
+
+            code_chat_p, chat_proj = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"project_id": proj_id},
+            )
+            chat_proj_id = chat_proj.get("id", "") if isinstance(chat_proj, dict) else ""
+            logger.check(
+                "POST /api/chats attaches project_id",
+                code_chat_p in (200, 201)
+                and isinstance(chat_proj, dict)
+                and chat_proj.get("project_id") == proj_id,
+                f"status={code_chat_p} chat={chat_proj}",
+            )
+
+            outside_read_path = os.path.join(dir_b, "outside_read.txt")
+            outside_write_path = os.path.join(dir_b, "outside_write.txt")
+            with open(outside_read_path, "w", encoding="utf-8") as f:
+                f.write("OUTSIDE_READ_OK\n")
+
+            req_idx_proj = len(mock_state.snapshot_chats())
+            prompt_proj = "[CASE:PROJECT_CWD_AND_OUTSIDE] " + json.dumps(
+                {"outside_read": outside_read_path, "outside_write": outside_write_path}
+            )
+            st_p, ev_p, err_p = http_sse(
+                base_url,
+                f"/api/chats/{chat_proj_id}/send",
+                {"content": prompt_proj, "reasoning": "medium"},
+            )
+            reqs_proj = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_proj:]
+                if r["body"].get("stream") is True
+            ]
+            sys_content = ""
+            if reqs_proj and reqs_proj[0]["body"].get("messages"):
+                first_msg = reqs_proj[0]["body"]["messages"][0]
+                if first_msg.get("role") == "system":
+                    sys_content = str(first_msg.get("content", ""))
+
+            _, detail_proj = http_json(base_url, "GET", f"/api/chats/{chat_proj_id}")
+            proj_msgs = detail_proj.get("messages", []) if isinstance(detail_proj, dict) else []
+            proj_blocks = proj_msgs[-1].get("blocks", []) if proj_msgs else []
+            tool_blocks_p = {
+                b.get("id"): b for b in proj_blocks if isinstance(b, dict) and b.get("type") == "tool_call"
+            }
+
+            pwd_out = str(tool_blocks_p.get("call_proj_pwd", {}).get("result", ""))
+            outside_w_ok = (
+                not tool_blocks_p.get("call_outside_w", {}).get("is_error", True)
+                and os.path.isfile(outside_write_path)
+                and open(outside_write_path, "r", encoding="utf-8").read() == "OUTSIDE_WRITE_OK\n"
+            )
+            outside_r_out = str(tool_blocks_p.get("call_outside_r", {}).get("result", ""))
+
+            logger.check(
+                "system message includes project dir A path",
+                st_p == 200 and err_p is None and dir_a.lower() in sys_content.lower(),
+                f"dir_a={dir_a!r} sys_snippet={sys_content[:200]!r}",
+            )
+            logger.check(
+                "Powershell Get-Location returns project dir A",
+                not tool_blocks_p.get("call_proj_pwd", {}).get("is_error", True)
+                and dir_a.lower() in pwd_out.lower(),
+                f"pwd_out={pwd_out!r}",
+            )
+            logger.check(
+                "Read_File and Write_File access outside dir B without sandbox block",
+                outside_w_ok
+                and not tool_blocks_p.get("call_outside_r", {}).get("is_error", True)
+                and "OUTSIDE_READ_OK" in outside_r_out,
+                f"outside_w_ok={outside_w_ok} outside_r={outside_r_out!r}",
+            )
+
+            # Verify DELETE /api/projects/:id on a temporary project clears chat.project_id
+            with tempfile.TemporaryDirectory(prefix="harness_proj_del_") as tmp_del_dir:
+                _, p_tmp = http_json(base_url, "POST", "/api/projects", {"path": tmp_del_dir})
+                p_tmp_id = p_tmp["id"]
+                _, c_tmp = http_json(base_url, "POST", "/api/chats", {"project_id": p_tmp_id})
+                del_p_code, _ = http_json(base_url, "DELETE", f"/api/projects/{p_tmp_id}")
+                _, c_tmp_after = http_json(base_url, "GET", f"/api/chats/{c_tmp['id']}")
+                logger.check(
+                    "DELETE /api/projects/:id removes project and sets chat project_id to null",
+                    del_p_code in (200, 204)
+                    and c_tmp_after.get("chat", {}).get("project_id") is None,
+                    f"status={del_p_code} project_id={c_tmp_after.get('chat', {}).get('project_id')}",
+                )
+
+            # 9d. Multi-step File Tools + extra_content Echo + Chronological Blocks + Running tool Timing
+            logger.info("\n=== Multi-Step File Tools, extra_content & Chronological Blocks ===")
+            target_utf8_file = os.path.join(dir_a, "utf8_multi.txt")
+            binary_nul_file = os.path.join(dir_b, "binary_nul.bin")
+            with open(binary_nul_file, "wb") as bf:
+                bf.write(b"ELF\x00\x01\x02\x03binary")
+
+            req_idx_ft = len(mock_state.snapshot_chats())
+            prompt_ft = "[CASE:FILE_TOOLS_AND_SIG] " + json.dumps(
+                {"file": target_utf8_file, "bin": binary_nul_file}
+            )
+            st_ft, ev_ft, err_ft = http_sse(
+                base_url,
+                f"/api/chats/{chat_proj_id}/send",
+                {"content": prompt_ft, "reasoning": "medium"},
+            )
+            ev_ft_names = [n for n, _ in ev_ft]
+            done_ft = [p for n, p in ev_ft if n == "done" and isinstance(p, dict)]
+            ft_timings = done_ft[-1].get("timings") if done_ft else None
+            verify_stage_timings(
+                logger,
+                "multi-step tool turn",
+                ft_timings,
+                require_thinking=True,
+                require_running_tool=True,
+            )
+
+            reqs_ft = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_ft:]
+                if r["body"].get("stream") is True
+            ]
+            second_req_msgs = reqs_ft[1]["body"].get("messages", []) if len(reqs_ft) >= 2 else []
+            sig_echo_ok = False
+            tool_id_match_ok = False
+            for idx_m, m_item in enumerate(second_req_msgs):
+                if m_item.get("role") == "assistant" and isinstance(m_item.get("tool_calls"), list):
+                    for tc in m_item["tool_calls"]:
+                        if (
+                            tc.get("id") == "call_sig_write_1"
+                            and tc.get("extra_content") == {"google": {"thought_signature": "sig_123"}}
+                        ):
+                            sig_echo_ok = True
+                            if idx_m + 1 < len(second_req_msgs):
+                                next_m = second_req_msgs[idx_m + 1]
+                                if (
+                                    next_m.get("role") == "tool"
+                                    and next_m.get("tool_call_id") == "call_sig_write_1"
+                                ):
+                                    tool_id_match_ok = True
+
+            logger.check(
+                "2nd LLM request echoes extra_content thought_signature and matching tool_call_id",
+                st_ft == 200
+                and err_ft is None
+                and "tool_call_start" in ev_ft_names
+                and "tool_call_result" in ev_ft_names
+                and sig_echo_ok
+                and tool_id_match_ok,
+                f"len_reqs={len(reqs_ft)} sig_echo_ok={sig_echo_ok} tool_id_match_ok={tool_id_match_ok}",
+            )
+
+            _, detail_ft = http_json(base_url, "GET", f"/api/chats/{chat_proj_id}")
+            ft_msgs = detail_ft.get("messages", []) if isinstance(detail_ft, dict) else []
+            ft_last_blocks = ft_msgs[-1].get("blocks", []) if ft_msgs else []
+            ft_block_types = [b.get("type") for b in ft_last_blocks if isinstance(b, dict)]
+            ft_tool_map = {
+                b.get("id"): b for b in ft_last_blocks if isinstance(b, dict) and b.get("type") == "tool_call"
+            }
+
+            with open(target_utf8_file, "r", encoding="utf-8") as tf:
+                final_disk_text = tf.read()
+            read_ranged_out = str(ft_tool_map.get("call_read_4", {}).get("result", ""))
+            bin_err_out = str(ft_tool_map.get("call_bin_3", {}).get("result", ""))
+
+            logger.check(
+                "MessageDto.blocks preserves chronological thinking -> tool_call -> content order",
+                ft_block_types
+                == ["thinking", "tool_call", "tool_call", "tool_call", "tool_call", "content"]
+                and ft_tool_map.get("call_sig_write_1", {}).get("extra_content")
+                == {"google": {"thought_signature": "sig_123"}},
+                f"block_types={ft_block_types}",
+            )
+            logger.check(
+                "Write_File UTF-8 Cyrillic + Edit_File exact patch + Read_File line range + binary NUL reject",
+                CYRILLIC_SAMPLE in final_disk_text
+                and "line3_edited" in final_disk_text
+                and not ft_tool_map.get("call_edit_2", {}).get("is_error", True)
+                and ft_tool_map.get("call_bin_3", {}).get("is_error") is True
+                and "binary" in bin_err_out.lower()
+                and not ft_tool_map.get("call_read_4", {}).get("is_error", True)
+                and f"2: {CYRILLIC_SAMPLE}" in read_ranged_out
+                and "3: line3_edited" in read_ranged_out
+                and "1: line1" not in read_ranged_out
+                and "4: line4" not in read_ranged_out,
+                f"bin_err={bin_err_out!r} ranged={read_ranged_out!r}",
+            )
+
+            # 9e. Powershell Stop + Job Object Child Tree Termination
+            logger.info("\n=== Powershell Stop & Job Object Child Tree Kill ===")
+            _, chat_ps = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
+            chat_ps_id = chat_ps["id"]
+            pid_file = os.path.join(tmpdir, "grandchild.pid")
+            ps_holder: dict = {}
+
+            def run_ps_stop() -> None:
+                ps_holder["result"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_ps_id}/send",
+                    {
+                        "content": "[CASE:PS_STOP_GRANDCHILD] " + json.dumps({"pid_file": pid_file}),
+                        "reasoning": "medium",
+                    },
+                    timeout=30.0,
+                )
+
+            ps_thread = threading.Thread(target=run_ps_stop, daemon=True)
+            ps_thread.start()
+
+            grandchild_pid = 0
+            pid_deadline = time.monotonic() + 10.0
+            while time.monotonic() < pid_deadline:
+                if os.path.isfile(pid_file):
+                    try:
+                        raw_pid = open(pid_file, "r", encoding="utf-8").read().strip()
+                        if raw_pid.isdigit():
+                            grandchild_pid = int(raw_pid)
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.05)
+
+            pid_alive_before_stop = is_pid_alive(grandchild_pid)
+            logger.check(
+                "grandchild powershell spawned and alive before stop",
+                grandchild_pid > 0 and pid_alive_before_stop,
+                f"grandchild_pid={grandchild_pid} alive={pid_alive_before_stop}",
+            )
+
+            t_stop_start = time.perf_counter()
+            ps_stop_code, ps_stop_resp = http_json(
+                base_url, "POST", f"/api/chats/{chat_ps_id}/stop", {}
+            )
+            ps_thread.join(timeout=8.0)
+            stop_elapsed_ms = (time.perf_counter() - t_stop_start) * 1000.0
+            ps_st, ps_ev, ps_err = ps_holder.get("result", (0, [], "not finished"))
+            ps_done = [p for n, p in ps_ev if n == "done" and isinstance(p, dict)]
+            pid_dead_after_stop = wait_pid_dead(grandchild_pid, timeout=2.0)
+
+            _, detail_ps = http_json(base_url, "GET", f"/api/chats/{chat_ps_id}")
+            ps_msgs = detail_ps.get("messages", []) if isinstance(detail_ps, dict) else []
+            ps_blocks = ps_msgs[-1].get("blocks", []) if ps_msgs else []
+            ps_tool_blocks = [b for b in ps_blocks if isinstance(b, dict) and b.get("type") == "tool_call"]
+            logger.check(
+                "stop kills grandchild tree promptly and persists [Stopped by user] tool result",
+                ps_stop_code == 200
+                and isinstance(ps_stop_resp, dict)
+                and ps_stop_resp.get("stopped") is True
+                and ps_st == 200
+                and ps_err is None
+                and not ps_thread.is_alive()
+                and len(ps_done) == 1
+                and ps_done[0].get("stopped") is True
+                and stop_elapsed_ms < 5000.0
+                and pid_dead_after_stop
+                and len(ps_msgs) == 2
+                and ps_msgs[1].get("stopped") is True
+                and len(ps_tool_blocks) == 1
+                and ps_tool_blocks[0].get("result") == "[Stopped by user]"
+                and ps_tool_blocks[0].get("is_error") is True,
+                f"elapsed_ms={stop_elapsed_ms:.1f} pid_dead={pid_dead_after_stop} blocks={ps_tool_blocks}",
+            )
+
+            # Subsequent turn in same chat must succeed with valid tool_call_id history
+            req_idx_ps_next = len(mock_state.snapshot_chats())
+            st_ps_next, ev_ps_next, err_ps_next = http_sse(
+                base_url,
+                f"/api/chats/{chat_ps_id}/send",
+                {"content": "[CASE:MULTI_TURN] Followup after tool stop", "reasoning": "off"},
+            )
+            done_ps_next = [p for n, p in ev_ps_next if n == "done" and isinstance(p, dict)]
+            reqs_ps_next = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_ps_next:]
+                if r["body"].get("stream") is True
+            ]
+            followup_msgs = reqs_ps_next[-1]["body"].get("messages", []) if reqs_ps_next else []
+            paired_stopped_tool = any(
+                m.get("role") == "tool"
+                and m.get("tool_call_id") == "call_ps_stop_1"
+                and m.get("content") == "[Stopped by user]"
+                for m in followup_msgs
+            )
+            logger.check(
+                "subsequent message after stopped tool turn succeeds with intact tool_call_id history",
+                st_ps_next == 200
+                and err_ps_next is None
+                and len(done_ps_next) == 1
+                and done_ps_next[0].get("stopped") is False
+                and paired_stopped_tool,
+                f"status={st_ps_next} paired_stopped_tool={paired_stopped_tool}",
+            )
+
+            # 9f. Background_Terminal + Manage_Terminal + Autonomous Wakeup vs Manual Kill
+            logger.info("\n=== Background Terminal, Manage_Terminal & Autonomous Wakeup ===")
+            # Manage_Terminal(list / read / kill) inside a turn
+            _, chat_mgmt = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
+            chat_mgmt_id = chat_mgmt["id"]
+            st_mg, ev_mg, err_mg = http_sse(
+                base_url,
+                f"/api/chats/{chat_mgmt_id}/send",
+                {"content": "[CASE:MANAGE_TERMINAL] Manage background terminal", "reasoning": "off"},
+                timeout=30.0,
+            )
+            done_mg = [p for n, p in ev_mg if n == "done" and isinstance(p, dict)]
+            _, detail_mg = http_json(base_url, "GET", f"/api/chats/{chat_mgmt_id}")
+            mg_msgs = detail_mg.get("messages", []) if isinstance(detail_mg, dict) else []
+            mg_blocks = mg_msgs[-1].get("blocks", []) if mg_msgs else []
+            mg_tools = {
+                b.get("id"): b for b in mg_blocks if isinstance(b, dict) and b.get("type") == "tool_call"
+            }
+            mg_start_out = str(mg_tools.get("call_mgmt_start_1", {}).get("result", ""))
+            mg_term_match = re.search(r"term-[0-9a-fA-F]{8}", mg_start_out)
+            mg_term_id = mg_term_match.group(0) if mg_term_match else ""
+            mg_list_out = str(mg_tools.get("call_mgmt_list_2", {}).get("result", ""))
+            mg_read_out = str(mg_tools.get("call_mgmt_read_3", {}).get("result", ""))
+            mg_kill_ok = not mg_tools.get("call_mgmt_kill_4", {}).get("is_error", True)
+            _, mg_terms_after = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_mgmt_id}")
+            mg_term_entry = (
+                next((t for t in (mg_terms_after or []) if t.get("id") == mg_term_id), None)
+                if isinstance(mg_terms_after, list)
+                else None
+            )
+            logger.check(
+                "Manage_Terminal list, read, and kill work inside a turn",
+                st_mg == 200
+                and err_mg is None
+                and len(done_mg) == 1
+                and bool(mg_term_id)
+                and mg_term_id in mg_list_out
+                and "LINE_ONE" in mg_read_out
+                and mg_kill_ok
+                and mg_term_entry is not None
+                and mg_term_entry.get("status") == "killed"
+                and wait_pid_dead(int(mg_term_entry.get("pid", 0)), timeout=2.0),
+                f"term_id={mg_term_id} list_ok={mg_term_id in mg_list_out} read={mg_read_out!r} entry={mg_term_entry}",
+            )
+            if mg_term_id:
+                http_json(base_url, "DELETE", f"/api/terminals/{mg_term_id}")
+
+            # Case A: Autonomous Wakeup on natural exit
+            events_sub = GlobalEventsSubscriber(base_url)
+            sub_connected = events_sub.start(timeout=5.0)
+            logger.check("GET /api/events SSE subscriber connected", sub_connected)
+
+            _, chat_wake = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
+            chat_wake_id = chat_wake["id"]
+            req_idx_wake = len(mock_state.snapshot_chats())
+            st_wk, ev_wk, err_wk = http_sse(
+                base_url,
+                f"/api/chats/{chat_wake_id}/send",
+                {"content": "[CASE:BG_WAKEUP] Run background task with wakeup", "reasoning": "off"},
+            )
+            done_wk = [p for n, p in ev_wk if n == "done" and isinstance(p, dict)]
+
+            term_exited_ev = events_sub.wait_for(
+                lambda n, p: n == "terminal_updated"
+                and isinstance(p, dict)
+                and p.get("chat_id") == chat_wake_id
+                and p.get("status") == "exited"
+                and "WAKEUP_PAYLOAD_OK" in str(p.get("output_tail", "")),
+                timeout=8.0,
+            )
+            wakeup_done_ev = events_sub.wait_for(
+                lambda n, p: n == "wakeup_turn_event"
+                and isinstance(p, dict)
+                and p.get("chat_id") == chat_wake_id
+                and p.get("event") == "done",
+                timeout=8.0,
+            )
+
+            wake_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_wake:]
+                if r["body"].get("stream") is True
+            ]
+            wake_turn2_prompt_ok = any(
+                any(
+                    m.get("role") == "user" and "WAKEUP_PAYLOAD_OK" in str(m.get("content", ""))
+                    for m in r["body"].get("messages", [])
+                )
+                for r in wake_reqs
+            )
+
+            _, detail_wake = http_json(base_url, "GET", f"/api/chats/{chat_wake_id}")
+            wake_msgs = detail_wake.get("messages", []) if isinstance(detail_wake, dict) else []
+            wake_user_msg = next(
+                (
+                    m
+                    for m in wake_msgs
+                    if m.get("role") == "user"
+                    and m.get("wakeup_source")
+                    and "WAKEUP_PAYLOAD_OK" in str(m.get("content", ""))
+                ),
+                None,
+            )
+            wake_assistant_turn2 = (
+                wake_msgs[-1]
+                if wake_msgs
+                and wake_msgs[-1].get("role") == "assistant"
+                and "Autonomous wakeup handled: WAKEUP_PAYLOAD_OK" in str(wake_msgs[-1].get("content", ""))
+                else None
+            )
+
+            logger.check(
+                "Case A: natural background exit emits terminal_updated exited + wakeup_turn_event done",
+                st_wk == 200
+                and err_wk is None
+                and len(done_wk) == 1
+                and term_exited_ev is not None
+                and wakeup_done_ev is not None,
+                f"term_exited={term_exited_ev is not None} wakeup_done={wakeup_done_ev is not None}",
+            )
+            logger.check(
+                "Case A: autonomous Turn 2 received WAKEUP_PAYLOAD_OK and persisted wakeup_source + reply",
+                wake_turn2_prompt_ok
+                and wake_user_msg is not None
+                and wake_assistant_turn2 is not None,
+                f"msg_count={len(wake_msgs)} wakeup_source={wake_user_msg.get('wakeup_source') if wake_user_msg else None!r}",
+            )
+
+            if term_exited_ev and isinstance(term_exited_ev[1], dict) and term_exited_ev[1].get("id"):
+                http_json(base_url, "DELETE", f"/api/terminals/{term_exited_ev[1]['id']}")
+
+            # Case B: Manual UI Kill Suppresses Wakeup + Delete Chat Leaves Terminal Alive
+            _, chat_surv = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
+            chat_surv_id = chat_surv["id"]
+            st_sv, ev_sv, err_sv = http_sse(
+                base_url,
+                f"/api/chats/{chat_surv_id}/send",
+                {"content": "[CASE:BG_LONG_SURVIVE] Start 60s terminal", "reasoning": "off"},
+            )
+            done_sv = [p for n, p in ev_sv if n == "done" and isinstance(p, dict)]
+            _, terms_sv = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_surv_id}")
+            surv_term = (
+                next((t for t in (terms_sv or []) if t.get("status") == "running"), None)
+                if isinstance(terms_sv, list)
+                else None
+            )
+            surv_term_id = surv_term.get("id", "") if surv_term else ""
+            surv_pid = int(surv_term.get("pid", 0)) if surv_term else 0
+
+            del_surv_code, _ = http_json(base_url, "DELETE", f"/api/chats/{chat_surv_id}")
+            _, terms_after_chat_del = http_json(base_url, "GET", "/api/terminals")
+            still_running = (
+                next(
+                    (
+                        t
+                        for t in (terms_after_chat_del or [])
+                        if t.get("id") == surv_term_id and t.get("status") == "running"
+                    ),
+                    None,
+                )
+                if isinstance(terms_after_chat_del, list)
+                else None
+            )
+            logger.check(
+                "Case B: DELETE /api/chats/:id leaves running background terminal alive",
+                st_sv == 200
+                and err_sv is None
+                and len(done_sv) == 1
+                and del_surv_code in (200, 204)
+                and bool(surv_term_id)
+                and still_running is not None
+                and is_pid_alive(surv_pid),
+                f"term_id={surv_term_id} still_running={still_running is not None} pid_alive={is_pid_alive(surv_pid)}",
+            )
+
+            req_count_before_ui_kill = len(mock_state.snapshot_chats())
+            ui_kill_code, _ = http_json(base_url, "DELETE", f"/api/terminals/{surv_term_id}")
+            surv_pid_dead = wait_pid_dead(surv_pid, timeout=2.0)
+            time.sleep(0.65)
+            req_count_after_ui_kill = len(mock_state.snapshot_chats())
+            logger.check(
+                "Case B: DELETE /api/terminals/:id kills OS process and suppresses autonomous wakeup",
+                ui_kill_code in (200, 204)
+                and surv_pid_dead
+                and req_count_after_ui_kill == req_count_before_ui_kill,
+                f"kill_status={ui_kill_code} pid_dead={surv_pid_dead} llm_reqs_before={req_count_before_ui_kill} after={req_count_after_ui_kill}",
+            )
+
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")
             _, chat_del = http_json(base_url, "POST", "/api/chats", {})
@@ -1131,6 +2094,8 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"delete_status={p_del_code}",
             )
         finally:
+            if events_sub is not None:
+                events_sub.stop()
             if proc.poll() is None:
                 proc.terminate()
                 try:

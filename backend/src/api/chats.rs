@@ -56,6 +56,12 @@ pub async fn create_chat(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let project_id = req
+        .as_ref()
+        .and_then(|r| r.project_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let reasoning = req
         .as_ref()
         .and_then(|r| r.reasoning)
@@ -70,7 +76,7 @@ pub async fn create_chat(
         }
     };
 
-    let chat = db::chats::create_chat(&state.db, provider_id, model, reasoning).await?;
+    let chat = db::chats::create_chat(&state.db, provider_id, model, reasoning, project_id).await?;
     tracing::info!(chat_id = %chat.id, "Created chat");
     Ok((StatusCode::CREATED, Json(overlay_status(&state, chat))))
 }
@@ -101,11 +107,12 @@ pub async fn update_chat(
     Ok(Json(overlay_status(&state, chat)))
 }
 
-/// Stops any active turn on the chat and deletes it.
+/// Stops any active turn on the chat and deletes it without killing background terminals.
 pub async fn delete_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    state.clear_pending_wakeups(&id);
     state.stop_turn(&id);
     state.cancel_title_generation(&id);
     db::chats::delete_chat(&state.db, &id).await?;

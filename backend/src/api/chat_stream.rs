@@ -1,5 +1,8 @@
 use std::{
     convert::Infallible,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -8,7 +11,7 @@ use std::{
 };
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path as AxumPath, State},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
@@ -17,25 +20,75 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 use crate::{
     db,
     error::AppError,
-    llm::client::{self, LlmMessage, LlmStreamEvent},
-    models::{SendMessageRequest, StageName, StageTiming, TurnTimings, UpdateChatRequest},
-    state::AppState,
+    llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
+    models::{
+        ChatSummary, GlobalEvent, MessageDto, ProviderRecord, SendMessageRequest, StageName,
+        StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
+    },
+    state::{AppState, TurnPermit},
+    tools::{self, job_object::default_workspace_dir, terminal::TerminalExitNotice, ToolContext},
 };
 
 const SSE_CHANNEL_CAPACITY: usize = 256;
 const LLM_CHANNEL_CAPACITY: usize = 256;
+const MAX_TOOL_ITERATIONS: usize = 40;
+const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
 
 #[derive(Serialize)]
 struct StageEventPayload<'a> {
     stage: StageName,
     completed: &'a [StageTiming],
     elapsed_total_ms: u64,
+}
+
+#[derive(Clone)]
+enum SseSink {
+    Direct(mpsc::Sender<Result<Event, Infallible>>),
+    Broadcast {
+        events_tx: broadcast::Sender<GlobalEvent>,
+        chat_id: String,
+        run_id: String,
+    },
+}
+
+impl SseSink {
+    async fn send_json<T: Serialize>(&self, event_name: &str, payload: &T) {
+        match self {
+            Self::Direct(tx) => {
+                if let Some(event) = build_sse_event(event_name, payload) {
+                    let _ = tx.send(Ok(event)).await;
+                }
+            }
+            Self::Broadcast {
+                events_tx,
+                chat_id,
+                run_id,
+            } => match serde_json::to_value(payload) {
+                Ok(data) => {
+                    let _ = events_tx.send(GlobalEvent::WakeupTurnEvent {
+                        chat_id: chat_id.clone(),
+                        run_id: run_id.clone(),
+                        event: event_name.to_string(),
+                        data,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        event = event_name,
+                        error = %err,
+                        "Failed to serialize wakeup SSE payload"
+                    );
+                }
+            },
+        }
+    }
 }
 
 /// Tracks elapsed millisecond durations across ordered generation pipeline stages.
@@ -89,7 +142,7 @@ impl StageTracker {
         wall_ms.max(completed_sum)
     }
 
-    fn finish(mut self) -> TurnTimings {
+    fn finish(&mut self) -> TurnTimings {
         let now = Instant::now();
         if let Some(prev_stage) = self.current_stage.take() {
             let duration_ms = now
@@ -103,19 +156,25 @@ impl StageTracker {
             });
         }
 
-        let completed_sum: u64 = self.completed.iter().map(|s| s.duration_ms).sum();
+        let stages = std::mem::take(&mut self.completed);
+        let completed_sum: u64 = stages.iter().map(|s| s.duration_ms).sum();
         let wall_ms = now.duration_since(self.turn_started).as_millis() as u64;
         TurnTimings {
-            stages: self.completed,
+            stages,
             total_ms: wall_ms.max(completed_sum),
         }
     }
 }
 
+enum StepOutcome {
+    Finished { stopped: bool },
+    Aborted,
+}
+
 /// Validates a user prompt, persists it, and streams the assistant turn over SSE.
 pub async fn send_message(
     State(state): State<AppState>,
-    Path(chat_id): Path<String>,
+    AxumPath(chat_id): AxumPath<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let trimmed_content = req.content.trim().to_string();
@@ -131,6 +190,7 @@ pub async fn send_message(
     if req.provider_id.is_some() || req.model.is_some() || req.reasoning.is_some() {
         let update = UpdateChatRequest {
             title: None,
+            project_id: None,
             provider_id: req.provider_id,
             model: req.model,
             reasoning: req.reasoning,
@@ -138,20 +198,7 @@ pub async fn send_message(
         chat = db::chats::update_chat(&state.db, &chat_id, &update).await?;
     }
 
-    let provider_id = chat
-        .provider_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::BadRequest("Select a provider first".to_string()))?
-        .to_string();
-
-    let model = chat.model.trim().to_string();
-    if model.is_empty() {
-        return Err(AppError::BadRequest("Select a model first".to_string()));
-    }
-
-    let provider = db::providers::get_provider_record(&state.db, &provider_id).await?;
+    let (provider, model) = resolve_provider_and_model(&state.db, &chat).await?;
 
     db::chats::set_chat_status(&state.db, &chat_id, "generating").await?;
 
@@ -181,33 +228,334 @@ pub async fn send_message(
     tokio::spawn(run_turn_stream(
         state,
         permit,
-        chat_id,
-        chat.title,
-        chat.reasoning,
+        chat,
         provider,
         model,
         trimmed_content,
-        sse_tx,
+        SseSink::Direct(sse_tx),
     ));
 
     Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Runs an autonomous turn when a background terminal finishes with `wake_on_exit = true`.
+pub async fn handle_terminal_wakeup(state: AppState, notice: TerminalExitNotice) {
+    let chat_id = notice.chat_id.clone();
+    handle_terminal_wakeup_batch(state, chat_id, vec![notice]).await;
+}
+
+/// Runs an autonomous turn for one or more queued terminal exit notices on `chat_id`.
+pub fn handle_terminal_wakeup_batch(
+    state: AppState,
+    chat_id: String,
+    mut notices: Vec<TerminalExitNotice>,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        if notices.is_empty() {
+            return;
+        }
+
+        let permit = loop {
+            match state.try_begin_turn(&chat_id) {
+                Ok(permit) => break permit,
+                Err(AppError::Conflict(_)) => {
+                    for notice in notices.drain(..) {
+                        state.enqueue_wakeup(&chat_id, notice);
+                    }
+                    // Guard against the turn dropping its permit right before we enqueued.
+                    if state.is_generating(&chat_id) {
+                        return;
+                    }
+                    notices = state.take_pending_wakeups(&chat_id);
+                    if notices.is_empty() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(chat_id = %chat_id, error = %err, "Failed to start terminal wakeup turn");
+                    return;
+                }
+            }
+        };
+
+        let chat = match db::chats::get_chat(&state.db, &chat_id).await {
+            Ok(chat) => chat,
+            Err(err) => {
+                tracing::warn!(chat_id = %chat_id, error = %err, "Skipping wakeup: chat not found");
+                return;
+            }
+        };
+
+        let (provider, model) = match resolve_provider_and_model(&state.db, &chat).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(chat_id = %chat_id, error = %err, "Skipping wakeup: provider/model missing");
+                return;
+            }
+        };
+
+        if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "generating").await {
+            tracing::warn!(chat_id = %chat_id, error = %err, "Failed to mark chat generating for wakeup");
+            return;
+        }
+
+        let run_id = Uuid::new_v4().to_string();
+        let sink = SseSink::Broadcast {
+            events_tx: state.events_tx.clone(),
+            chat_id: chat_id.clone(),
+            run_id,
+        };
+
+        let mut last_wakeup_text = String::new();
+        for notice in notices {
+            let wakeup_text = format_terminal_wakeup_text(&notice);
+            match db::chats::insert_message_full(
+                &state.db,
+                &chat_id,
+                "user",
+                "",
+                &wakeup_text,
+                None,
+                Some(&notice.id),
+                None,
+                false,
+            )
+            .await
+            {
+                Ok(wakeup_msg) => {
+                    sink.send_json("user_saved", &json!({ "message": wakeup_msg }))
+                        .await;
+                    last_wakeup_text = wakeup_text;
+                }
+                Err(err) => {
+                    let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                    tracing::error!(chat_id = %chat_id, error = %err, "Failed to persist wakeup message");
+                    return;
+                }
+            }
+        }
+
+        run_turn_stream(state, permit, chat, provider, model, last_wakeup_text, sink).await;
+    })
+}
+
+async fn resolve_provider_and_model(
+    pool: &sqlx::SqlitePool,
+    chat: &ChatSummary,
+) -> Result<(ProviderRecord, String), AppError> {
+    let provider_id = chat
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::BadRequest("Select a provider first".to_string()))?
+        .to_string();
+
+    let model = chat.model.trim().to_string();
+    if model.is_empty() {
+        return Err(AppError::BadRequest("Select a model first".to_string()));
+    }
+
+    let provider = db::providers::get_provider_record(pool, &provider_id).await?;
+    Ok((provider, model))
+}
+
+async fn resolve_chat_workspace(
+    pool: &sqlx::SqlitePool,
+    project_id: Option<&str>,
+) -> (Option<PathBuf>, PathBuf) {
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        match db::projects::get_project(pool, pid).await {
+            Ok(proj) => {
+                let path = PathBuf::from(&proj.path);
+                if path.is_dir() {
+                    return (Some(path.clone()), path);
+                }
+                tracing::warn!(
+                    project_id = %pid,
+                    path = %proj.path,
+                    "Project directory no longer exists; falling back to default workspace"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    project_id = %pid,
+                    error = %err,
+                    "Failed to load project for chat; falling back to default workspace"
+                );
+            }
+        }
+    }
+    (None, default_workspace_dir())
+}
+
+fn format_terminal_wakeup_text(notice: &TerminalExitNotice) -> String {
+    let output_body = if notice.output.trim().is_empty() {
+        "(no output)"
+    } else {
+        notice.output.as_str()
+    };
+    format!(
+        "[Background Terminal Finished]\nTerminal ID: {}\nCommand: {}\nWorking Directory: {}\nExit Code: {} ({}ms)\nOutput:\n{}",
+        notice.id, notice.command, notice.cwd, notice.exit_code, notice.duration_ms, output_body
+    )
+}
+
+fn build_llm_messages(
+    history: Vec<MessageDto>,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+) -> Vec<LlmMessage> {
+    let mut out = vec![LlmMessage::system(tools::build_system_prompt(
+        project_path,
+        active_cwd,
+    ))];
+
+    for msg in history {
+        match msg.role.as_str() {
+            "user" => {
+                if !msg.content.trim().is_empty() {
+                    out.push(LlmMessage::user(msg.content));
+                }
+            }
+            "assistant" => {
+                let has_tool_calls = msg
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, TurnBlock::ToolCall { .. }));
+
+                if !has_tool_calls {
+                    if !msg.content.is_empty() {
+                        out.push(LlmMessage::assistant(msg.content));
+                    }
+                    continue;
+                }
+
+                let mut pending_text = String::new();
+                let mut pending_calls: Vec<(RawToolCall, String)> = Vec::new();
+
+                for block in msg.blocks {
+                    match block {
+                        TurnBlock::Thinking { .. } => {
+                            if !pending_calls.is_empty() {
+                                flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                            }
+                        }
+                        TurnBlock::Content { content } => {
+                            if !pending_calls.is_empty() {
+                                flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                            }
+                            if !content.is_empty() {
+                                if !pending_text.is_empty() {
+                                    pending_text.push_str("\n\n");
+                                }
+                                pending_text.push_str(&content);
+                            }
+                        }
+                        TurnBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            extra_content,
+                            result,
+                            ..
+                        } => {
+                            pending_calls.push((
+                                RawToolCall {
+                                    id,
+                                    name,
+                                    arguments,
+                                    extra_content,
+                                },
+                                result.unwrap_or_else(|| STOPPED_TOOL_RESULT.to_string()),
+                            ));
+                        }
+                    }
+                }
+
+                if !pending_calls.is_empty() {
+                    flush_tool_run(&mut out, &mut pending_text, &mut pending_calls);
+                }
+                if !pending_text.is_empty() {
+                    out.push(LlmMessage::assistant(pending_text));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn flush_tool_run(
+    out: &mut Vec<LlmMessage>,
+    pending_text: &mut String,
+    pending_calls: &mut Vec<(RawToolCall, String)>,
+) {
+    let text = std::mem::take(pending_text);
+    let content_opt = (!text.is_empty()).then_some(text);
+    let raw_calls: Vec<RawToolCall> = pending_calls.iter().map(|(c, _)| c.clone()).collect();
+    out.push(LlmMessage::assistant_with_tools(content_opt, &raw_calls));
+    for (call, result) in pending_calls.drain(..) {
+        out.push(LlmMessage::tool(call.id, result));
+    }
+}
+
+fn append_text_block(blocks: &mut Vec<TurnBlock>, is_thinking: bool, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if is_thinking {
+        if let Some(TurnBlock::Thinking { content }) = blocks.last_mut() {
+            content.push_str(delta);
+            return;
+        }
+        blocks.push(TurnBlock::Thinking {
+            content: delta.to_string(),
+        });
+    } else {
+        if let Some(TurnBlock::Content { content }) = blocks.last_mut() {
+            content.push_str(delta);
+            return;
+        }
+        blocks.push(TurnBlock::Content {
+            content: delta.to_string(),
+        });
+    }
+}
+
+fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], cwd: &Path) {
+    for call in calls {
+        let summary = tools::summarize_tool_call(&call.name, &call.arguments, cwd);
+        blocks.push(TurnBlock::ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            summary,
+            arguments: call.arguments.clone(),
+            extra_content: call.extra_content.clone(),
+            result: Some(STOPPED_TOOL_RESULT.to_string()),
+            is_error: true,
+            duration_ms: Some(0),
+        });
+    }
+}
+
 async fn run_turn_stream(
     state: AppState,
-    permit: crate::state::TurnPermit,
-    chat_id: String,
-    initial_title: String,
-    reasoning: crate::models::ReasoningLevel,
-    provider: crate::models::ProviderRecord,
+    permit: TurnPermit,
+    chat: ChatSummary,
+    provider: ProviderRecord,
     model: String,
     user_prompt: String,
-    sse_tx: mpsc::Sender<Result<Event, Infallible>>,
+    sink: SseSink,
 ) {
+    let chat_id = chat.id;
     let _permit = permit;
     let mut tracker = StageTracker::new(StageName::BuildingPrompt);
-    send_stage_event(&sse_tx, &tracker).await;
+    send_stage_event(&sink, &tracker).await;
+
+    let (project_path, active_cwd) =
+        resolve_chat_workspace(&state.db, chat.project_id.as_deref()).await;
 
     let history = match db::chats::list_messages(&state.db, &chat_id).await {
         Ok(msgs) => msgs,
@@ -215,8 +563,7 @@ async fn run_turn_stream(
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
-            send_sse_json(
-                &sse_tx,
+            sink.send_json(
                 "error",
                 &json!({ "message": err.to_string(), "timings": timings }),
             )
@@ -225,208 +572,362 @@ async fn run_turn_stream(
         }
     };
 
-    let llm_messages: Vec<LlmMessage> = history
-        .into_iter()
-        .filter(|msg| match msg.role.as_str() {
-            "user" => !msg.content.trim().is_empty(),
-            "assistant" => !msg.content.is_empty(),
-            _ => false,
-        })
-        .map(|msg| LlmMessage {
-            role: msg.role,
-            content: msg.content,
-        })
-        .collect();
+    let mut llm_messages = build_llm_messages(history, project_path.as_deref(), &active_cwd);
+    let tools_schema = tools::openai_tool_definitions();
 
     let mut needs_title =
-        initial_title.trim().is_empty() && !state.is_generating_title(&chat_id);
+        chat.title.trim().is_empty() && !state.is_generating_title(&chat_id);
     let mut title_rx: Option<watch::Receiver<Option<String>>> = None;
     let mut title_emitted = false;
     let turn_succeeded = Arc::new(AtomicBool::new(false));
 
-    let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
-    let cancel_rx = _permit.subscribe();
-    tokio::spawn(client::stream_chat(
-        state.http.clone(),
-        provider.base_url.clone(),
-        provider.api_key.clone(),
-        model.clone(),
-        reasoning,
-        llm_messages,
-        cancel_rx,
-        llm_tx,
-    ));
-
+    let mut blocks: Vec<TurnBlock> = Vec::new();
     let mut thinking_buf = String::new();
     let mut content_buf = String::new();
+    let mut needs_content_separator = false;
 
-    loop {
-        let event = tokio::select! {
-            biased;
-            maybe_event = llm_rx.recv() => maybe_event,
-            maybe_title = wait_for_title(&mut title_rx), if title_rx.is_some() => {
-                title_rx = None;
-                if let Some(generated_title) = maybe_title.filter(|t| !t.is_empty()) {
+    for iteration in 0..=MAX_TOOL_ITERATIONS {
+        let iter_tools = (iteration < MAX_TOOL_ITERATIONS).then(|| tools_schema.clone());
+        let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
+        let cancel_rx = _permit.subscribe();
+
+        tokio::spawn(client::stream_chat_with_tools(
+            state.http.clone(),
+            provider.base_url.clone(),
+            provider.api_key.clone(),
+            model.clone(),
+            chat.reasoning,
+            llm_messages.clone(),
+            iter_tools,
+            cancel_rx.clone(),
+            llm_tx,
+        ));
+
+        let mut iter_content = String::new();
+        let mut pending_calls: Option<Vec<RawToolCall>> = None;
+
+        let step_outcome = loop {
+            let event = tokio::select! {
+                biased;
+                maybe_event = llm_rx.recv() => maybe_event,
+                maybe_title = wait_for_title(&mut title_rx), if title_rx.is_some() => {
+                    title_rx = None;
+                    if let Some(generated_title) = maybe_title.filter(|t| !t.is_empty()) {
+                        title_emitted = true;
+                        sink.send_json(
+                            "title_updated",
+                            &json!({ "chat_id": chat_id, "title": generated_title }),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+            };
+
+            let Some(stream_event) = event else {
+                state.cancel_title_generation(&chat_id);
+                let timings = tracker.finish();
+                let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
+                sink.send_json(
+                    "error",
+                    &json!({ "message": "Stream terminated unexpectedly", "timings": timings }),
+                )
+                .await;
+                break StepOutcome::Aborted;
+            };
+
+            match stream_event {
+                LlmStreamEvent::StageEntered(stage) => {
+                    tracker.advance(stage);
+                    send_stage_event(&sink, &tracker).await;
+                    if needs_title && stage == StageName::WaitingResponse {
+                        needs_title = false;
+                        title_rx = Some(state.spawn_title_generation(
+                            &chat_id,
+                            provider.base_url.clone(),
+                            provider.api_key.clone(),
+                            model.clone(),
+                            user_prompt.clone(),
+                            _permit.subscribe(),
+                            Arc::clone(&turn_succeeded),
+                        ));
+                    }
+                }
+                LlmStreamEvent::ThinkingDelta(delta) => {
+                    thinking_buf.push_str(&delta);
+                    append_text_block(&mut blocks, true, &delta);
+                    sink.send_json("thinking", &json!({ "delta": delta })).await;
+                }
+                LlmStreamEvent::ContentDelta(delta) => {
+                    if needs_content_separator && !content_buf.is_empty() && !delta.is_empty() {
+                        content_buf.push_str("\n\n");
+                        needs_content_separator = false;
+                    }
+                    content_buf.push_str(&delta);
+                    iter_content.push_str(&delta);
+                    append_text_block(&mut blocks, false, &delta);
+                    sink.send_json("content", &json!({ "delta": delta })).await;
+                }
+                LlmStreamEvent::ToolCallsReady(calls) => {
+                    pending_calls = Some(calls);
+                }
+                LlmStreamEvent::Finished { stopped } => {
+                    break StepOutcome::Finished { stopped };
+                }
+                LlmStreamEvent::Failed(err_msg) => {
+                    state.cancel_title_generation(&chat_id);
+                    let timings = tracker.finish();
+                    if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await
+                    {
+                        tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
+                    }
+                    tracing::error!(
+                        chat_id = %chat_id,
+                        model = %model,
+                        total_ms = timings.total_ms,
+                        error = %err_msg,
+                        "Chat turn failed"
+                    );
+                    sink.send_json(
+                        "error",
+                        &json!({ "message": err_msg, "timings": timings }),
+                    )
+                    .await;
+                    break StepOutcome::Aborted;
+                }
+            }
+        };
+
+        let mut stopped = match step_outcome {
+            StepOutcome::Finished { stopped } => stopped,
+            StepOutcome::Aborted => return,
+        };
+
+        if !stopped && iteration < MAX_TOOL_ITERATIONS {
+            if let Some(calls) = pending_calls.take().filter(|c| !c.is_empty()) {
+                tracker.advance(StageName::RunningTool);
+                send_stage_event(&sink, &tracker).await;
+
+                let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content);
+                llm_messages.push(LlmMessage::assistant_with_tools(iter_content_opt, &calls));
+
+                for (idx, call) in calls.iter().enumerate() {
+                    if *cancel_rx.borrow() {
+                        stopped = true;
+                        push_stopped_tool_blocks(&mut blocks, &calls[idx..], &active_cwd);
+                        break;
+                    }
+
+                    let summary = tools::summarize_tool_call(&call.name, &call.arguments, &active_cwd);
+                    blocks.push(TurnBlock::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        summary: summary.clone(),
+                        arguments: call.arguments.clone(),
+                        extra_content: call.extra_content.clone(),
+                        result: None,
+                        is_error: false,
+                        duration_ms: None,
+                    });
+
+                    sink.send_json(
+                        "tool_call_start",
+                        &json!({
+                            "id": call.id,
+                            "name": call.name,
+                            "summary": summary,
+                            "arguments": call.arguments,
+                        }),
+                    )
+                    .await;
+
+                    let tool_ctx = ToolContext {
+                        chat_id: &chat_id,
+                        default_cwd: &active_cwd,
+                        terminals: &state.terminals,
+                        cancel_rx: cancel_rx.clone(),
+                    };
+                    let outcome = tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await;
+
+                    if let Some(TurnBlock::ToolCall {
+                        result,
+                        is_error,
+                        duration_ms,
+                        ..
+                    }) = blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == &call.id))
+                    {
+                        *result = Some(outcome.output.clone());
+                        *is_error = outcome.is_error;
+                        *duration_ms = Some(outcome.duration_ms);
+                    }
+
+                    sink.send_json(
+                        "tool_call_result",
+                        &json!({
+                            "id": call.id,
+                            "result": outcome.output,
+                            "is_error": outcome.is_error,
+                            "duration_ms": outcome.duration_ms,
+                        }),
+                    )
+                    .await;
+
+                    llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
+
+                    if *cancel_rx.borrow() {
+                        stopped = true;
+                        push_stopped_tool_blocks(&mut blocks, &calls[idx + 1..], &active_cwd);
+                        break;
+                    }
+                }
+
+                needs_content_separator = true;
+
+                if !stopped {
+                    let queued = state.take_pending_wakeups(&chat_id);
+                    for notice in queued {
+                        let wakeup_text = format_terminal_wakeup_text(&notice);
+                        match db::chats::insert_message_full(
+                            &state.db,
+                            &chat_id,
+                            "user",
+                            "",
+                            &wakeup_text,
+                            None,
+                            Some(&notice.id),
+                            None,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(wakeup_msg) => {
+                                sink.send_json("user_saved", &json!({ "message": wakeup_msg }))
+                                    .await;
+                                llm_messages.push(LlmMessage::user(wakeup_text));
+                            }
+                            Err(err) => {
+                                state.cancel_title_generation(&chat_id);
+                                let timings = tracker.finish();
+                                let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                                tracing::error!(
+                                    chat_id = %chat_id,
+                                    error = %err,
+                                    "Failed to persist queued wakeup message"
+                                );
+                                sink.send_json(
+                                    "error",
+                                    &json!({ "message": err.to_string(), "timings": timings }),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+
+                    tracker.advance(StageName::BuildingPrompt);
+                    send_stage_event(&sink, &tracker).await;
+                    continue;
+                }
+            }
+        }
+
+        if stopped {
+            state.cancel_title_generation(&chat_id);
+        } else {
+            turn_succeeded.store(true, Ordering::Release);
+            if !title_emitted {
+                let ready_title = title_rx
+                    .as_ref()
+                    .and_then(|rx| rx.borrow().clone())
+                    .filter(|t| !t.is_empty());
+                if let Some(generated_title) = ready_title {
                     title_emitted = true;
-                    send_sse_json(
-                        &sse_tx,
+                    sink.send_json(
                         "title_updated",
                         &json!({ "chat_id": chat_id, "title": generated_title }),
                     )
                     .await;
                 }
-                continue;
-            }
-        };
-
-        let Some(stream_event) = event else {
-            state.cancel_title_generation(&chat_id);
-            let timings = tracker.finish();
-            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
-            tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
-            send_sse_json(
-                &sse_tx,
-                "error",
-                &json!({ "message": "Stream terminated unexpectedly", "timings": timings }),
-            )
-            .await;
-            return;
-        };
-
-        match stream_event {
-            LlmStreamEvent::StageEntered(stage) => {
-                tracker.advance(stage);
-                send_stage_event(&sse_tx, &tracker).await;
-                if needs_title && stage == StageName::WaitingResponse {
-                    needs_title = false;
-                    title_rx = Some(state.spawn_title_generation(
-                        &chat_id,
-                        provider.base_url.clone(),
-                        provider.api_key.clone(),
-                        model.clone(),
-                        user_prompt.clone(),
-                        _permit.subscribe(),
-                        Arc::clone(&turn_succeeded),
-                    ));
-                }
-            }
-            LlmStreamEvent::ThinkingDelta(delta) => {
-                thinking_buf.push_str(&delta);
-                send_sse_json(&sse_tx, "thinking", &json!({ "delta": delta })).await;
-            }
-            LlmStreamEvent::ContentDelta(delta) => {
-                content_buf.push_str(&delta);
-                send_sse_json(&sse_tx, "content", &json!({ "delta": delta })).await;
-            }
-            LlmStreamEvent::Finished { stopped } => {
-                if stopped {
-                    state.cancel_title_generation(&chat_id);
-                } else {
-                    turn_succeeded.store(true, Ordering::Release);
-                    if !title_emitted {
-                        let ready_title = title_rx
-                            .as_ref()
-                            .and_then(|rx| rx.borrow().clone())
-                            .filter(|t| !t.is_empty());
-                        if let Some(generated_title) = ready_title {
-                            title_emitted = true;
-                            send_sse_json(
-                                &sse_tx,
-                                "title_updated",
-                                &json!({ "chat_id": chat_id, "title": generated_title }),
-                            )
-                            .await;
-                        }
-                    }
-                }
-
-                let title_pending =
-                    !stopped && !title_emitted && state.is_generating_title(&chat_id);
-
-                let timings = tracker.finish();
-                let saved_message = if !thinking_buf.is_empty() || !content_buf.is_empty() {
-                    match db::chats::insert_message(
-                        &state.db,
-                        &chat_id,
-                        "assistant",
-                        &thinking_buf,
-                        &content_buf,
-                        Some(&timings),
-                        stopped,
-                    )
-                    .await
-                    {
-                        Ok(msg) => Some(msg),
-                        Err(err) => {
-                            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
-                            tracing::error!(
-                                chat_id = %chat_id,
-                                error = %err,
-                                "Failed to persist assistant message"
-                            );
-                            send_sse_json(
-                                &sse_tx,
-                                "error",
-                                &json!({ "message": err.to_string(), "timings": timings }),
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
-                    tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
-                }
-
-                tracing::info!(
-                    chat_id = %chat_id,
-                    model = %model,
-                    stopped = stopped,
-                    total_ms = timings.total_ms,
-                    stages = ?timings.stages,
-                    thinking_len = thinking_buf.len(),
-                    content_len = content_buf.len(),
-                    "Completed chat turn"
-                );
-
-                send_sse_json(
-                    &sse_tx,
-                    "done",
-                    &json!({
-                        "message": saved_message,
-                        "timings": timings,
-                        "stopped": stopped,
-                        "title_pending": title_pending,
-                    }),
-                )
-                .await;
-                return;
-            }
-            LlmStreamEvent::Failed(err_msg) => {
-                state.cancel_title_generation(&chat_id);
-                let timings = tracker.finish();
-                if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
-                    tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
-                }
-                tracing::error!(
-                    chat_id = %chat_id,
-                    model = %model,
-                    total_ms = timings.total_ms,
-                    error = %err_msg,
-                    "Chat turn failed"
-                );
-                send_sse_json(
-                    &sse_tx,
-                    "error",
-                    &json!({ "message": err_msg, "timings": timings }),
-                )
-                .await;
-                return;
             }
         }
+
+        let title_pending = !stopped && !title_emitted && state.is_generating_title(&chat_id);
+        let timings = tracker.finish();
+
+        let saved_message =
+            if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
+                match db::chats::insert_message_full(
+                    &state.db,
+                    &chat_id,
+                    "assistant",
+                    &thinking_buf,
+                    &content_buf,
+                    Some(&blocks),
+                    None,
+                    Some(&timings),
+                    stopped,
+                )
+                .await
+                {
+                    Ok(msg) => Some(msg),
+                    Err(err) => {
+                        let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                        tracing::error!(
+                            chat_id = %chat_id,
+                            error = %err,
+                            "Failed to persist assistant message"
+                        );
+                        sink.send_json(
+                            "error",
+                            &json!({ "message": err.to_string(), "timings": timings }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+        if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
+            tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
+        }
+
+        tracing::info!(
+            chat_id = %chat_id,
+            model = %model,
+            stopped = stopped,
+            total_ms = timings.total_ms,
+            stages = ?timings.stages,
+            thinking_len = thinking_buf.len(),
+            content_len = content_buf.len(),
+            block_count = blocks.len(),
+            "Completed chat turn"
+        );
+
+        sink.send_json(
+            "done",
+            &json!({
+                "message": saved_message,
+                "timings": timings,
+                "stopped": stopped,
+                "title_pending": title_pending,
+            }),
+        )
+        .await;
+
+        drop(_permit);
+        if !stopped {
+            let queued = state.take_pending_wakeups(&chat_id);
+            if !queued.is_empty() {
+                tokio::spawn(handle_terminal_wakeup_batch(state, chat_id, queued));
+            }
+        }
+        return;
     }
 }
 
@@ -440,10 +941,7 @@ async fn wait_for_title(rx: &mut Option<watch::Receiver<Option<String>>>) -> Opt
     receiver.borrow().clone()
 }
 
-async fn send_stage_event(
-    sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
-    tracker: &StageTracker,
-) {
+async fn send_stage_event(sink: &SseSink, tracker: &StageTracker) {
     let Some(stage) = tracker.current() else {
         return;
     };
@@ -452,7 +950,7 @@ async fn send_stage_event(
         completed: &tracker.completed,
         elapsed_total_ms: tracker.elapsed_total_ms(),
     };
-    send_sse_json(sse_tx, "stage", &payload).await;
+    sink.send_json("stage", &payload).await;
 }
 
 fn build_sse_event<T: Serialize>(event_name: &str, payload: &T) -> Option<Event> {
@@ -465,20 +963,26 @@ fn build_sse_event<T: Serialize>(event_name: &str, payload: &T) -> Option<Event>
     }
 }
 
-async fn send_sse_json<T: Serialize>(
-    sse_tx: &mpsc::Sender<Result<Event, Infallible>>,
-    event_name: &str,
-    payload: &T,
-) {
-    if let Some(event) = build_sse_event(event_name, payload) {
-        let _ = sse_tx.send(Ok(event)).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn msg(role: &str, content: &str, blocks: Vec<TurnBlock>) -> MessageDto {
+        MessageDto {
+            id: "m1".to_string(),
+            chat_id: "c1".to_string(),
+            seq: 1,
+            role: role.to_string(),
+            thinking: String::new(),
+            content: content.to_string(),
+            blocks,
+            wakeup_source: None,
+            timings: None,
+            stopped: false,
+            created_at: "2026-11-14T10:00:00Z".to_string(),
+        }
+    }
 
     #[test]
     fn stage_tracker_records_ordered_stages_and_total_ms() {
@@ -490,18 +994,147 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         tracker.advance(StageName::WaitingResponse);
         tracker.advance(StageName::Thinking);
+        tracker.advance(StageName::RunningTool);
         tracker.advance(StageName::Streaming);
 
         let timings = tracker.finish();
-        assert_eq!(timings.stages.len(), 5);
+        assert_eq!(timings.stages.len(), 6);
         assert_eq!(timings.stages[0].stage, StageName::BuildingPrompt);
         assert_eq!(timings.stages[1].stage, StageName::SendingRequest);
         assert_eq!(timings.stages[2].stage, StageName::WaitingResponse);
         assert_eq!(timings.stages[3].stage, StageName::Thinking);
-        assert_eq!(timings.stages[4].stage, StageName::Streaming);
+        assert_eq!(timings.stages[4].stage, StageName::RunningTool);
+        assert_eq!(timings.stages[5].stage, StageName::Streaming);
 
         let sum: u64 = timings.stages.iter().map(|s| s.duration_ms).sum();
         assert!(timings.total_ms >= sum);
         assert!(timings.stages.iter().all(|s| s.duration_ms >= 1));
+    }
+
+    #[test]
+    fn append_text_block_merges_adjacent_matching_variants() {
+        let mut blocks = Vec::new();
+        append_text_block(&mut blocks, true, "plan ");
+        append_text_block(&mut blocks, true, "step");
+        append_text_block(&mut blocks, false, "hello ");
+        append_text_block(&mut blocks, false, "world");
+        blocks.push(TurnBlock::ToolCall {
+            id: "call_1".to_string(),
+            name: "Read_File".to_string(),
+            summary: "a.rs".to_string(),
+            arguments: "{}".to_string(),
+            extra_content: None,
+            result: Some("ok".to_string()),
+            is_error: false,
+            duration_ms: Some(1),
+        });
+        append_text_block(&mut blocks, false, "done");
+
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(
+            blocks[0],
+            TurnBlock::Thinking {
+                content: "plan step".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            TurnBlock::Content {
+                content: "hello world".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[3],
+            TurnBlock::Content {
+                content: "done".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn build_llm_messages_reconstructs_chronological_tool_runs_and_extra_content() {
+        let cwd = Path::new("C:\\work\\proj");
+        let extra = json!({ "google": { "thought_signature": "sig_1" } });
+        let history = vec![
+            msg("user", "Inspect files", Vec::new()),
+            msg(
+                "assistant",
+                "Checking\n\nAll done",
+                vec![
+                    TurnBlock::Thinking {
+                        content: "internal".to_string(),
+                    },
+                    TurnBlock::Content {
+                        content: "Checking".to_string(),
+                    },
+                    TurnBlock::ToolCall {
+                        id: "call_1".to_string(),
+                        name: "Read_File".to_string(),
+                        summary: "a.rs".to_string(),
+                        arguments: "{\"path\":\"a.rs\"}".to_string(),
+                        extra_content: Some(extra.clone()),
+                        result: Some("contents".to_string()),
+                        is_error: false,
+                        duration_ms: Some(5),
+                    },
+                    TurnBlock::ToolCall {
+                        id: "call_2".to_string(),
+                        name: "Powershell".to_string(),
+                        summary: "echo 1".to_string(),
+                        arguments: "{\"command\":\"echo 1\"}".to_string(),
+                        extra_content: None,
+                        result: None,
+                        is_error: true,
+                        duration_ms: Some(0),
+                    },
+                    TurnBlock::Content {
+                        content: "All done".to_string(),
+                    },
+                ],
+            ),
+        ];
+
+        let messages = build_llm_messages(history, Some(cwd), cwd);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(messages[1].content.as_deref(), Some("Inspect files"));
+
+        assert_eq!(messages[2].role, "assistant");
+        assert_eq!(messages[2].content.as_deref(), Some("Checking"));
+        let tool_calls = messages[2].tool_calls.as_ref().expect("tool_calls");
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0]["extra_content"], extra);
+
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(messages[3].content.as_deref(), Some("contents"));
+
+        assert_eq!(messages[4].role, "tool");
+        assert_eq!(messages[4].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(messages[4].content.as_deref(), Some(STOPPED_TOOL_RESULT));
+
+        assert_eq!(messages[5].role, "assistant");
+        assert_eq!(messages[5].content.as_deref(), Some("All done"));
+    }
+
+    #[test]
+    fn format_terminal_wakeup_text_includes_required_fields() {
+        let notice = TerminalExitNotice {
+            id: "term-1234".to_string(),
+            chat_id: "chat-1".to_string(),
+            command: "cargo test".to_string(),
+            cwd: "C:\\work".to_string(),
+            exit_code: 0,
+            duration_ms: 420,
+            output: "test result: ok".to_string(),
+        };
+        let text = format_terminal_wakeup_text(&notice);
+        assert!(text.contains("[Background Terminal Finished]"));
+        assert!(text.contains("Terminal ID: term-1234"));
+        assert!(text.contains("Command: cargo test"));
+        assert!(text.contains("Working Directory: C:\\work"));
+        assert!(text.contains("Exit Code: 0 (420ms)"));
+        assert!(text.contains("test result: ok"));
     }
 }

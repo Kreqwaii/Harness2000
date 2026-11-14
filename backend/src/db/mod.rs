@@ -1,4 +1,5 @@
 pub mod chats;
+pub mod projects;
 pub mod providers;
 
 use std::path::Path;

@@ -4,6 +4,7 @@ import { Composer } from './components/Composer';
 import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
+import { TerminalBar } from './components/TerminalBar';
 import { harnessActions, useHarnessStore } from './state/store';
 import type { Message, ReasoningLevel } from './types';
 
@@ -98,19 +99,25 @@ export function App() {
     });
   }, []);
 
-  const handleNewChat = useCallback(() => {
-    void harnessActions
-      .createNewChat({
-        provider_id: selectedProviderId,
-        model: selectedModel,
-        reasoning: selectedReasoning,
-      })
-      .then((created) => {
-        if (created) {
-          setFocusTrigger((n) => n + 1);
-        }
-      });
-  }, [selectedProviderId, selectedModel, selectedReasoning]);
+  const handleNewChat = useCallback(
+    (projectId?: string | null) => {
+      const targetProjectId =
+        projectId !== undefined ? projectId : state.activeProjectId;
+      void harnessActions
+        .createNewChat({
+          provider_id: selectedProviderId,
+          model: selectedModel,
+          reasoning: selectedReasoning,
+          project_id: targetProjectId,
+        })
+        .then((created) => {
+          if (created) {
+            setFocusTrigger((n) => n + 1);
+          }
+        });
+    },
+    [selectedProviderId, selectedModel, selectedReasoning, state.activeProjectId],
+  );
 
   const handleRewind = useCallback(
     (seq: number) => {
@@ -188,6 +195,7 @@ export function App() {
           provider_id: selectedProviderId,
           model: selectedModel,
           reasoning: selectedReasoning,
+          project_id: state.activeProjectId,
         });
         if (!created) {
           harnessActions.setComposerDraft('', content);
@@ -198,7 +206,14 @@ export function App() {
         landingSendInFlightRef.current = false;
       }
     })();
-  }, [draft, state.activeChatId, selectedProviderId, selectedModel, selectedReasoning]);
+  }, [
+    draft,
+    state.activeChatId,
+    state.activeProjectId,
+    selectedProviderId,
+    selectedModel,
+    selectedReasoning,
+  ]);
 
   const handleStop = useCallback(() => {
     if (!state.activeChatId) return;
@@ -223,6 +238,30 @@ export function App() {
 
   const handleDeleteChat = useCallback((id: string) => {
     void harnessActions.deleteChat(id);
+  }, []);
+
+  const handleSelectProject = useCallback((id: string | null) => {
+    harnessActions.selectProject(id);
+  }, []);
+
+  const handleCreateProject = useCallback(async (path: string) => {
+    await harnessActions.createProject(path);
+  }, []);
+
+  const handlePickProjectFolder = useCallback(async () => {
+    await harnessActions.pickAndCreateProject();
+  }, []);
+
+  const handleDeleteProject = useCallback((id: string) => {
+    void harnessActions.deleteProject(id);
+  }, []);
+
+  const handleKillTerminal = useCallback((id: string) => {
+    void harnessActions.killOrDismissTerminal(id);
+  }, []);
+
+  const handleSendStdin = useCallback((id: string, input: string) => {
+    void harnessActions.sendTerminalStdin(id, input);
   }, []);
 
   const handleOpenSettings = useCallback(() => {
@@ -251,6 +290,8 @@ export function App() {
   return (
     <div className="app-shell">
       <Sidebar
+        projects={state.projects}
+        activeProjectId={state.activeProjectId}
         chats={state.chats}
         activeChatId={state.activeChatId}
         liveChatIds={liveChatIds}
@@ -258,6 +299,10 @@ export function App() {
         onToggleCollapse={handleToggleSidebar}
         onNewChat={handleNewChat}
         onSelectChat={handleSelectChat}
+        onSelectProject={handleSelectProject}
+        onCreateProject={handleCreateProject}
+        onPickProjectFolder={handlePickProjectFolder}
+        onDeleteProject={handleDeleteProject}
         onRenameChat={handleRenameChat}
         onDeleteChat={handleDeleteChat}
         onOpenSettings={handleOpenSettings}
@@ -301,6 +346,12 @@ export function App() {
           onRewind={handleRewind}
           hasProviders={state.providers.length > 0}
           onOpenSettings={handleOpenSettings}
+        />
+
+        <TerminalBar
+          terminals={state.terminals}
+          onKillOrDismiss={handleKillTerminal}
+          onSendStdin={handleSendStdin}
         />
 
         <Composer

@@ -4,11 +4,15 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FilePen,
+  FileText,
   Loader2,
   RotateCcw,
   Settings,
+  Terminal,
+  Wrench,
 } from 'lucide-react';
-import type { LiveStreamState, Message } from '../types';
+import type { LiveStreamState, LiveTurnBlock, Message, TurnBlock } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { StageTimer } from './StageTimer';
 
@@ -45,6 +49,63 @@ function formatFullTime(raw: string): string {
   const date = parseTimestamp(raw);
   if (!date) return raw;
   return date.toLocaleString();
+}
+
+function formatToolArguments(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '{}';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function renderToolIcon(name: string, isRunning: boolean) {
+  if (isRunning) {
+    return <Loader2 size={13} className="spin" aria-hidden="true" />;
+  }
+  switch (name) {
+    case 'Read_File':
+      return <FileText size={13} aria-hidden="true" />;
+    case 'Write_File':
+    case 'Edit_File':
+      return <FilePen size={13} aria-hidden="true" />;
+    case 'Powershell':
+    case 'Background_Terminal':
+    case 'Manage_Terminal':
+      return <Terminal size={13} aria-hidden="true" />;
+    default:
+      return <Wrench size={13} aria-hidden="true" />;
+  }
+}
+
+function parseWakeupSummary(content: string): string {
+  const lines = content
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  let command = '';
+  let exitCode = '';
+
+  for (const line of lines) {
+    if (!command && line.startsWith('Command:')) {
+      command = line.slice('Command:'.length).trim();
+    } else if (!exitCode && line.startsWith('Exit Code:')) {
+      exitCode = line.slice('Exit Code:'.length).trim();
+    }
+    if (command && exitCode) break;
+  }
+
+  if (command) {
+    return exitCode ? `${command} — exit ${exitCode}` : command;
+  }
+
+  const firstMeaningful =
+    lines.find((line) => !line.startsWith('[Background Terminal')) ?? lines[0] ?? '';
+  return firstMeaningful || 'Background terminal finished';
 }
 
 interface CopyActionButtonProps {
@@ -127,6 +188,102 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
   );
 });
 
+interface ToolCallBlockProps {
+  name: string;
+  summary: string;
+  argumentsText: string;
+  result?: string | null;
+  isError: boolean;
+  durationMs?: number | null;
+  isRunning?: boolean;
+}
+
+const ToolCallBlock = memo(function ToolCallBlock({
+  name,
+  summary,
+  argumentsText,
+  result,
+  isError,
+  durationMs,
+  isRunning,
+}: ToolCallBlockProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const running = isRunning ?? result == null;
+  const formattedArgs = isOpen ? formatToolArguments(argumentsText) : '';
+
+  return (
+    <div className="tool-box">
+      <button
+        type="button"
+        className={`tool-header${running ? ' active' : ''}`}
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+      >
+        {renderToolIcon(name, running)}
+        <span className="tool-name">{name}</span>
+        <span className="tool-summary" title={summary}>
+          {summary}
+        </span>
+        {durationMs != null && (
+          <span className="tool-duration tabular-nums">
+            {(durationMs / 1000).toFixed(2)}s
+          </span>
+        )}
+        {isOpen ? (
+          <ChevronDown size={14} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={14} aria-hidden="true" />
+        )}
+      </button>
+      {isOpen && (
+        <div className="tool-body">
+          <pre className="tool-pre">{formattedArgs}</pre>
+          {result != null && (
+            <pre className={`tool-pre${isError ? ' error' : ''}`}>
+              {result.length > 0 ? result : '(empty output)'}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+interface TerminalWakeupRowProps {
+  msg: Message;
+}
+
+const TerminalWakeupRow = memo(function TerminalWakeupRow({ msg }: TerminalWakeupRowProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const summary = parseWakeupSummary(msg.content);
+
+  return (
+    <div className="wakeup-row">
+      <button
+        type="button"
+        className="wakeup-header"
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+      >
+        <Terminal size={13} aria-hidden="true" />
+        <span className="tool-summary" title={summary}>
+          {summary}
+        </span>
+        {isOpen ? (
+          <ChevronDown size={14} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={14} aria-hidden="true" />
+        )}
+      </button>
+      {isOpen && (
+        <div className="wakeup-body">
+          <pre className="tool-pre">{msg.content}</pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface UserMessageRowProps {
   msg: Message;
   disabledRewind: boolean;
@@ -160,6 +317,89 @@ const UserMessageRow = memo(function UserMessageRow({
   );
 });
 
+function renderPersistedBlocks(msgId: string, blocks: TurnBlock[]) {
+  return blocks.map((block, idx) => {
+    if (block.type === 'thinking') {
+      if (block.content.trim().length === 0) return null;
+      return (
+        <ThoughtsBlock
+          key={`${msgId}-thinking-${idx}`}
+          thinking={block.content}
+          isLiveThinking={false}
+          defaultOpen={false}
+        />
+      );
+    }
+    if (block.type === 'tool_call') {
+      return (
+        <ToolCallBlock
+          key={block.id || `${msgId}-tool-${idx}`}
+          name={block.name}
+          summary={block.summary}
+          argumentsText={block.arguments}
+          result={block.result ?? null}
+          isError={block.is_error}
+          durationMs={block.duration_ms ?? null}
+        />
+      );
+    }
+    if (block.content.length === 0) return null;
+    return (
+      <MarkdownRenderer
+        key={`${msgId}-content-${idx}`}
+        content={block.content}
+      />
+    );
+  });
+}
+
+function renderLiveBlocks(liveStream: LiveStreamState, blocks: LiveTurnBlock[]) {
+  let lastThinkingIdx = -1;
+  let lastContentIdx = -1;
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (blocks[i].type === 'thinking') lastThinkingIdx = i;
+    if (blocks[i].type === 'content') lastContentIdx = i;
+  }
+
+  return blocks.map((block, idx) => {
+    if (block.type === 'thinking') {
+      if (block.displayedContent.length === 0) return null;
+      const isLiveThinking =
+        liveStream.activeStage === 'thinking' && idx === lastThinkingIdx;
+      return (
+        <ThoughtsBlock
+          key={`${liveStream.totalStartedAtMs}-thinking-${idx}`}
+          thinking={block.displayedContent}
+          isLiveThinking={isLiveThinking}
+          defaultOpen={isLiveThinking}
+        />
+      );
+    }
+    if (block.type === 'tool_call') {
+      return (
+        <ToolCallBlock
+          key={block.id || `${liveStream.totalStartedAtMs}-tool-${idx}`}
+          name={block.name}
+          summary={block.summary}
+          argumentsText={block.arguments}
+          result={block.result}
+          isError={block.is_error}
+          durationMs={block.duration_ms}
+          isRunning={block.result === null}
+        />
+      );
+    }
+    if (block.displayedContent.length === 0) return null;
+    return (
+      <MarkdownRenderer
+        key={`${liveStream.totalStartedAtMs}-content-${idx}`}
+        content={block.displayedContent}
+        streaming={idx === lastContentIdx}
+      />
+    );
+  });
+}
+
 interface AssistantMessageRowProps {
   msg: Message;
   onCopy: (text: string) => void;
@@ -169,20 +409,38 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   msg,
   onCopy,
 }: AssistantMessageRowProps) {
+  const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.length > 0;
+  const copyText =
+    msg.content ||
+    (hasBlocks
+      ? msg.blocks
+          .filter(
+            (b): b is Extract<TurnBlock, { type: 'content' }> => b.type === 'content',
+          )
+          .map((b) => b.content)
+          .join('\n\n')
+      : '');
+
   return (
     <div className="message-assistant">
-      {msg.thinking.trim().length > 0 && (
-        <ThoughtsBlock
-          thinking={msg.thinking}
-          isLiveThinking={false}
-          defaultOpen={false}
-        />
+      {hasBlocks ? (
+        renderPersistedBlocks(msg.id, msg.blocks)
+      ) : (
+        <>
+          {msg.thinking.trim().length > 0 && (
+            <ThoughtsBlock
+              thinking={msg.thinking}
+              isLiveThinking={false}
+              defaultOpen={false}
+            />
+          )}
+          {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
+        </>
       )}
-      {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
       {msg.stopped && <span className="stopped-badge">Stopped</span>}
       <StageTimer timings={msg.timings} />
       <div className="message-assistant-footer">
-        <CopyActionButton text={msg.content} onCopy={onCopy} />
+        <CopyActionButton text={copyText} onCopy={onCopy} />
         {msg.created_at && (
           <span className="message-timestamp" title={formatFullTime(msg.created_at)}>
             {formatShortTime(msg.created_at)}
@@ -208,19 +466,22 @@ const MessageHistory = memo(function MessageHistory({
 }: MessageHistoryProps) {
   return (
     <>
-      {messages.map((msg) =>
-        msg.role === 'user' ? (
-          <UserMessageRow
-            key={msg.id}
-            msg={msg}
-            disabledRewind={disabledRewind}
-            onCopy={onCopy}
-            onRewind={onRewind}
-          />
-        ) : (
-          <AssistantMessageRow key={msg.id} msg={msg} onCopy={onCopy} />
-        ),
-      )}
+      {messages.map((msg) => {
+        if (msg.role === 'user') {
+          return msg.wakeup_source ? (
+            <TerminalWakeupRow key={msg.id} msg={msg} />
+          ) : (
+            <UserMessageRow
+              key={msg.id}
+              msg={msg}
+              disabledRewind={disabledRewind}
+              onCopy={onCopy}
+              onRewind={onRewind}
+            />
+          );
+        }
+        return <AssistantMessageRow key={msg.id} msg={msg} onCopy={onCopy} />;
+      })}
     </>
   );
 });
@@ -275,6 +536,7 @@ export function MessageList({
     liveStream?.displayedContent,
     liveStream?.displayedThinking,
     liveStream?.activeStage,
+    liveStream?.blocks,
   ]);
 
   if (loading && messages.length === 0 && !liveStream) {
@@ -309,6 +571,8 @@ export function MessageList({
     );
   }
 
+  const hasLiveBlocks = Boolean(liveStream?.blocks && liveStream.blocks.length > 0);
+
   return (
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
       <div className="message-column">
@@ -321,19 +585,25 @@ export function MessageList({
 
         {liveStream && (
           <div className="message-assistant message-assistant-live">
-            {liveStream.displayedThinking.length > 0 && (
-              <ThoughtsBlock
-                key={liveStream.totalStartedAtMs}
-                thinking={liveStream.displayedThinking}
-                isLiveThinking={liveStream.activeStage === 'thinking'}
-                defaultOpen={
-                  liveStream.activeStage === 'thinking' ||
-                  liveStream.displayedContent.length === 0
-                }
-              />
-            )}
-            {liveStream.displayedContent.length > 0 && (
-              <MarkdownRenderer content={liveStream.displayedContent} streaming />
+            {hasLiveBlocks ? (
+              renderLiveBlocks(liveStream, liveStream.blocks)
+            ) : (
+              <>
+                {liveStream.displayedThinking.length > 0 && (
+                  <ThoughtsBlock
+                    key={liveStream.totalStartedAtMs}
+                    thinking={liveStream.displayedThinking}
+                    isLiveThinking={liveStream.activeStage === 'thinking'}
+                    defaultOpen={
+                      liveStream.activeStage === 'thinking' ||
+                      liveStream.displayedContent.length === 0
+                    }
+                  />
+                )}
+                {liveStream.displayedContent.length > 0 && (
+                  <MarkdownRenderer content={liveStream.displayedContent} streaming />
+                )}
+              </>
             )}
             <StageTimer live={liveStream} />
           </div>

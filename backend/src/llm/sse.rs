@@ -1,9 +1,19 @@
 use serde_json::Value;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments_delta: Option<String>,
+    pub extra_content: Option<Value>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StreamDelta {
     pub thinking: Option<String>,
     pub content: Option<String>,
+    pub tool_calls: Vec<ToolCallDelta>,
 }
 
 /// Byte-buffered SSE frame extractor that preserves multi-byte UTF-8 sequences across chunk boundaries.
@@ -125,7 +135,7 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
     let mut result = delta_obj.map(extract_delta_fields).unwrap_or_default();
 
     // Fall back to `choices[0].message` if the provider emits non-delta fields on a final frame.
-    if result.thinking.is_none() && result.content.is_none() {
+    if result.thinking.is_none() && result.content.is_none() && result.tool_calls.is_empty() {
         if let Some(msg) = msg_obj {
             result = extract_delta_fields(msg);
         }
@@ -138,7 +148,43 @@ fn extract_delta_fields(obj: &Value) -> StreamDelta {
     let thinking =
         non_empty_str(obj.get("reasoning_content")).or_else(|| non_empty_str(obj.get("reasoning")));
     let content = non_empty_str(obj.get("content"));
-    StreamDelta { thinking, content }
+    let tool_calls = obj
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(fallback_idx, item)| {
+                    let index = item
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(fallback_idx);
+                    let id = non_empty_str(item.get("id"));
+                    let name = non_empty_str(item.get("function").and_then(|f| f.get("name")));
+                    let arguments_delta = item
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let extra_content = item.get("extra_content").cloned();
+                    ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                        extra_content,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    StreamDelta {
+        thinking,
+        content,
+        tool_calls,
+    }
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -212,5 +258,45 @@ mod tests {
         let delta = parse_openai_chunk(raw).unwrap().unwrap();
         assert_eq!(delta.thinking.as_deref(), Some("thought"));
         assert_eq!(delta.content.as_deref(), Some("answer"));
+        assert!(delta.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn multi_chunk_tool_calls_and_extra_content_preserved() {
+        let chunk1 = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"Read_File","arguments":"{\"path\":"},"extra_content":{"google":{"thought_signature":"sig_123"}}}]}}]}"#;
+        let chunk2 = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}},{"index":1,"id":"","function":{"name":"Powershell","arguments":"{\"command\":\"pwd\"}"}}]}}]}"#;
+
+        let d1 = parse_openai_chunk(chunk1).unwrap().unwrap();
+        assert_eq!(d1.tool_calls.len(), 1);
+        assert_eq!(d1.tool_calls[0].index, 0);
+        assert_eq!(d1.tool_calls[0].id.as_deref(), Some("call_abc"));
+        assert_eq!(d1.tool_calls[0].name.as_deref(), Some("Read_File"));
+        assert_eq!(
+            d1.tool_calls[0].arguments_delta.as_deref(),
+            Some("{\"path\":")
+        );
+        assert_eq!(
+            d1.tool_calls[0].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_123"}}))
+        );
+
+        let d2 = parse_openai_chunk(chunk2).unwrap().unwrap();
+        assert_eq!(d2.tool_calls.len(), 2);
+        assert_eq!(d2.tool_calls[0].index, 0);
+        assert_eq!(d2.tool_calls[0].id, None);
+        assert_eq!(d2.tool_calls[0].name, None);
+        assert_eq!(
+            d2.tool_calls[0].arguments_delta.as_deref(),
+            Some("\"src/main.rs\"}")
+        );
+        assert_eq!(d2.tool_calls[0].extra_content, None);
+
+        assert_eq!(d2.tool_calls[1].index, 1);
+        assert_eq!(d2.tool_calls[1].id, None);
+        assert_eq!(d2.tool_calls[1].name.as_deref(), Some("Powershell"));
+        assert_eq!(
+            d2.tool_calls[1].arguments_delta.as_deref(),
+            Some("{\"command\":\"pwd\"}")
+        );
     }
 }

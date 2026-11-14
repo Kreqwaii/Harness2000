@@ -7,6 +7,8 @@ Cargo.lock.orig
 *.db
 *.db-shm
 *.db-wal
+harness2000.db*
+*.png
 *.exe
 AppLogs.txt
 TestLogs.txt

@@ -5,6 +5,7 @@ mod error;
 mod llm;
 mod models;
 mod state;
+mod tools;
 
 use std::error::Error;
 

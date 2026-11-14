@@ -1,0 +1,530 @@
+pub mod files;
+pub mod job_object;
+pub mod powershell;
+pub mod terminal;
+
+use std::path::Path;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use job_object::{resolve_tool_path, strip_verbatim_prefix};
+use terminal::TerminalManager;
+
+const SUMMARY_MAX_CHARS: usize = 90;
+
+/// Execution context shared across all tool invocations within a chat turn.
+pub struct ToolContext<'a> {
+    pub chat_id: &'a str,
+    pub default_cwd: &'a Path,
+    pub terminals: &'a TerminalManager,
+    pub cancel_rx: watch::Receiver<bool>,
+}
+
+/// Normalized result returned to the agent loop after running a single tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub output: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+}
+
+/// Returns OpenAI-compatible function tool definitions exposed to the model.
+pub fn openai_tool_definitions() -> Vec<Value> {
+    vec![
+        tool_schema(
+            "Read_File",
+            "Read a UTF-8 or UTF-16 text file with 1-based line numbers. Supports optional start_line and end_line slices (up to 800 lines or 64 KB per call).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path or path relative to the active working directory."
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based starting line number (default: 1)."
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based inclusive ending line number."
+                    }
+                },
+                "required": ["path"]
+            }),
+        ),
+        tool_schema(
+            "Write_File",
+            "Create or atomically overwrite a UTF-8 text file, automatically creating any missing parent directories.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path or path relative to the active working directory."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete file contents to write."
+                    }
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        tool_schema(
+            "Edit_File",
+            "Replace an exact snippet in an existing file. Preferred over Write_File when modifying part of a file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path or path relative to the active working directory."
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Exact existing text snippet to replace. Must be unique unless replace_all is true."
+                    },
+                    "replacement": {
+                        "type": "string",
+                        "description": "Replacement text."
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence instead of requiring a single unique match (default: false)."
+                    }
+                },
+                "required": ["path", "target", "replacement"]
+            }),
+        ),
+        tool_schema(
+            "Powershell",
+            "Execute a short-lived Windows PowerShell command and return its exit code and combined UTF-8 output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "PowerShell script or command to execute."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory (defaults to the active working directory)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 300000,
+                        "description": "Optional timeout in milliseconds (default: 60000, range: 100..=300000)."
+                    }
+                },
+                "required": ["command"]
+            }),
+        ),
+        tool_schema(
+            "Background_Terminal",
+            "Start a long-running or interactive PowerShell command in a managed background terminal and return its terminal_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "PowerShell command to start in the background."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory (defaults to the active working directory)."
+                    },
+                    "wake_on_exit": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), automatically wake you with the exit code and output when the process exits. Set false for long-running servers or watchers."
+                    }
+                },
+                "required": ["command"]
+            }),
+        ),
+        tool_schema(
+            "Manage_Terminal",
+            "Inspect, send stdin to, list, or kill managed background terminals.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "kill", "stdin", "list"],
+                        "description": "Operation to perform on managed terminals."
+                    },
+                    "terminal_id": {
+                        "type": "string",
+                        "description": "Target terminal ID (required for read, kill, and stdin)."
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "Text to write to stdin when action is 'stdin'."
+                    }
+                },
+                "required": ["action"]
+            }),
+        ),
+    ]
+}
+
+fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+        }
+    })
+}
+
+/// Builds the system prompt describing the Windows environment, active workspace, and tool usage rules.
+pub fn build_system_prompt(project_path: Option<&Path>, active_cwd: &Path) -> String {
+    let cwd_display = strip_verbatim_prefix(active_cwd);
+    let workspace_line = match project_path {
+        Some(project) => format!(
+            "Active project directory: `{}` (relative paths and terminals start here).",
+            strip_verbatim_prefix(project)
+        ),
+        None => format!(
+            "Default working directory: `{cwd_display}` (relative paths and terminals start here)."
+        ),
+    };
+
+    format!(
+        "You are a coding and systems assistant running natively on Windows with PowerShell.\n\
+         Filesystem access is unrestricted: any valid absolute path on the machine is allowed, and relative paths resolve from `{cwd_display}`.\n\
+         {workspace_line}\n\n\
+         Tool guidance:\n\
+         - Files: use `Read_File`, `Write_File`, and `Edit_File`. Prefer `Edit_File` for targeted changes instead of rewriting large files.\n\
+         - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
+         - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
+         - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals."
+    )
+}
+
+/// Extracts a concise single-line label (path, command, or terminal action) for the UI tool header.
+pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> String {
+    let Ok(args) = parse_arguments(arguments_json, name) else {
+        return String::new();
+    };
+
+    match name {
+        "Read_File" | "Write_File" | "Edit_File" => {
+            let Some(raw_path) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return String::new();
+            };
+
+            let resolved = resolve_tool_path(cwd, raw_path);
+            let clean_resolved = strip_verbatim_prefix(&resolved);
+            let clean_cwd = strip_verbatim_prefix(cwd);
+            if let Ok(rel) = Path::new(&clean_resolved).strip_prefix(Path::new(&clean_cwd)) {
+                let rel_str = rel.to_string_lossy();
+                if rel_str.is_empty() {
+                    return ".".to_string();
+                }
+                return rel_str.into_owned();
+            }
+
+            clean_resolved
+        }
+        "Powershell" | "Background_Terminal" => {
+            let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+                return String::new();
+            };
+            let collapsed = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            truncate_chars(&collapsed, SUMMARY_MAX_CHARS)
+        }
+        "Manage_Terminal" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let terminal_id = args
+                .get("terminal_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            match (action.is_empty(), terminal_id.is_empty()) {
+                (false, false) => format!("{action} {terminal_id}"),
+                (false, true) => action.to_string(),
+                (true, false) => terminal_id.to_string(),
+                (true, true) => String::new(),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Parses JSON arguments, executes the requested tool, and captures output, error state, and duration.
+pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &str) -> ToolOutcome {
+    let started = Instant::now();
+
+    let args = match parse_arguments(arguments_json, name) {
+        Ok(val) => val,
+        Err(err) => {
+            return ToolOutcome {
+                output: err,
+                is_error: true,
+                duration_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let (output, is_error) = match name {
+        "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
+        "Write_File" => result_to_outcome(files::exec_write_file(ctx.default_cwd, &args).await),
+        "Edit_File" => result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args).await),
+        "Powershell" => match powershell::exec_powershell(
+            ctx.default_cwd,
+            &args,
+            ctx.cancel_rx.clone(),
+        )
+        .await
+        {
+            Ok((output, is_error)) => (output, is_error),
+            Err(err) => (err, true),
+        },
+        "Background_Terminal" => match ctx
+            .terminals
+            .start_terminal(ctx.chat_id, ctx.default_cwd, &args)
+        {
+            Ok((_summary, message)) => (message, false),
+            Err(err) => (err, true),
+        },
+        "Manage_Terminal" => result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args)),
+        _ => (format!("Unknown tool: {name}"), true),
+    };
+
+    ToolOutcome {
+        output,
+        is_error,
+        duration_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn parse_arguments(arguments_json: &str, tool_name: &str) -> Result<Value, String> {
+    let trimmed = arguments_json.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("Invalid JSON arguments for tool '{tool_name}': {err}"))?;
+
+    if !parsed.is_object() {
+        return Err(format!(
+            "Tool arguments for '{tool_name}' must be a JSON object"
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn result_to_outcome(res: Result<String, String>) -> (String, bool) {
+    match res {
+        Ok(output) => (output, false),
+        Err(err) => (err, true),
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = input.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn test_cwd() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\work\project")
+        } else {
+            PathBuf::from("/work/project")
+        }
+    }
+
+    #[test]
+    fn openai_tool_definitions_match_expected_schema() {
+        let defs = openai_tool_definitions();
+        assert_eq!(defs.len(), 6);
+
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Read_File",
+                "Write_File",
+                "Edit_File",
+                "Powershell",
+                "Background_Terminal",
+                "Manage_Terminal",
+            ]
+        );
+
+        for def in &defs {
+            assert_eq!(def["type"], "function");
+            assert!(def["function"]["description"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(def["function"]["parameters"]["type"], "object");
+        }
+
+        assert_eq!(defs[0]["function"]["parameters"]["required"], json!(["path"]));
+        assert_eq!(
+            defs[1]["function"]["parameters"]["required"],
+            json!(["path", "content"])
+        );
+        assert_eq!(
+            defs[2]["function"]["parameters"]["required"],
+            json!(["path", "target", "replacement"])
+        );
+        assert_eq!(defs[3]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(
+            defs[4]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
+            json!(true)
+        );
+        assert_eq!(defs[5]["function"]["parameters"]["required"], json!(["action"]));
+        assert_eq!(
+            defs[5]["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["read", "kill", "stdin", "list"])
+        );
+    }
+
+    #[test]
+    fn summarize_tool_call_formats_paths_commands_and_terminals() {
+        let cwd = test_cwd();
+
+        assert_eq!(
+            Path::new(&summarize_tool_call(
+                "Read_File",
+                r#"{"path":"src/main.rs"}"#,
+                &cwd
+            )),
+            Path::new("src").join("main.rs")
+        );
+
+        let inside_abs = cwd.join("Cargo.toml");
+        let inside_json = serde_json::json!({ "path": inside_abs.to_string_lossy() }).to_string();
+        assert_eq!(summarize_tool_call("Edit_File", &inside_json, &cwd), "Cargo.toml");
+
+        let outside_abs = if cfg!(windows) {
+            r"D:\other\notes.txt"
+        } else {
+            "/other/notes.txt"
+        };
+        let outside_json = serde_json::json!({ "path": outside_abs }).to_string();
+        assert_eq!(
+            summarize_tool_call("Write_File", &outside_json, &cwd),
+            outside_abs
+        );
+
+        let multiline_cmd = serde_json::json!({
+            "command": "cargo   test\n  --workspace\n  --nocapture"
+        })
+        .to_string();
+        assert_eq!(
+            summarize_tool_call("Powershell", &multiline_cmd, &cwd),
+            "cargo test --workspace --nocapture"
+        );
+
+        let long_cmd = "x".repeat(120);
+        let long_json = serde_json::json!({ "command": long_cmd }).to_string();
+        let summarized_long = summarize_tool_call("Background_Terminal", &long_json, &cwd);
+        assert_eq!(summarized_long.chars().count(), 90);
+        assert!(summarized_long.ends_with("..."));
+
+        assert_eq!(
+            summarize_tool_call(
+                "Manage_Terminal",
+                r#"{"action":"read","terminal_id":"term-1234"}"#,
+                &cwd
+            ),
+            "read term-1234"
+        );
+        assert_eq!(
+            summarize_tool_call("Manage_Terminal", r#"{"action":"list"}"#, &cwd),
+            "list"
+        );
+        assert_eq!(summarize_tool_call("Read_File", "{invalid", &cwd), "");
+    }
+
+    #[test]
+    fn build_system_prompt_includes_windows_and_active_directories() {
+        let cwd = test_cwd();
+
+        let with_project = build_system_prompt(Some(&cwd), &cwd);
+        assert!(with_project.contains("Windows"));
+        assert!(with_project.contains("PowerShell"));
+        assert!(with_project.contains("unrestricted"));
+        assert!(with_project.contains("Active project directory"));
+        assert!(with_project.contains(&strip_verbatim_prefix(&cwd)));
+        for name in [
+            "Read_File",
+            "Write_File",
+            "Edit_File",
+            "Powershell",
+            "Background_Terminal",
+            "Manage_Terminal",
+        ] {
+            assert!(with_project.contains(name));
+        }
+
+        let without_project = build_system_prompt(None, &cwd);
+        assert!(without_project.contains("Default working directory"));
+        assert!(without_project.contains(&strip_verbatim_prefix(&cwd)));
+    }
+
+    #[tokio::test]
+    async fn execute_tool_handles_unknown_tool_and_invalid_json() {
+        let cwd = test_cwd();
+        let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}));
+        let (_tx, cancel_rx) = watch::channel(false);
+        let ctx = ToolContext {
+            chat_id: "chat-test",
+            default_cwd: &cwd,
+            terminals: &terminals,
+            cancel_rx,
+        };
+
+        let unknown = execute_tool(&ctx, "Does_Not_Exist", "{}").await;
+        assert!(unknown.is_error);
+        assert!(unknown.output.contains("Unknown tool: Does_Not_Exist"));
+
+        let invalid = execute_tool(&ctx, "Read_File", "{not valid json").await;
+        assert!(invalid.is_error);
+        assert!(invalid.output.contains("Invalid JSON arguments"));
+
+        let non_object = execute_tool(&ctx, "Read_File", "[1, 2, 3]").await;
+        assert!(non_object.is_error);
+        assert!(non_object.output.contains("must be a JSON object"));
+
+        let empty_args = execute_tool(&ctx, "Read_File", "{}").await;
+        assert!(empty_args.is_error);
+    }
+}

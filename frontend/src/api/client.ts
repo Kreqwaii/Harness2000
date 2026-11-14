@@ -4,6 +4,7 @@ import type {
   CreateChatRequest,
   CreateProviderRequest,
   Message,
+  Project,
   Provider,
   RewindResponse,
   SendMessageRequest,
@@ -11,6 +12,10 @@ import type {
   SseErrorPayload,
   SseStagePayload,
   SseTitleUpdatedPayload,
+  SseToolCallResultPayload,
+  SseToolCallStartPayload,
+  SseWakeupTurnEventPayload,
+  TerminalSummary,
   UpdateChatRequest,
   UpdateProviderRequest,
 } from '../types';
@@ -22,9 +27,18 @@ export interface ChatStreamHandlers {
   onStage?: (payload: SseStagePayload) => void;
   onThinking?: (delta: string) => void;
   onContent?: (delta: string) => void;
+  onToolCallStart?: (payload: SseToolCallStartPayload) => void;
+  onToolCallResult?: (payload: SseToolCallResultPayload) => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload) => void;
   onDone?: (payload: SseDonePayload) => void;
   onError?: (payload: SseErrorPayload) => void;
+}
+
+export interface GlobalEventHandlers {
+  onTerminalUpdated?: (terminal: TerminalSummary) => void;
+  onTerminalRemoved?: (payload: { id: string }) => void;
+  onProjectsChanged?: () => void;
+  onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -76,13 +90,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
-function dispatchSseEvent(eventName: string, rawData: string, handlers: ChatStreamHandlers): void {
+export function dispatchSseEvent(
+  eventName: string,
+  rawData: string,
+  handlers: ChatStreamHandlers,
+): void {
   const parsed = parseJsonSafe(rawData);
 
   switch (eventName) {
     case 'user_saved': {
       if (!isObjectRecord(parsed)) return;
-      const message = 'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
+      const message =
+        'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
       handlers.onUserSaved?.(message);
       return;
     }
@@ -99,6 +118,16 @@ function dispatchSseEvent(eventName: string, rawData: string, handlers: ChatStre
     case 'content': {
       if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
       handlers.onContent?.(parsed.delta);
+      return;
+    }
+    case 'tool_call_start': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onToolCallStart?.(parsed as unknown as SseToolCallStartPayload);
+      return;
+    }
+    case 'tool_call_result': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onToolCallResult?.(parsed as unknown as SseToolCallResultPayload);
       return;
     }
     case 'title_updated': {
@@ -122,6 +151,128 @@ function dispatchSseEvent(eventName: string, rawData: string, handlers: ChatStre
     default:
       return;
   }
+}
+
+function dispatchGlobalEvent(
+  eventName: string,
+  rawData: string,
+  handlers: GlobalEventHandlers,
+): void {
+  const parsed = parseJsonSafe(rawData);
+
+  switch (eventName) {
+    case 'terminal_updated': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onTerminalUpdated?.(parsed as unknown as TerminalSummary);
+      return;
+    }
+    case 'terminal_removed': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onTerminalRemoved?.({ id: parsed.id });
+      return;
+    }
+    case 'projects_changed': {
+      handlers.onProjectsChanged?.();
+      return;
+    }
+    case 'wakeup_turn_event': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onWakeupTurnEvent?.(parsed as unknown as SseWakeupTurnEventPayload);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+async function readSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string, rawData: string) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventName = 'message';
+  let dataLines: string[] = [];
+
+  const processLine = (rawLine: string): void => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    if (line === '') {
+      if (dataLines.length > 0) {
+        onEvent(eventName, dataLines.join('\n'));
+        eventName = 'message';
+        dataLines = [];
+      }
+      return;
+    }
+
+    if (line.startsWith(':')) {
+      return;
+    }
+
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    if (value.startsWith(' ')) {
+      value = value.slice(1);
+    }
+
+    if (field === 'event') {
+      eventName = value || 'message';
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel();
+        break;
+      }
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+
+      let newlineIdx = buffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        processLine(line);
+        newlineIdx = buffer.indexOf('\n');
+      }
+    }
+
+    if (buffer.length > 0) {
+      processLine(buffer);
+    }
+    if (dataLines.length > 0) {
+      onEvent(eventName, dataLines.join('\n'));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export const api = {
@@ -161,6 +312,54 @@ export const api = {
     return request<{ selected_models: string[] }>(`/providers/${encodeURIComponent(id)}/models`, {
       method: 'PUT',
       body: JSON.stringify({ selected_models }),
+    });
+  },
+
+  listProjects(): Promise<Project[]> {
+    return request<Project[]>('/projects');
+  },
+
+  createProject(body: { path: string; name?: string }): Promise<Project> {
+    return request<Project>('/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  updateProject(id: string, body: { name: string }): Promise<Project> {
+    return request<Project>(`/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+
+  deleteProject(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/projects/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  pickProjectFolder(): Promise<{ path: string | null }> {
+    return request<{ path: string | null }>('/projects/pick-folder', {
+      method: 'POST',
+    });
+  },
+
+  listTerminals(chatId?: string): Promise<TerminalSummary[]> {
+    const query = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
+    return request<TerminalSummary[]>(`/terminals${query}`);
+  },
+
+  killOrDismissTerminal(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/terminals/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  sendTerminalStdin(id: string, input: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/terminals/${encodeURIComponent(id)}/stdin`, {
+      method: 'POST',
+      body: JSON.stringify({ input }),
     });
   },
 
@@ -232,73 +431,48 @@ export const api = {
       throw new Error('Streaming response body is unavailable');
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let eventName = 'message';
-    let dataLines: string[] = [];
+    await readSseStream(
+      response.body,
+      (eventName, rawData) => dispatchSseEvent(eventName, rawData, handlers),
+      signal,
+    );
+  },
 
-    const processLine = (rawLine: string): void => {
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+  async subscribeGlobalEvents(
+    handlers: GlobalEventHandlers,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let backoffMs = 500;
 
-      if (line === '') {
-        if (dataLines.length > 0) {
-          dispatchSseEvent(eventName, dataLines.join('\n'), handlers);
-          eventName = 'message';
-          dataLines = [];
+    while (!signal?.aborted) {
+      try {
+        const response = await fetch(`${API_BASE}/events`, {
+          headers: { Accept: 'text/event-stream' },
+          signal,
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`Global events connection failed (${response.status})`);
         }
+
+        backoffMs = 500;
+        await readSseStream(
+          response.body,
+          (eventName, rawData) => dispatchGlobalEvent(eventName, rawData, handlers),
+          signal,
+        );
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+      }
+
+      if (signal?.aborted) {
         return;
       }
 
-      if (line.startsWith(':')) {
-        return;
-      }
-
-      const colonIdx = line.indexOf(':');
-      const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-      let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
-      if (value.startsWith(' ')) {
-        value = value.slice(1);
-      }
-
-      if (field === 'event') {
-        eventName = value || 'message';
-      } else if (field === 'data') {
-        dataLines.push(value);
-      }
-    };
-
-    try {
-      while (true) {
-        if (signal?.aborted) {
-          await reader.cancel();
-          break;
-        }
-        const { value, done } = await reader.read();
-        if (done) {
-          buffer += decoder.decode();
-          break;
-        }
-
-        buffer += decoder.decode(value, { stream: true });
-
-        let newlineIdx = buffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx);
-          buffer = buffer.slice(newlineIdx + 1);
-          processLine(line);
-          newlineIdx = buffer.indexOf('\n');
-        }
-      }
-
-      if (buffer.length > 0) {
-        processLine(buffer);
-      }
-      if (dataLines.length > 0) {
-        dispatchSseEvent(eventName, dataLines.join('\n'), handlers);
-      }
-    } finally {
-      reader.releaseLock();
+      await waitWithAbort(backoffMs, signal);
+      backoffMs = Math.min(backoffMs * 2, 5000);
     }
   },
 };

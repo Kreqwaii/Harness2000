@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::llm::sse::{parse_openai_chunk, SseFramer};
+use crate::llm::sse::{parse_openai_chunk, SseFramer, ToolCallDelta};
 use crate::models::{ReasoningLevel, StageName};
 
 const MODELS_TIMEOUT_SECS: u64 = 15;
@@ -16,10 +17,88 @@ const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
 const TITLE_MAX_CHARS: usize = 60;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RawToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+    pub extra_content: Option<Value>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LlmMessage {
     pub role: String,
-    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl LlmMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant_with_tools(content: Option<String>, calls: &[RawToolCall]) -> Self {
+        let content = content.filter(|text| !text.is_empty());
+        let tool_calls = calls
+            .iter()
+            .map(|call| {
+                let mut entry = serde_json::json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                });
+                if let Some(extra) = &call.extra_content {
+                    entry["extra_content"] = extra.clone();
+                }
+                entry
+            })
+            .collect();
+        Self {
+            role: "assistant".to_string(),
+            content,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -27,6 +106,7 @@ pub enum LlmStreamEvent {
     StageEntered(StageName),
     ThinkingDelta(String),
     ContentDelta(String),
+    ToolCallsReady(Vec<RawToolCall>),
     Finished { stopped: bool },
     Failed(String),
 }
@@ -219,11 +299,12 @@ impl futures::Stream for RequestBodyStream {
     }
 }
 
-/// Serializes an OpenAI-compatible streaming chat completion request payload.
-pub fn build_chat_payload(
+/// Serializes an OpenAI-compatible streaming chat completion request payload with optional tools.
+pub fn build_chat_payload_with_tools(
     model: &str,
     reasoning: ReasoningLevel,
     messages: &[LlmMessage],
+    tools: Option<&[Value]>,
 ) -> Result<Vec<u8>, String> {
     let mut payload = serde_json::json!({
         "model": model,
@@ -233,12 +314,26 @@ pub fn build_chat_payload(
     if let Some(effort) = reasoning.to_openai_effort() {
         payload["reasoning_effort"] = Value::String(effort.to_string());
     }
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        payload["tools"] = Value::Array(tools.to_vec());
+        payload["tool_choice"] = Value::String("auto".to_string());
+    }
     serde_json::to_vec(&payload)
         .map_err(|err| format!("Failed to serialize chat request payload: {err}"))
 }
 
+/// Serializes an OpenAI-compatible streaming chat completion request payload.
+#[allow(dead_code)]
+pub fn build_chat_payload(
+    model: &str,
+    reasoning: ReasoningLevel,
+    messages: &[LlmMessage],
+) -> Result<Vec<u8>, String> {
+    build_chat_payload_with_tools(model, reasoning, messages, None)
+}
+
 /// Streams an OpenAI-compatible chat completion, emitting stage transitions and deltas.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn stream_chat(
     http: Client,
     base_url: String,
@@ -246,6 +341,25 @@ pub async fn stream_chat(
     model: String,
     reasoning: ReasoningLevel,
     messages: Vec<LlmMessage>,
+    cancel_rx: watch::Receiver<bool>,
+    tx: mpsc::Sender<LlmStreamEvent>,
+) {
+    stream_chat_with_tools(
+        http, base_url, api_key, model, reasoning, messages, None, cancel_rx, tx,
+    )
+    .await;
+}
+
+/// Streams an OpenAI-compatible chat completion with optional tool definitions.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_with_tools(
+    http: Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    reasoning: ReasoningLevel,
+    messages: Vec<LlmMessage>,
+    tools: Option<Vec<Value>>,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<LlmStreamEvent>,
 ) {
@@ -263,13 +377,14 @@ pub async fn stream_chat(
     };
 
     let url = build_completions_url(&normalized);
-    let payload_bytes = match build_chat_payload(&model, reasoning, &messages) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = tx.send(LlmStreamEvent::Failed(err)).await;
-            return;
-        }
-    };
+    let payload_bytes =
+        match build_chat_payload_with_tools(&model, reasoning, &messages, tools.as_deref()) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+                return;
+            }
+        };
 
     if tx
         .send(LlmStreamEvent::StageEntered(StageName::SendingRequest))
@@ -283,6 +398,7 @@ pub async fn stream_chat(
         url = %url,
         model = %model,
         message_count = messages.len(),
+        tool_count = tools.as_ref().map_or(0, Vec::len),
         reasoning = reasoning.as_str(),
         body_bytes = payload_bytes.len(),
         "Starting chat completion stream"
@@ -342,6 +458,7 @@ pub async fn stream_chat(
     let mut framer = SseFramer::new();
     let mut entered_thinking = false;
     let mut entered_streaming = false;
+    let mut tool_builders: BTreeMap<usize, RawToolCallBuilder> = BTreeMap::new();
 
     loop {
         tokio::select! {
@@ -354,10 +471,10 @@ pub async fn stream_chat(
                 match next_chunk {
                     Some(Ok(bytes)) => {
                         for frame in framer.push(&bytes) {
-                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &tx).await {
+                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &mut tool_builders, &tx).await {
                                 FrameOutcome::Continue => {}
                                 FrameOutcome::Done => {
-                                    let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                                    finish_stream(tool_builders, &tx).await;
                                     return;
                                 }
                                 FrameOutcome::Failed(err) => {
@@ -374,10 +491,10 @@ pub async fn stream_chat(
                     }
                     None => {
                         for frame in framer.flush() {
-                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &tx).await {
+                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &mut tool_builders, &tx).await {
                                 FrameOutcome::Continue => {}
                                 FrameOutcome::Done => {
-                                    let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                                    finish_stream(tool_builders, &tx).await;
                                     return;
                                 }
                                 FrameOutcome::Failed(err) => {
@@ -386,7 +503,7 @@ pub async fn stream_chat(
                                 }
                             }
                         }
-                        let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+                        finish_stream(tool_builders, &tx).await;
                         return;
                     }
                 }
@@ -479,10 +596,89 @@ pub async fn generate_title(
     }
 }
 
+#[derive(Default)]
+struct RawToolCallBuilder {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+    extra_content: Option<Value>,
+}
+
+impl RawToolCallBuilder {
+    fn apply(&mut self, delta: ToolCallDelta) {
+        if self.id.is_none() {
+            self.id = delta.id;
+        }
+        if self.name.is_none() {
+            self.name = delta.name;
+        }
+        if let Some(args) = delta.arguments_delta {
+            self.arguments.push_str(&args);
+        }
+        if let Some(extra) = delta.extra_content.filter(|v| !v.is_null()) {
+            merge_extra_content(&mut self.extra_content, extra);
+        }
+    }
+
+    fn build(self) -> RawToolCall {
+        let id = self.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            let simple = Uuid::new_v4().simple().to_string();
+            format!("call_{}", &simple[..12])
+        });
+        RawToolCall {
+            id,
+            name: self.name.unwrap_or_default(),
+            arguments: self.arguments,
+            extra_content: self.extra_content,
+        }
+    }
+}
+
+fn merge_json_values(target: &mut Value, incoming: Value) {
+    match (target, incoming) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (k, v) in src {
+                if let Some(existing) = dst.get_mut(&k) {
+                    merge_json_values(existing, v);
+                } else {
+                    dst.insert(k, v);
+                }
+            }
+        }
+        (dst, src) => {
+            *dst = src;
+        }
+    }
+}
+
+fn merge_extra_content(slot: &mut Option<Value>, incoming: Value) {
+    match slot {
+        Some(existing) => merge_json_values(existing, incoming),
+        None => *slot = Some(incoming),
+    }
+}
+
+async fn finish_stream(
+    tool_builders: BTreeMap<usize, RawToolCallBuilder>,
+    tx: &mpsc::Sender<LlmStreamEvent>,
+) {
+    if !tool_builders.is_empty() {
+        let calls: Vec<RawToolCall> = tool_builders
+            .into_values()
+            .map(RawToolCallBuilder::build)
+            .collect();
+        if tx.send(LlmStreamEvent::ToolCallsReady(calls)).await.is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(LlmStreamEvent::Finished { stopped: false }).await;
+}
+
 async fn process_frame(
     frame: &str,
     entered_thinking: &mut bool,
     entered_streaming: &mut bool,
+    tool_builders: &mut BTreeMap<usize, RawToolCallBuilder>,
     tx: &mpsc::Sender<LlmStreamEvent>,
 ) -> FrameOutcome {
     let delta = match parse_openai_chunk(frame) {
@@ -529,6 +725,13 @@ async fn process_frame(
         {
             return FrameOutcome::Done;
         }
+    }
+
+    for tc_delta in delta.tool_calls {
+        tool_builders
+            .entry(tc_delta.index)
+            .or_default()
+            .apply(tc_delta);
     }
 
     FrameOutcome::Continue
@@ -720,10 +923,7 @@ mod tests {
             .expect("http client");
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let messages = vec![LlmMessage {
-            role: "user".to_string(),
-            content: "hello".to_string(),
-        }];
+        let messages = vec![LlmMessage::user("hello")];
 
         let started = Instant::now();
         tokio::spawn(stream_chat(
@@ -826,5 +1026,265 @@ mod tests {
             Ok(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
         ));
         assert!(large_stream.next().await.is_none());
+    }
+
+    #[test]
+    fn llm_message_constructors_and_extra_content_echo() {
+        let sys = serde_json::to_value(LlmMessage::system("sys prompt")).expect("serialize");
+        assert_eq!(sys, serde_json::json!({"role": "system", "content": "sys prompt"}));
+
+        let usr = serde_json::to_value(LlmMessage::user("hi")).expect("serialize");
+        assert_eq!(usr, serde_json::json!({"role": "user", "content": "hi"}));
+
+        let asst = serde_json::to_value(LlmMessage::assistant("ok")).expect("serialize");
+        assert_eq!(asst, serde_json::json!({"role": "assistant", "content": "ok"}));
+
+        let call_with_extra = RawToolCall {
+            id: "call_1".to_string(),
+            name: "Read_File".to_string(),
+            arguments: "{\"path\":\"a.txt\"}".to_string(),
+            extra_content: Some(serde_json::json!({"google": {"thought_signature": "sig_xyz"}})),
+        };
+        let call_plain = RawToolCall {
+            id: "call_2".to_string(),
+            name: "Powershell".to_string(),
+            arguments: "{\"command\":\"ls\"}".to_string(),
+            extra_content: None,
+        };
+
+        let asst_tools_empty_content = serde_json::to_value(LlmMessage::assistant_with_tools(
+            Some(String::new()),
+            std::slice::from_ref(&call_with_extra),
+        ))
+        .expect("serialize");
+        assert_eq!(
+            asst_tools_empty_content,
+            serde_json::json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "Read_File",
+                        "arguments": "{\"path\":\"a.txt\"}"
+                    },
+                    "extra_content": {"google": {"thought_signature": "sig_xyz"}}
+                }]
+            })
+        );
+
+        let asst_tools_with_text = serde_json::to_value(LlmMessage::assistant_with_tools(
+            Some("Checking now".to_string()),
+            &[call_plain],
+        ))
+        .expect("serialize");
+        assert_eq!(
+            asst_tools_with_text,
+            serde_json::json!({
+                "role": "assistant",
+                "content": "Checking now",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "Powershell",
+                        "arguments": "{\"command\":\"ls\"}"
+                    }
+                }]
+            })
+        );
+
+        let tool_msg =
+            serde_json::to_value(LlmMessage::tool("call_1".to_string(), "file body".to_string()))
+                .expect("serialize");
+        assert_eq!(
+            tool_msg,
+            serde_json::json!({
+                "role": "tool",
+                "content": "file body",
+                "tool_call_id": "call_1"
+            })
+        );
+    }
+
+    #[test]
+    fn build_chat_payload_with_tools_includes_and_omits_tools() {
+        let msgs = vec![LlmMessage::user("hi")];
+        let without = build_chat_payload("gpt-4o", ReasoningLevel::Off, &msgs).expect("payload");
+        let v_without: Value = serde_json::from_slice(&without).expect("json");
+        assert!(v_without.get("tools").is_none());
+        assert!(v_without.get("tool_choice").is_none());
+
+        let empty_tools: Vec<Value> = Vec::new();
+        let with_empty =
+            build_chat_payload_with_tools("gpt-4o", ReasoningLevel::Off, &msgs, Some(&empty_tools))
+                .expect("payload");
+        let v_empty: Value = serde_json::from_slice(&with_empty).expect("json");
+        assert!(v_empty.get("tools").is_none());
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": { "name": "Read_File", "parameters": {"type": "object"} }
+        })];
+        let with_tools =
+            build_chat_payload_with_tools("gpt-4o", ReasoningLevel::High, &msgs, Some(&tools))
+                .expect("payload");
+        let v_tools: Value = serde_json::from_slice(&with_tools).expect("json");
+        assert_eq!(v_tools.get("tools"), Some(&Value::Array(tools)));
+        assert_eq!(
+            v_tools.get("tool_choice").and_then(Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            v_tools.get("reasoning_effort").and_then(Value::as_str),
+            Some("high")
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_with_tools_assembles_deltas_and_preserves_extra_content() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut req_buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            let mut expected_total = None;
+
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read request");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&chunk[..n]);
+
+                if header_end.is_none() {
+                    let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_str = String::from_utf8_lossy(&req_buf[..end]);
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("Content-Length");
+                    expected_total = Some(end + content_len);
+                }
+
+                if expected_total.is_some_and(|total| req_buf.len() >= total) {
+                    break;
+                }
+            }
+
+            let body_start = header_end.expect("header_end");
+            let req_json: Value =
+                serde_json::from_slice(&req_buf[body_start..]).expect("request json");
+            assert_eq!(
+                req_json.get("tool_choice").and_then(Value::as_str),
+                Some("auto")
+            );
+            assert!(req_json.get("tools").and_then(Value::as_array).is_some());
+
+            let sse_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"function\":{\"name\":\"Read_File\",\"arguments\":\"{\\\"path\\\":\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig_gem\"}}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"Cargo.toml\\\"}\"}},{\"index\":1,\"function\":{\"name\":\"Powershell\",\"arguments\":\"{\\\"command\\\":\\\"dir\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            let _ = socket.shutdown().await;
+        });
+
+        let http = Client::builder()
+            .tcp_nodelay(true)
+            .build()
+            .expect("http client");
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "Read_File", "parameters": {"type": "object"}}
+        })];
+
+        tokio::spawn(stream_chat_with_tools(
+            http,
+            format!("http://{addr}"),
+            "key".to_string(),
+            "gemini-2.5-pro".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("read Cargo.toml")],
+            Some(tools),
+            cancel_rx,
+            tx,
+        ));
+
+        let mut events = Vec::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timeout")
+        {
+            let is_done = matches!(ev, LlmStreamEvent::Finished { .. });
+            events.push(ev);
+            if is_done {
+                break;
+            }
+        }
+        server_task.await.expect("server join");
+
+        let ready_pos = events
+            .iter()
+            .position(|e| matches!(e, LlmStreamEvent::ToolCallsReady(_)))
+            .expect("ToolCallsReady present");
+        let finished_pos = events
+            .iter()
+            .position(|e| matches!(e, LlmStreamEvent::Finished { stopped: false }))
+            .expect("Finished present");
+        assert!(
+            ready_pos < finished_pos,
+            "ToolCallsReady must arrive before Finished"
+        );
+
+        let LlmStreamEvent::ToolCallsReady(calls) = &events[ready_pos] else {
+            unreachable!();
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_first");
+        assert_eq!(calls[0].name, "Read_File");
+        assert_eq!(calls[0].arguments, "{\"path\":\"Cargo.toml\"}");
+        assert_eq!(
+            calls[0].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_gem"}}))
+        );
+
+        assert!(calls[1].id.starts_with("call_"));
+        assert_eq!(calls[1].id.len(), 17);
+        assert_eq!(calls[1].name, "Powershell");
+        assert_eq!(calls[1].arguments, "{\"command\":\"dir\"}");
+        assert_eq!(calls[1].extra_content, None);
+
+        let echoed = LlmMessage::assistant_with_tools(None, calls);
+        let echoed_json = serde_json::to_value(echoed).expect("serialize");
+        assert_eq!(
+            echoed_json["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_gem"
+        );
     }
 }

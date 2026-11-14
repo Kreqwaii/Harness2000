@@ -1,6 +1,9 @@
 pub mod chat_stream;
 pub mod chats;
+pub mod events;
+pub mod projects;
 pub mod providers;
+pub mod terminals;
 
 use axum::{
     routing::{get, patch, post},
@@ -15,6 +18,31 @@ use crate::state::AppState;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/events", get(events::stream_events))
+        .route(
+            "/api/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/api/projects/pick-folder",
+            post(projects::pick_project_folder),
+        )
+        .route(
+            "/api/projects/:id",
+            patch(projects::update_project).delete(projects::delete_project),
+        )
+        .route(
+            "/api/terminals",
+            get(terminals::list_terminals),
+        )
+        .route(
+            "/api/terminals/:id",
+            axum::routing::delete(terminals::delete_terminal),
+        )
+        .route(
+            "/api/terminals/:id/stdin",
+            post(terminals::send_terminal_stdin),
+        )
         .route(
             "/api/providers",
             get(providers::list_providers).post(providers::create_provider),

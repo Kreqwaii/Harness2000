@@ -14,6 +14,7 @@ const STAGE_LABELS: Record<StageName, string> = {
   sending_request: 'Sending request',
   waiting_response: 'Waiting for response',
   thinking: 'Thinking',
+  running_tool: 'Running tool',
   streaming: 'Streaming',
 };
 
@@ -22,6 +23,7 @@ const SHORT_STAGE_LABELS: Record<StageName, string> = {
   sending_request: 'Sending',
   waiting_response: 'Waiting',
   thinking: 'Thinking',
+  running_tool: 'Tool',
   streaming: 'Streaming',
 };
 
@@ -50,8 +52,8 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
     return (
       <div className="stage-timer-live" aria-live="polite">
         <div className="stage-timer-pills">
-          {live.completedStages.map((stageItem) => (
-            <span key={stageItem.stage} className="stage-pill stage-pill-done">
+          {live.completedStages.map((stageItem, idx) => (
+            <span key={`${stageItem.stage}-${idx}`} className="stage-pill stage-pill-done">
               <CheckCircle2 size={12} aria-hidden="true" />
               <span>{stageItem.label || STAGE_LABELS[stageItem.stage]}</span>
               <span className="stage-time tabular-nums">
@@ -92,7 +94,7 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
         <span className="timings-stages">
           {timings.stages.map((stageItem, idx) => (
             <span
-              key={stageItem.stage}
+              key={`${stageItem.stage}-${idx}`}
               className="timings-stage-item"
               title={`${stageItem.label || STAGE_LABELS[stageItem.stage]}: ${formatSeconds(stageItem.duration_ms)}`}
             >

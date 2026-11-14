@@ -5,6 +5,7 @@ export type StageName =
   | 'sending_request'
   | 'waiting_response'
   | 'thinking'
+  | 'running_tool'
   | 'streaming';
 
 export interface StageTiming {
@@ -16,6 +17,27 @@ export interface StageTiming {
 export interface TurnTimings {
   stages: StageTiming[];
   total_ms: number;
+}
+
+export type TurnBlock =
+  | { type: 'thinking'; content: string }
+  | { type: 'content'; content: string }
+  | {
+      type: 'tool_call';
+      id: string;
+      name: string;
+      summary: string;
+      arguments: string;
+      result?: string | null;
+      is_error: boolean;
+      duration_ms?: number | null;
+    };
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  created_at: string;
 }
 
 export interface Provider {
@@ -43,6 +65,7 @@ export interface UpdateProviderRequest {
 export interface ChatSummary {
   id: string;
   title: string;
+  project_id: string | null;
   provider_id: string | null;
   model: string;
   reasoning: ReasoningLevel;
@@ -52,6 +75,7 @@ export interface ChatSummary {
 }
 
 export interface CreateChatRequest {
+  project_id?: string | null;
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
@@ -59,6 +83,7 @@ export interface CreateChatRequest {
 
 export interface UpdateChatRequest {
   title?: string;
+  project_id?: string | null;
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
@@ -71,6 +96,8 @@ export interface Message {
   role: 'user' | 'assistant';
   thinking: string;
   content: string;
+  blocks: TurnBlock[];
+  wakeup_source?: string | null;
   timings: TurnTimings | null;
   stopped: boolean;
   created_at: string;
@@ -93,6 +120,36 @@ export interface RewindResponse {
   messages: Message[];
 }
 
+export type TerminalStatus = 'running' | 'exited' | 'killed';
+
+export interface TerminalSummary {
+  id: string;
+  chat_id: string;
+  command: string;
+  cwd: string;
+  pid: number;
+  status: TerminalStatus;
+  exit_code: number | null;
+  wake_on_exit: boolean;
+  output_tail: string;
+  started_at: string;
+  duration_ms: number | null;
+}
+
+export type LiveTurnBlock =
+  | { type: 'thinking'; targetContent: string; displayedContent: string }
+  | { type: 'content'; targetContent: string; displayedContent: string }
+  | {
+      type: 'tool_call';
+      id: string;
+      name: string;
+      summary: string;
+      arguments: string;
+      result: string | null;
+      is_error: boolean;
+      duration_ms: number | null;
+    };
+
 export interface LiveStreamState {
   activeStage: StageName | null;
   stageStartedAtMs: number;
@@ -102,6 +159,7 @@ export interface LiveStreamState {
   displayedThinking: string;
   targetContent: string;
   displayedContent: string;
+  blocks: LiveTurnBlock[];
   isFinishing: boolean;
 }
 
@@ -117,6 +175,20 @@ export interface SseStagePayload {
 
 export interface SseDeltaPayload {
   delta: string;
+}
+
+export interface SseToolCallStartPayload {
+  id: string;
+  name: string;
+  summary: string;
+  arguments: string;
+}
+
+export interface SseToolCallResultPayload {
+  id: string;
+  result: string;
+  is_error: boolean;
+  duration_ms: number;
 }
 
 export interface SseTitleUpdatedPayload {
@@ -136,11 +208,20 @@ export interface SseErrorPayload {
   timings?: TurnTimings;
 }
 
+export interface SseWakeupTurnEventPayload {
+  chat_id: string;
+  run_id: string;
+  event: string;
+  data: unknown;
+}
+
 export type SseEvent =
   | { event: 'user_saved'; data: SseUserSavedPayload }
   | { event: 'stage'; data: SseStagePayload }
   | { event: 'thinking'; data: SseDeltaPayload }
   | { event: 'content'; data: SseDeltaPayload }
+  | { event: 'tool_call_start'; data: SseToolCallStartPayload }
+  | { event: 'tool_call_result'; data: SseToolCallResultPayload }
   | { event: 'title_updated'; data: SseTitleUpdatedPayload }
   | { event: 'done'; data: SseDonePayload }
   | { event: 'error'; data: SseErrorPayload };

@@ -1,15 +1,32 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import { Loader2, PanelLeft, Plus, Settings, Trash2 } from 'lucide-react';
-import type { ChatSummary } from '../types';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Loader2,
+  PanelLeftClose,
+  Plus,
+  Settings,
+  Trash2,
+} from 'lucide-react';
+import type { ChatSummary, Project } from '../types';
 
 export interface SidebarProps {
+  projects: Project[];
+  activeProjectId: string | null;
   chats: ChatSummary[];
   activeChatId: string | null;
   liveChatIds: Set<string>;
   collapsed: boolean;
   onToggleCollapse: () => void;
-  onNewChat: () => void;
+  onNewChat: (projectId?: string | null) => void;
   onSelectChat: (id: string) => void;
+  onSelectProject: (id: string | null) => void;
+  onCreateProject: (path: string) => Promise<void> | void;
+  onPickProjectFolder: () => Promise<void> | void;
+  onDeleteProject: (id: string) => void;
   onRenameChat: (id: string, title: string) => void;
   onDeleteChat: (id: string) => void;
   onOpenSettings: () => void;
@@ -42,7 +59,133 @@ function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   return `${diffDays}d`;
 }
 
+interface ChatItemRowProps {
+  chat: ChatSummary;
+  isActive: boolean;
+  isGenerating: boolean;
+  isEditing: boolean;
+  collapsed: boolean;
+  nowMs: number;
+  editingTitle: string;
+  editInputRef: React.RefObject<HTMLInputElement | null>;
+  onSelectChat: (id: string) => void;
+  onStartRename: (chat: ChatSummary) => void;
+  onEditingTitleChange: (title: string) => void;
+  onCommitRename: (chat: ChatSummary) => void;
+  onCancelRename: () => void;
+  onPrepareDeleteDuringEdit: () => void;
+  onDeleteChat: (id: string) => void;
+}
+
+const ChatItemRow = memo(function ChatItemRow({
+  chat,
+  isActive,
+  isGenerating,
+  isEditing,
+  collapsed,
+  nowMs,
+  editingTitle,
+  editInputRef,
+  onSelectChat,
+  onStartRename,
+  onEditingTitleChange,
+  onCommitRename,
+  onCancelRename,
+  onPrepareDeleteDuringEdit,
+  onDeleteChat,
+}: ChatItemRowProps) {
+  const displayTitle = chat.title.trim() || 'New Chat';
+  const relativeAge = formatRelativeAge(chat.updated_at || chat.created_at, nowMs);
+
+  return (
+    <div
+      role="listitem"
+      className={`chat-item${isActive ? ' active' : ''}`}
+      tabIndex={collapsed ? -1 : 0}
+      aria-current={isActive ? 'page' : undefined}
+      onClick={() => {
+        if (!isEditing) {
+          onSelectChat(chat.id);
+        }
+      }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onStartRename(chat);
+      }}
+      onKeyDown={(e) => {
+        if (isEditing) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelectChat(chat.id);
+        }
+      }}
+    >
+      {isEditing ? (
+        <input
+          ref={editInputRef}
+          type="text"
+          className="chat-item-rename-input"
+          value={editingTitle}
+          aria-label="Rename chat"
+          onChange={(e) => onEditingTitleChange(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onBlur={() => onCommitRename(chat)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onCommitRename(chat);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              onCancelRename();
+            }
+          }}
+        />
+      ) : (
+        <span className="chat-item-title" title={displayTitle}>
+          {displayTitle}
+        </span>
+      )}
+
+      <div className="chat-item-meta">
+        {isGenerating ? (
+          <Loader2
+            size={14}
+            className="chat-item-spinner animate-spin"
+            aria-label="Generating"
+          />
+        ) : (
+          <span className="chat-item-age">{relativeAge}</span>
+        )}
+
+        <button
+          type="button"
+          className="chat-delete-btn"
+          title="Delete chat"
+          aria-label={`Delete ${displayTitle}`}
+          tabIndex={collapsed ? -1 : undefined}
+          onMouseDown={() => {
+            if (isEditing) {
+              onPrepareDeleteDuringEdit();
+            }
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDeleteChat(chat.id);
+          }}
+        >
+          <Trash2 size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export const Sidebar = memo(function Sidebar({
+  projects,
+  activeProjectId,
   chats,
   activeChatId,
   liveChatIds,
@@ -50,6 +193,10 @@ export const Sidebar = memo(function Sidebar({
   onToggleCollapse,
   onNewChat,
   onSelectChat,
+  onSelectProject,
+  onCreateProject,
+  onPickProjectFolder,
+  onDeleteProject,
   onRenameChat,
   onDeleteChat,
   onOpenSettings,
@@ -57,8 +204,14 @@ export const Sidebar = memo(function Sidebar({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [showAddProject, setShowAddProject] = useState(false);
+  const [newProjectPath, setNewProjectPath] = useState('');
+
   const editInputRef = useRef<HTMLInputElement | null>(null);
+  const projectInputRef = useRef<HTMLInputElement | null>(null);
   const cancelEditRef = useRef(false);
+  const knownProjectIdsRef = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -75,6 +228,58 @@ export const Sidebar = memo(function Sidebar({
     editInputRef.current?.focus();
     editInputRef.current?.select();
   }, [editingChatId, collapsed]);
+
+  useEffect(() => {
+    if (!showAddProject || collapsed) return;
+    projectInputRef.current?.focus();
+  }, [showAddProject, collapsed]);
+
+  useEffect(() => {
+    if (knownProjectIdsRef.current === null) {
+      knownProjectIdsRef.current = new Set(projects.map((p) => p.id));
+      return;
+    }
+
+    const addedIds: string[] = [];
+    for (const p of projects) {
+      if (!knownProjectIdsRef.current.has(p.id)) {
+        addedIds.push(p.id);
+      }
+      knownProjectIdsRef.current.add(p.id);
+    }
+
+    if (addedIds.length > 0) {
+      setExpandedProjects((prev) => {
+        const next = { ...prev };
+        for (const id of addedIds) {
+          next[id] = true;
+        }
+        return next;
+      });
+      setShowAddProject(false);
+      setNewProjectPath('');
+    }
+  }, [projects]);
+
+  const { chatsByProject, standaloneChats } = useMemo(() => {
+    const grouped = new Map<string, ChatSummary[]>();
+    const standalone: ChatSummary[] = [];
+
+    for (const chat of chats) {
+      if (chat.project_id) {
+        const bucket = grouped.get(chat.project_id);
+        if (bucket) {
+          bucket.push(chat);
+        } else {
+          grouped.set(chat.project_id, [chat]);
+        }
+      } else {
+        standalone.push(chat);
+      }
+    }
+
+    return { chatsByProject: grouped, standaloneChats: standalone };
+  }, [chats]);
 
   const startRename = (chat: ChatSummary) => {
     cancelEditRef.current = false;
@@ -103,6 +308,57 @@ export const Sidebar = memo(function Sidebar({
     setEditingChatId(null);
   };
 
+  const handlePrepareDeleteDuringEdit = () => {
+    cancelEditRef.current = true;
+  };
+
+  const handleDeleteChatRow = (id: string) => {
+    setEditingChatId(null);
+    onDeleteChat(id);
+  };
+
+  const handleSubmitNewProject = () => {
+    const trimmed = newProjectPath.trim();
+    if (!trimmed) return;
+    void Promise.resolve(onCreateProject(trimmed))
+      .then(() => {
+        setNewProjectPath('');
+        setShowAddProject(false);
+      })
+      .catch(() => {
+        // Error state is handled by the caller
+      });
+  };
+
+  const handleToggleProject = (project: Project, hasChats: boolean) => {
+    setExpandedProjects((prev) => {
+      const current = prev[project.id] ?? (project.id === activeProjectId || hasChats);
+      return { ...prev, [project.id]: !current };
+    });
+    onSelectProject(project.id);
+  };
+
+  const renderChatRow = (chat: ChatSummary) => (
+    <ChatItemRow
+      key={chat.id}
+      chat={chat}
+      isActive={chat.id === activeChatId}
+      isGenerating={liveChatIds.has(chat.id) || chat.status === 'generating'}
+      isEditing={!collapsed && editingChatId === chat.id}
+      collapsed={collapsed}
+      nowMs={nowMs}
+      editingTitle={editingTitle}
+      editInputRef={editInputRef}
+      onSelectChat={onSelectChat}
+      onStartRename={startRename}
+      onEditingTitleChange={setEditingTitle}
+      onCommitRename={commitRename}
+      onCancelRename={cancelRename}
+      onPrepareDeleteDuringEdit={handlePrepareDeleteDuringEdit}
+      onDeleteChat={handleDeleteChatRow}
+    />
+  );
+
   return (
     <aside
       className={`sidebar${collapsed ? ' collapsed' : ''}`}
@@ -114,7 +370,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             className="new-chat-btn"
-            onClick={onNewChat}
+            onClick={() => onNewChat(activeProjectId)}
             tabIndex={collapsed ? -1 : undefined}
           >
             <Plus size={15} strokeWidth={2} aria-hidden="true" />
@@ -128,116 +384,157 @@ export const Sidebar = memo(function Sidebar({
             aria-label="Hide sidebar"
             tabIndex={collapsed ? -1 : undefined}
           >
-            <PanelLeft size={16} aria-hidden="true" />
+            <PanelLeftClose size={16} aria-hidden="true" />
           </button>
         </div>
 
-        <div className="sidebar-section-label">Chats</div>
+        <div className="chat-list">
+          <div className="sidebar-section-header">
+            <span className="sidebar-section-title">Projects</span>
+            <button
+              type="button"
+              className="sidebar-icon-btn"
+              onClick={() => setShowAddProject((open) => !open)}
+              title="Add project"
+              aria-label="Add project"
+              aria-expanded={showAddProject}
+              tabIndex={collapsed ? -1 : undefined}
+            >
+              <FolderPlus size={14} aria-hidden="true" />
+            </button>
+          </div>
 
-        <div className="chat-list" role="list">
-          {chats.length === 0 ? (
-            <div className="chat-list-empty">No chats yet</div>
-          ) : (
-            chats.map((chat) => {
-              const isActive = chat.id === activeChatId;
-              const isGenerating =
-                liveChatIds.has(chat.id) || chat.status === 'generating';
-              const displayTitle = chat.title.trim() || 'New Chat';
-              const relativeAge = formatRelativeAge(
-                chat.updated_at || chat.created_at,
-                nowMs,
-              );
+          {showAddProject && (
+            <div className="project-add-box">
+              <input
+                ref={projectInputRef}
+                type="text"
+                className="project-path-input"
+                placeholder="Paste folder path..."
+                aria-label="Project folder path"
+                value={newProjectPath}
+                tabIndex={collapsed ? -1 : undefined}
+                onChange={(e) => setNewProjectPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSubmitNewProject();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setNewProjectPath('');
+                    setShowAddProject(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="sidebar-icon-btn"
+                onClick={() => {
+                  void Promise.resolve(onPickProjectFolder()).catch(() => {
+                    // Error state is handled by the caller
+                  });
+                }}
+                title="Browse folder"
+                aria-label="Browse folder"
+                tabIndex={collapsed ? -1 : undefined}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
-              const isEditing = !collapsed && editingChatId === chat.id;
+          {projects.map((project) => {
+            const projectChats = chatsByProject.get(project.id) ?? [];
+            const isSelected = project.id === activeProjectId;
+            const isExpanded =
+              expandedProjects[project.id] ?? (isSelected || projectChats.length > 0);
 
-              return (
+            return (
+              <div key={project.id} className="project-group">
                 <div
-                  key={chat.id}
-                  role="listitem"
-                  className={`chat-item${isActive ? ' active' : ''}`}
+                  role="button"
+                  className={`project-row${isSelected ? ' selected' : ''}`}
                   tabIndex={collapsed ? -1 : 0}
-                  aria-current={isActive ? 'page' : undefined}
-                  onClick={() => {
-                    if (!isEditing) {
-                      onSelectChat(chat.id);
-                    }
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    startRename(chat);
-                  }}
+                  aria-expanded={isExpanded}
+                  aria-current={isSelected ? 'true' : undefined}
+                  title={project.path}
+                  onClick={() => handleToggleProject(project, projectChats.length > 0)}
                   onKeyDown={(e) => {
-                    if (isEditing) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      onSelectChat(chat.id);
+                      handleToggleProject(project, projectChats.length > 0);
                     }
                   }}
                 >
-                  {isEditing ? (
-                    <input
-                      ref={editInputRef}
-                      type="text"
-                      className="chat-item-rename-input"
-                      value={editingTitle}
-                      aria-label="Rename chat"
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      onClick={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => e.stopPropagation()}
-                      onBlur={() => commitRename(chat)}
-                      onKeyDown={(e) => {
-                        e.stopPropagation();
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          commitRename(chat);
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          cancelRename();
-                        }
-                      }}
-                    />
-                  ) : (
-                    <span className="chat-item-title" title={displayTitle}>
-                      {displayTitle}
-                    </span>
-                  )}
+                  <span className="project-row-chevron" aria-hidden="true">
+                    {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </span>
+                  <span className="project-row-icon" aria-hidden="true">
+                    {isExpanded ? <FolderOpen size={14} /> : <Folder size={14} />}
+                  </span>
+                  <span className="project-row-name">{project.name}</span>
 
-                  <div className="chat-item-meta">
-                    {isGenerating ? (
-                      <Loader2
-                        size={14}
-                        className="chat-item-spinner animate-spin"
-                        aria-label="Generating"
-                      />
-                    ) : (
-                      <span className="chat-item-age">{relativeAge}</span>
-                    )}
-
+                  <div className="project-row-actions">
                     <button
                       type="button"
-                      className="chat-delete-btn"
-                      title="Delete chat"
-                      aria-label={`Delete ${displayTitle}`}
+                      className="sidebar-icon-btn"
+                      title="New chat in project"
+                      aria-label={`New chat in ${project.name}`}
                       tabIndex={collapsed ? -1 : undefined}
-                      onMouseDown={() => {
-                        if (isEditing) {
-                          cancelEditRef.current = true;
-                        }
-                      }}
-                      onDoubleClick={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setEditingChatId(null);
-                        onDeleteChat(chat.id);
+                        setExpandedProjects((prev) => ({ ...prev, [project.id]: true }));
+                        onNewChat(project.id);
                       }}
                     >
-                      <Trash2 size={14} aria-hidden="true" />
+                      <Plus size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="sidebar-icon-btn project-delete-btn"
+                      title="Remove project"
+                      aria-label={`Remove ${project.name}`}
+                      tabIndex={collapsed ? -1 : undefined}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteProject(project.id);
+                      }}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
                     </button>
                   </div>
                 </div>
-              );
-            })
-          )}
+
+                {isExpanded && projectChats.length > 0 && (
+                  <div className="project-chats" role="list">
+                    {projectChats.map(renderChatRow)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          <div className="sidebar-section-header">
+            <span className="sidebar-section-title">Chats</span>
+            <button
+              type="button"
+              className="sidebar-icon-btn"
+              onClick={() => onNewChat(null)}
+              title="New chat"
+              aria-label="New standalone chat"
+              tabIndex={collapsed ? -1 : undefined}
+            >
+              <Plus size={14} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="standalone-chats" role="list">
+            {standaloneChats.length === 0 ? (
+              <div className="chat-list-empty">No chats yet</div>
+            ) : (
+              standaloneChats.map(renderChatRow)
+            )}
+          </div>
         </div>
 
         <div className="sidebar-footer">
