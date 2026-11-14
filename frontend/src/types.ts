@@ -122,6 +122,14 @@ export interface LightboxImage {
   alt: string;
 }
 
+export type MessageSegment =
+  | { type: 'text'; text: string }
+  | { type: 'quote'; text: string };
+
+export type ComposerSegment =
+  | { type: 'text'; text: string }
+  | { type: 'quote'; id: string; text: string };
+
 export interface Message {
   id: string;
   chat_id: string;
@@ -129,6 +137,7 @@ export interface Message {
   role: 'user' | 'assistant';
   thinking: string;
   content: string;
+  segments?: MessageSegment[];
   images?: MessageImage[];
   blocks: TurnBlock[];
   wakeup_source?: string | null;
@@ -137,13 +146,28 @@ export interface Message {
   created_at: string;
 }
 
+export interface LiveTurnSnapshot {
+  chat_id: string;
+  run_id: string;
+  last_seq: number;
+  active_stage: StageName;
+  completed_stages: StageTiming[];
+  stage_elapsed_ms: number;
+  total_elapsed_ms: number;
+  thinking: string;
+  content: string;
+  blocks: TurnBlock[];
+}
+
 export interface ChatDetailResponse {
   chat: ChatSummary;
   messages: Message[];
+  live_turn?: LiveTurnSnapshot | null;
 }
 
 export interface SendMessageRequest {
   content: string;
+  segments?: MessageSegment[];
   images?: SendMessageImageRequest[];
   provider_id?: string | null;
   model?: string;
@@ -152,6 +176,7 @@ export interface SendMessageRequest {
 
 export interface RewindResponse {
   restored_text: string;
+  restored_segments?: MessageSegment[];
   restored_images?: RestoredImage[];
   messages: Message[];
 }
@@ -246,11 +271,19 @@ export interface SseErrorPayload {
   timings?: TurnTimings;
 }
 
-export interface SseWakeupTurnEventPayload {
+export interface SseScopedTurnEventPayload {
   chat_id: string;
   run_id: string;
+  seq?: number;
   event: string;
   data: unknown;
+}
+
+export type SseWakeupTurnEventPayload = SseScopedTurnEventPayload;
+export type SseTurnEventPayload = SseScopedTurnEventPayload;
+
+export interface SseActiveTurnsSyncPayload {
+  turns: LiveTurnSnapshot[];
 }
 
 export type SseEvent =

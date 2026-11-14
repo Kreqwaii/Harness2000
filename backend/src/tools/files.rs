@@ -271,7 +271,7 @@ async fn atomic_write_bytes(
     Ok(())
 }
 
-fn decode_file_bytes(bytes: &[u8], display_path: &str) -> Result<String, String> {
+pub(crate) fn decode_file_bytes(bytes: &[u8], display_path: &str) -> Result<String, String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return decode_utf16(&bytes[2..], true, display_path);
     }

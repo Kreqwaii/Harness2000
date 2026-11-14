@@ -112,6 +112,47 @@ pub enum TurnBlock {
     },
 }
 
+/// Appends a thinking or content text delta into chronological turn blocks, merging matching adjacent blocks.
+pub fn append_turn_text_block(blocks: &mut Vec<TurnBlock>, is_thinking: bool, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if is_thinking {
+        if let Some(TurnBlock::Thinking { content }) = blocks.last_mut() {
+            content.push_str(delta);
+            return;
+        }
+        blocks.push(TurnBlock::Thinking {
+            content: delta.to_string(),
+        });
+    } else {
+        if let Some(TurnBlock::Content { content }) = blocks.last_mut() {
+            content.push_str(delta);
+            return;
+        }
+        blocks.push(TurnBlock::Content {
+            content: delta.to_string(),
+        });
+    }
+}
+
+/// In-memory snapshot of an actively generating assistant turn for reconnect and reload hydration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTurnSnapshot {
+    pub chat_id: String,
+    pub run_id: String,
+    pub last_seq: u64,
+    #[serde(skip)]
+    pub after_seq: Option<i64>,
+    pub active_stage: StageName,
+    pub completed_stages: Vec<StageTiming>,
+    pub stage_elapsed_ms: u64,
+    pub total_elapsed_ms: u64,
+    pub thinking: String,
+    pub content: String,
+    pub blocks: Vec<TurnBlock>,
+}
+
 /// Raw provider database row including the unmasked API key.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ProviderRecord {
@@ -214,6 +255,191 @@ pub struct UpdateChatRequest {
     pub reasoning: Option<ReasoningLevel>,
 }
 
+/// Ordered inline segment within a user prompt (plain text or quoted excerpt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageSegment {
+    Text { text: String },
+    Quote { text: String },
+}
+
+const TITLE_QUOTE_PREVIEW_CHARS: usize = 120;
+
+fn needs_space_before_quote_marker(prev_char: char) -> bool {
+    !prev_char.is_whitespace() && !matches!(prev_char, '(' | '[' | '{' | '"' | '\'' | '«')
+}
+
+fn needs_space_after_quote_marker(next_char: char) -> bool {
+    !next_char.is_whitespace()
+        && !matches!(
+            next_char,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '»'
+        )
+}
+
+/// Normalizes inline user prompt segments by collapsing CRLF, merging adjacent text,
+/// dropping blank quotes, and trimming outer whitespace while keeping internal spacing.
+pub fn normalize_message_segments(segments: &[MessageSegment]) -> Vec<MessageSegment> {
+    let mut merged: Vec<MessageSegment> = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        match seg {
+            MessageSegment::Text { text } => {
+                let normalized = text.replace("\r\n", "\n");
+                if normalized.is_empty() {
+                    continue;
+                }
+                if let Some(MessageSegment::Text { text: prev }) = merged.last_mut() {
+                    prev.push_str(&normalized);
+                } else {
+                    merged.push(MessageSegment::Text { text: normalized });
+                }
+            }
+            MessageSegment::Quote { text } => {
+                let normalized = text.replace("\r\n", "\n");
+                let trimmed = normalized.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                merged.push(MessageSegment::Quote {
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    while let Some(MessageSegment::Text { text }) = merged.first_mut() {
+        let trimmed = text.trim_start().to_string();
+        if trimmed.is_empty() {
+            merged.remove(0);
+        } else {
+            *text = trimmed;
+            break;
+        }
+    }
+
+    while let Some(MessageSegment::Text { text }) = merged.last_mut() {
+        let trimmed = text.trim_end().to_string();
+        if trimmed.is_empty() {
+            merged.pop();
+        } else {
+            *text = trimmed;
+            break;
+        }
+    }
+
+    merged
+}
+
+/// Returns `true` when `segments` contains at least one non-empty quoted excerpt.
+pub fn has_quote_segments(segments: &[MessageSegment]) -> bool {
+    segments
+        .iter()
+        .any(|seg| matches!(seg, MessageSegment::Quote { text } if !text.trim().is_empty()))
+}
+
+/// Formats inline text and quoted excerpts into a clear prompt string for LLM context.
+pub fn format_segments_for_llm(segments: &[MessageSegment]) -> String {
+    let normalized = normalize_message_segments(segments);
+    let mut inline = String::new();
+    let mut quotes: Vec<String> = Vec::new();
+    let mut ended_with_quote = false;
+
+    for seg in normalized {
+        match seg {
+            MessageSegment::Text { text } => {
+                if ended_with_quote {
+                    if let Some(first_ch) = text.chars().next() {
+                        if needs_space_after_quote_marker(first_ch) {
+                            inline.push(' ');
+                        }
+                    }
+                }
+                inline.push_str(&text);
+                ended_with_quote = false;
+            }
+            MessageSegment::Quote { text } => {
+                if let Some(last_ch) = inline.chars().last() {
+                    if needs_space_before_quote_marker(last_ch) {
+                        inline.push(' ');
+                    }
+                }
+                quotes.push(text);
+                inline.push_str(&format!("[Quote #{}]", quotes.len()));
+                ended_with_quote = true;
+            }
+        }
+    }
+
+    let body = inline.trim().to_string();
+    if quotes.is_empty() {
+        return body;
+    }
+
+    let mut out = body;
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("Referenced quotes:\n");
+    for (idx, quote) in quotes.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("[Quote #{}]:", idx + 1));
+        for line in quote.split('\n') {
+            out.push('\n');
+            if line.is_empty() {
+                out.push('>');
+            } else {
+                out.push_str("> ");
+                out.push_str(line);
+            }
+        }
+    }
+    out
+}
+
+/// Formats inline segments into a compact single-block prompt for automatic chat title generation.
+pub fn format_segments_for_title(segments: &[MessageSegment]) -> String {
+    let normalized = normalize_message_segments(segments);
+    let mut out = String::new();
+    let mut ended_with_quote = false;
+
+    for seg in normalized {
+        match seg {
+            MessageSegment::Text { text } => {
+                if ended_with_quote {
+                    if let Some(first_ch) = text.chars().next() {
+                        if needs_space_after_quote_marker(first_ch) {
+                            out.push(' ');
+                        }
+                    }
+                }
+                out.push_str(&text);
+                ended_with_quote = false;
+            }
+            MessageSegment::Quote { text } => {
+                if let Some(last_ch) = out.chars().last() {
+                    if needs_space_before_quote_marker(last_ch) {
+                        out.push(' ');
+                    }
+                }
+                let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut preview: String = collapsed.chars().take(TITLE_QUOTE_PREVIEW_CHARS).collect();
+                if collapsed.chars().count() > TITLE_QUOTE_PREVIEW_CHARS {
+                    preview.push_str("...");
+                }
+                out.push('"');
+                out.push_str(&preview);
+                out.push('"');
+                ended_with_quote = true;
+            }
+        }
+    }
+
+    out.trim().to_string()
+}
+
 /// Image attachment metadata returned on persisted chat messages.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageImageDto {
@@ -233,6 +459,8 @@ pub struct MessageDto {
     pub thinking: String,
     pub content: String,
     #[serde(default)]
+    pub segments: Vec<MessageSegment>,
+    #[serde(default)]
     pub images: Vec<MessageImageDto>,
     #[serde(default)]
     pub blocks: Vec<TurnBlock>,
@@ -243,11 +471,13 @@ pub struct MessageDto {
     pub created_at: String,
 }
 
-/// Full chat response combining chat metadata and ordered messages.
+/// Full chat response combining chat metadata, ordered messages, and any live active turn snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatDetailResponse {
     pub chat: ChatSummary,
     pub messages: Vec<MessageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_turn: Option<LiveTurnSnapshot>,
 }
 
 /// Base64-encoded image attachment included in a send-message request.
@@ -264,6 +494,8 @@ pub struct SendMessageImageRequest {
 pub struct SendMessageRequest {
     #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub segments: Vec<MessageSegment>,
     #[serde(default)]
     pub images: Vec<SendMessageImageRequest>,
     pub provider_id: Option<String>,
@@ -289,6 +521,8 @@ pub struct RestoredImageDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindResponse {
     pub restored_text: String,
+    #[serde(default)]
+    pub restored_segments: Vec<MessageSegment>,
     #[serde(default)]
     pub restored_images: Vec<RestoredImageDto>,
     pub messages: Vec<MessageDto>,
@@ -325,16 +559,28 @@ pub struct TerminalStdinRequest {
     pub input: String,
 }
 
-/// Server-sent global event streamed to connected clients outside a specific turn.
+/// Server-sent global event streamed to connected clients.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum GlobalEvent {
     TerminalUpdated(TerminalSummaryDto),
     TerminalRemoved { id: String },
     ProjectsChanged,
+    TitleUpdated {
+        chat_id: String,
+        title: String,
+    },
+    TurnEvent {
+        chat_id: String,
+        run_id: String,
+        seq: u64,
+        event: String,
+        data: serde_json::Value,
+    },
     WakeupTurnEvent {
         chat_id: String,
         run_id: String,
+        seq: u64,
         event: String,
         data: serde_json::Value,
     },
@@ -486,16 +732,115 @@ mod tests {
         let wakeup = serde_json::to_value(GlobalEvent::WakeupTurnEvent {
             chat_id: "chat-1".to_string(),
             run_id: "run-1".to_string(),
+            seq: 1,
             event: "delta".to_string(),
             data: serde_json::json!({ "text": "hi" }),
         })
         .expect("serialize wakeup event");
         assert_eq!(wakeup["type"], "wakeup_turn_event");
         assert_eq!(wakeup["data"]["chat_id"], "chat-1");
+        assert_eq!(wakeup["data"]["seq"], 1);
         assert_eq!(wakeup["data"]["event"], "delta");
+
+        let turn_ev = serde_json::to_value(GlobalEvent::TurnEvent {
+            chat_id: "chat-2".to_string(),
+            run_id: "run-2".to_string(),
+            seq: 4,
+            event: "content".to_string(),
+            data: serde_json::json!({ "delta": "ok" }),
+        })
+        .expect("serialize turn event");
+        assert_eq!(turn_ev["type"], "turn_event");
+        assert_eq!(turn_ev["data"]["seq"], 4);
+
+        let title_ev = serde_json::to_value(GlobalEvent::TitleUpdated {
+            chat_id: "chat-2".to_string(),
+            title: "My Chat".to_string(),
+        })
+        .expect("serialize title updated");
+        assert_eq!(title_ev["type"], "title_updated");
 
         let chat_req: CreateChatRequest =
             serde_json::from_value(serde_json::json!({})).expect("deserialize create chat");
         assert_eq!(chat_req.project_id, None);
+    }
+
+    #[test]
+    fn message_segment_normalization_and_llm_formatting() {
+        let segments = vec![
+            MessageSegment::Text {
+                text: "   Explain".to_string(),
+            },
+            MessageSegment::Text {
+                text: " ".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "line 1\r\n\r\nline 2  ".to_string(),
+            },
+            MessageSegment::Text {
+                text: "and".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "   ".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "cargo build --timings".to_string(),
+            },
+            MessageSegment::Text {
+                text: ", please   ".to_string(),
+            },
+        ];
+
+        let normalized = normalize_message_segments(&segments);
+        assert_eq!(
+            normalized,
+            vec![
+                MessageSegment::Text {
+                    text: "Explain ".to_string(),
+                },
+                MessageSegment::Quote {
+                    text: "line 1\n\nline 2".to_string(),
+                },
+                MessageSegment::Text {
+                    text: "and".to_string(),
+                },
+                MessageSegment::Quote {
+                    text: "cargo build --timings".to_string(),
+                },
+                MessageSegment::Text {
+                    text: ", please".to_string(),
+                },
+            ]
+        );
+        assert!(has_quote_segments(&normalized));
+
+        let llm_text = format_segments_for_llm(&normalized);
+        assert_eq!(
+            llm_text,
+            "Explain [Quote #1] and [Quote #2], please\n\nReferenced quotes:\n[Quote #1]:\n> line 1\n>\n> line 2\n\n[Quote #2]:\n> cargo build --timings"
+        );
+
+        let quote_only = normalize_message_segments(&[
+            MessageSegment::Text {
+                text: "  \n ".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "only quote".to_string(),
+            },
+            MessageSegment::Text {
+                text: "  ".to_string(),
+            },
+        ]);
+        assert_eq!(
+            quote_only,
+            vec![MessageSegment::Quote {
+                text: "only quote".to_string(),
+            }]
+        );
+        assert_eq!(
+            format_segments_for_llm(&quote_only),
+            "[Quote #1]\n\nReferenced quotes:\n[Quote #1]:\n> only quote"
+        );
+        assert_eq!(format_segments_for_title(&quote_only), "\"only quote\"");
     }
 }

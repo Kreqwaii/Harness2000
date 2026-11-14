@@ -22,7 +22,7 @@ use axum::{
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -32,10 +32,12 @@ use crate::{
     error::AppError,
     llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
     models::{
-        ChatSummary, GlobalEvent, MessageDto, MessageImageDto, ProviderRecord, SendMessageRequest,
-        StageName, StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
+        append_turn_text_block, format_segments_for_llm, format_segments_for_title,
+        has_quote_segments, normalize_message_segments, ChatSummary, MessageDto, MessageImageDto,
+        MessageSegment, ProviderRecord, SendMessageRequest, StageName, StageTiming, TurnBlock,
+        TurnTimings, UpdateChatRequest,
     },
-    state::{AppState, TurnPermit},
+    state::{AppState, LiveTurnPatch, TurnPermit},
     tools::{self, job_object::default_workspace_dir, terminal::TerminalExitNotice, ToolContext},
 };
 
@@ -51,45 +53,108 @@ struct StageEventPayload<'a> {
     elapsed_total_ms: u64,
 }
 
+struct LiveTurnGuard {
+    state: AppState,
+    chat_id: String,
+    run_id: String,
+}
+
+impl Drop for LiveTurnGuard {
+    fn drop(&mut self) {
+        self.state.clear_live_turn_if_run(&self.chat_id, &self.run_id);
+    }
+}
+
 #[derive(Clone)]
-enum SseSink {
-    Direct(mpsc::Sender<Result<Event, Infallible>>),
-    Broadcast {
-        events_tx: broadcast::Sender<GlobalEvent>,
-        chat_id: String,
-        run_id: String,
-    },
+struct SseSink {
+    state: AppState,
+    chat_id: String,
+    run_id: String,
+    is_wakeup: bool,
+    direct_tx: Option<mpsc::Sender<Result<Event, Infallible>>>,
 }
 
 impl SseSink {
-    async fn send_json<T: Serialize>(&self, event_name: &str, payload: &T) {
-        match self {
-            Self::Direct(tx) => {
-                if let Some(event) = build_sse_event(event_name, payload) {
-                    let _ = tx.send(Ok(event)).await;
-                }
+    fn try_emit_event<T: Serialize>(
+        &self,
+        event_name: &str,
+        payload: &T,
+        patch: LiveTurnPatch<'_>,
+    ) {
+        let data = match serde_json::to_value(payload) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(event = event_name, error = %err, "Failed to serialize SSE payload");
+                return;
             }
-            Self::Broadcast {
-                events_tx,
-                chat_id,
-                run_id,
-            } => match serde_json::to_value(payload) {
-                Ok(data) => {
-                    let _ = events_tx.send(GlobalEvent::WakeupTurnEvent {
-                        chat_id: chat_id.clone(),
-                        run_id: run_id.clone(),
-                        event: event_name.to_string(),
-                        data,
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(
-                        event = event_name,
-                        error = %err,
-                        "Failed to serialize wakeup SSE payload"
-                    );
-                }
-            },
+        };
+        let seq = self.state.record_and_broadcast_turn_event(
+            &self.chat_id,
+            &self.run_id,
+            self.is_wakeup,
+            event_name,
+            data.clone(),
+            patch,
+        );
+        if let Some(ref tx) = self.direct_tx {
+            let sse_id = format!("{}:{seq}", self.run_id);
+            if let Some(event) = build_sse_event(event_name, &data, Some(&sse_id)) {
+                let _ = tx.try_send(Ok(event));
+            }
+        }
+    }
+
+    async fn emit_event<T: Serialize>(
+        &self,
+        event_name: &str,
+        payload: &T,
+        patch: LiveTurnPatch<'_>,
+    ) {
+        let data = match serde_json::to_value(payload) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(event = event_name, error = %err, "Failed to serialize SSE payload");
+                return;
+            }
+        };
+        let seq = self.state.record_and_broadcast_turn_event(
+            &self.chat_id,
+            &self.run_id,
+            self.is_wakeup,
+            event_name,
+            data.clone(),
+            patch,
+        );
+        if let Some(ref tx) = self.direct_tx {
+            let sse_id = format!("{}:{seq}", self.run_id);
+            if let Some(event) = build_sse_event(event_name, &data, Some(&sse_id)) {
+                let _ = tx.send(Ok(event)).await;
+            }
+        }
+    }
+
+    async fn finish_and_emit<T: Serialize>(&self, event_name: &str, payload: &T) {
+        let data = match serde_json::to_value(payload) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(event = event_name, error = %err, "Failed to serialize terminal SSE payload");
+                self.state
+                    .clear_live_turn_if_run(&self.chat_id, &self.run_id);
+                return;
+            }
+        };
+        let seq = self.state.finish_live_turn_and_broadcast(
+            &self.chat_id,
+            &self.run_id,
+            self.is_wakeup,
+            event_name,
+            data.clone(),
+        );
+        if let Some(ref tx) = self.direct_tx {
+            let sse_id = format!("{}:{seq}", self.run_id);
+            if let Some(event) = build_sse_event(event_name, &data, Some(&sse_id)) {
+                let _ = tx.send(Ok(event)).await;
+            }
         }
     }
 }
@@ -174,14 +239,39 @@ enum StepOutcome {
     Aborted,
 }
 
+fn resolve_incoming_prompt(req: &SendMessageRequest) -> (String, String, Option<Vec<MessageSegment>>) {
+    let normalized_segments = normalize_message_segments(&req.segments);
+    if has_quote_segments(&normalized_segments) {
+        let llm_prompt = format_segments_for_llm(&normalized_segments);
+        let title_prompt = format_segments_for_title(&normalized_segments);
+        return (llm_prompt, title_prompt, Some(normalized_segments));
+    }
+
+    let trimmed = if !req.content.trim().is_empty() {
+        req.content.trim().to_string()
+    } else {
+        normalized_segments
+            .into_iter()
+            .filter_map(|seg| match seg {
+                MessageSegment::Text { text } => Some(text),
+                MessageSegment::Quote { .. } => None,
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+
+    (trimmed.clone(), trimmed, None)
+}
+
 /// Validates a user prompt (text and/or images), persists it, and streams the assistant turn over SSE.
 pub async fn send_message(
     State(state): State<AppState>,
     AxumPath(chat_id): AxumPath<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let trimmed_content = req.content.trim().to_string();
-    if trimmed_content.is_empty() && req.images.is_empty() {
+    let (trimmed_content, title_prompt, persisted_segments) = resolve_incoming_prompt(&req);
+    if trimmed_content.is_empty() && persisted_segments.is_none() && req.images.is_empty() {
         return Err(AppError::BadRequest(
             "Message content or images cannot be empty".to_string(),
         ));
@@ -204,7 +294,7 @@ pub async fn send_message(
     let (provider, model) = resolve_provider_and_model(&state.db, &chat).await?;
     let prepared_images = AttachmentStore::prepare_incoming_images(&chat_id, &req.images).await?;
 
-    let title_image_urls: Vec<String> = if trimmed_content.is_empty() && !prepared_images.is_empty() {
+    let title_image_urls: Vec<String> = if title_prompt.is_empty() && !prepared_images.is_empty() {
         prepared_images
             .iter()
             .take(2)
@@ -231,6 +321,7 @@ pub async fn send_message(
         &state.db,
         &chat_id,
         &trimmed_content,
+        persisted_segments.as_deref(),
         &prepared_images,
     )
     .await
@@ -244,9 +335,20 @@ pub async fn send_message(
     };
 
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
-    if let Some(event) = build_sse_event("user_saved", &json!({ "message": user_msg })) {
-        let _ = sse_tx.try_send(Ok(event));
-    }
+    let run_id = Uuid::new_v4().to_string();
+    state.begin_live_turn(&chat_id, &run_id, Some(user_msg.seq));
+    let sink = SseSink {
+        state: state.clone(),
+        chat_id: chat_id.clone(),
+        run_id,
+        is_wakeup: false,
+        direct_tx: Some(sse_tx),
+    };
+    sink.try_emit_event(
+        "user_saved",
+        &json!({ "message": user_msg }),
+        LiveTurnPatch::UserSaved { seq: user_msg.seq },
+    );
 
     tokio::spawn(run_turn_stream(
         state,
@@ -255,9 +357,9 @@ pub async fn send_message(
         provider,
         model,
         user_msg.seq,
-        trimmed_content,
+        title_prompt,
         title_image_urls,
-        SseSink::Direct(sse_tx),
+        sink,
     ));
 
     Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
@@ -325,10 +427,18 @@ pub fn handle_terminal_wakeup_batch(
         }
 
         let run_id = Uuid::new_v4().to_string();
-        let sink = SseSink::Broadcast {
-            events_tx: state.events_tx.clone(),
+        state.begin_live_turn(&chat_id, &run_id, None);
+        let _live_guard = LiveTurnGuard {
+            state: state.clone(),
+            chat_id: chat_id.clone(),
+            run_id: run_id.clone(),
+        };
+        let sink = SseSink {
+            state: state.clone(),
             chat_id: chat_id.clone(),
             run_id,
+            is_wakeup: true,
+            direct_tx: None,
         };
 
         let mut refreshed_seqs = HashSet::new();
@@ -360,13 +470,21 @@ pub fn handle_terminal_wakeup_batch(
             {
                 Ok(wakeup_msg) => {
                     first_wakeup_seq.get_or_insert(wakeup_msg.seq);
-                    sink.send_json("user_saved", &json!({ "message": wakeup_msg }))
-                        .await;
+                    sink.emit_event(
+                        "user_saved",
+                        &json!({ "message": wakeup_msg }),
+                        LiveTurnPatch::UserSaved {
+                            seq: wakeup_msg.seq,
+                        },
+                    )
+                    .await;
                     last_wakeup_text = wakeup_text;
                 }
                 Err(err) => {
                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                     tracing::error!(chat_id = %chat_id, error = %err, "Failed to persist wakeup message");
+                    sink.finish_and_emit("error", &json!({ "message": err.to_string() }))
+                        .await;
                     return;
                 }
             }
@@ -471,10 +589,15 @@ fn build_llm_messages(
                     .iter()
                     .filter_map(|img| image_data_urls.get(&img.id).cloned())
                     .collect();
+                let user_text = if has_quote_segments(&msg.segments) {
+                    format_segments_for_llm(&msg.segments)
+                } else {
+                    msg.content
+                };
                 if !msg_images.is_empty() {
-                    out.push(LlmMessage::user_with_images(&msg.content, &msg_images));
-                } else if !msg.content.trim().is_empty() {
-                    out.push(LlmMessage::user(msg.content));
+                    out.push(LlmMessage::user_with_images(&user_text, &msg_images));
+                } else if !user_text.trim().is_empty() {
+                    out.push(LlmMessage::user(user_text));
                 }
             }
             "assistant" => {
@@ -597,29 +720,6 @@ fn flush_tool_run(
     push_tool_images_message(out, &step_images);
 }
 
-fn append_text_block(blocks: &mut Vec<TurnBlock>, is_thinking: bool, delta: &str) {
-    if delta.is_empty() {
-        return;
-    }
-    if is_thinking {
-        if let Some(TurnBlock::Thinking { content }) = blocks.last_mut() {
-            content.push_str(delta);
-            return;
-        }
-        blocks.push(TurnBlock::Thinking {
-            content: delta.to_string(),
-        });
-    } else {
-        if let Some(TurnBlock::Content { content }) = blocks.last_mut() {
-            content.push_str(delta);
-            return;
-        }
-        blocks.push(TurnBlock::Content {
-            content: delta.to_string(),
-        });
-    }
-}
-
 fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], cwd: &Path) {
     for call in calls {
         let summary = tools::summarize_tool_call(&call.name, &call.arguments, cwd);
@@ -650,6 +750,11 @@ async fn run_turn_stream(
     sink: SseSink,
 ) {
     let chat_id = chat.id.clone();
+    let _live_guard = LiveTurnGuard {
+        state: state.clone(),
+        chat_id: chat_id.clone(),
+        run_id: sink.run_id.clone(),
+    };
     let (project_path, active_cwd) =
         resolve_chat_workspace(&state.db, chat.project_id.as_deref()).await;
 
@@ -719,7 +824,7 @@ async fn run_turn_stream_inner(
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
-            sink.send_json(
+            sink.finish_and_emit(
                 "error",
                 &json!({ "message": err.to_string(), "timings": timings }),
             )
@@ -734,7 +839,7 @@ async fn run_turn_stream_inner(
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
-            sink.send_json(
+            sink.finish_and_emit(
                 "error",
                 &json!({ "message": err.to_string(), "timings": timings }),
             )
@@ -794,9 +899,10 @@ async fn run_turn_stream_inner(
                     title_rx = None;
                     if let Some(generated_title) = maybe_title.filter(|t| !t.is_empty()) {
                         title_emitted = true;
-                        sink.send_json(
+                        sink.emit_event(
                             "title_updated",
                             &json!({ "chat_id": chat_id, "title": generated_title }),
+                            LiveTurnPatch::None,
                         )
                         .await;
                     }
@@ -813,7 +919,7 @@ async fn run_turn_stream_inner(
                 let timings = tracker.finish();
                 let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                 tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
-                sink.send_json(
+                sink.finish_and_emit(
                     "error",
                     &json!({ "message": "Stream terminated unexpectedly", "timings": timings }),
                 )
@@ -842,8 +948,13 @@ async fn run_turn_stream_inner(
                 LlmStreamEvent::ThinkingDelta(delta) => {
                     thinking_buf.push_str(&delta);
                     iter_thinking.push_str(&delta);
-                    append_text_block(&mut blocks, true, &delta);
-                    sink.send_json("thinking", &json!({ "delta": delta })).await;
+                    append_turn_text_block(&mut blocks, true, &delta);
+                    sink.emit_event(
+                        "thinking",
+                        &json!({ "delta": delta }),
+                        LiveTurnPatch::Thinking { delta: &delta },
+                    )
+                    .await;
                 }
                 LlmStreamEvent::ContentDelta(delta) => {
                     if needs_content_separator && !content_buf.is_empty() && !delta.is_empty() {
@@ -852,8 +963,13 @@ async fn run_turn_stream_inner(
                     }
                     content_buf.push_str(&delta);
                     iter_content.push_str(&delta);
-                    append_text_block(&mut blocks, false, &delta);
-                    sink.send_json("content", &json!({ "delta": delta })).await;
+                    append_turn_text_block(&mut blocks, false, &delta);
+                    sink.emit_event(
+                        "content",
+                        &json!({ "delta": delta }),
+                        LiveTurnPatch::Content { delta: &delta },
+                    )
+                    .await;
                 }
                 LlmStreamEvent::ToolCallsReady(calls) => {
                     pending_calls = Some(calls);
@@ -879,7 +995,7 @@ async fn run_turn_stream_inner(
                         error = %err_msg,
                         "Chat turn failed"
                     );
-                    sink.send_json(
+                    sink.finish_and_emit(
                         "error",
                         &json!({ "message": err_msg, "timings": timings }),
                     )
@@ -927,7 +1043,7 @@ async fn run_turn_stream_inner(
                             image: None,
                         });
 
-                        sink.send_json(
+                        sink.emit_event(
                             "tool_call_start",
                             &json!({
                                 "id": call.id,
@@ -935,6 +1051,12 @@ async fn run_turn_stream_inner(
                                 "summary": summary,
                                 "arguments": call.arguments,
                             }),
+                            LiveTurnPatch::ToolCallStart {
+                                id: &call.id,
+                                name: &call.name,
+                                summary: &summary,
+                                arguments: &call.arguments,
+                            },
                         )
                         .await;
                     }
@@ -996,7 +1118,18 @@ async fn run_turn_stream_inner(
                         if let Some(ref dto) = tool_image_dto {
                             result_payload["image"] = json!(dto);
                         }
-                        sink.send_json("tool_call_result", &result_payload).await;
+                        sink.emit_event(
+                            "tool_call_result",
+                            &result_payload,
+                            LiveTurnPatch::ToolCallResult {
+                                id: &call.id,
+                                result: &outcome.output,
+                                is_error: outcome.is_error,
+                                duration_ms: outcome.duration_ms,
+                                image: tool_image_dto.as_ref(),
+                            },
+                        )
+                        .await;
 
                         llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
                     }
@@ -1045,8 +1178,14 @@ async fn run_turn_stream_inner(
                             {
                                 Ok(wakeup_msg) => {
                                     next_turn_seq.get_or_insert(wakeup_msg.seq);
-                                    sink.send_json("user_saved", &json!({ "message": wakeup_msg }))
-                                        .await;
+                                    sink.emit_event(
+                                        "user_saved",
+                                        &json!({ "message": wakeup_msg }),
+                                        LiveTurnPatch::UserSaved {
+                                            seq: wakeup_msg.seq,
+                                        },
+                                    )
+                                    .await;
                                     llm_messages.push(LlmMessage::user(wakeup_text));
                                 }
                                 Err(err) => {
@@ -1063,7 +1202,7 @@ async fn run_turn_stream_inner(
                                         error = %err,
                                         "Failed to persist queued wakeup message"
                                     );
-                                    sink.send_json(
+                                    sink.finish_and_emit(
                                         "error",
                                         &json!({ "message": err.to_string(), "timings": timings }),
                                     )
@@ -1105,9 +1244,10 @@ async fn run_turn_stream_inner(
                     .filter(|t| !t.is_empty());
                 if let Some(generated_title) = ready_title {
                     title_emitted = true;
-                    sink.send_json(
+                    sink.emit_event(
                         "title_updated",
                         &json!({ "chat_id": chat_id, "title": generated_title }),
+                        LiveTurnPatch::None,
                     )
                     .await;
                 }
@@ -1146,7 +1286,7 @@ async fn run_turn_stream_inner(
                             error = %err,
                             "Failed to persist assistant message"
                         );
-                        sink.send_json(
+                        sink.finish_and_emit(
                             "error",
                             &json!({ "message": err.to_string(), "timings": timings }),
                         )
@@ -1183,7 +1323,7 @@ async fn run_turn_stream_inner(
             "Completed chat turn"
         );
 
-        sink.send_json(
+        sink.finish_and_emit(
             "done",
             &json!({
                 "message": saved_message,
@@ -1222,12 +1362,30 @@ async fn send_stage_event(sink: &SseSink, tracker: &StageTracker) {
         completed: &tracker.completed,
         elapsed_total_ms: tracker.elapsed_total_ms(),
     };
-    sink.send_json("stage", &payload).await;
+    sink.emit_event(
+        "stage",
+        &payload,
+        LiveTurnPatch::Stage {
+            stage,
+            completed: &tracker.completed,
+        },
+    )
+    .await;
 }
 
-fn build_sse_event<T: Serialize>(event_name: &str, payload: &T) -> Option<Event> {
+fn build_sse_event<T: Serialize>(
+    event_name: &str,
+    payload: &T,
+    sse_id: Option<&str>,
+) -> Option<Event> {
     match serde_json::to_string(payload) {
-        Ok(data) => Some(Event::default().event(event_name).data(data)),
+        Ok(data) => {
+            let mut ev = Event::default().event(event_name).data(data);
+            if let Some(id) = sse_id {
+                ev = ev.id(id);
+            }
+            Some(ev)
+        }
         Err(err) => {
             tracing::error!(event = event_name, error = %err, "Failed to serialize SSE payload");
             None
@@ -1248,6 +1406,7 @@ mod tests {
             role: role.to_string(),
             thinking: String::new(),
             content: content.to_string(),
+            segments: Vec::new(),
             images: Vec::new(),
             blocks,
             wakeup_source: None,
@@ -1287,10 +1446,10 @@ mod tests {
     #[test]
     fn append_text_block_merges_adjacent_matching_variants() {
         let mut blocks = Vec::new();
-        append_text_block(&mut blocks, true, "plan ");
-        append_text_block(&mut blocks, true, "step");
-        append_text_block(&mut blocks, false, "hello ");
-        append_text_block(&mut blocks, false, "world");
+        append_turn_text_block(&mut blocks, true, "plan ");
+        append_turn_text_block(&mut blocks, true, "step");
+        append_turn_text_block(&mut blocks, false, "hello ");
+        append_turn_text_block(&mut blocks, false, "world");
         blocks.push(TurnBlock::ToolCall {
             id: "call_1".to_string(),
             name: "Read_File".to_string(),
@@ -1302,7 +1461,7 @@ mod tests {
             duration_ms: Some(1),
             image: None,
         });
-        append_text_block(&mut blocks, false, "done");
+        append_turn_text_block(&mut blocks, false, "done");
 
         assert_eq!(blocks.len(), 4);
         assert_eq!(
@@ -1534,5 +1693,26 @@ mod tests {
         assert!(text.contains("Working Directory: C:\\work"));
         assert!(text.contains("Exit Code: 0 (420ms)"));
         assert!(text.contains("test result: ok"));
+    }
+
+    #[test]
+    fn build_llm_messages_formats_user_quote_segments() {
+        let cwd = Path::new("C:\\work\\proj");
+        let mut quoted_user = msg("user", "", Vec::new());
+        quoted_user.segments = vec![
+            MessageSegment::Text {
+                text: "Look at ".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "fn main() {}".to_string(),
+            },
+        ];
+
+        let out = build_llm_messages(vec![quoted_user], None, Some(cwd), cwd, &HashMap::new());
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[1].text_content(),
+            Some("Look at [Quote #1]\n\nReferenced quotes:\n[Quote #1]:\n> fn main() {}")
+        );
     }
 }

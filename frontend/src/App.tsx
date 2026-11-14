@@ -1,21 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ImagePlus, PanelLeft, X } from 'lucide-react';
-import { Composer } from './components/Composer';
+import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
 import { harnessActions, useHarnessStore } from './state/store';
-import type { ComposerImage, LightboxImage, Message, ReasoningLevel } from './types';
+import type {
+  ComposerImage,
+  ComposerSegment,
+  LightboxImage,
+  Message,
+  ReasoningLevel,
+} from './types';
 import {
   dataTransferHasFiles,
   extractImageFilesFromDataTransfer,
   readImageFilesToComposerImages,
 } from './utils/images';
+import { hasSendableDraftContent } from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
+const EMPTY_COMPOSER_SEGMENTS: ComposerSegment[] = [];
 
 interface LightboxState {
   images: LightboxImage[];
@@ -105,12 +113,17 @@ export function App() {
   );
 
   const draftKey = state.activeChatId ?? '';
-  const draft = state.composerDraftByChat[draftKey] ?? '';
+  const draft = state.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS;
   const draftImages = state.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES;
   const draftKeyRef = useRef(draftKey);
+  const composerRef = useRef<ComposerHandle | null>(null);
   useEffect(() => {
     draftKeyRef.current = draftKey;
   }, [draftKey]);
+
+  const handleQuoteText = useCallback((text: string) => {
+    composerRef.current?.insertQuote(text);
+  }, []);
 
   const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
     if (files.length === 0) {
@@ -244,18 +257,18 @@ export function App() {
   );
 
   const handleSend = useCallback(() => {
-    const content = draft;
+    const contentSegments = draft;
     const imagesToSend = draftImages;
-    if (!content.trim() && imagesToSend.length === 0) return;
+    if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
 
     if (state.activeChatId) {
-      void harnessActions.sendMessage(state.activeChatId, content, imagesToSend);
+      void harnessActions.sendMessage(state.activeChatId, contentSegments, imagesToSend);
       return;
     }
 
     if (landingSendInFlightRef.current) return;
     landingSendInFlightRef.current = true;
-    harnessActions.setComposerDraft('', '');
+    harnessActions.setComposerDraft('', EMPTY_COMPOSER_SEGMENTS);
     harnessActions.setComposerImages('', []);
 
     void (async () => {
@@ -267,11 +280,11 @@ export function App() {
           project_id: state.activeProjectId,
         });
         if (!created) {
-          harnessActions.setComposerDraft('', content);
+          harnessActions.setComposerDraft('', contentSegments);
           harnessActions.setComposerImages('', imagesToSend);
           return;
         }
-        await harnessActions.sendMessage(created.id, content, imagesToSend);
+        await harnessActions.sendMessage(created.id, contentSegments, imagesToSend);
       } finally {
         landingSendInFlightRef.current = false;
       }
@@ -348,8 +361,8 @@ export function App() {
   }, []);
 
   const handleDraftChange = useCallback(
-    (text: string) => {
-      harnessActions.setComposerDraft(draftKey, text);
+    (segments: ComposerSegment[]) => {
+      harnessActions.setComposerDraft(draftKey, segments);
     },
     [draftKey],
   );
@@ -512,6 +525,7 @@ export function App() {
           loading={state.loadingMessages}
           onCopy={handleCopy}
           onRewind={handleRewind}
+          onQuoteText={handleQuoteText}
           onPreviewImages={handlePreviewHistoryImages}
           hasProviders={state.providers.length > 0}
           onOpenSettings={handleOpenSettings}
@@ -524,6 +538,8 @@ export function App() {
         />
 
         <Composer
+          ref={composerRef}
+          draftKey={draftKey}
           draft={draft}
           images={draftImages}
           isDraggingFiles={isDraggingFiles}

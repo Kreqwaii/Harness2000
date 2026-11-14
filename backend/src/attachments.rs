@@ -625,6 +625,7 @@ mod tests {
             &pool,
             &chat.id,
             "",
+            None,
             &prepared,
         )
         .await

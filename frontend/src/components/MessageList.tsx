@@ -1,17 +1,29 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type UIEvent,
+} from 'react';
 import {
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   FilePen,
+  FileSearch,
   FileText,
   Image as ImageIcon,
   Loader2,
   RotateCcw,
+  Search,
   Settings,
   Terminal,
   Wrench,
+  X,
 } from 'lucide-react';
 import type {
   LightboxImage,
@@ -21,6 +33,11 @@ import type {
   MessageImage,
   TurnBlock,
 } from '../types';
+import {
+  formatQuotePreview,
+  normalizeQuotedText,
+  segmentsToClipboardText,
+} from '../utils/segments';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { StageTimer } from './StageTimer';
 
@@ -32,6 +49,7 @@ export interface MessageListProps {
   loading: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
+  onQuoteText: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   hasProviders: boolean;
   onOpenSettings: () => void;
@@ -40,6 +58,149 @@ export interface MessageListProps {
 const COPY_FEEDBACK_MS = 1800;
 const AUTO_SCROLL_THRESHOLD_PX = 48;
 const DETACH_SCROLL_UP_PX = 4;
+const SELECTION_POPOVER_WIDTH = 86;
+const SELECTION_POPOVER_HEIGHT = 30;
+const SELECTION_POPOVER_MARGIN = 8;
+const SELECTION_POPOVER_GAP = 8;
+const TALL_SELECTION_THRESHOLD_PX = 44;
+
+interface SelectionQuotePopoverState {
+  text: string;
+  top: number;
+  left: number;
+}
+
+function QuoteMarkIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+      <path d="M6.2 3.2C4 4.4 2.7 6.4 2.7 8.9c0 2.1 1.3 3.6 3.1 3.6 1.5 0 2.7-1.1 2.7-2.6 0-1.4-1-2.5-2.4-2.5-.3 0-.6.1-.9.2.3-1.4 1.2-2.6 2.5-3.4L6.2 3.2zm6.4 0c-2.2 1.2-3.5 3.2-3.5 5.7 0 2.1 1.3 3.6 3.1 3.6 1.5 0 2.7-1.1 2.7-2.6 0-1.4-1-2.5-2.4-2.5-.3 0-.6.1-.9.2.3-1.4 1.2-2.6 2.5-3.4l-1.5-1z" />
+    </svg>
+  );
+}
+
+function isNodeInside(container: HTMLElement, node: Node | null): boolean {
+  return node ? container.contains(node) : false;
+}
+
+function isInsideIgnoredQuoteSource(node: Node | null): boolean {
+  if (!node) return false;
+  const el = node instanceof HTMLElement ? node : node.parentElement;
+  if (!el) return false;
+  return Boolean(
+    el.closest(
+      '.quote-preview-popover, .selection-quote-popover, .msg-action-btn, .code-copy-btn, .composer-wrap',
+    ),
+  );
+}
+
+function isSelectionBackward(selection: Selection): boolean {
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  if (!anchorNode || !focusNode) return false;
+  if (anchorNode === focusNode) return focusOffset < anchorOffset;
+  return (anchorNode.compareDocumentPosition(focusNode) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+}
+
+function getCaretFocusRect(selection: Selection, columnEl: HTMLElement): DOMRect | null {
+  const focusNode = selection.focusNode;
+  if (!focusNode || !isNodeInside(columnEl, focusNode)) return null;
+  try {
+    const caretRange = document.createRange();
+    const maxOffset =
+      focusNode.nodeType === Node.TEXT_NODE
+        ? (focusNode.textContent?.length ?? 0)
+        : focusNode.childNodes.length;
+    const clampedOffset = Math.max(0, Math.min(selection.focusOffset, maxOffset));
+    caretRange.setStart(focusNode, clampedOffset);
+    caretRange.collapse(true);
+    const rects = caretRange.getClientRects();
+    for (let i = 0; i < rects.length; i += 1) {
+      if (rects[i].height > 0) return rects[i];
+    }
+    const bounding = caretRange.getBoundingClientRect();
+    return bounding.height > 0 ? bounding : null;
+  } catch {
+    return null;
+  }
+}
+
+function clampValue(value: number, min: number, max: number): number {
+  if (max <= min) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+function computeSelectionPopover(
+  scrollEl: HTMLElement,
+  columnEl: HTMLElement,
+): SelectionQuotePopoverState | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+
+  const range = selection.getRangeAt(0);
+  if (!isNodeInside(columnEl, range.commonAncestorContainer)) return null;
+  if (
+    isInsideIgnoredQuoteSource(selection.anchorNode) ||
+    isInsideIgnoredQuoteSource(selection.focusNode)
+  ) {
+    return null;
+  }
+
+  const text = normalizeQuotedText(selection.toString());
+  if (!text) return null;
+
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const rangeRect = range.getBoundingClientRect();
+  const clientRects = Array.from(range.getClientRects()).filter(
+    (rect) => rect.width > 0 || rect.height > 0,
+  );
+  if (clientRects.length === 0 && rangeRect.width === 0 && rangeRect.height === 0) return null;
+  if (rangeRect.bottom < scrollRect.top || rangeRect.top > scrollRect.bottom) return null;
+
+  const minTop = scrollRect.top + SELECTION_POPOVER_MARGIN;
+  const maxTop = scrollRect.bottom - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_MARGIN;
+  const minLeft = scrollRect.left + SELECTION_POPOVER_MARGIN;
+  const maxLeft = scrollRect.right - SELECTION_POPOVER_WIDTH - SELECTION_POPOVER_MARGIN;
+
+  let top: number;
+  let left: number;
+
+  if (rangeRect.height <= TALL_SELECTION_THRESHOLD_PX) {
+    left = (rangeRect.left + rangeRect.right) / 2 - SELECTION_POPOVER_WIDTH / 2;
+    const aboveTop = rangeRect.top - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_GAP;
+    const belowTop = rangeRect.bottom + SELECTION_POPOVER_GAP;
+    top = aboveTop >= minTop ? aboveTop : belowTop;
+  } else {
+    const backward = isSelectionBackward(selection);
+    const focusRect = getCaretFocusRect(selection, columnEl);
+    const visibleRects = clientRects.filter(
+      (rect) => rect.bottom >= scrollRect.top - 4 && rect.top <= scrollRect.bottom + 4,
+    );
+    const focusVisible =
+      focusRect &&
+      focusRect.bottom >= scrollRect.top - 4 &&
+      focusRect.top <= scrollRect.bottom + 4;
+
+    const anchorRect = focusVisible
+      ? focusRect
+      : backward
+        ? (visibleRects[0] ?? rangeRect)
+        : (visibleRects[visibleRects.length - 1] ?? rangeRect);
+
+    left = anchorRect.left + anchorRect.width / 2 - SELECTION_POPOVER_WIDTH / 2;
+    const aboveTop = anchorRect.top - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_GAP;
+    const belowTop = anchorRect.bottom + SELECTION_POPOVER_GAP;
+    if (backward) {
+      top = aboveTop >= minTop ? aboveTop : belowTop;
+    } else {
+      top = belowTop <= maxTop ? belowTop : aboveTop;
+    }
+  }
+
+  return {
+    text,
+    top: Math.round(clampValue(top, minTop, maxTop)),
+    left: Math.round(clampValue(left, minLeft, maxLeft)),
+  };
+}
 
 function parseTimestamp(raw: string): Date | null {
   if (!raw) return null;
@@ -84,6 +245,10 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <FilePen size={13} aria-hidden="true" />;
     case 'View_Image':
       return <ImageIcon size={13} aria-hidden="true" />;
+    case 'Grep':
+      return <Search size={13} aria-hidden="true" />;
+    case 'Find_Files':
+      return <FileSearch size={13} aria-hidden="true" />;
     case 'Powershell':
     case 'Background_Terminal':
     case 'Manage_Terminal':
@@ -364,15 +529,76 @@ const UserMessageRow = memo(function UserMessageRow({
   onRewind,
   onPreviewImages,
 }: UserMessageRowProps) {
+  const [inspectedQuoteState, setInspectedQuoteState] = useState<{
+    msgKey: string;
+    idx: number;
+  } | null>(null);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+
   const images = msg.images ?? [];
   const lightboxImages: LightboxImage[] = images.map((img) => ({
     src: img.url,
     alt: img.filename,
   }));
 
+  const msgKey = `${msg.id}:${msg.content}`;
+  const inspectedQuoteIdx =
+    inspectedQuoteState?.msgKey === msgKey ? inspectedQuoteState.idx : null;
+
+  const segments = msg.segments && msg.segments.length > 0 ? msg.segments : null;
+  const inspectedQuote =
+    segments && inspectedQuoteIdx !== null && segments[inspectedQuoteIdx]?.type === 'quote'
+      ? segments[inspectedQuoteIdx].text
+      : null;
+  const copyText = segments ? segmentsToClipboardText(segments) : msg.content;
+  const hasTextContent = copyText.length > 0;
+
+  useEffect(() => {
+    if (inspectedQuoteIdx === null) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (previewRef.current && target && previewRef.current.contains(target)) {
+        return;
+      }
+      if (
+        bubbleRef.current &&
+        target instanceof HTMLElement &&
+        bubbleRef.current.contains(target) &&
+        target.closest('.msg-quote-chip')
+      ) {
+        return;
+      }
+      setInspectedQuoteState(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setInspectedQuoteState(null);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [inspectedQuoteIdx]);
+
+  const toggleInspectedQuote = (idx: number) => {
+    setInspectedQuoteState((prev) =>
+      prev && prev.msgKey === msgKey && prev.idx === idx ? null : { msgKey, idx },
+    );
+  };
+
+  const handleChipKeyDown = (event: ReactKeyboardEvent<HTMLSpanElement>, idx: number) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    toggleInspectedQuote(idx);
+  };
+
   return (
     <div className="message-user">
-      <div className="message-user-bubble">
+      <div className="message-user-bubble" ref={bubbleRef}>
         {images.length > 0 && (
           <div className="message-user-images">
             {images.map((img, idx) => (
@@ -389,12 +615,63 @@ const UserMessageRow = memo(function UserMessageRow({
             ))}
           </div>
         )}
-        {msg.content.length > 0 && (
-          <div className="message-user-text">{msg.content}</div>
+        {hasTextContent && (
+          <div className="message-user-text">
+            {segments
+              ? segments.map((seg, idx) =>
+                  seg.type === 'text' ? (
+                    <span key={`t-${idx}`}>{seg.text}</span>
+                  ) : (
+                    <span
+                      key={`q-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      className={`msg-quote-chip${inspectedQuoteIdx === idx ? ' active' : ''}`}
+                      onClick={() => toggleInspectedQuote(idx)}
+                      onKeyDown={(e) => handleChipKeyDown(e, idx)}
+                      title={seg.text}
+                      aria-expanded={inspectedQuoteIdx === idx}
+                      aria-label="Inspect quoted text"
+                    >
+                      <span className="msg-quote-icon" aria-hidden="true">
+                        <QuoteMarkIcon />
+                      </span>
+                      <span className="msg-quote-label">{formatQuotePreview(seg.text)}</span>
+                    </span>
+                  ),
+                )
+              : msg.content}
+          </div>
         )}
       </div>
+
+      {inspectedQuote !== null && (
+        <div
+          ref={previewRef}
+          className="quote-preview-popover user-quote-preview"
+          role="dialog"
+          aria-label="Quoted excerpt"
+        >
+          <div className="quote-preview-header">
+            <span className="quote-preview-title">
+              <QuoteMarkIcon />
+              <span>Quoted text</span>
+            </span>
+            <button
+              type="button"
+              className="quote-preview-close"
+              onClick={() => setInspectedQuoteState(null)}
+              aria-label="Close quote preview"
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="quote-preview-body">{inspectedQuote}</div>
+        </div>
+      )}
+
       <div className="message-user-actions">
-        {msg.content.length > 0 && <CopyActionButton text={msg.content} onCopy={onCopy} />}
+        {hasTextContent && <CopyActionButton text={copyText} onCopy={onCopy} />}
         <button
           type="button"
           className="msg-action-btn"
@@ -614,17 +891,126 @@ export function MessageList({
   loading,
   onCopy,
   onRewind,
+  onQuoteText,
   onPreviewImages,
   hasProviders,
   onOpenSettings,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const messageColumnRef = useRef<HTMLDivElement | null>(null);
+  const selectionPopoverRef = useRef<HTMLButtonElement | null>(null);
+  const isPointerSelectingRef = useRef<boolean>(false);
+  const rafIdRef = useRef<number | null>(null);
+  const currentChatKey = chatId ?? '';
+  const currentChatKeyRef = useRef<string>(currentChatKey);
+  const [selectionState, setSelectionState] = useState<{
+    chatKey: string;
+    popover: SelectionQuotePopoverState;
+  } | null>(null);
+  const selectionPopover =
+    selectionState?.chatKey === currentChatKey ? selectionState.popover : null;
+
   const stickToBottomRef = useRef<boolean>(true);
   const prevOuterScrollTopRef = useRef<number>(0);
   const prevChatIdRef = useRef<string | null | undefined>(chatId);
   const prevMessageCountRef = useRef<number>(messages.length);
   const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
   const effectiveGenerating = isGenerating ?? liveStream !== null;
+
+  const updateSelectionPopover = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    const columnEl = messageColumnRef.current;
+    if (!scrollEl || !columnEl) {
+      setSelectionState((prev) => (prev === null ? prev : null));
+      return;
+    }
+    const next = computeSelectionPopover(scrollEl, columnEl);
+    const activeChatKey = currentChatKeyRef.current;
+    setSelectionState((prev) => {
+      if (!next) return prev === null ? prev : null;
+      if (
+        prev &&
+        prev.chatKey === activeChatKey &&
+        prev.popover.text === next.text &&
+        prev.popover.top === next.top &&
+        prev.popover.left === next.left
+      ) {
+        return prev;
+      }
+      return { chatKey: activeChatKey, popover: next };
+    });
+  }, []);
+
+  useEffect(() => {
+    currentChatKeyRef.current = currentChatKey;
+    isPointerSelectingRef.current = false;
+  }, [currentChatKey]);
+
+  useEffect(() => {
+    const handleMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (selectionPopoverRef.current && target && selectionPopoverRef.current.contains(target)) {
+        return;
+      }
+      isPointerSelectingRef.current = true;
+      setSelectionState((prev) => (prev === null ? prev : null));
+    };
+
+    const handleMouseUp = () => {
+      if (!isPointerSelectingRef.current) return;
+      isPointerSelectingRef.current = false;
+      if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        updateSelectionPopover();
+      });
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectionState(null);
+        return;
+      }
+      updateSelectionPopover();
+    };
+
+    const handleSelectionChange = () => {
+      if (isPointerSelectingRef.current) return;
+      updateSelectionPopover();
+    };
+
+    const handleResize = () => {
+      updateSelectionPopover();
+    };
+
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('mouseup', handleMouseUp);
+    document.addEventListener('keyup', handleKeyUp);
+    document.addEventListener('selectionchange', handleSelectionChange);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('mouseup', handleMouseUp);
+      document.removeEventListener('keyup', handleKeyUp);
+      document.removeEventListener('selectionchange', handleSelectionChange);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [updateSelectionPopover]);
+
+  const handleQuoteSelectionClick = useCallback(() => {
+    if (!selectionPopover) return;
+    const text = selectionPopover.text;
+    setSelectionState(null);
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+    }
+    onQuoteText(text);
+  }, [onQuoteText, selectionPopover]);
 
   const handleScroll = (e: UIEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return;
@@ -637,6 +1023,9 @@ export function MessageList({
       stickToBottomRef.current = true;
     }
     prevOuterScrollTopRef.current = el.scrollTop;
+    if (!isPointerSelectingRef.current) {
+      updateSelectionPopover();
+    }
   };
 
   useLayoutEffect(() => {
@@ -662,6 +1051,7 @@ export function MessageList({
     chatId,
     messages,
     liveStream,
+    effectiveGenerating,
     liveStream?.displayedContent,
     liveStream?.displayedThinking,
     liveStream?.activeStage,
@@ -681,7 +1071,7 @@ export function MessageList({
     );
   }
 
-  if (messages.length === 0 && !liveStream) {
+  if (messages.length === 0 && !liveStream && !effectiveGenerating) {
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
@@ -704,7 +1094,7 @@ export function MessageList({
 
   return (
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
-      <div className="message-column">
+      <div className="message-column" ref={messageColumnRef}>
         <MessageHistory
           messages={messages}
           disabledRewind={effectiveGenerating}
@@ -742,7 +1132,37 @@ export function MessageList({
             <StageTimer live={liveStream} />
           </div>
         )}
+
+        {!liveStream && effectiveGenerating && (
+          <div className="message-assistant message-assistant-live">
+            <div className="timings-bar timings-bar-live" aria-live="polite">
+              <span className="timings-total-wrap">
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                <span className="timings-total">Generating…</span>
+              </span>
+            </div>
+          </div>
+        )}
       </div>
+
+      {selectionPopover && (
+        <button
+          ref={selectionPopoverRef}
+          type="button"
+          className="selection-quote-popover"
+          style={{ top: selectionPopover.top, left: selectionPopover.left }}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={handleQuoteSelectionClick}
+          title="Quote selection in chat"
+          aria-label="Quote selection in chat"
+        >
+          <QuoteMarkIcon />
+          <span>Quote</span>
+        </button>
+      )}
     </div>
   );
 }

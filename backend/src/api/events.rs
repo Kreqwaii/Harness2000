@@ -11,13 +11,19 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::{models::GlobalEvent, state::AppState};
 
-/// Streams global backend events (terminal updates, project changes, wakeup turns) over SSE.
+/// Streams global backend events (terminal updates, project changes, live turn events) over SSE.
 pub async fn stream_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut rx = state.events_tx.subscribe();
+    let (mut rx, initial_turns) = state.subscribe_with_active_turns();
 
     let stream = async_stream::stream! {
+        if let Some(sync_event) =
+            build_sse_event("active_turns_sync", &json!({ "turns": initial_turns }))
+        {
+            yield Ok(sync_event);
+        }
+
         loop {
             match rx.recv().await {
                 Ok(global_event) => {
@@ -27,6 +33,12 @@ pub async fn stream_events(
                 }
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "Global SSE subscriber lagged behind broadcast");
+                    let latest_turns = state.snapshot_all_live_turns();
+                    if let Some(sync_event) =
+                        build_sse_event("active_turns_sync", &json!({ "turns": latest_turns }))
+                    {
+                        yield Ok(sync_event);
+                    }
                     continue;
                 }
                 Err(RecvError::Closed) => {
@@ -60,9 +72,29 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
             build_sse_event("terminal_removed", &json!({ "id": id }))
         }
         GlobalEvent::ProjectsChanged => build_sse_event("projects_changed", &json!({})),
+        GlobalEvent::TitleUpdated { chat_id, title } => {
+            build_sse_event("title_updated", &json!({ "chat_id": chat_id, "title": title }))
+        }
+        GlobalEvent::TurnEvent {
+            chat_id,
+            run_id,
+            seq,
+            event,
+            data,
+        } => build_sse_event(
+            "turn_event",
+            &json!({
+                "chat_id": chat_id,
+                "run_id": run_id,
+                "seq": seq,
+                "event": event,
+                "data": data,
+            }),
+        ),
         GlobalEvent::WakeupTurnEvent {
             chat_id,
             run_id,
+            seq,
             event,
             data,
         } => build_sse_event(
@@ -70,6 +102,7 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
             &json!({
                 "chat_id": chat_id,
                 "run_id": run_id,
+                "seq": seq,
                 "event": event,
                 "data": data,
             }),
@@ -88,9 +121,23 @@ mod tests {
             id: "term-123".to_string(),
         })
         .is_some());
+        assert!(map_global_event(GlobalEvent::TitleUpdated {
+            chat_id: "chat-1".to_string(),
+            title: "Demo".to_string(),
+        })
+        .is_some());
+        assert!(map_global_event(GlobalEvent::TurnEvent {
+            chat_id: "chat-1".to_string(),
+            run_id: "run-1".to_string(),
+            seq: 2,
+            event: "content".to_string(),
+            data: json!({ "delta": "hi" }),
+        })
+        .is_some());
         assert!(map_global_event(GlobalEvent::WakeupTurnEvent {
             chat_id: "chat-1".to_string(),
             run_id: "run-1".to_string(),
+            seq: 1,
             event: "done".to_string(),
             data: json!({ "stopped": false }),
         })

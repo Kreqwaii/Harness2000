@@ -81,16 +81,38 @@ pub async fn create_chat(
     Ok((StatusCode::CREATED, Json(overlay_status(&state, chat))))
 }
 
-/// Returns chat metadata with live status and ordered message history.
+/// Returns chat metadata with live status, ordered message history, and any active live turn snapshot.
 pub async fn get_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ChatDetailResponse>, AppError> {
-    let chat = db::chats::get_chat(&state.db, &id).await?;
-    let messages = db::chats::list_messages(&state.db, &id).await?;
+    let mut live_turn = state.get_live_turn(&id);
+    let mut chat = db::chats::get_chat(&state.db, &id).await?;
+    let mut messages = db::chats::list_messages(&state.db, &id).await?;
+
+    if let Some(ref snap) = live_turn {
+        let finished_now = !state.has_live_turn_run(&id, &snap.run_id);
+        let already_in_db = snap
+            .after_seq
+            .is_some_and(|after| messages.iter().any(|m| m.seq > after && m.role == "assistant"));
+        if finished_now || already_in_db {
+            live_turn = None;
+            if finished_now {
+                chat = db::chats::get_chat(&state.db, &id).await?;
+                messages = db::chats::list_messages(&state.db, &id).await?;
+            }
+            chat = overlay_status(&state, chat);
+        } else {
+            chat.status = "generating".to_string();
+        }
+    } else {
+        chat = overlay_status(&state, chat);
+    }
+
     Ok(Json(ChatDetailResponse {
-        chat: overlay_status(&state, chat),
+        chat,
         messages,
+        live_turn,
     }))
 }
 

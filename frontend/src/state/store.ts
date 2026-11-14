@@ -1,24 +1,37 @@
 import { useSyncExternalStore } from 'react';
-import { api } from '../api/client';
+import { api, type SseEventMeta } from '../api/client';
 import type {
+  ChatDetailResponse,
   ChatSummary,
   ComposerImage,
+  ComposerSegment,
   CreateChatRequest,
   LiveStreamState,
   LiveTurnBlock,
+  LiveTurnSnapshot,
   Message,
   Project,
   Provider,
   ReasoningLevel,
+  SseActiveTurnsSyncPayload,
   SseDonePayload,
   SseErrorPayload,
+  SseScopedTurnEventPayload,
   SseStagePayload,
   SseTitleUpdatedPayload,
   SseToolCallResultPayload,
   SseToolCallStartPayload,
-  SseWakeupTurnEventPayload,
   TerminalSummary,
+  TurnBlock,
 } from '../types';
+import {
+  areComposerSegmentsEqual,
+  fromWireSegments,
+  hasSendableDraftContent,
+  normalizeComposerSegments,
+  segmentsToPlainText,
+  toWireSegments,
+} from '../utils/segments';
 
 export interface HarnessState {
   providers: Provider[];
@@ -28,7 +41,7 @@ export interface HarnessState {
   activeChatId: string | null;
   messagesByChat: Record<string, Message[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
-  composerDraftByChat: Record<string, string>;
+  composerDraftByChat: Record<string, ComposerSegment[]>;
   composerImagesByChat: Record<string, ComposerImage[]>;
   terminals: TerminalSummary[];
   loadingChats: boolean;
@@ -54,6 +67,8 @@ interface PendingDoneInfo {
 
 const STREAM_FINISH_WINDOW_MS = 150;
 const MIN_CHARS_PER_FRAME = 2;
+const COMPLETED_RUN_IDS_LIMIT = 256;
+const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
 
 let state: HarnessState = {
   providers: [],
@@ -75,7 +90,9 @@ let state: HarnessState = {
 const listeners = new Set<() => void>();
 const streamControllers = new Map<string, AbortController>();
 const streamRunIds = new Map<string, number>();
-const wakeupRunIds = new Map<string, string>();
+const serverRunIds = new Map<string, string>();
+const serverLastSeqs = new Map<string, number>();
+const completedRunIds = new Set<string>();
 const pendingDoneByChat = new Map<string, PendingDoneInfo>();
 const deletedChatIds = new Set<string>();
 const pendingTitleWaiters = new Set<string>();
@@ -85,21 +102,72 @@ let selectRequestSeq = 0;
 let creatingChat = false;
 let rafId: number | null = null;
 let globalEventsController: AbortController | null = null;
+let hasInitialized = false;
+let hasGlobalSyncOnce = false;
+let activeInitPromise: Promise<void> | null = null;
+let isHmrDisposed = false;
+
+function readPersistedActiveChatId(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.sessionStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
+    return raw && raw.trim() ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistActiveChatId(chatId: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (chatId) {
+      window.sessionStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId);
+    } else {
+      window.sessionStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors (e.g. privacy mode / disabled storage)
+  }
+}
+
+function markRunCompleted(runId: string): void {
+  if (!runId || completedRunIds.has(runId)) return;
+  completedRunIds.add(runId);
+  while (completedRunIds.size > COMPLETED_RUN_IDS_LIMIT) {
+    const oldest = completedRunIds.values().next().value;
+    if (oldest === undefined) break;
+    completedRunIds.delete(oldest);
+  }
+}
+
+function clearServerRunTracking(chatId: string, onlyRunId?: string): void {
+  if (onlyRunId !== undefined && serverRunIds.get(chatId) !== onlyRunId) {
+    return;
+  }
+  serverRunIds.delete(chatId);
+  serverLastSeqs.delete(chatId);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
 function notify(): void {
+  if (isHmrDisposed) return;
   for (const listener of listeners) {
     listener();
   }
 }
 
 function setState(updater: (prev: HarnessState) => HarnessState): void {
+  if (isHmrDisposed) return;
+  const prevActiveChatId = state.activeChatId;
   const next = updater(state);
   if (next === state) return;
   state = next;
+  if (next.activeChatId !== prevActiveChatId) {
+    persistActiveChatId(next.activeChatId);
+  }
   notify();
 }
 
@@ -135,6 +203,53 @@ function createInitialLiveStream(now: number): LiveStreamState {
     targetContent: '',
     displayedContent: '',
     blocks: [],
+    isFinishing: false,
+  };
+}
+
+function convertSnapshotBlocks(blocks: TurnBlock[]): LiveTurnBlock[] {
+  return blocks.map((block) => {
+    if (block.type === 'thinking' || block.type === 'content') {
+      return {
+        type: block.type,
+        targetContent: block.content,
+        displayedContent: block.content,
+      };
+    }
+    return {
+      type: 'tool_call',
+      id: block.id,
+      name: block.name,
+      summary: block.summary,
+      arguments: block.arguments,
+      result: block.result ?? null,
+      is_error: block.is_error,
+      duration_ms: block.duration_ms ?? null,
+      image: block.image ?? null,
+    };
+  });
+}
+
+function createLiveStreamFromSnapshot(
+  snapshot: LiveTurnSnapshot,
+  now: number,
+  existing?: LiveStreamState,
+): LiveStreamState {
+  const sameStage = existing !== undefined && existing.activeStage === snapshot.active_stage;
+  return {
+    activeStage: snapshot.active_stage,
+    stageStartedAtMs: sameStage
+      ? existing.stageStartedAtMs
+      : Math.max(0, now - snapshot.stage_elapsed_ms),
+    totalStartedAtMs: existing
+      ? existing.totalStartedAtMs
+      : Math.max(0, now - snapshot.total_elapsed_ms),
+    completedStages: snapshot.completed_stages,
+    targetThinking: snapshot.thinking,
+    displayedThinking: snapshot.thinking,
+    targetContent: snapshot.content,
+    displayedContent: snapshot.content,
+    blocks: convertSnapshotBlocks(snapshot.blocks),
     isFinishing: false,
   };
 }
@@ -274,12 +389,15 @@ function applyCompletedStream(
   const nextLive = { ...prev.liveStreamsByChat };
   delete nextLive[chatId];
 
-  const nextMessagesByChat = message
-    ? {
-        ...prev.messagesByChat,
-        [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], message),
-      }
-    : prev.messagesByChat;
+  const canAppendMessage =
+    prev.messagesByChat[chatId] !== undefined || prev.activeChatId === chatId;
+  const nextMessagesByChat =
+    message && canAppendMessage
+      ? {
+          ...prev.messagesByChat,
+          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], message),
+        }
+      : prev.messagesByChat;
 
   const currentChat = prev.chats.find((c) => c.id === chatId);
   const nextUpdatedAt = message?.created_at ?? currentChat?.updated_at ?? new Date().toISOString();
@@ -459,20 +577,177 @@ function pickDefaultProviderModel(providers: Provider[]): {
   return { providerId: providers[0]?.id ?? null, model: '' };
 }
 
+function applyChatTitleUpdate(chatId: string, title: string, onlyIfEmpty = false): void {
+  const nextTitle = title.trim();
+  if (!chatId || !nextTitle || deletedChatIds.has(chatId)) return;
+  setState((prev) => {
+    let changed = false;
+    const nextChats = prev.chats.map((c) => {
+      if (c.id !== chatId) return c;
+      if (onlyIfEmpty && c.title.trim()) return c;
+      if (c.title === nextTitle) return c;
+      changed = true;
+      return { ...c, title: nextTitle };
+    });
+    return changed ? { ...prev, chats: nextChats } : prev;
+  });
+}
+
+function registerAndCheckServerEvent(
+  chatId: string,
+  serverRunId: string,
+  seq?: number,
+): boolean {
+  if (completedRunIds.has(serverRunId)) {
+    return false;
+  }
+  const prevServerRunId = serverRunIds.get(chatId);
+  if (prevServerRunId !== serverRunId) {
+    const sharingPendingDirectRun =
+      prevServerRunId === undefined && streamControllers.has(chatId);
+    serverRunIds.set(chatId, serverRunId);
+    if (seq !== undefined) {
+      serverLastSeqs.set(chatId, seq);
+    } else {
+      serverLastSeqs.delete(chatId);
+    }
+    if (!sharingPendingDirectRun) {
+      streamRunIds.set(chatId, nextRunId++);
+      pendingDoneByChat.delete(chatId);
+    }
+    return true;
+  }
+  if (seq !== undefined) {
+    const lastSeq = serverLastSeqs.get(chatId) ?? 0;
+    if (seq <= lastSeq) {
+      return false;
+    }
+    serverLastSeqs.set(chatId, seq);
+  }
+  return true;
+}
+
+function applyFetchedChatDetail(
+  chatId: string,
+  detail: ChatDetailResponse,
+  options: {
+    requireExistingChat?: boolean;
+    updateActiveProject?: boolean;
+    clearLoadingReqSeq?: number;
+  } = {},
+): boolean {
+  if (deletedChatIds.has(chatId)) {
+    if (options.clearLoadingReqSeq !== undefined) {
+      const targetSeq = options.clearLoadingReqSeq;
+      setState((prev) => ({
+        ...prev,
+        loadingMessages: targetSeq === selectRequestSeq ? false : prev.loadingMessages,
+      }));
+    }
+    return false;
+  }
+
+  const lt = detail.live_turn ?? null;
+  const liveActiveOnServer = Boolean(lt && !completedRunIds.has(lt.run_id));
+
+  let hydrateSnap: LiveTurnSnapshot | null = null;
+  if (lt && liveActiveOnServer) {
+    const prevServerRunId = serverRunIds.get(chatId);
+    const prevLastSeq = serverLastSeqs.get(chatId) ?? 0;
+    const isAheadOrMissing =
+      prevServerRunId !== lt.run_id ||
+      prevLastSeq < lt.last_seq ||
+      !state.liveStreamsByChat[chatId];
+    if (isAheadOrMissing) {
+      const sharingPendingDirectRun =
+        prevServerRunId === undefined && streamControllers.has(chatId);
+      serverRunIds.set(chatId, lt.run_id);
+      serverLastSeqs.set(chatId, lt.last_seq);
+      if (!sharingPendingDirectRun && prevServerRunId !== lt.run_id) {
+        streamRunIds.set(chatId, nextRunId++);
+        pendingDoneByChat.delete(chatId);
+      }
+      hydrateSnap = lt;
+    }
+  } else if (
+    !liveActiveOnServer &&
+    detail.chat.status === 'idle' &&
+    !streamControllers.has(chatId) &&
+    !pendingDoneByChat.has(chatId)
+  ) {
+    clearServerRunTracking(chatId);
+  }
+
+  const now = performance.now();
+  setState((prev) => {
+    const clearLoading =
+      options.clearLoadingReqSeq !== undefined &&
+      options.clearLoadingReqSeq === selectRequestSeq;
+
+    if (deletedChatIds.has(chatId)) {
+      return clearLoading ? { ...prev, loadingMessages: false } : prev;
+    }
+
+    const chatExists = prev.chats.some((c) => c.id === chatId);
+    if (options.requireExistingChat && !chatExists) {
+      return clearLoading ? { ...prev, loadingMessages: false } : prev;
+    }
+
+    let nextLive = prev.liveStreamsByChat;
+    if (hydrateSnap) {
+      nextLive = {
+        ...prev.liveStreamsByChat,
+        [chatId]: createLiveStreamFromSnapshot(
+          hydrateSnap,
+          now,
+          prev.liveStreamsByChat[chatId],
+        ),
+      };
+    } else if (
+      !liveActiveOnServer &&
+      detail.chat.status === 'idle' &&
+      prev.liveStreamsByChat[chatId] &&
+      !streamControllers.has(chatId) &&
+      !pendingDoneByChat.has(chatId)
+    ) {
+      nextLive = { ...prev.liveStreamsByChat };
+      delete nextLive[chatId];
+    }
+
+    const isStreaming = Boolean(nextLive[chatId]);
+    const syncedChat: ChatSummary = isStreaming
+      ? { ...detail.chat, status: 'generating' }
+      : detail.chat;
+
+    return {
+      ...prev,
+      activeProjectId: options.updateActiveProject
+        ? (detail.chat.project_id ?? null)
+        : prev.activeProjectId,
+      chats: chatExists
+        ? prev.chats.map((c) => (c.id === chatId ? syncedChat : c))
+        : [syncedChat, ...prev.chats],
+      messagesByChat: {
+        ...prev.messagesByChat,
+        [chatId]: detail.messages,
+      },
+      liveStreamsByChat: nextLive,
+      loadingMessages: clearLoading ? false : prev.loadingMessages,
+    };
+  });
+
+  return liveActiveOnServer;
+}
+
 async function awaitPendingTitle(chatId: string): Promise<void> {
   if (deletedChatIds.has(chatId) || pendingTitleWaiters.has(chatId)) return;
   pendingTitleWaiters.add(chatId);
   try {
     const res = await api.waitChatTitle(chatId);
     if (deletedChatIds.has(chatId)) return;
-    const nextTitle = res.title?.trim();
-    if (!nextTitle) return;
-    setState((prev) => ({
-      ...prev,
-      chats: prev.chats.map((c) =>
-        c.id === chatId && !c.title.trim() ? { ...c, title: nextTitle } : c,
-      ),
-    }));
+    if (res.title) {
+      applyChatTitleUpdate(chatId, res.title, true);
+    }
   } catch {
     // Ignore background title wait failures
   } finally {
@@ -484,26 +759,24 @@ async function refreshChatQuietly(chatId: string): Promise<void> {
   if (deletedChatIds.has(chatId)) return;
   try {
     const detail = await api.getChat(chatId);
-    if (deletedChatIds.has(chatId)) return;
-    setState((prev) => {
-      if (deletedChatIds.has(chatId) || !prev.chats.some((c) => c.id === chatId)) {
-        return prev;
-      }
-      const isStreaming = Boolean(prev.liveStreamsByChat[chatId]);
-      const syncedChat: ChatSummary = isStreaming
-        ? { ...detail.chat, status: 'generating' }
-        : detail.chat;
-      return {
-        ...prev,
-        chats: prev.chats.map((c) => (c.id === chatId ? syncedChat : c)),
-        messagesByChat: {
-          ...prev.messagesByChat,
-          [chatId]: detail.messages,
-        },
-      };
-    });
+    applyFetchedChatDetail(chatId, detail, { requireExistingChat: true });
   } catch {
     // Ignore background refresh failures after an error is already surfaced
+  }
+}
+
+async function reconcileChatAfterStreamDrop(
+  chatId: string,
+  isCurrentRun: () => boolean,
+): Promise<boolean> {
+  try {
+    const detail = await api.getChat(chatId);
+    if (!isCurrentRun() || deletedChatIds.has(chatId)) {
+      return true;
+    }
+    return applyFetchedChatDetail(chatId, detail);
+  } catch {
+    return false;
   }
 }
 
@@ -512,6 +785,7 @@ function applyChatStreamEvent(
   runId: number,
   event: string,
   data: unknown,
+  serverRunId?: string,
 ): void {
   if (streamRunIds.get(chatId) !== runId) return;
 
@@ -522,13 +796,18 @@ function applyChatStreamEvent(
         'id' in data ? data : (data.message as Message | undefined)
       ) as Message | undefined;
       if (!userMsg || typeof userMsg.id !== 'string') return;
-      setState((prev) => ({
-        ...prev,
-        messagesByChat: {
-          ...prev.messagesByChat,
-          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], userMsg),
-        },
-      }));
+      setState((prev) => {
+        if (prev.messagesByChat[chatId] === undefined && prev.activeChatId !== chatId) {
+          return prev;
+        }
+        return {
+          ...prev,
+          messagesByChat: {
+            ...prev.messagesByChat,
+            [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], userMsg),
+          },
+        };
+      });
       return;
     }
 
@@ -664,15 +943,15 @@ function applyChatStreamEvent(
             : '';
       const targetId =
         isRecord(data) && typeof data.chat_id === 'string' ? data.chat_id : chatId;
-      if (!title) return;
-      setState((prev) => ({
-        ...prev,
-        chats: prev.chats.map((c) => (c.id === targetId ? { ...c, title } : c)),
-      }));
+      applyChatTitleUpdate(targetId, title);
       return;
     }
 
     case 'done': {
+      if (serverRunId) {
+        markRunCompleted(serverRunId);
+        clearServerRunTracking(chatId, serverRunId);
+      }
       const payload = (isRecord(data) ? data : {}) as Partial<SseDonePayload>;
       if (payload.title_pending) {
         void awaitPendingTitle(chatId);
@@ -716,6 +995,10 @@ function applyChatStreamEvent(
     }
 
     case 'error': {
+      if (serverRunId) {
+        markRunCompleted(serverRunId);
+        clearServerRunTracking(chatId, serverRunId);
+      }
       const message =
         typeof data === 'string'
           ? data
@@ -742,34 +1025,24 @@ function applyChatStreamEvent(
   }
 }
 
-function handleWakeupTurnEvent(payload: SseWakeupTurnEventPayload): void {
-  const { chat_id: chatId, run_id: wakeupRunId, event, data } = payload;
-  if (!chatId || deletedChatIds.has(chatId)) return;
+function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
+  const { chat_id: chatId, run_id: serverRunId, seq, event, data } = payload;
+  if (!chatId || !serverRunId || deletedChatIds.has(chatId)) return;
 
-  const isNewWakeupRun = wakeupRunIds.get(chatId) !== wakeupRunId;
-  let runId = streamRunIds.get(chatId);
-
-  if (isNewWakeupRun) {
-    wakeupRunIds.set(chatId, wakeupRunId);
-    runId = nextRunId++;
-    streamRunIds.set(chatId, runId);
-    pendingDoneByChat.delete(chatId);
+  if (!registerAndCheckServerEvent(chatId, serverRunId, seq)) {
+    return;
   }
 
+  let runId = streamRunIds.get(chatId);
   if (runId === undefined) {
     runId = nextRunId++;
     streamRunIds.set(chatId, runId);
   }
 
-  const shouldInitLiveStream =
-    (event === 'user_saved' || event === 'stage' || !state.liveStreamsByChat[chatId]) &&
-    event !== 'done' &&
-    event !== 'error';
-
-  if (shouldInitLiveStream && (isNewWakeupRun || !state.liveStreamsByChat[chatId])) {
+  if (event !== 'done' && event !== 'error' && !state.liveStreamsByChat[chatId]) {
     const now = performance.now();
     setState((prev) => {
-      if (prev.liveStreamsByChat[chatId] && !isNewWakeupRun) {
+      if (prev.liveStreamsByChat[chatId]) {
         return prev;
       }
       return {
@@ -783,11 +1056,110 @@ function handleWakeupTurnEvent(payload: SseWakeupTurnEventPayload): void {
     });
   }
 
-  applyChatStreamEvent(chatId, runId, event, data);
+  applyChatStreamEvent(chatId, runId, event, data, serverRunId);
+}
+
+function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
+  const isReconnect = hasGlobalSyncOnce;
+  hasGlobalSyncOnce = true;
+
+  const activeChatIds = new Set<string>();
+  const snapshotsToHydrate = new Map<string, LiveTurnSnapshot>();
+  const now = performance.now();
+
+  for (const snap of payload.turns) {
+    if (!snap?.chat_id || deletedChatIds.has(snap.chat_id)) continue;
+    if (completedRunIds.has(snap.run_id)) continue;
+
+    activeChatIds.add(snap.chat_id);
+
+    const prevServerRunId = serverRunIds.get(snap.chat_id);
+    const prevLastSeq = serverLastSeqs.get(snap.chat_id) ?? 0;
+    const isAlreadyAhead =
+      prevServerRunId === snap.run_id &&
+      prevLastSeq > snap.last_seq &&
+      Boolean(state.liveStreamsByChat[snap.chat_id]);
+    if (isAlreadyAhead) {
+      continue;
+    }
+
+    const sharingPendingDirectRun =
+      prevServerRunId === undefined && streamControllers.has(snap.chat_id);
+    serverRunIds.set(snap.chat_id, snap.run_id);
+    serverLastSeqs.set(snap.chat_id, snap.last_seq);
+    if (!sharingPendingDirectRun && prevServerRunId !== snap.run_id) {
+      streamRunIds.set(snap.chat_id, nextRunId++);
+      pendingDoneByChat.delete(snap.chat_id);
+    }
+    snapshotsToHydrate.set(snap.chat_id, snap);
+  }
+
+  const chatsToReconcile: string[] = [];
+
+  setState((prev) => {
+    let chatsChanged = false;
+    let liveChanged = false;
+    const nextLive = { ...prev.liveStreamsByChat };
+
+    for (const [chatId, snap] of snapshotsToHydrate) {
+      nextLive[chatId] = createLiveStreamFromSnapshot(
+        snap,
+        now,
+        prev.liveStreamsByChat[chatId],
+      );
+      liveChanged = true;
+    }
+
+    for (const chatId of Object.keys(prev.liveStreamsByChat)) {
+      if (activeChatIds.has(chatId)) continue;
+      if (pendingDoneByChat.has(chatId)) continue;
+      if (streamControllers.has(chatId) && !serverRunIds.has(chatId)) continue;
+
+      delete nextLive[chatId];
+      liveChanged = true;
+      clearServerRunTracking(chatId);
+      chatsToReconcile.push(chatId);
+    }
+
+    const nextChats = prev.chats.map((chat) => {
+      if (activeChatIds.has(chat.id)) {
+        if (chat.status !== 'generating') {
+          chatsChanged = true;
+          return { ...chat, status: 'generating' as const };
+        }
+        return chat;
+      }
+      if (chat.status === 'generating' && !nextLive[chat.id]) {
+        chatsChanged = true;
+        chatsToReconcile.push(chat.id);
+        return { ...chat, status: 'idle' as const };
+      }
+      return chat;
+    });
+
+    if (!chatsChanged && !liveChanged) {
+      return prev;
+    }
+    return {
+      ...prev,
+      chats: chatsChanged ? nextChats : prev.chats,
+      liveStreamsByChat: liveChanged ? nextLive : prev.liveStreamsByChat,
+    };
+  });
+
+  for (const chatId of new Set(chatsToReconcile)) {
+    if (chatId === state.activeChatId || state.messagesByChat[chatId] !== undefined) {
+      void refreshChatQuietly(chatId);
+    }
+  }
+
+  if (!hasInitialized || isReconnect) {
+    void harnessActions.init();
+  }
 }
 
 function startGlobalEventSubscription(): void {
-  if (globalEventsController) return;
+  if (globalEventsController || isHmrDisposed) return;
   const controller = new AbortController();
   globalEventsController = controller;
 
@@ -815,8 +1187,17 @@ function startGlobalEventSubscription(): void {
         onProjectsChanged: () => {
           void harnessActions.refreshProjects();
         },
+        onTitleUpdated: (payload) => {
+          applyChatTitleUpdate(payload.chat_id, payload.title);
+        },
+        onActiveTurnsSync: (payload) => {
+          handleActiveTurnsSync(payload);
+        },
+        onTurnEvent: (payload) => {
+          handleGlobalTurnEvent(payload);
+        },
         onWakeupTurnEvent: (payload) => {
-          handleWakeupTurnEvent(payload);
+          handleGlobalTurnEvent(payload);
         },
       },
       controller.signal,
@@ -830,48 +1211,97 @@ function startGlobalEventSubscription(): void {
 
 export const harnessActions = {
   async init(): Promise<void> {
-    startGlobalEventSubscription();
-    setState((prev) => ({ ...prev, loadingChats: true, error: null }));
-    try {
-      const [providers, projects, chats, terminals] = await Promise.all([
-        api.listProviders(),
-        api.listProjects(),
-        api.listChats(),
-        api.listTerminals(),
-      ]);
-      let chatToOpen: string | null = null;
-      setState((prev) => {
-        const visibleChats = chats.filter((c) => !deletedChatIds.has(c.id));
-        const mergedChats = [
-          ...prev.chats.filter(
-            (existing) =>
-              !deletedChatIds.has(existing.id) &&
-              !visibleChats.some((c) => c.id === existing.id),
-          ),
-          ...visibleChats,
-        ];
-        if (prev.activeChatId === null && mergedChats.length > 0) {
-          chatToOpen = mergedChats[0].id;
-        }
-        return {
-          ...prev,
-          providers,
-          projects,
-          chats: mergedChats,
-          terminals,
-          loadingChats: false,
-        };
-      });
-      if (chatToOpen !== null) {
-        await harnessActions.selectChat(chatToOpen);
-      }
-    } catch (err) {
+    if (activeInitPromise) {
+      return activeInitPromise;
+    }
+
+    const run = (async () => {
+      startGlobalEventSubscription();
+      const showInitialLoader = !hasInitialized && state.chats.length === 0;
       setState((prev) => ({
         ...prev,
-        loadingChats: false,
-        error: toErrorMessage(err),
+        loadingChats: showInitialLoader ? true : prev.loadingChats,
+        error: null,
       }));
-    }
+      try {
+        const [providers, projects, chats, terminals] = await Promise.all([
+          api.listProviders(),
+          api.listProjects(),
+          api.listChats(),
+          api.listTerminals(),
+        ]);
+        hasInitialized = true;
+        let chatToOpen: string | null = null;
+        let refreshExistingActive = false;
+        const storedChatId = readPersistedActiveChatId();
+
+        setState((prev) => {
+          const visibleChats = chats.filter((c) => !deletedChatIds.has(c.id));
+          const mergedChats = [
+            ...prev.chats.filter(
+              (existing) =>
+                !deletedChatIds.has(existing.id) &&
+                !visibleChats.some((c) => c.id === existing.id),
+            ),
+            ...visibleChats,
+          ].map((chat) =>
+            prev.liveStreamsByChat[chat.id] && chat.status !== 'generating'
+              ? { ...chat, status: 'generating' as const }
+              : chat,
+          );
+
+          const candidateActive = prev.activeChatId ?? storedChatId;
+          const preservedActive =
+            candidateActive &&
+            !deletedChatIds.has(candidateActive) &&
+            mergedChats.some((c) => c.id === candidateActive)
+              ? candidateActive
+              : null;
+
+          let nextActiveChatId = preservedActive;
+          if (nextActiveChatId === null && mergedChats.length > 0) {
+            nextActiveChatId = mergedChats[0].id;
+          }
+
+          if (nextActiveChatId !== null) {
+            chatToOpen = nextActiveChatId;
+            refreshExistingActive = prev.messagesByChat[nextActiveChatId] !== undefined;
+          }
+
+          return {
+            ...prev,
+            providers,
+            projects,
+            chats: mergedChats,
+            activeChatId: nextActiveChatId,
+            terminals,
+            loadingChats: false,
+            error: null,
+          };
+        });
+
+        if (chatToOpen !== null) {
+          if (refreshExistingActive) {
+            await refreshChatQuietly(chatToOpen);
+          } else {
+            await harnessActions.selectChat(chatToOpen);
+          }
+        }
+      } catch (err) {
+        setState((prev) => ({
+          ...prev,
+          loadingChats: false,
+          error: toErrorMessage(err),
+        }));
+      }
+    })();
+
+    activeInitPromise = run.finally(() => {
+      if (activeInitPromise === run) {
+        activeInitPromise = null;
+      }
+    });
+    return activeInitPromise;
   },
 
   async refreshProviders(): Promise<void> {
@@ -1055,43 +1485,15 @@ export const harnessActions = {
     setState((prev) => ({
       ...prev,
       activeChatId: id,
-      loadingMessages: true,
+      loadingMessages: prev.messagesByChat[id] === undefined,
       error: null,
     }));
 
     try {
       const detail = await api.getChat(id);
-      if (deletedChatIds.has(id)) {
-        setState((prev) => ({
-          ...prev,
-          loadingMessages: reqSeq === selectRequestSeq ? false : prev.loadingMessages,
-        }));
-        return;
-      }
-      setState((prev) => {
-        if (deletedChatIds.has(id)) {
-          return {
-            ...prev,
-            loadingMessages: reqSeq === selectRequestSeq ? false : prev.loadingMessages,
-          };
-        }
-        const isStreaming = Boolean(prev.liveStreamsByChat[id]);
-        const syncedChat: ChatSummary = isStreaming
-          ? { ...detail.chat, status: 'generating' }
-          : detail.chat;
-        const chatExists = prev.chats.some((c) => c.id === id);
-        return {
-          ...prev,
-          activeProjectId: detail.chat.project_id ?? null,
-          chats: chatExists
-            ? prev.chats.map((c) => (c.id === id ? syncedChat : c))
-            : [syncedChat, ...prev.chats],
-          messagesByChat: {
-            ...prev.messagesByChat,
-            [id]: detail.messages,
-          },
-          loadingMessages: reqSeq === selectRequestSeq ? false : prev.loadingMessages,
-        };
+      applyFetchedChatDetail(id, detail, {
+        updateActiveProject: true,
+        clearLoadingReqSeq: reqSeq,
       });
     } catch (err) {
       if (deletedChatIds.has(id)) return;
@@ -1111,7 +1513,7 @@ export const harnessActions = {
       streamControllers.delete(id);
     }
     streamRunIds.delete(id);
-    wakeupRunIds.delete(id);
+    clearServerRunTracking(id);
     pendingDoneByChat.delete(id);
 
     try {
@@ -1217,12 +1619,17 @@ export const harnessActions = {
 
   async sendMessage(
     chatId: string | null,
-    content: string,
+    segments: ComposerSegment[],
     images: ComposerImage[] = [],
     initialConfig?: CreateChatRequest,
   ): Promise<void> {
-    const trimmed = content.trim();
-    if (!trimmed && images.length === 0) return;
+    const normalizedSegments = normalizeComposerSegments(segments);
+    const hasTextOrQuote = hasSendableDraftContent(normalizedSegments);
+    if (!hasTextOrQuote && images.length === 0) return;
+
+    const wireSegments = toWireSegments(normalizedSegments);
+    const trimmed =
+      wireSegments.length > 0 ? '' : segmentsToPlainText(normalizedSegments).trim();
 
     let resolvedChatId = chatId ?? state.activeChatId;
     if (!resolvedChatId) {
@@ -1237,6 +1644,7 @@ export const harnessActions = {
 
     const runId = nextRunId++;
     streamRunIds.set(resolvedChatId, runId);
+    clearServerRunTracking(resolvedChatId);
     pendingDoneByChat.delete(resolvedChatId);
 
     const controller = new AbortController();
@@ -1247,7 +1655,7 @@ export const harnessActions = {
 
     setState((prev) => {
       const nextDrafts = { ...prev.composerDraftByChat };
-      nextDrafts[resolvedChatId] = '';
+      delete nextDrafts[resolvedChatId];
       const nextDraftImages = { ...prev.composerImagesByChat };
       delete nextDraftImages[resolvedChatId];
       if (chatId === null) {
@@ -1272,12 +1680,30 @@ export const harnessActions = {
 
     const isCurrentRun = (): boolean => streamRunIds.get(resolvedChatId) === runId;
     let userSavedReceived = false;
+    let directServerRunId: string | undefined;
+
+    const applyDirectEvent = (event: string, data: unknown, meta?: SseEventMeta): void => {
+      if (meta?.runId) {
+        directServerRunId = meta.runId;
+        if (!registerAndCheckServerEvent(resolvedChatId, meta.runId, meta.seq)) {
+          return;
+        }
+      }
+      applyChatStreamEvent(
+        resolvedChatId,
+        streamRunIds.get(resolvedChatId) ?? runId,
+        event,
+        data,
+        meta?.runId ?? directServerRunId,
+      );
+    };
 
     try {
       await api.sendChatStream(
         resolvedChatId,
         {
           content: trimmed,
+          segments: wireSegments.length > 0 ? wireSegments : undefined,
           images:
             images.length > 0
               ? images.map((img) => ({
@@ -1291,23 +1717,21 @@ export const harnessActions = {
           reasoning: targetChat?.reasoning,
         },
         {
-          onUserSaved: (message) => {
+          onUserSaved: (message, meta) => {
             userSavedReceived = true;
-            applyChatStreamEvent(resolvedChatId, runId, 'user_saved', message);
+            applyDirectEvent('user_saved', message, meta);
           },
-          onStage: (payload) => applyChatStreamEvent(resolvedChatId, runId, 'stage', payload),
-          onThinking: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'thinking', delta),
-          onContent: (delta) => applyChatStreamEvent(resolvedChatId, runId, 'content', delta),
-          onToolCallStart: (payload: SseToolCallStartPayload) =>
-            applyChatStreamEvent(resolvedChatId, runId, 'tool_call_start', payload),
-          onToolCallResult: (payload: SseToolCallResultPayload) =>
-            applyChatStreamEvent(resolvedChatId, runId, 'tool_call_result', payload),
-          onTitleUpdated: (payload: SseTitleUpdatedPayload) =>
-            applyChatStreamEvent(resolvedChatId, runId, 'title_updated', payload),
-          onDone: (payload: SseDonePayload) =>
-            applyChatStreamEvent(resolvedChatId, runId, 'done', payload),
-          onError: (payload: SseErrorPayload) =>
-            applyChatStreamEvent(resolvedChatId, runId, 'error', payload),
+          onStage: (payload, meta) => applyDirectEvent('stage', payload, meta),
+          onThinking: (delta, meta) => applyDirectEvent('thinking', delta, meta),
+          onContent: (delta, meta) => applyDirectEvent('content', delta, meta),
+          onToolCallStart: (payload: SseToolCallStartPayload, meta) =>
+            applyDirectEvent('tool_call_start', payload, meta),
+          onToolCallResult: (payload: SseToolCallResultPayload, meta) =>
+            applyDirectEvent('tool_call_result', payload, meta),
+          onTitleUpdated: (payload: SseTitleUpdatedPayload, meta) =>
+            applyDirectEvent('title_updated', payload, meta),
+          onDone: (payload: SseDonePayload, meta) => applyDirectEvent('done', payload, meta),
+          onError: (payload: SseErrorPayload, meta) => applyDirectEvent('error', payload, meta),
         },
         controller.signal,
       );
@@ -1318,33 +1742,52 @@ export const harnessActions = {
         state.liveStreamsByChat[resolvedChatId] &&
         !pendingDoneByChat.has(resolvedChatId)
       ) {
-        setState((prev) => {
-          const nextLive = { ...prev.liveStreamsByChat };
-          delete nextLive[resolvedChatId];
-          return {
-            ...prev,
-            liveStreamsByChat: nextLive,
-            chats: prev.chats.map((c) =>
-              c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
-            ),
-          };
-        });
-        void refreshChatQuietly(resolvedChatId);
+        const stillRunning = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
+        if (
+          !stillRunning &&
+          isCurrentRun() &&
+          state.liveStreamsByChat[resolvedChatId] &&
+          !pendingDoneByChat.has(resolvedChatId)
+        ) {
+          setState((prev) => {
+            const nextLive = { ...prev.liveStreamsByChat };
+            delete nextLive[resolvedChatId];
+            return {
+              ...prev,
+              liveStreamsByChat: nextLive,
+              chats: prev.chats.map((c) =>
+                c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
+              ),
+            };
+          });
+        }
       }
     } catch (err) {
       if (isAbortError(err) || !isCurrentRun()) {
         return;
       }
+
+      const serverAccepted =
+        userSavedReceived ||
+        directServerRunId !== undefined ||
+        serverRunIds.has(resolvedChatId);
+      if (serverAccepted) {
+        const stillRunning = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
+        if (stillRunning || !isCurrentRun() || !state.liveStreamsByChat[resolvedChatId]) {
+          return;
+        }
+      }
+
       pendingDoneByChat.delete(resolvedChatId);
       setState((prev) => {
         const nextLive = { ...prev.liveStreamsByChat };
         delete nextLive[resolvedChatId];
         const canRestoreDraft =
           !userSavedReceived &&
-          (prev.composerDraftByChat[resolvedChatId] ?? '') === '' &&
+          (prev.composerDraftByChat[resolvedChatId]?.length ?? 0) === 0 &&
           (prev.composerImagesByChat[resolvedChatId]?.length ?? 0) === 0;
         const nextDrafts = canRestoreDraft
-          ? { ...prev.composerDraftByChat, [resolvedChatId]: content }
+          ? { ...prev.composerDraftByChat, [resolvedChatId]: segments }
           : prev.composerDraftByChat;
         const nextDraftImages =
           canRestoreDraft && images.length > 0
@@ -1396,6 +1839,8 @@ export const harnessActions = {
         previewUrl: `data:${img.mime_type};base64,${img.data_base64}`,
       }));
 
+      const restoredSegments = fromWireSegments(res.restored_segments, res.restored_text);
+
       setState((prev) => {
         const nextDraftImages = { ...prev.composerImagesByChat };
         if (restoredImages.length > 0) {
@@ -1415,7 +1860,7 @@ export const harnessActions = {
           },
           composerDraftByChat: {
             ...prev.composerDraftByChat,
-            [chatId]: res.restored_text,
+            [chatId]: restoredSegments,
           },
           composerImagesByChat: nextDraftImages,
         };
@@ -1445,17 +1890,22 @@ export const harnessActions = {
     }
   },
 
-  setComposerDraft(chatId: string, text: string): void {
+  setComposerDraft(chatId: string, segments: ComposerSegment[]): void {
+    const normalized = normalizeComposerSegments(segments);
     setState((prev) => {
-      if ((prev.composerDraftByChat[chatId] ?? '') === text) {
+      const existing = prev.composerDraftByChat[chatId] ?? [];
+      if (areComposerSegmentsEqual(existing, normalized)) {
         return prev;
+      }
+      const nextDrafts = { ...prev.composerDraftByChat };
+      if (normalized.length === 0) {
+        delete nextDrafts[chatId];
+      } else {
+        nextDrafts[chatId] = normalized;
       }
       return {
         ...prev,
-        composerDraftByChat: {
-          ...prev.composerDraftByChat,
-          [chatId]: text,
-        },
+        composerDraftByChat: nextDrafts,
       };
     });
   },
@@ -1522,4 +1972,81 @@ export const harnessActions = {
 
 export function useHarnessStore(): HarnessState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+interface StoreHmrData {
+  state: HarnessState;
+  nextRunId: number;
+  hasInitialized: boolean;
+  streamRunIds: Array<[string, number]>;
+  serverRunIds: Array<[string, string]>;
+  serverLastSeqs: Array<[string, number]>;
+  completedRunIds: string[];
+  pendingDoneByChat: Array<[string, PendingDoneInfo]>;
+  deletedChatIds: string[];
+}
+
+const hmr = import.meta.hot;
+if (hmr) {
+  const hotData = hmr.data as Partial<StoreHmrData> | undefined;
+  if (hotData?.state) {
+    const normalizedDrafts: Record<string, ComposerSegment[]> = {};
+    for (const [key, entry] of Object.entries(hotData.state.composerDraftByChat ?? {})) {
+      const val: unknown = entry;
+      if (Array.isArray(val)) {
+        normalizedDrafts[key] = normalizeComposerSegments(val as ComposerSegment[]);
+      } else if (typeof val === 'string' && val.length > 0) {
+        normalizedDrafts[key] = [{ type: 'text', text: val }];
+      }
+    }
+    state = {
+      ...hotData.state,
+      composerDraftByChat: normalizedDrafts,
+    };
+    nextRunId = hotData.nextRunId ?? 1;
+    hasInitialized = Boolean(hotData.hasInitialized);
+    for (const [k, v] of hotData.streamRunIds ?? []) streamRunIds.set(k, v);
+    for (const [k, v] of hotData.serverRunIds ?? []) serverRunIds.set(k, v);
+    for (const [k, v] of hotData.serverLastSeqs ?? []) serverLastSeqs.set(k, v);
+    for (const id of hotData.completedRunIds ?? []) completedRunIds.add(id);
+    for (const [k, v] of hotData.pendingDoneByChat ?? []) pendingDoneByChat.set(k, v);
+    for (const id of hotData.deletedChatIds ?? []) deletedChatIds.add(id);
+
+    startGlobalEventSubscription();
+    if (Object.keys(state.liveStreamsByChat).length > 0) {
+      ensureAnimationLoop();
+    }
+    if (!hasInitialized) {
+      void harnessActions.init();
+    }
+  }
+
+  hmr.dispose((data) => {
+    isHmrDisposed = true;
+    const target = data as Partial<StoreHmrData>;
+    target.state = state;
+    target.nextRunId = nextRunId;
+    target.hasInitialized = hasInitialized;
+    target.streamRunIds = Array.from(streamRunIds.entries());
+    target.serverRunIds = Array.from(serverRunIds.entries());
+    target.serverLastSeqs = Array.from(serverLastSeqs.entries());
+    target.completedRunIds = Array.from(completedRunIds.values());
+    target.pendingDoneByChat = Array.from(pendingDoneByChat.entries());
+    target.deletedChatIds = Array.from(deletedChatIds.values());
+
+    if (globalEventsController) {
+      globalEventsController.abort();
+      globalEventsController = null;
+    }
+    for (const controller of streamControllers.values()) {
+      controller.abort();
+    }
+    streamControllers.clear();
+
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    listeners.clear();
+  });
 }

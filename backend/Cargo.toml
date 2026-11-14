@@ -26,6 +26,8 @@ uuid = { version = "1.6", features = ["v4"] }
 futures = "0.3"
 async-stream = "0.3"
 base64 = "0.22"
+ignore = "0.4"
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -2,6 +2,7 @@ pub mod files;
 pub mod images;
 pub mod job_object;
 pub mod powershell;
+pub mod search;
 pub mod terminal;
 
 use std::path::Path;
@@ -123,6 +124,77 @@ pub fn openai_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_schema(
+            "Grep",
+            "Fast native text and regex search across files or directories. Respects .gitignore by default and skips binary files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Text or regular expression pattern to search for."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional file or directory to search in (defaults to the active working directory)."
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Optional file glob filter (e.g. '*.rs', 'src/**/*.ts')."
+                    },
+                    "case_insensitive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Perform case-insensitive matching."
+                    },
+                    "fixed_strings": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Treat pattern as a literal substring instead of a regular expression."
+                    },
+                    "no_ignore": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include files normally ignored by .gitignore."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of matching lines to return (default: 100)."
+                    }
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        tool_schema(
+            "Find_Files",
+            "Fast native file finder by glob or filename substring. Respects .gitignore by default.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Optional glob (e.g. '*.rs', 'src/**/*.tsx') or filename substring filter."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional root directory to search (defaults to the active working directory)."
+                    },
+                    "no_ignore": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include files normally ignored by .gitignore."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of file paths to return (default: 200)."
+                    }
+                }
+            }),
+        ),
+        tool_schema(
             "Powershell",
             "Execute a short-lived Windows PowerShell command and return its exit code and combined UTF-8 output.",
             json!({
@@ -230,10 +302,11 @@ pub fn build_system_prompt(
          Tool guidance:\n\
          - Files: use `Read_File`, `Write_File`, and `Edit_File`. Prefer `Edit_File` for targeted changes instead of rewriting large files.\n\
          - Images: use `View_Image` to inspect PNG, JPEG, WEBP, or GIF image files (such as screenshots or UI captures).\n\
+         - Search: use `Grep` for fast text/regex search and `Find_Files` to locate files by glob or filename (both respect `.gitignore` by default and skip binary files).\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
-         - Efficiency: batch all independent tool calls (such as multiple `Read_File`, `View_Image`, or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
+         - Efficiency: batch all independent tool calls (such as multiple `Read_File`, `View_Image`, `Grep`, `Find_Files`, or `Powershell` checks) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
     let loaded = crate::customizations::load_customizations(config_dir, project_path);
@@ -241,7 +314,21 @@ pub fn build_system_prompt(
     prompt
 }
 
-/// Extracts a concise single-line label (path, command, or terminal action) for the UI tool header.
+fn format_display_path(cwd: &Path, raw_path: &str) -> String {
+    let resolved = resolve_tool_path(cwd, raw_path);
+    let clean_resolved = strip_verbatim_prefix(&resolved);
+    let clean_cwd = strip_verbatim_prefix(cwd);
+    if let Ok(rel) = Path::new(&clean_resolved).strip_prefix(Path::new(&clean_cwd)) {
+        let rel_str = rel.to_string_lossy();
+        if rel_str.is_empty() {
+            return ".".to_string();
+        }
+        return rel_str.into_owned();
+    }
+    clean_resolved
+}
+
+/// Extracts a concise single-line label (path, search query, command, or terminal action) for the UI tool header.
 pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> String {
     let Ok(args) = parse_arguments(arguments_json, name) else {
         return String::new();
@@ -258,18 +345,45 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 return String::new();
             };
 
-            let resolved = resolve_tool_path(cwd, raw_path);
-            let clean_resolved = strip_verbatim_prefix(&resolved);
-            let clean_cwd = strip_verbatim_prefix(cwd);
-            if let Ok(rel) = Path::new(&clean_resolved).strip_prefix(Path::new(&clean_cwd)) {
-                let rel_str = rel.to_string_lossy();
-                if rel_str.is_empty() {
-                    return ".".to_string();
-                }
-                return rel_str.into_owned();
+            format_display_path(cwd, raw_path)
+        }
+        "Grep" => {
+            let pat = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format_display_path(cwd, p));
+            match (pat, path) {
+                (Some(p), Some(dir)) => truncate_chars(&format!("{p} in {dir}"), SUMMARY_MAX_CHARS),
+                (Some(p), None) => truncate_chars(p, SUMMARY_MAX_CHARS),
+                (None, Some(dir)) => dir,
+                (None, None) => String::new(),
             }
-
-            clean_resolved
+        }
+        "Find_Files" => {
+            let pat = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format_display_path(cwd, p));
+            match (pat, path) {
+                (Some(p), Some(dir)) => truncate_chars(&format!("{p} in {dir}"), SUMMARY_MAX_CHARS),
+                (Some(p), None) => truncate_chars(p, SUMMARY_MAX_CHARS),
+                (None, Some(dir)) => dir,
+                (None, None) => ".".to_string(),
+            }
         }
         "Powershell" | "Background_Terminal" => {
             let Some(cmd) = args.get("command").and_then(Value::as_str) else {
@@ -339,6 +453,12 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Err(err) => (err, true),
             }
         }
+        "Grep" => {
+            result_to_outcome(search::exec_grep(ctx.default_cwd, &args, ctx.cancel_rx.clone()).await)
+        }
+        "Find_Files" => result_to_outcome(
+            search::exec_find_files(ctx.default_cwd, &args, ctx.cancel_rx.clone()).await,
+        ),
         "Powershell" => match powershell::exec_powershell(
             ctx.default_cwd,
             &args,
@@ -420,7 +540,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 7);
+        assert_eq!(defs.len(), 9);
 
         let names: Vec<&str> = defs
             .iter()
@@ -433,6 +553,8 @@ mod tests {
                 "Write_File",
                 "Edit_File",
                 "View_Image",
+                "Grep",
+                "Find_Files",
                 "Powershell",
                 "Background_Terminal",
                 "Manage_Terminal",
@@ -455,15 +577,17 @@ mod tests {
             json!(["path", "target", "replacement"])
         );
         assert_eq!(defs[3]["function"]["parameters"]["required"], json!(["path"]));
-        assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["command"]));
-        assert_eq!(defs[5]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["pattern"]));
+        assert!(defs[5]["function"]["parameters"].get("required").is_none());
+        assert_eq!(defs[6]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(defs[7]["function"]["parameters"]["required"], json!(["command"]));
         assert_eq!(
-            defs[5]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
+            defs[7]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
             json!(true)
         );
-        assert_eq!(defs[6]["function"]["parameters"]["required"], json!(["action"]));
+        assert_eq!(defs[8]["function"]["parameters"]["required"], json!(["action"]));
         assert_eq!(
-            defs[6]["function"]["parameters"]["properties"]["action"]["enum"],
+            defs[8]["function"]["parameters"]["properties"]["action"]["enum"],
             json!(["read", "kill", "stdin", "list"])
         );
     }
@@ -531,6 +655,15 @@ mod tests {
             )),
             Path::new("assets").join("shot.png")
         );
+        assert_eq!(
+            summarize_tool_call("Grep", r#"{"pattern":"AppState","path":"src"}"#, &cwd),
+            "AppState in src"
+        );
+        assert_eq!(
+            summarize_tool_call("Find_Files", r#"{"pattern":"*.rs"}"#, &cwd),
+            "*.rs"
+        );
+        assert_eq!(summarize_tool_call("Find_Files", r#"{}"#, &cwd), ".");
         assert_eq!(summarize_tool_call("Read_File", "{invalid", &cwd), "");
     }
 
@@ -549,6 +682,8 @@ mod tests {
             "Write_File",
             "Edit_File",
             "View_Image",
+            "Grep",
+            "Find_Files",
             "Powershell",
             "Background_Terminal",
             "Manage_Terminal",

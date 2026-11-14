@@ -3072,6 +3072,219 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     f"rw={rw_vi_code} after_st={vi_after_rw_st}",
                 )
 
+            # 9g. Live Turn Snapshot Hydration & /api/events Reconnect Sync
+            logger.info("\n=== Live Turn Snapshot Hydration & /api/events Reconnect ===")
+            _, chat_live = http_json(base_url, "POST", "/api/chats", {})
+            chat_live_id = chat_live["id"]
+            live_started = threading.Event()
+            live_holder: dict = {}
+
+            def run_live_turn() -> None:
+                live_holder["result"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_live_id}/send",
+                    {"content": "[CASE:SLOW_STOP] Live snapshot mid-turn check"},
+                    timeout=15.0,
+                    on_event=lambda n, _p: live_started.set() if n == "content" else None,
+                )
+
+            live_thread = threading.Thread(target=run_live_turn, daemon=True)
+            live_thread.start()
+            live_started.wait(timeout=10.0)
+
+            late_sub = GlobalEventsSubscriber(base_url)
+            after_sub = None
+            try:
+                late_connected = late_sub.start(timeout=5.0)
+                sync_match = late_sub.wait_for(
+                    lambda ev_n, p: ev_n == "active_turns_sync"
+                    and isinstance(p, dict)
+                    and any(
+                        isinstance(t, dict) and t.get("chat_id") == chat_live_id
+                        for t in p.get("turns", [])
+                    ),
+                    timeout=5.0,
+                )
+                mid_code, mid_detail = http_json(base_url, "GET", f"/api/chats/{chat_live_id}")
+                mid_lt = mid_detail.get("live_turn") if isinstance(mid_detail, dict) else None
+                sync_turns = sync_match[1].get("turns", []) if sync_match and isinstance(sync_match[1], dict) else []
+                late_turn = next(
+                    (t for t in sync_turns if isinstance(t, dict) and t.get("chat_id") == chat_live_id),
+                    None,
+                )
+                direct_seqs = [
+                    p.get("seq")
+                    for ev_n, p in events_sub.events
+                    if ev_n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_live_id
+                    and isinstance(p.get("seq"), int)
+                ]
+                logger.check(
+                    "mid-turn reconnect receives active_turns_sync, monotonic turn_events, and GET /api/chats/:id live_turn",
+                    late_connected
+                    and sync_match is not None
+                    and late_turn is not None
+                    and late_turn.get("last_seq", 0) > 0
+                    and mid_code == 200
+                    and isinstance(mid_lt, dict)
+                    and mid_lt.get("chat_id") == chat_live_id
+                    and mid_lt.get("last_seq", 0) > 0
+                    and (bool(mid_lt.get("thinking")) or bool(mid_lt.get("content")))
+                    and len(direct_seqs) >= 2
+                    and direct_seqs == sorted(set(direct_seqs)),
+                    f"late={late_turn is not None} mid_lt={mid_lt} seqs={direct_seqs[:6]}",
+                )
+
+                http_json(base_url, "POST", f"/api/chats/{chat_live_id}/stop", {})
+                live_thread.join(timeout=8.0)
+
+                after_code, after_detail = http_json(base_url, "GET", f"/api/chats/{chat_live_id}")
+                after_sub = GlobalEventsSubscriber(base_url)
+                after_connected = after_sub.start(timeout=5.0)
+                after_sync = after_sub.wait_for(
+                    lambda ev_n, p: ev_n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=5.0,
+                )
+                after_turns = after_sync[1].get("turns", []) if after_sync and isinstance(after_sync[1], dict) else []
+                cleared_in_sync = not any(
+                    isinstance(t, dict) and t.get("chat_id") == chat_live_id
+                    for t in after_turns
+                )
+                logger.check(
+                    "completed turn clears live_turn from GET /api/chats/:id and active_turns_sync",
+                    after_code == 200
+                    and isinstance(after_detail, dict)
+                    and after_detail.get("live_turn") is None
+                    and after_detail.get("chat", {}).get("status") == "idle"
+                    and after_connected
+                    and after_sync is not None
+                    and cleared_in_sync,
+                    f"after_code={after_code} live_turn={after_detail.get('live_turn') if isinstance(after_detail, dict) else None}",
+                )
+            finally:
+                late_sub.stop()
+                if after_sub is not None:
+                    after_sub.stop()
+
+            # 9h. Native Grep & Find_Files Tools
+            logger.info("\n=== Grep & Find_Files Tools ===")
+            with temp_dir_force(prefix="harness_search_") as raw_search_dir:
+                search_proj_dir = os.path.realpath(raw_search_dir)
+                os.makedirs(os.path.join(search_proj_dir, "src"), exist_ok=True)
+                os.makedirs(os.path.join(search_proj_dir, "ignored_dir"), exist_ok=True)
+                with open(os.path.join(search_proj_dir, ".gitignore"), "w", encoding="utf-8") as f:
+                    f.write("ignored_dir/\n*.log\n")
+                with open(os.path.join(search_proj_dir, "src", "app.rs"), "w", encoding="utf-8") as f:
+                    f.write('fn run_app() { let key = "NEEDLE_ALPHA"; }\n')
+                with open(os.path.join(search_proj_dir, "src", "notes.md"), "w", encoding="utf-8") as f:
+                    f.write("needle_beta lowercase\n")
+                with open(os.path.join(search_proj_dir, "ignored_dir", "skip.rs"), "w", encoding="utf-8") as f:
+                    f.write("NEEDLE_IGNORED\n")
+                with open(os.path.join(search_proj_dir, "debug.log"), "w", encoding="utf-8") as f:
+                    f.write("NEEDLE_LOG\n")
+                with open(os.path.join(search_proj_dir, "src", "blob.bin"), "wb") as f:
+                    f.write(b"NEEDLE_BIN\x00\x01\x02")
+
+                _, proj_srch = http_json(
+                    base_url, "POST", "/api/projects", {"path": search_proj_dir}
+                )
+                proj_srch_id = proj_srch["id"]
+                _, chat_srch = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "project_id": proj_srch_id,
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning_level": "off",
+                    },
+                )
+                chat_srch_id = chat_srch["id"]
+
+                try:
+                    search_spec = {
+                        "steps": [
+                            [
+                                {"name": "Find_Files", "args": {"pattern": "*.rs"}},
+                                {"name": "Find_Files", "args": {"pattern": "notes"}},
+                                {
+                                    "name": "Grep",
+                                    "args": {
+                                        "pattern": "needle_[a-z]+",
+                                        "case_insensitive": True,
+                                    },
+                                },
+                                {
+                                    "name": "Grep",
+                                    "args": {"pattern": "NEEDLE_IGNORED", "no_ignore": True},
+                                },
+                                {
+                                    "name": "Grep",
+                                    "args": {"pattern": "NEEDLE_LOG", "path": "debug.log"},
+                                },
+                            ]
+                        ],
+                        "reply": "Native search tools verified.",
+                    }
+                    req_idx_srch = len(mock_state.snapshot_chats())
+                    st_srch, events_srch, err_srch = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_srch_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(search_spec)}"},
+                    )
+                    srch_results = {
+                        p.get("id"): p
+                        for n, p in events_srch
+                        if n == "tool_call_result" and isinstance(p, dict)
+                    }
+                    srch_reqs = [
+                        r
+                        for r in mock_state.snapshot_chats()[req_idx_srch:]
+                        if r["body"].get("stream") is True
+                    ]
+                    srch_tool_names = (
+                        [
+                            t.get("function", {}).get("name")
+                            for t in (srch_reqs[0]["body"].get("tools") or [])
+                        ]
+                        if srch_reqs
+                        else []
+                    )
+
+                    find_rs_out = str(srch_results.get("call_rw_0_0", {}).get("result", ""))
+                    find_sub_out = str(srch_results.get("call_rw_0_1", {}).get("result", ""))
+                    grep_out = str(srch_results.get("call_rw_0_2", {}).get("result", ""))
+                    grep_noign_out = str(srch_results.get("call_rw_0_3", {}).get("result", ""))
+                    grep_single_out = str(srch_results.get("call_rw_0_4", {}).get("result", ""))
+
+                    all_srch_ok = all(
+                        srch_results.get(f"call_rw_0_{i}", {}).get("is_error") is False
+                        for i in range(5)
+                    )
+                    logger.check(
+                        "Find_Files and Grep respect .gitignore, skip binaries, support globs/regex/no_ignore",
+                        st_srch == 200
+                        and err_srch is None
+                        and "Grep" in srch_tool_names
+                        and "Find_Files" in srch_tool_names
+                        and all_srch_ok
+                        and "src/app.rs" in find_rs_out
+                        and "skip.rs" not in find_rs_out
+                        and "src/notes.md" in find_sub_out
+                        and "src/app.rs:1:" in grep_out
+                        and "src/notes.md:1:" in grep_out
+                        and "NEEDLE_IGNORED" not in grep_out
+                        and "NEEDLE_LOG" not in grep_out
+                        and "NEEDLE_BIN" not in grep_out
+                        and "ignored_dir/skip.rs:1:" in grep_noign_out
+                        and "debug.log:1:" in grep_single_out,
+                        f"st={st_srch} all_ok={all_srch_ok}",
+                    )
+                finally:
+                    http_json(base_url, "DELETE", f"/api/projects/{proj_srch_id}")
+
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")
             _, chat_del = http_json(base_url, "POST", "/api/chats", {})

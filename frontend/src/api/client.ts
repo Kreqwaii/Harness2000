@@ -8,12 +8,14 @@ import type {
   Provider,
   RewindResponse,
   SendMessageRequest,
+  SseActiveTurnsSyncPayload,
   SseDonePayload,
   SseErrorPayload,
   SseStagePayload,
   SseTitleUpdatedPayload,
   SseToolCallResultPayload,
   SseToolCallStartPayload,
+  SseTurnEventPayload,
   SseWakeupTurnEventPayload,
   TerminalSummary,
   UpdateChatRequest,
@@ -22,22 +24,30 @@ import type {
 
 const API_BASE = '/api';
 
+export interface SseEventMeta {
+  runId?: string;
+  seq?: number;
+}
+
 export interface ChatStreamHandlers {
-  onUserSaved?: (message: Message) => void;
-  onStage?: (payload: SseStagePayload) => void;
-  onThinking?: (delta: string) => void;
-  onContent?: (delta: string) => void;
-  onToolCallStart?: (payload: SseToolCallStartPayload) => void;
-  onToolCallResult?: (payload: SseToolCallResultPayload) => void;
-  onTitleUpdated?: (payload: SseTitleUpdatedPayload) => void;
-  onDone?: (payload: SseDonePayload) => void;
-  onError?: (payload: SseErrorPayload) => void;
+  onUserSaved?: (message: Message, meta?: SseEventMeta) => void;
+  onStage?: (payload: SseStagePayload, meta?: SseEventMeta) => void;
+  onThinking?: (delta: string, meta?: SseEventMeta) => void;
+  onContent?: (delta: string, meta?: SseEventMeta) => void;
+  onToolCallStart?: (payload: SseToolCallStartPayload, meta?: SseEventMeta) => void;
+  onToolCallResult?: (payload: SseToolCallResultPayload, meta?: SseEventMeta) => void;
+  onTitleUpdated?: (payload: SseTitleUpdatedPayload, meta?: SseEventMeta) => void;
+  onDone?: (payload: SseDonePayload, meta?: SseEventMeta) => void;
+  onError?: (payload: SseErrorPayload, meta?: SseEventMeta) => void;
 }
 
 export interface GlobalEventHandlers {
   onTerminalUpdated?: (terminal: TerminalSummary) => void;
   onTerminalRemoved?: (payload: { id: string }) => void;
   onProjectsChanged?: () => void;
+  onTitleUpdated?: (payload: SseTitleUpdatedPayload) => void;
+  onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
+  onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
 }
 
@@ -90,62 +100,74 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+function parseSseEventId(rawId?: string): SseEventMeta | undefined {
+  if (!rawId) return undefined;
+  const sep = rawId.lastIndexOf(':');
+  if (sep <= 0) return { runId: rawId };
+  const runId = rawId.slice(0, sep);
+  if (!runId) return undefined;
+  const seq = Number(rawId.slice(sep + 1));
+  return Number.isSafeInteger(seq) && seq >= 0 ? { runId, seq } : { runId };
+}
+
 export function dispatchSseEvent(
   eventName: string,
   rawData: string,
   handlers: ChatStreamHandlers,
+  rawId?: string,
 ): void {
   const parsed = parseJsonSafe(rawData);
+  const meta = parseSseEventId(rawId);
 
   switch (eventName) {
     case 'user_saved': {
       if (!isObjectRecord(parsed)) return;
       const message =
         'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
-      handlers.onUserSaved?.(message);
+      handlers.onUserSaved?.(message, meta);
       return;
     }
     case 'stage': {
       if (!isObjectRecord(parsed)) return;
-      handlers.onStage?.(parsed as unknown as SseStagePayload);
+      handlers.onStage?.(parsed as unknown as SseStagePayload, meta);
       return;
     }
     case 'thinking': {
       if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
-      handlers.onThinking?.(parsed.delta);
+      handlers.onThinking?.(parsed.delta, meta);
       return;
     }
     case 'content': {
       if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
-      handlers.onContent?.(parsed.delta);
+      handlers.onContent?.(parsed.delta, meta);
       return;
     }
     case 'tool_call_start': {
       if (!isObjectRecord(parsed)) return;
-      handlers.onToolCallStart?.(parsed as unknown as SseToolCallStartPayload);
+      handlers.onToolCallStart?.(parsed as unknown as SseToolCallStartPayload, meta);
       return;
     }
     case 'tool_call_result': {
       if (!isObjectRecord(parsed)) return;
-      handlers.onToolCallResult?.(parsed as unknown as SseToolCallResultPayload);
+      handlers.onToolCallResult?.(parsed as unknown as SseToolCallResultPayload, meta);
       return;
     }
     case 'title_updated': {
       if (!isObjectRecord(parsed)) return;
-      handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload);
+      handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload, meta);
       return;
     }
     case 'done': {
       if (!isObjectRecord(parsed)) return;
-      handlers.onDone?.(parsed as unknown as SseDonePayload);
+      handlers.onDone?.(parsed as unknown as SseDonePayload, meta);
       return;
     }
     case 'error': {
       if (isObjectRecord(parsed) && typeof parsed.message === 'string') {
-        handlers.onError?.(parsed as unknown as SseErrorPayload);
+        handlers.onError?.(parsed as unknown as SseErrorPayload, meta);
         return;
       }
-      handlers.onError?.({ message: rawData || 'Stream error' });
+      handlers.onError?.({ message: rawData || 'Stream error' }, meta);
       return;
     }
     default:
@@ -175,6 +197,21 @@ function dispatchGlobalEvent(
       handlers.onProjectsChanged?.();
       return;
     }
+    case 'title_updated': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload);
+      return;
+    }
+    case 'active_turns_sync': {
+      if (!isObjectRecord(parsed) || !Array.isArray(parsed.turns)) return;
+      handlers.onActiveTurnsSync?.(parsed as unknown as SseActiveTurnsSyncPayload);
+      return;
+    }
+    case 'turn_event': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onTurnEvent?.(parsed as unknown as SseTurnEventPayload);
+      return;
+    }
     case 'wakeup_turn_event': {
       if (!isObjectRecord(parsed)) return;
       handlers.onWakeupTurnEvent?.(parsed as unknown as SseWakeupTurnEventPayload);
@@ -187,13 +224,14 @@ function dispatchGlobalEvent(
 
 async function readSseStream(
   body: ReadableStream<Uint8Array>,
-  onEvent: (eventName: string, rawData: string) => void,
+  onEvent: (eventName: string, rawData: string, eventId?: string) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let eventName = 'message';
+  let eventId = '';
   let dataLines: string[] = [];
 
   const processLine = (rawLine: string): void => {
@@ -201,8 +239,9 @@ async function readSseStream(
 
     if (line === '') {
       if (dataLines.length > 0) {
-        onEvent(eventName, dataLines.join('\n'));
+        onEvent(eventName, dataLines.join('\n'), eventId || undefined);
         eventName = 'message';
+        eventId = '';
         dataLines = [];
       }
       return;
@@ -221,6 +260,8 @@ async function readSseStream(
 
     if (field === 'event') {
       eventName = value || 'message';
+    } else if (field === 'id') {
+      eventId = value;
     } else if (field === 'data') {
       dataLines.push(value);
     }
@@ -253,7 +294,7 @@ async function readSseStream(
       processLine(buffer);
     }
     if (dataLines.length > 0) {
-      onEvent(eventName, dataLines.join('\n'));
+      onEvent(eventName, dataLines.join('\n'), eventId || undefined);
     }
   } finally {
     reader.releaseLock();
@@ -433,7 +474,7 @@ export const api = {
 
     await readSseStream(
       response.body,
-      (eventName, rawData) => dispatchSseEvent(eventName, rawData, handlers),
+      (eventName, rawData, eventId) => dispatchSseEvent(eventName, rawData, handlers, eventId),
       signal,
     );
   },

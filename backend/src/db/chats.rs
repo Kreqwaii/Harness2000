@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::attachments::{AttachmentStore, PreparedImage};
 use crate::error::AppError;
 use crate::models::{
-    ChatSummary, MessageDto, MessageImageDto, ReasoningLevel, RewindResponse, TurnBlock,
-    TurnTimings, UpdateChatRequest,
+    ChatSummary, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel, RewindResponse,
+    TurnBlock, TurnTimings, UpdateChatRequest,
 };
 
 #[derive(sqlx::FromRow)]
@@ -32,6 +32,7 @@ struct MessageRow {
     role: String,
     thinking: String,
     content: String,
+    segments_json: Option<String>,
     blocks_json: Option<String>,
     wakeup_source: Option<String>,
     timings_json: Option<String>,
@@ -59,6 +60,7 @@ struct RewindAttachmentRow {
 struct RewindTargetRow {
     role: String,
     content: String,
+    segments_json: Option<String>,
 }
 
 impl From<ChatRow> for ChatSummary {
@@ -81,6 +83,18 @@ fn row_to_message_dto(
     row: MessageRow,
     images: Vec<MessageImageDto>,
 ) -> Result<MessageDto, AppError> {
+    let segments = match row.segments_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Vec<MessageSegment>>(raw).map_err(|e| {
+                AppError::Internal(format!(
+                    "Failed to deserialize segments for message '{}': {e}",
+                    row.id
+                ))
+            })?
+        }
+        _ => Vec::new(),
+    };
+
     let blocks = match row.blocks_json {
         Some(ref raw) if !raw.trim().is_empty() => {
             serde_json::from_str::<Vec<TurnBlock>>(raw).map_err(|e| {
@@ -113,6 +127,7 @@ fn row_to_message_dto(
         role: row.role,
         thinking: row.thinking,
         content: row.content,
+        segments,
         images,
         blocks,
         wakeup_source: row.wakeup_source,
@@ -344,7 +359,7 @@ pub async fn delete_chat(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
 /// Lists all messages for a chat ordered by ascending sequence number.
 pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<MessageDto>, AppError> {
     let rows = sqlx::query_as::<_, MessageRow>(
-        "SELECT id, chat_id, seq, role, thinking, content, blocks_json, wakeup_source, timings_json, stopped, created_at
+        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at
          FROM messages
          WHERE chat_id = ?
          ORDER BY seq ASC",
@@ -386,6 +401,7 @@ pub async fn insert_message_full(
         role,
         thinking,
         content,
+        None,
         &[],
         blocks,
         wakeup_source,
@@ -413,6 +429,7 @@ pub async fn insert_assistant_message_with_attachments(
         "assistant",
         thinking,
         content,
+        None,
         attachments,
         blocks,
         None,
@@ -425,11 +442,12 @@ pub async fn insert_assistant_message_with_attachments(
     Ok(msg)
 }
 
-/// Appends a user message together with persisted image attachment records inside one transaction.
+/// Appends a user message together with optional inline segments and persisted image attachments inside one transaction.
 pub async fn insert_user_message_with_attachments(
     pool: &SqlitePool,
     chat_id: &str,
     content: &str,
+    segments: Option<&[MessageSegment]>,
     attachments: &[PreparedImage],
 ) -> Result<MessageDto, AppError> {
     insert_message_inner(
@@ -438,6 +456,7 @@ pub async fn insert_user_message_with_attachments(
         "user",
         "",
         content,
+        segments,
         attachments,
         None,
         None,
@@ -454,12 +473,20 @@ async fn insert_message_inner(
     role: &str,
     thinking: &str,
     content: &str,
+    segments: Option<&[MessageSegment]>,
     attachments: &[PreparedImage],
     blocks: Option<&[TurnBlock]>,
     wakeup_source: Option<&str>,
     timings: Option<&TurnTimings>,
     stopped: bool,
 ) -> Result<MessageDto, AppError> {
+    let segments_json = match segments {
+        Some(slice) if !slice.is_empty() => Some(serde_json::to_string(slice).map_err(|e| {
+            AppError::Internal(format!("Failed to serialize message segments: {e}"))
+        })?),
+        _ => None,
+    };
+
     let blocks_json = match blocks {
         Some(slice) if !slice.is_empty() => Some(serde_json::to_string(slice).map_err(|e| {
             AppError::Internal(format!("Failed to serialize turn blocks: {e}"))
@@ -504,8 +531,8 @@ async fn insert_message_inner(
             .await?;
 
     sqlx::query(
-        "INSERT INTO messages (id, chat_id, seq, role, thinking, content, blocks_json, wakeup_source, timings_json, stopped, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(chat_id)
@@ -513,6 +540,7 @@ async fn insert_message_inner(
     .bind(role)
     .bind(thinking)
     .bind(content)
+    .bind(&segments_json)
     .bind(&blocks_json)
     .bind(&wakeup_source)
     .bind(&timings_json)
@@ -560,6 +588,7 @@ async fn insert_message_inner(
         role: role.to_string(),
         thinking: thinking.to_string(),
         content: content.to_string(),
+        segments: segments.map(|s| s.to_vec()).unwrap_or_default(),
         images: image_dtos,
         blocks: blocks.map(|b| b.to_vec()).unwrap_or_default(),
         wakeup_source,
@@ -610,7 +639,7 @@ pub async fn validate_rewind_target(
     }
 
     let target = sqlx::query_as::<_, RewindTargetRow>(
-        "SELECT role, content FROM messages WHERE chat_id = ? AND seq = ?",
+        "SELECT role, content, segments_json FROM messages WHERE chat_id = ? AND seq = ?",
     )
     .bind(chat_id)
     .bind(message_seq)
@@ -680,7 +709,7 @@ pub async fn rewind_messages(
     }
 
     let target = sqlx::query_as::<_, RewindTargetRow>(
-        "SELECT role, content FROM messages WHERE chat_id = ? AND seq = ?",
+        "SELECT role, content, segments_json FROM messages WHERE chat_id = ? AND seq = ?",
     )
     .bind(chat_id)
     .bind(message_seq)
@@ -697,6 +726,17 @@ pub async fn rewind_messages(
             "Can only rewind to a user message".to_string(),
         ));
     }
+
+    let restored_segments = match target.segments_json {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Vec<MessageSegment>>(raw).map_err(|e| {
+                AppError::Internal(format!(
+                    "Failed to deserialize rewind segments for seq {message_seq}: {e}"
+                ))
+            })?
+        }
+        _ => Vec::new(),
+    };
 
     sqlx::query("DELETE FROM message_attachments WHERE chat_id = ? AND message_seq >= ?")
         .bind(chat_id)
@@ -723,7 +763,7 @@ pub async fn rewind_messages(
         .await?;
 
     let remaining_rows = sqlx::query_as::<_, MessageRow>(
-        "SELECT id, chat_id, seq, role, thinking, content, blocks_json, wakeup_source, timings_json, stopped, created_at
+        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, timings_json, stopped, created_at
          FROM messages
          WHERE chat_id = ?
          ORDER BY seq ASC",
@@ -757,6 +797,7 @@ pub async fn rewind_messages(
 
     Ok(RewindResponse {
         restored_text: target.content,
+        restored_segments,
         restored_images: Vec::new(),
         messages,
     })
@@ -1011,7 +1052,7 @@ mod tests {
             bytes: vec![4, 5, 6, 7],
         };
 
-        let m1 = insert_user_message_with_attachments(&pool, &chat.id, "First", &[img1])
+        let m1 = insert_user_message_with_attachments(&pool, &chat.id, "First", None, &[img1])
             .await
             .expect("insert msg 1");
         assert_eq!(m1.images.len(), 1);
@@ -1021,7 +1062,7 @@ mod tests {
             .await
             .expect("insert assistant 1");
 
-        let m3 = insert_user_message_with_attachments(&pool, &chat.id, "", &[img2])
+        let m3 = insert_user_message_with_attachments(&pool, &chat.id, "", None, &[img2])
             .await
             .expect("insert image-only msg 3");
         assert_eq!(m3.seq, 3);
@@ -1097,5 +1138,46 @@ mod tests {
         assert_eq!(target_entries_all.len(), 1);
         assert_eq!(target_entries_all[0].0, "first.png");
         assert_eq!(all_rel_all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn user_segments_persist_and_restore_on_rewind() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        let segments = vec![
+            MessageSegment::Text {
+                text: "Explain ".to_string(),
+            },
+            MessageSegment::Quote {
+                text: "cargo build --timings".to_string(),
+            },
+            MessageSegment::Text {
+                text: " here".to_string(),
+            },
+        ];
+
+        let saved = insert_user_message_with_attachments(
+            &pool,
+            &chat.id,
+            "Explain [Quote #1] here",
+            Some(&segments),
+            &[],
+        )
+        .await
+        .expect("insert segmented message");
+        assert_eq!(saved.segments, segments);
+
+        let listed = list_messages(&pool, &chat.id).await.expect("list messages");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].segments, segments);
+
+        let rewound = rewind_messages(&pool, &chat.id, 1)
+            .await
+            .expect("rewind segmented message");
+        assert_eq!(rewound.restored_segments, segments);
+        assert!(rewound.messages.is_empty());
     }
 }
