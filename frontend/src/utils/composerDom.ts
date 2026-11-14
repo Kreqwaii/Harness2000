@@ -79,13 +79,26 @@ function isSentinelBr(el: HTMLElement): boolean {
 }
 
 function isEmptyEditorPlaceholderBr(editor: HTMLElement, el: HTMLElement): boolean {
-  return (
-    el.tagName === 'BR' &&
-    el.dataset.newline !== 'true' &&
-    el.dataset.sentinel !== 'true' &&
-    editor.childNodes.length === 1 &&
-    editor.firstChild === el
-  );
+  if (
+    el.tagName !== 'BR' ||
+    el.dataset.newline === 'true' ||
+    el.dataset.sentinel === 'true' ||
+    editor.lastChild !== el
+  ) {
+    return false;
+  }
+  let prev = el.previousSibling;
+  while (prev && prev.nodeType === Node.TEXT_NODE && (prev.nodeValue ?? '').length === 0) {
+    prev = prev.previousSibling;
+  }
+  if (!prev) {
+    return true;
+  }
+  if (prev.nodeType === Node.ELEMENT_NODE) {
+    const prevEl = prev as HTMLElement;
+    return prevEl.tagName === 'BR' || Boolean(prevEl.dataset.quoteId);
+  }
+  return false;
 }
 
 function isBlockElement(el: HTMLElement): boolean {
@@ -206,38 +219,75 @@ function getNodeLogicalLength(editor: HTMLElement, node: Node): number {
   return total;
 }
 
+interface LogicalCursor {
+  pos: number;
+  hasContentBefore: boolean;
+  endsWithNewline: boolean;
+}
+
+function advanceLogicalCursor(
+  editor: HTMLElement,
+  node: Node,
+  cursor: LogicalCursor,
+): void {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const value = node.nodeValue ?? '';
+    if (value.length > 0) {
+      cursor.pos += value.length;
+      cursor.hasContentBefore = true;
+      cursor.endsWithNewline = value.endsWith('\n');
+    }
+    return;
+  }
+
+  if (node.nodeType !== Node.ELEMENT_NODE) {
+    return;
+  }
+
+  const el = node as HTMLElement;
+  if (el.dataset.quoteId) {
+    cursor.pos += 1;
+    cursor.hasContentBefore = true;
+    cursor.endsWithNewline = false;
+    return;
+  }
+
+  if (el.tagName === 'BR') {
+    if (!isSentinelBr(el) && !isEmptyEditorPlaceholderBr(editor, el)) {
+      cursor.pos += 1;
+      cursor.hasContentBefore = true;
+      cursor.endsWithNewline = true;
+    }
+    return;
+  }
+
+  if (el !== editor && isBlockElement(el) && cursor.hasContentBefore && !cursor.endsWithNewline) {
+    cursor.pos += 1;
+    cursor.hasContentBefore = true;
+    cursor.endsWithNewline = true;
+  }
+
+  for (let i = 0; i < el.childNodes.length; i += 1) {
+    advanceLogicalCursor(editor, el.childNodes[i], cursor);
+  }
+}
+
 function resolveDomPointToLogical(
   editor: HTMLElement,
   container: Node,
   targetNode: Node,
   targetOffset: number,
-  cursor: { pos: number; hasContentBefore: boolean },
+  cursor: LogicalCursor,
 ): number | null {
-  if (container === targetNode) {
-    if (container.nodeType === Node.TEXT_NODE) {
-      return cursor.pos + Math.min(targetOffset, (container.nodeValue ?? '').length);
-    }
-    const limit = Math.min(targetOffset, container.childNodes.length);
-    for (let i = 0; i < limit; i += 1) {
-      const child = container.childNodes[i];
-      if (
-        child.nodeType === Node.ELEMENT_NODE &&
-        isBlockElement(child as HTMLElement) &&
-        cursor.hasContentBefore
-      ) {
-        cursor.pos += 1;
-      }
-      const len = getNodeLogicalLength(editor, child);
-      cursor.pos += len;
-      if (len > 0) cursor.hasContentBefore = true;
-    }
-    return cursor.pos;
-  }
-
   if (container.nodeType === Node.TEXT_NODE) {
-    cursor.pos += (container.nodeValue ?? '').length;
-    if ((container.nodeValue ?? '').length > 0) {
+    const value = container.nodeValue ?? '';
+    if (container === targetNode) {
+      return cursor.pos + Math.min(targetOffset, value.length);
+    }
+    if (value.length > 0) {
+      cursor.pos += value.length;
       cursor.hasContentBefore = true;
+      cursor.endsWithNewline = value.endsWith('\n');
     }
     return null;
   }
@@ -248,16 +298,42 @@ function resolveDomPointToLogical(
 
   const el = container as HTMLElement;
   if (el !== editor && el.dataset.quoteId) {
+    if (el === targetNode) {
+      return targetOffset === 0 ? cursor.pos : cursor.pos + 1;
+    }
     if (el.contains(targetNode)) {
       return cursor.pos + 1;
     }
     cursor.pos += 1;
     cursor.hasContentBefore = true;
+    cursor.endsWithNewline = false;
     return null;
   }
 
-  if (el !== editor && isBlockElement(el) && cursor.hasContentBefore) {
+  if (el.tagName === 'BR') {
+    if (el === targetNode) {
+      return cursor.pos;
+    }
+    if (!isSentinelBr(el) && !isEmptyEditorPlaceholderBr(editor, el)) {
+      cursor.pos += 1;
+      cursor.hasContentBefore = true;
+      cursor.endsWithNewline = true;
+    }
+    return null;
+  }
+
+  if (el !== editor && isBlockElement(el) && cursor.hasContentBefore && !cursor.endsWithNewline) {
     cursor.pos += 1;
+    cursor.hasContentBefore = true;
+    cursor.endsWithNewline = true;
+  }
+
+  if (el === targetNode) {
+    const limit = Math.min(targetOffset, el.childNodes.length);
+    for (let i = 0; i < limit; i += 1) {
+      advanceLogicalCursor(editor, el.childNodes[i], cursor);
+    }
+    return cursor.pos;
   }
 
   for (let i = 0; i < el.childNodes.length; i += 1) {
@@ -286,11 +362,13 @@ export function readLogicalSelectionFromEditor(
     resolveDomPointToLogical(editor, editor, sel.anchorNode, sel.anchorOffset, {
       pos: 0,
       hasContentBefore: false,
+      endsWithNewline: false,
     }) ?? 0;
   const focus =
     resolveDomPointToLogical(editor, editor, sel.focusNode, sel.focusOffset, {
       pos: 0,
       hasContentBefore: false,
+      endsWithNewline: false,
     }) ?? anchor;
 
   return {

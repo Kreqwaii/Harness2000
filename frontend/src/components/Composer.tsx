@@ -528,12 +528,12 @@ export const Composer = memo(
       syncedDraftRef.current = nextSegments;
       syncedDraftKeyRef.current = draftKeyRef.current;
 
-      // Keep trailing sentinel clean if the editor was cleared or changed away from trailing newline/quote.
+      // Keep trailing sentinel in sync when trailing newline/quote state changes.
       const lastSeg = nextSegments[nextSegments.length - 1];
       const needsSentinel =
         lastSeg?.type === 'quote' || (lastSeg?.type === 'text' && lastSeg.text.endsWith('\n'));
       const hasSentinel = Boolean(editor.querySelector('br[data-sentinel="true"]'));
-      if (hasSentinel && !needsSentinel && liveSel) {
+      if (hasSentinel !== needsSentinel && liveSel) {
         syncEditorDom(editor, nextSegments);
         writeLogicalSelectionToEditor(editor, liveSel.anchor, liveSel.focus);
       }
