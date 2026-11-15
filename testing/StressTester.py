@@ -349,6 +349,8 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_project_cwd_outside(last_user, tool_msgs)
             elif "[CASE:FILE_TOOLS_AND_SIG]" in last_user:
                 self._stream_file_tools_and_sig(last_user, tool_msgs)
+            elif "[CASE:SLOW_TOOL_ARGS_STAGE]" in last_user:
+                self._stream_slow_tool_args_stage(last_user, tool_msgs)
             elif "[CASE:PS_STOP_GRANDCHILD]" in last_user:
                 self._stream_ps_stop_grandchild(last_user, tool_msgs)
             elif "[Background Terminal Finished]" in last_user and "WAKEUP_PAYLOAD_OK" in last_user:
@@ -549,6 +551,44 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         time.sleep(0.02)
         self._write_flush(_sse_chunk_bytes({"content": "Multi-step file tools completed."}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_slow_tool_args_stage(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:SLOW_TOOL_ARGS_STAGE]")
+        out_file = params.get("file", "")
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"reasoning_content": "Planning calculator steps."}))
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"content": "### Plan\n- [ ] 1. Write file"}))
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_slow_args_1",
+                    name="Write_File",
+                    arguments='{"path":',
+                )
+            )
+            time.sleep(0.14)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    arguments=json.dumps(out_file) + ',"content":',
+                )
+            )
+            time.sleep(0.14)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    arguments='"slow_tool_args_ok"}',
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "Done."}))
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_ps_stop_grandchild(self, last_user: str, tool_msgs: list[dict]) -> None:
@@ -2118,6 +2158,63 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and "call_rw_0_1" in rt_result_times
                 and rt_lead_ms >= 350.0,
                 f"t_read_ms={t_fast_read_ms:.1f} t_ps_ms={t_slow_ps_ms:.1f} lead_ms={rt_lead_ms:.1f}",
+            )
+
+            # 9d-ter. Stage transitions out of Streaming immediately when slow tool_calls deltas begin
+            slow_args_file = os.path.join(dir_a, "slow_args_stage.txt")
+            sa_t0 = time.perf_counter()
+            sa_running_tool_ms: float | None = None
+            sa_tool_start_ms: float | None = None
+
+            def on_sa_sse(ev_name: str, ev_payload) -> None:
+                nonlocal sa_running_tool_ms, sa_tool_start_ms
+                now_ms = (time.perf_counter() - sa_t0) * 1000.0
+                if (
+                    ev_name == "stage"
+                    and isinstance(ev_payload, dict)
+                    and ev_payload.get("stage") == "running_tool"
+                    and sa_running_tool_ms is None
+                ):
+                    sa_running_tool_ms = now_ms
+                elif ev_name == "tool_call_start" and sa_tool_start_ms is None:
+                    sa_tool_start_ms = now_ms
+
+            st_sa, ev_sa, err_sa = http_sse(
+                base_url,
+                f"/api/chats/{chat_proj_id}/send",
+                {
+                    "content": "[CASE:SLOW_TOOL_ARGS_STAGE] " + json.dumps({"file": slow_args_file}),
+                    "reasoning": "medium",
+                },
+                on_event=on_sa_sse,
+            )
+            done_sa = [p for n, p in ev_sa if n == "done" and isinstance(p, dict)]
+            sa_stages = (
+                done_sa[-1].get("timings", {}).get("stages", [])
+                if done_sa and isinstance(done_sa[-1].get("timings"), dict)
+                else []
+            )
+            first_stream_dur = next(
+                (int(s.get("duration_ms", 0)) for s in sa_stages if isinstance(s, dict) and s.get("stage") == "streaming"),
+                99999,
+            )
+            first_tool_dur = next(
+                (int(s.get("duration_ms", 0)) for s in sa_stages if isinstance(s, dict) and s.get("stage") == "running_tool"),
+                0,
+            )
+            sa_stage_lead_ms = (
+                (sa_tool_start_ms - sa_running_tool_ms)
+                if sa_running_tool_ms is not None and sa_tool_start_ms is not None
+                else -1.0
+            )
+            logger.check(
+                "slow tool_calls argument streaming switches stage from Streaming to RunningTool immediately",
+                st_sa == 200
+                and err_sa is None
+                and sa_stage_lead_ms >= 200.0
+                and first_stream_dur < 150
+                and first_tool_dur >= 240,
+                f"lead_ms={sa_stage_lead_ms:.1f} first_stream_ms={first_stream_dur} first_tool_ms={first_tool_dur}",
             )
 
             # 9e. Powershell Stop + Job Object Child Tree Termination

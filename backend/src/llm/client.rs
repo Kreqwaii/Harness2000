@@ -601,8 +601,7 @@ pub async fn stream_chat_with_tools_and_session(
 
     let mut stream = response.bytes_stream();
     let mut framer = SseFramer::new();
-    let mut entered_thinking = false;
-    let mut entered_streaming = false;
+    let mut active_stage: Option<StageName> = None;
     let mut tool_builders: BTreeMap<usize, RawToolCallBuilder> = BTreeMap::new();
 
     loop {
@@ -616,7 +615,7 @@ pub async fn stream_chat_with_tools_and_session(
                 match next_chunk {
                     Some(Ok(bytes)) => {
                         for frame in framer.push(&bytes) {
-                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &mut tool_builders, &tx).await {
+                            match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
                                 FrameOutcome::Continue => {}
                                 FrameOutcome::Done => {
                                     finish_stream(tool_builders, &tx).await;
@@ -636,7 +635,7 @@ pub async fn stream_chat_with_tools_and_session(
                     }
                     None => {
                         for frame in framer.flush() {
-                            match process_frame(&frame, &mut entered_thinking, &mut entered_streaming, &mut tool_builders, &tx).await {
+                            match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
                                 FrameOutcome::Continue => {}
                                 FrameOutcome::Done => {
                                     finish_stream(tool_builders, &tx).await;
@@ -827,8 +826,7 @@ async fn finish_stream(
 
 async fn process_frame(
     frame: &str,
-    entered_thinking: &mut bool,
-    entered_streaming: &mut bool,
+    active_stage: &mut Option<StageName>,
     tool_builders: &mut BTreeMap<usize, RawToolCallBuilder>,
     tx: &mpsc::Sender<LlmStreamEvent>,
 ) -> FrameOutcome {
@@ -839,8 +837,8 @@ async fn process_frame(
     };
 
     if let Some(thinking) = delta.thinking {
-        if !*entered_thinking {
-            *entered_thinking = true;
+        if *active_stage != Some(StageName::Thinking) {
+            *active_stage = Some(StageName::Thinking);
             if tx
                 .send(LlmStreamEvent::StageEntered(StageName::Thinking))
                 .await
@@ -859,8 +857,8 @@ async fn process_frame(
     }
 
     if let Some(content) = delta.content {
-        if !*entered_streaming {
-            *entered_streaming = true;
+        if *active_stage != Some(StageName::Streaming) {
+            *active_stage = Some(StageName::Streaming);
             if tx
                 .send(LlmStreamEvent::StageEntered(StageName::Streaming))
                 .await
@@ -878,11 +876,23 @@ async fn process_frame(
         }
     }
 
-    for tc_delta in delta.tool_calls {
-        tool_builders
-            .entry(tc_delta.index)
-            .or_default()
-            .apply(tc_delta);
+    if !delta.tool_calls.is_empty() {
+        if *active_stage != Some(StageName::RunningTool) {
+            *active_stage = Some(StageName::RunningTool);
+            if tx
+                .send(LlmStreamEvent::StageEntered(StageName::RunningTool))
+                .await
+                .is_err()
+            {
+                return FrameOutcome::Done;
+            }
+        }
+        for tc_delta in delta.tool_calls {
+            tool_builders
+                .entry(tc_delta.index)
+                .or_default()
+                .apply(tc_delta);
+        }
     }
 
     FrameOutcome::Continue
@@ -1471,6 +1481,44 @@ mod tests {
         assert_eq!(
             echoed_json["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
             "sig_gem"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_deltas_exit_streaming_into_running_tool_immediately() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut active_stage = None;
+        let mut builders = BTreeMap::new();
+
+        let frames = [
+            "{\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"### Plan\"}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Write_File\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.py\\\"}\"}}]}}]}",
+        ];
+
+        for f in frames {
+            assert!(matches!(
+                process_frame(f, &mut active_stage, &mut builders, &tx).await,
+                FrameOutcome::Continue
+            ));
+        }
+        finish_stream(builders, &tx).await;
+        drop(tx);
+
+        let mut stages = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let LlmStreamEvent::StageEntered(s) = ev {
+                stages.push(s);
+            }
+        }
+        assert_eq!(
+            stages,
+            vec![
+                StageName::Thinking,
+                StageName::Streaming,
+                StageName::RunningTool,
+            ]
         );
     }
 }

@@ -191,9 +191,9 @@ impl StageTracker {
         self.current_stage
     }
 
-    fn advance(&mut self, next_stage: StageName) {
+    fn advance(&mut self, next_stage: StageName) -> bool {
         if self.current_stage == Some(next_stage) {
-            return;
+            return false;
         }
 
         let now = Instant::now();
@@ -211,6 +211,7 @@ impl StageTracker {
 
         self.current_stage = Some(next_stage);
         self.stage_started = now;
+        true
     }
 
     fn elapsed_total_ms(&self) -> u64 {
@@ -1317,8 +1318,9 @@ async fn run_turn_stream_inner(
 
             match stream_event {
                 LlmStreamEvent::StageEntered(stage) => {
-                    tracker.advance(stage);
-                    send_stage_event(sink, &tracker).await;
+                    if tracker.advance(stage) {
+                        send_stage_event(sink, &tracker).await;
+                    }
                     if needs_title && stage == StageName::WaitingResponse {
                         needs_title = false;
                         title_rx = Some(state.spawn_title_generation(
@@ -1405,8 +1407,9 @@ async fn run_turn_stream_inner(
 
         if !stopped {
             if let Some(calls) = pending_calls.take().filter(|c| !c.is_empty()) {
-                tracker.advance(StageName::RunningTool);
-                send_stage_event(sink, &tracker).await;
+                if tracker.advance(StageName::RunningTool) {
+                    send_stage_event(sink, &tracker).await;
+                }
 
                 let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content.clone());
                 let iter_thinking_opt = (!provider.base_url.contains("://api.openai.com")
@@ -1660,8 +1663,9 @@ async fn run_turn_stream_inner(
                         }
                     }
 
-                    tracker.advance(StageName::BuildingPrompt);
-                    send_stage_event(sink, &tracker).await;
+                    if tracker.advance(StageName::BuildingPrompt) {
+                        send_stage_event(sink, &tracker).await;
+                    }
                     continue;
                 }
             }
