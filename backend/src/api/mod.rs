@@ -2,12 +2,17 @@ pub mod attachments;
 pub mod chat_stream;
 pub mod chats;
 pub mod events;
+pub mod mcp;
 pub mod projects;
 pub mod providers;
 pub mod terminals;
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
     routing::{get, patch, post},
     Json, Router,
 };
@@ -22,6 +27,7 @@ const MAX_SEND_MESSAGE_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/open-rules-folder", post(open_rules_folder))
         .route("/api/events", get(events::stream_events))
         .route(
             "/api/projects",
@@ -78,11 +84,362 @@ pub fn router(state: AppState) -> Router {
         .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
+        .route("/api/chats/:id/choice", post(chats::submit_choice))
         .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))
+        .route(
+            "/api/mcp-servers",
+            get(mcp::list_servers).post(mcp::create_server),
+        )
+        .route(
+            "/api/mcp-servers/:id",
+            patch(mcp::update_server).delete(mcp::delete_server),
+        )
+        .route(
+            "/api/mcp-servers/:id/reconnect",
+            post(mcp::reconnect_server),
+        )
         .with_state(state)
         .layer(CorsLayer::permissive())
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+async fn open_rules_folder(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let rules_dir = resolve_rules_dir(&state.config_dir).map_err(|err| {
+        tracing::error!(error = %err, "Failed to prepare rules directory");
+        (StatusCode::INTERNAL_SERVER_ERROR, err)
+    })?;
+
+    let dir_for_log = rules_dir.clone();
+    tokio::task::spawn_blocking(move || open_folder_in_explorer(&rules_dir))
+        .await
+        .map_err(|err| {
+            let msg = format!("Open rules folder task failed: {err}");
+            tracing::error!(error = %msg);
+            (StatusCode::INTERNAL_SERVER_ERROR, msg)
+        })?
+        .map_err(|err| {
+            tracing::error!(path = %dir_for_log.display(), error = %err, "Failed to open rules folder");
+            (StatusCode::INTERNAL_SERVER_ERROR, err)
+        })?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn resolve_rules_dir(config_dir: &Path) -> Result<PathBuf, String> {
+    let joined = config_dir.join("rules");
+    std::fs::create_dir_all(&joined)
+        .map_err(|err| format!("Failed to prepare rules directory: {err}"))?;
+
+    let abs = std::path::absolute(&joined).unwrap_or(joined);
+    #[cfg(windows)]
+    {
+        let raw = abs.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(abs)
+}
+
+#[cfg(windows)]
+fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    const EXPLORER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+    const EXPLORER_WINDOW_TIMEOUT: Duration = Duration::from_millis(2000);
+    const EXPLORER_EXISTING_TIMEOUT: Duration = Duration::from_millis(450);
+
+    let folder_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+
+    let before = explorer_win::list_visible_explorer_windows();
+    let has_existing_match = !folder_name.is_empty()
+        && before
+            .iter()
+            .any(|(_, title)| title.to_lowercase().contains(&folder_name));
+    explorer_win::allow_any_foreground();
+
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map_err(|err| format!("Failed to launch explorer.exe: {err}"))?;
+
+    let timeout = if has_existing_match {
+        EXPLORER_EXISTING_TIMEOUT
+    } else {
+        EXPLORER_WINDOW_TIMEOUT
+    };
+    let deadline = Instant::now() + timeout;
+    let mut target_hwnd = None;
+
+    while Instant::now() < deadline {
+        let current = explorer_win::list_visible_explorer_windows();
+        target_hwnd = explorer_win::find_target_window(&before, &current, &folder_name, false);
+        if target_hwnd.is_some() {
+            break;
+        }
+        std::thread::sleep(EXPLORER_POLL_INTERVAL);
+    }
+
+    if target_hwnd.is_none() {
+        let current = explorer_win::list_visible_explorer_windows();
+        target_hwnd = explorer_win::find_target_window(&before, &current, &folder_name, true);
+    }
+
+    match target_hwnd {
+        Some(hwnd) => {
+            explorer_win::force_window_to_foreground(hwnd);
+            tracing::info!(path = %dir.display(), hwnd, "Opened rules folder in Explorer and raised window");
+        }
+        None => {
+            tracing::warn!(
+                path = %dir.display(),
+                "Launched explorer.exe for rules folder, but no matching CabinetWClass window appeared before timeout"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_folder_in_explorer(_dir: &Path) -> Result<(), String> {
+    Err("Opening Explorer is only supported on Windows".to_string())
+}
+
+#[cfg(windows)]
+mod explorer_win {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    const ASFW_ANY: u32 = u32::MAX;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const HWND_TOPMOST: HWND = -1;
+    const HWND_NOTOPMOST: HWND = -2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const EXPLORER_CLASS_NAME: &str = "CabinetWClass";
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> BOOL;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: BOOL) -> BOOL;
+        fn BringWindowToTop(hwnd: HWND) -> BOOL;
+        fn EnumWindows(lp_enum_func: extern "system" fn(HWND, isize) -> BOOL, l_param: isize) -> BOOL;
+        fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetForegroundWindow() -> HWND;
+        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
+        fn IsIconic(hwnd: HWND) -> BOOL;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        fn SetActiveWindow(hwnd: HWND) -> HWND;
+        fn SetForegroundWindow(hwnd: HWND) -> BOOL;
+        fn SetWindowPos(
+            hwnd: HWND,
+            hwnd_insert_after: HWND,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> BOOL;
+        fn ShowWindow(hwnd: HWND, cmd_show: i32) -> BOOL;
+    }
+
+    pub fn allow_any_foreground() {
+        unsafe {
+            AllowSetForegroundWindow(ASFW_ANY);
+        }
+    }
+
+    pub fn list_visible_explorer_windows() -> Vec<(HWND, String)> {
+        let mut windows: Vec<(HWND, String)> = Vec::new();
+        let ptr = (&mut windows as *mut Vec<(HWND, String)>) as isize;
+        unsafe {
+            EnumWindows(collect_explorer_window, ptr);
+        }
+        windows
+    }
+
+    pub fn find_target_window(
+        before: &[(HWND, String)],
+        current: &[(HWND, String)],
+        folder_name_lower: &str,
+        allow_existing_match: bool,
+    ) -> Option<HWND> {
+        if let Some((hwnd, _)) = current
+            .iter()
+            .find(|(hwnd, title)| !title.is_empty() && !before.iter().any(|(b, _)| b == hwnd))
+        {
+            return Some(*hwnd);
+        }
+
+        if folder_name_lower.is_empty() {
+            return None;
+        }
+
+        if let Some((hwnd, _)) = current.iter().find(|(hwnd, title)| {
+            let matches_now = title.to_lowercase().contains(folder_name_lower);
+            if !matches_now {
+                return false;
+            }
+            let matched_before = before
+                .iter()
+                .find(|(b, _)| b == hwnd)
+                .map(|(_, old_title)| old_title.to_lowercase().contains(folder_name_lower))
+                .unwrap_or(false);
+            !matched_before
+        }) {
+            return Some(*hwnd);
+        }
+
+        if allow_existing_match {
+            return current
+                .iter()
+                .find(|(_, title)| title.to_lowercase().contains(folder_name_lower))
+                .map(|(hwnd, _)| *hwnd);
+        }
+
+        None
+    }
+
+    pub fn force_window_to_foreground(hwnd: HWND) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if fg_hwnd != 0 {
+                GetWindowThreadProcessId(fg_hwnd, null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, null_mut());
+
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+
+    extern "system" fn collect_explorer_window(hwnd: HWND, l_param: isize) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+
+            let mut class_buf = [0u16; 256];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len <= 0 {
+                return 1;
+            }
+
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if class_name != EXPLORER_CLASS_NAME {
+                return 1;
+            }
+
+            let mut title_buf = [0u16; 512];
+            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+
+            let list = &mut *(l_param as *mut Vec<(HWND, String)>);
+            list.push((hwnd, title));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_rules_dir_creates_directory_without_verbatim_prefix() {
+        let base = std::env::temp_dir().join(format!("h2k_rules_dir_{}", uuid::Uuid::new_v4()));
+        let resolved = resolve_rules_dir(&base).expect("rules dir should resolve");
+        assert!(resolved.is_dir());
+        assert!(resolved.is_absolute());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_target_window_handles_new_tab_change_and_existing_fallback() {
+        let before = vec![(101, "Downloads - File Explorer".to_string())];
+        let after_new = vec![
+            (101, "Downloads - File Explorer".to_string()),
+            (202, "rules - File Explorer".to_string()),
+        ];
+        assert_eq!(
+            explorer_win::find_target_window(&before, &after_new, "rules", false),
+            Some(202)
+        );
+
+        let after_tab_switch = vec![(101, "rules - File Explorer".to_string())];
+        assert_eq!(
+            explorer_win::find_target_window(&before, &after_tab_switch, "rules", false),
+            Some(101)
+        );
+
+        let already_open = vec![(303, "rules — Проводник".to_string())];
+        assert_eq!(
+            explorer_win::find_target_window(&already_open, &already_open, "rules", false),
+            None
+        );
+        assert_eq!(
+            explorer_win::find_target_window(&already_open, &already_open, "rules", true),
+            Some(303)
+        );
+    }
 }

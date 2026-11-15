@@ -4,10 +4,12 @@ import type {
   ChatSummary,
   CreateChatRequest,
   CreateProviderRequest,
+  McpServerDto,
   Message,
   Project,
   Provider,
   RewindResponse,
+  SaveMcpServerInput,
   SendMessageRequest,
   SseActiveTurnsSyncPayload,
   SseDonePayload,
@@ -433,6 +435,12 @@ export const api = {
     });
   },
 
+  openRulesFolder(): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/open-rules-folder', {
+      method: 'POST',
+    });
+  },
+
   listTerminals(chatId?: string): Promise<TerminalSummary[]> {
     const query = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
     return request<TerminalSummary[]>(`/terminals${query}`);
@@ -501,6 +509,50 @@ export const api = {
 
   waitChatTitle(id: string): Promise<SseTitleUpdatedPayload> {
     return request<SseTitleUpdatedPayload>(`/chats/${encodeURIComponent(id)}/title/wait`);
+  },
+
+  submitChatChoice(
+    chatId: string,
+    toolCallId: string,
+    selection: string,
+  ): Promise<{ ok: boolean; selection: string }> {
+    return request<{ ok: boolean; selection: string }>(
+      `/chats/${encodeURIComponent(chatId)}/choice`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ tool_call_id: toolCallId, selection }),
+      },
+    );
+  },
+
+  listMcpServers(): Promise<McpServerDto[]> {
+    return request<McpServerDto[]>('/mcp-servers');
+  },
+
+  createMcpServer(input: SaveMcpServerInput): Promise<McpServerDto> {
+    return request<McpServerDto>('/mcp-servers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+
+  updateMcpServer(id: string, input: Partial<SaveMcpServerInput>): Promise<McpServerDto> {
+    return request<McpServerDto>(`/mcp-servers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteMcpServer(id: string): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/mcp-servers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  reconnectMcpServer(id: string): Promise<McpServerDto> {
+    return request<McpServerDto>(`/mcp-servers/${encodeURIComponent(id)}/reconnect`, {
+      method: 'POST',
+    });
   },
 
   async sendChatStream(

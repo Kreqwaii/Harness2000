@@ -12,7 +12,8 @@ use crate::{
     error::AppError,
     models::{
         ChatDetailResponse, ChatSummary, CreateChatRequest, GlobalEvent, ReasoningLevel,
-        RewindRequest, RewindResponse, SubagentSwarmResponse, UpdateChatRequest,
+        RewindRequest, RewindResponse, SubagentSwarmResponse, SubmitChoiceRequest,
+        UpdateChatRequest,
     },
     state::AppState,
 };
@@ -160,6 +161,7 @@ pub async fn delete_chat(
     let subtree_ids = db::subagents::list_subtree_chat_ids(&state.db, &id).await?;
 
     for cid in &subtree_ids {
+        state.choices.cancel_chat(cid);
         state.clear_pending_wakeups(cid);
         state.stop_turn(cid);
         state.cancel_title_generation(cid);
@@ -234,6 +236,9 @@ pub async fn rewind_chat(
             AppError::Conflict("Cannot rewind while chat or subagents are generating".into())
         })?;
         permits.push((cid.clone(), permit));
+    }
+    for cid in &lock_ids {
+        state.choices.cancel_chat(cid);
     }
 
     db::chats::validate_rewind_target(&state.db, &id, req.message_seq).await?;
@@ -412,4 +417,20 @@ pub async fn wait_chat_title(
     }
 
     Ok(Json(json!({ "chat_id": id, "title": chat.title })))
+}
+
+/// Submits a user selection for a pending `Ask_Choice` prompt on the target chat.
+pub async fn submit_choice(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SubmitChoiceRequest>,
+) -> Result<Json<Value>, AppError> {
+    match state
+        .choices
+        .submit_choice(&id, &req.tool_call_id, &req.selection)
+    {
+        Ok(selected) => Ok(Json(json!({ "ok": true, "selection": selected }))),
+        Err(msg) if msg.contains("empty") => Err(AppError::BadRequest(msg)),
+        Err(msg) => Err(AppError::Conflict(msg)),
+    }
 }

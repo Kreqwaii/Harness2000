@@ -556,6 +556,13 @@ pub struct RewindRequest {
     pub message_seq: i64,
 }
 
+/// Request payload for submitting a user selection to a pending `Ask_Choice` tool call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmitChoiceRequest {
+    pub tool_call_id: String,
+    pub selection: String,
+}
+
 /// Restored image payload returned when rewinding to a user message with image attachments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestoredImageDto {

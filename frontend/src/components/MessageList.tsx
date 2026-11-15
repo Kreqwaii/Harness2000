@@ -9,27 +9,34 @@ import {
   type UIEvent,
 } from 'react';
 import {
+  ArrowRightLeft,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FilePen,
   FileSearch,
   FileText,
   GitFork,
   Image as ImageIcon,
+  ListChecks,
   Loader2,
   OctagonX,
+  Plug,
   RotateCcw,
   Search,
   Send,
   Settings,
   Terminal,
+  Trash2,
   Users,
+  Volume2,
   Wrench,
   X,
 } from 'lucide-react';
+import { api } from '../api/client';
 import type {
   LightboxImage,
   LiveStreamState,
@@ -249,14 +256,24 @@ function renderToolIcon(name: string, isRunning: boolean) {
   if (isRunning) {
     return <Loader2 size={13} className="spin" aria-hidden="true" />;
   }
+  if (name.startsWith('mcp__')) {
+    return <Plug size={13} aria-hidden="true" />;
+  }
   switch (name) {
     case 'Read_File':
       return <FileText size={13} aria-hidden="true" />;
     case 'Write_File':
     case 'Edit_File':
       return <FilePen size={13} aria-hidden="true" />;
+    case 'Move_File':
+      return <ArrowRightLeft size={13} aria-hidden="true" />;
+    case 'Delete_File':
+      return <Trash2 size={13} aria-hidden="true" />;
+    case 'View_Media':
     case 'View_Image':
       return <ImageIcon size={13} aria-hidden="true" />;
+    case 'Ask_Choice':
+      return <ListChecks size={13} aria-hidden="true" />;
     case 'Grep':
       return <Search size={13} aria-hidden="true" />;
     case 'Find_Files':
@@ -276,6 +293,76 @@ function renderToolIcon(name: string, isRunning: boolean) {
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }
+}
+
+function formatToolDisplayName(name: string): string {
+  if (!name.startsWith('mcp__')) return name;
+  const rest = name.slice('mcp__'.length);
+  const sepIdx = rest.indexOf('__');
+  if (sepIdx > 0) {
+    const server = rest.slice(0, sepIdx);
+    const tool = rest.slice(sepIdx + 2);
+    if (tool) return `MCP · ${server} / ${tool}`;
+  }
+  return `MCP · ${rest}`;
+}
+
+interface ParsedChoiceOption {
+  label: string;
+  description?: string;
+}
+
+interface ParsedChoiceArgs {
+  question: string;
+  options: ParsedChoiceOption[];
+}
+
+function parseAskChoiceArgs(raw: string): ParsedChoiceArgs | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.options) || record.options.length === 0) {
+    return null;
+  }
+
+  const options: ParsedChoiceOption[] = [];
+  for (const item of record.options) {
+    if (typeof item === 'string') {
+      const label = item.trim();
+      if (label) options.push({ label });
+    } else if (typeof item === 'object' && item !== null) {
+      const optRec = item as Record<string, unknown>;
+      const rawLabel =
+        typeof optRec.label === 'string'
+          ? optRec.label
+          : typeof optRec.title === 'string'
+            ? optRec.title
+            : '';
+      const label = rawLabel.trim();
+      if (!label) continue;
+      const desc =
+        typeof optRec.description === 'string' && optRec.description.trim()
+          ? optRec.description.trim()
+          : undefined;
+      options.push({ label, description: desc });
+    }
+  }
+
+  if (options.length === 0) return null;
+  const question =
+    typeof record.question === 'string' && record.question.trim()
+      ? record.question.trim()
+      : 'Choose an option';
+  return { question, options };
 }
 
 function extractAgentWakeupParts(
@@ -443,6 +530,196 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
   );
 });
 
+interface MediaAttachmentPreviewProps {
+  media: MessageImage;
+  variant: 'tool' | 'user';
+  onOpenImage?: () => void;
+}
+
+const MediaAttachmentPreview = memo(function MediaAttachmentPreview({
+  media,
+  variant,
+  onOpenImage,
+}: MediaAttachmentPreviewProps) {
+  if (media.mime_type.startsWith('image/')) {
+    return (
+      <button
+        type="button"
+        className={variant === 'tool' ? 'tool-image-thumb-btn' : 'message-user-img-btn'}
+        onClick={onOpenImage}
+        title={media.filename}
+        aria-label={`Preview ${media.filename}`}
+      >
+        <img src={media.url} alt={media.filename} loading="lazy" />
+      </button>
+    );
+  }
+
+  if (media.mime_type.startsWith('audio/')) {
+    return (
+      <div className="media-audio-card">
+        <div className="media-audio-header">
+          <Volume2 size={13} aria-hidden="true" />
+          <span className="media-filename" title={media.filename}>
+            {media.filename}
+          </span>
+        </div>
+        <audio controls preload="metadata" src={media.url} className="media-audio-player" />
+      </div>
+    );
+  }
+
+  if (media.mime_type.startsWith('video/')) {
+    return (
+      <div className="media-video-card">
+        <video controls preload="metadata" src={media.url} className="media-video-player" />
+        <div className="media-video-caption" title={media.filename}>
+          {media.filename}
+        </div>
+      </div>
+    );
+  }
+
+  const isPdf = media.mime_type === 'application/pdf';
+  return (
+    <a
+      className="media-pdf-chip"
+      href={media.url}
+      target="_blank"
+      rel="noreferrer"
+      title={media.filename}
+    >
+      <FileText size={13} aria-hidden="true" />
+      <span className="media-filename">{media.filename}</span>
+      {isPdf && <span className="media-pdf-tag">PDF</span>}
+      <ExternalLink size={12} aria-hidden="true" />
+    </a>
+  );
+});
+
+interface ChoiceToolCardProps {
+  chatId?: string | null;
+  toolCallId: string;
+  parsed: ParsedChoiceArgs;
+  result?: string | null;
+  isError: boolean;
+}
+
+const ChoiceToolCard = memo(function ChoiceToolCard({
+  chatId,
+  toolCallId,
+  parsed,
+  result,
+  isError,
+}: ChoiceToolCardProps) {
+  const [submittingChoice, setSubmittingChoice] = useState<string | null>(null);
+  const [submittedChoice, setSubmittedChoice] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const isPending = result === null || result === undefined;
+  const selectedOption =
+    typeof result === 'string' && result.startsWith('Selected: ')
+      ? result.slice('Selected: '.length).trim()
+      : null;
+  const isCustomAnswered =
+    typeof result === 'string' &&
+    !result.startsWith('Selected: ') &&
+    result.includes('custom message');
+  const isCancelled =
+    typeof result === 'string' &&
+    !result.startsWith('Selected: ') &&
+    !isCustomAnswered &&
+    (isError || result.length > 0);
+
+  const handleSelectOption = async (label: string) => {
+    if (!isPending || !chatId || submittingChoice !== null || submittedChoice !== null) {
+      return;
+    }
+    setSubmittingChoice(label);
+    setSubmitError(null);
+    try {
+      await api.submitChatChoice(chatId, toolCallId, label);
+      setSubmittedChoice(label);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Failed to submit choice');
+    } finally {
+      setSubmittingChoice(null);
+    }
+  };
+
+  const lockPending = submittingChoice !== null || submittedChoice !== null || !chatId;
+
+  return (
+    <div className="choice-card">
+      <div className="choice-question">{parsed.question}</div>
+      <div className="choice-options">
+        {parsed.options.map((opt, idx) => {
+          if (isPending) {
+            const isThisSubmitting = submittingChoice === opt.label;
+            const isThisSubmitted = submittedChoice === opt.label;
+            const isDimmed =
+              (submittingChoice !== null || submittedChoice !== null) &&
+              !isThisSubmitting &&
+              !isThisSubmitted;
+            return (
+              <button
+                key={`${toolCallId}-opt-${idx}`}
+                type="button"
+                className={`choice-option-btn${isThisSubmitted ? ' selected' : ''}${isDimmed ? ' dimmed' : ''}`}
+                disabled={lockPending}
+                onClick={() => void handleSelectOption(opt.label)}
+              >
+                <span className="choice-option-text">
+                  <span className="choice-option-label">{opt.label}</span>
+                  {opt.description && (
+                    <span className="choice-option-desc">{opt.description}</span>
+                  )}
+                </span>
+                {isThisSubmitting && (
+                  <Loader2 size={13} className="spin choice-status-icon" aria-hidden="true" />
+                )}
+                {isThisSubmitted && (
+                  <Check size={13} className="choice-check-icon" aria-hidden="true" />
+                )}
+              </button>
+            );
+          }
+
+          const isSelected = selectedOption === opt.label;
+          return (
+            <div
+              key={`${toolCallId}-opt-${idx}`}
+              className={`choice-option-row${isSelected ? ' selected' : ' dimmed'}`}
+            >
+              <span className="choice-option-text">
+                <span className="choice-option-label">{opt.label}</span>
+                {opt.description && (
+                  <span className="choice-option-desc">{opt.description}</span>
+                )}
+              </span>
+              {isSelected && (
+                <Check size={13} className="choice-check-icon" aria-hidden="true" />
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {submitError && <div className="choice-error">{submitError}</div>}
+
+      <div className="choice-footer">
+        {isPending
+          ? 'Select an option or type below'
+          : isCustomAnswered
+            ? 'Answered in chat'
+            : isCancelled && selectedOption === null
+              ? 'Cancelled'
+              : null}
+      </div>
+    </div>
+  );
+});
+
 interface ToolCallBlockProps {
   name: string;
   summary: string;
@@ -469,6 +746,7 @@ const ToolCallBlock = memo(function ToolCallBlock({
   const [isOpen, setIsOpen] = useState(false);
   const running = isRunning ?? result == null;
   const formattedArgs = isOpen ? formatToolArguments(argumentsText) : '';
+  const displayName = formatToolDisplayName(name);
 
   return (
     <div className="tool-box">
@@ -479,7 +757,7 @@ const ToolCallBlock = memo(function ToolCallBlock({
         aria-expanded={isOpen}
       >
         {renderToolIcon(name, running)}
-        <span className="tool-name">{name}</span>
+        <span className="tool-name">{displayName}</span>
         <span className="tool-summary" title={summary}>
           {summary}
         </span>
@@ -499,15 +777,11 @@ const ToolCallBlock = memo(function ToolCallBlock({
           <pre className="tool-pre">{formattedArgs}</pre>
           {image && (
             <div className="tool-image-row">
-              <button
-                type="button"
-                className="tool-image-thumb-btn"
-                onClick={() => onPreviewImages([{ src: image.url, alt: image.filename }], 0)}
-                title={image.filename}
-                aria-label={`Preview ${image.filename}`}
-              >
-                <img src={image.url} alt={image.filename} loading="lazy" />
-              </button>
+              <MediaAttachmentPreview
+                media={image}
+                variant="tool"
+                onOpenImage={() => onPreviewImages([{ src: image.url, alt: image.filename }], 0)}
+              />
             </div>
           )}
           {result != null && (
@@ -637,7 +911,8 @@ const UserMessageRow = memo(function UserMessageRow({
   const previewRef = useRef<HTMLDivElement | null>(null);
 
   const images = msg.images ?? [];
-  const lightboxImages: LightboxImage[] = images.map((img) => ({
+  const imageOnlyAttachments = images.filter((item) => item.mime_type.startsWith('image/'));
+  const lightboxImages: LightboxImage[] = imageOnlyAttachments.map((img) => ({
     src: img.url,
     alt: img.filename,
   }));
@@ -701,18 +976,23 @@ const UserMessageRow = memo(function UserMessageRow({
       <div className="message-user-bubble" ref={bubbleRef}>
         {images.length > 0 && (
           <div className="message-user-images">
-            {images.map((img, idx) => (
-              <button
-                key={img.id}
-                type="button"
-                className="message-user-img-btn"
-                onClick={() => onPreviewImages(lightboxImages, idx)}
-                title={img.filename}
-                aria-label={`Preview ${img.filename}`}
-              >
-                <img src={img.url} alt={img.filename} loading="lazy" />
-              </button>
-            ))}
+            {images.map((img) => {
+              const imageIdx = img.mime_type.startsWith('image/')
+                ? imageOnlyAttachments.findIndex((item) => item.id === img.id)
+                : -1;
+              return (
+                <MediaAttachmentPreview
+                  key={img.id}
+                  media={img}
+                  variant="user"
+                  onOpenImage={
+                    imageIdx >= 0
+                      ? () => onPreviewImages(lightboxImages, imageIdx)
+                      : undefined
+                  }
+                />
+              );
+            })}
           </div>
         )}
         {hasTextContent && (
@@ -790,6 +1070,7 @@ const UserMessageRow = memo(function UserMessageRow({
 });
 
 function renderPersistedBlocks(
+  chatId: string | null | undefined,
   msgId: string,
   blocks: TurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
@@ -807,6 +1088,21 @@ function renderPersistedBlocks(
       );
     }
     if (block.type === 'tool_call') {
+      if (block.name === 'Ask_Choice') {
+        const parsedChoice = parseAskChoiceArgs(block.arguments);
+        if (parsedChoice) {
+          return (
+            <ChoiceToolCard
+              key={block.id || `${msgId}-choice-${idx}`}
+              chatId={chatId}
+              toolCallId={block.id}
+              parsed={parsedChoice}
+              result={block.result ?? null}
+              isError={block.is_error}
+            />
+          );
+        }
+      }
       return (
         <ToolCallBlock
           key={block.id || `${msgId}-tool-${idx}`}
@@ -832,6 +1128,7 @@ function renderPersistedBlocks(
 }
 
 function renderLiveBlocks(
+  chatId: string | null | undefined,
   liveStream: LiveStreamState,
   blocks: LiveTurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
@@ -861,6 +1158,21 @@ function renderLiveBlocks(
       );
     }
     if (block.type === 'tool_call') {
+      if (block.name === 'Ask_Choice') {
+        const parsedChoice = parseAskChoiceArgs(block.arguments);
+        if (parsedChoice) {
+          return (
+            <ChoiceToolCard
+              key={block.id || `${liveStream.totalStartedAtMs}-choice-${idx}`}
+              chatId={chatId}
+              toolCallId={block.id}
+              parsed={parsedChoice}
+              result={block.result}
+              isError={block.is_error}
+            />
+          );
+        }
+      }
       return (
         <ToolCallBlock
           key={block.id || `${liveStream.totalStartedAtMs}-tool-${idx}`}
@@ -888,12 +1200,14 @@ function renderLiveBlocks(
 }
 
 interface AssistantMessageRowProps {
+  chatId?: string | null;
   msg: Message;
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
 const AssistantMessageRow = memo(function AssistantMessageRow({
+  chatId,
   msg,
   onCopy,
   onPreviewImages,
@@ -913,7 +1227,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   return (
     <div className="message-assistant">
       {hasBlocks ? (
-        renderPersistedBlocks(msg.id, msg.blocks, onPreviewImages)
+        renderPersistedBlocks(chatId, msg.id, msg.blocks, onPreviewImages)
       ) : (
         <>
           {msg.thinking.trim().length > 0 && (
@@ -941,6 +1255,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
 });
 
 interface MessageHistoryProps {
+  chatId?: string | null;
   messages: Message[];
   disabledRewind: boolean;
   hideRewind?: boolean;
@@ -951,6 +1266,7 @@ interface MessageHistoryProps {
 }
 
 const MessageHistory = memo(function MessageHistory({
+  chatId,
   messages,
   disabledRewind,
   hideRewind,
@@ -989,6 +1305,7 @@ const MessageHistory = memo(function MessageHistory({
         return (
           <AssistantMessageRow
             key={msg.id}
+            chatId={chatId}
             msg={msg}
             onCopy={onCopy}
             onPreviewImages={onPreviewImages}
@@ -1224,6 +1541,7 @@ export function MessageList({
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
       <div className="message-column" ref={messageColumnRef}>
         <MessageHistory
+          chatId={chatId}
           messages={messages}
           disabledRewind={effectiveGenerating || Boolean(disableRewind)}
           hideRewind={hideRewind}
@@ -1236,7 +1554,7 @@ export function MessageList({
         {liveStream && (
           <div className="message-assistant message-assistant-live">
             {hasLiveBlocks ? (
-              renderLiveBlocks(liveStream, liveStream.blocks, onPreviewImages)
+              renderLiveBlocks(chatId, liveStream, liveStream.blocks, onPreviewImages)
             ) : (
               <>
                 {liveStream.displayedThinking.length > 0 && (

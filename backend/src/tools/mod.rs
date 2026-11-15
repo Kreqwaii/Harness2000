@@ -1,3 +1,4 @@
+pub mod choice;
 pub mod files;
 pub mod images;
 pub mod job_object;
@@ -37,6 +38,7 @@ pub struct AgentPromptContext<'a> {
 /// Execution context shared across all tool invocations within a chat turn.
 pub struct ToolContext<'a> {
     pub chat_id: &'a str,
+    pub tool_call_id: &'a str,
     pub turn_seq: i64,
     pub project_id: Option<&'a str>,
     pub project_path: Option<&'a Path>,
@@ -106,7 +108,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Edit_File",
-            "Replace an exact snippet in an existing file. Preferred over Write_File when modifying part of a file.",
+            "Replace one or more exact snippets in an existing file. Preferred over Write_File when modifying part of a file. Use either target/replacement for a single edit or edits for multiple atomic sequential edits in one call.",
             json!({
                 "type": "object",
                 "properties": {
@@ -125,14 +127,78 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     "replace_all": {
                         "type": "boolean",
                         "description": "Replace every occurrence instead of requiring a single unique match (default: false)."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "List of sequential { target, replacement, replace_all? } edits applied atomically in a single call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {
+                                    "type": "string",
+                                    "description": "Exact existing text snippet to replace."
+                                },
+                                "replacement": {
+                                    "type": "string",
+                                    "description": "Replacement text."
+                                },
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": "Replace every occurrence of this target instead of requiring a unique match (default: false)."
+                                }
+                            },
+                            "required": ["target", "replacement"]
+                        }
                     }
                 },
-                "required": ["path", "target", "replacement"]
+                "required": ["path"]
             }),
         ),
         tool_schema(
-            "View_Image",
-            "Inspect a local image file (PNG, JPEG, WEBP, or GIF) by path and make its visual contents available in context.",
+            "Move_File",
+            "Move or rename a file or directory, creating missing parent directories for the destination.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "Existing source file or directory path."
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "Target destination path."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Overwrite an existing destination file (default: false)."
+                    }
+                },
+                "required": ["source", "destination"]
+            }),
+        ),
+        tool_schema(
+            "Delete_File",
+            "Delete a file or directory (pass recursive=true for non-empty directories).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File or directory path to delete."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Recursively delete a directory and its contents (default: false)."
+                    }
+                },
+                "required": ["path"]
+            }),
+        ),
+        tool_schema(
+            "View_Media",
+            "Inspect a local image, PDF document, audio clip, or video file (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV) by path and attach its contents to context.",
             json!({
                 "type": "object",
                 "properties": {
@@ -234,6 +300,11 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "minimum": 100,
                         "maximum": 300000,
                         "description": "Optional timeout in milliseconds (default: 60000, range: 100..=300000)."
+                    },
+                    "detached": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, launches the process detached on the interactive desktop (Winsta0\\Default) outside the Job Object so GUI windows and background daemons stay alive after the tool returns."
                     }
                 },
                 "required": ["command"]
@@ -286,6 +357,40 @@ pub fn openai_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_schema(
+            "Ask_Choice",
+            "Present 2-6 clickable choice cards to the user for a concise closed technical decision and wait for their selection.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Concise question displayed above the choice cards."
+                    },
+                    "options": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 6,
+                        "description": "2 to 6 distinct options for the user to choose from.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {
+                                    "type": "string",
+                                    "description": "Short clickable option label."
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "Optional brief explanation of trade-offs or behavior."
+                                }
+                            },
+                            "required": ["label"]
+                        }
+                    }
+                },
+                "required": ["question", "options"]
+            }),
+        ),
+        tool_schema(
             "Spawn_Subagent",
             "Dynamically spawn a subagent with its own model, reasoning effort, role instructions, and tool permissions. Multiple Spawn_Subagent calls in a single response run in parallel.",
             json!({
@@ -325,6 +430,11 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": true,
                         "description": "When true (default), allows this subagent to spawn its own child subagents."
+                    },
+                    "include_rules": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When false (default), omits global and project rules to save context for fast worker subagents. Set true for senior/architect subagents that need full project rules."
                     },
                     "allowed_tools": {
                         "type": "array",
@@ -413,17 +523,53 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
         return false;
     }
 
+    if chat.parent_chat_id.is_some() && tool_name == "Ask_Choice" {
+        return false;
+    }
+
     if chat.read_only
         && matches!(
             tool_name,
             "Write_File"
                 | "Edit_File"
+                | "Move_File"
+                | "Delete_File"
                 | "Powershell"
                 | "Background_Terminal"
                 | "Manage_Terminal"
         )
     {
         return false;
+    }
+
+    if crate::mcp::is_mcp_tool_name(tool_name) {
+        if let Some(ref allowed) = chat.allowed_tools {
+            return allowed.iter().any(|item| {
+                let entry = item.trim();
+                entry.eq_ignore_ascii_case(tool_name)
+                    || entry.eq_ignore_ascii_case("mcp:*")
+                    || entry
+                        .strip_prefix("mcp:")
+                        .or_else(|| entry.strip_prefix("MCP:"))
+                        .is_some_and(|srv| {
+                            let sanitized: String = srv
+                                .trim()
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            tool_name
+                                .to_ascii_lowercase()
+                                .starts_with(&format!("mcp__{}__", sanitized.to_ascii_lowercase()))
+                        })
+            });
+        }
+        return true;
     }
 
     if let Some(ref allowed) = chat.allowed_tools {
@@ -436,15 +582,34 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
 }
 
 /// Returns filtered OpenAI tool definitions matching `chat`'s configured subagent permissions.
+#[allow(dead_code)]
 pub fn openai_tool_definitions_for_chat(chat: Option<&ChatSummary>) -> Vec<Value> {
-    openai_tool_definitions()
+    openai_tool_definitions_for_chat_with_mcp(chat, None)
+}
+
+/// Returns filtered OpenAI tool definitions matching `chat`'s permissions, including connected MCP server tools.
+pub fn openai_tool_definitions_for_chat_with_mcp(
+    chat: Option<&ChatSummary>,
+    mcp: Option<&crate::mcp::McpManager>,
+) -> Vec<Value> {
+    let mut defs: Vec<Value> = openai_tool_definitions()
         .into_iter()
         .filter(|def| {
             def["function"]["name"]
                 .as_str()
                 .is_some_and(|name| is_tool_permitted_for_chat(chat, name))
         })
-        .collect()
+        .collect();
+
+    if let Some(mcp_mgr) = mcp {
+        let (read_only, allowed_tools) = match chat {
+            Some(c) => (c.read_only, c.allowed_tools.as_deref()),
+            None => (false, None),
+        };
+        defs.extend(mcp_mgr.list_openai_tool_definitions(read_only, allowed_tools));
+    }
+
+    defs
 }
 
 fn tool_schema(name: &str, description: &str, parameters: Value) -> Value {
@@ -496,14 +661,16 @@ pub fn build_agent_system_prompt(
          Filesystem access is unrestricted: any valid absolute path on the machine is allowed, and relative paths resolve from `{cwd_display}`.\n\
          {workspace_line}\n\n\
          Tool guidance:\n\
-         - Files: use `Read_File`, `Write_File`, and `Edit_File`. Prefer `Edit_File` for targeted changes instead of rewriting large files.\n\
-         - Images: use `View_Image` to inspect PNG, JPEG, WEBP, or GIF image files (such as screenshots or UI captures).\n\
+         - Files: use `Read_File`, `Write_File`, `Edit_File`, `Move_File`, and `Delete_File`. Prefer `Edit_File` for targeted changes (use `edits` array for atomic multi-edit changes in one call) instead of rewriting large files.\n\
+         - Media: use `View_Media` to inspect local images, PDF documents, audio clips, or video files (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV) by path.\n\
          - Search: use `Grep` for fast text/regex search and `Find_Files` to locate files by glob or filename (both respect `.gitignore` by default and skip binary files).\n\
-         - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
+         - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
+         - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & swarm collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously in the background; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Any agent can message any other agent (`@main`, parent, peer, or child) via `Send_Agent_Message` (waking idle agents automatically) and inspect teammates via `List_Agents`.\n\
-         - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Image`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
+         - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
+         - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
     let include_rules = agent_ctx
@@ -631,7 +798,8 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
     };
 
     match name {
-        "Read_File" | "Write_File" | "Edit_File" | "View_Image" => {
+        "Read_File" | "Write_File" | "Edit_File" | "Delete_File" | "View_Media"
+        | "View_Image" => {
             let Some(raw_path) = args
                 .get("path")
                 .and_then(Value::as_str)
@@ -642,6 +810,26 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
             };
 
             format_display_path(cwd, raw_path)
+        }
+        "Move_File" => {
+            let src = args
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format_display_path(cwd, p));
+            let dst = args
+                .get("destination")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| format_display_path(cwd, p));
+            match (src, dst) {
+                (Some(s), Some(d)) => truncate_chars(&format!("{s} -> {d}"), SUMMARY_MAX_CHARS),
+                (Some(s), None) => truncate_chars(&s, SUMMARY_MAX_CHARS),
+                (None, Some(d)) => truncate_chars(&d, SUMMARY_MAX_CHARS),
+                (None, None) => String::new(),
+            }
         }
         "Grep" => {
             let pat = args
@@ -681,7 +869,22 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 (None, None) => ".".to_string(),
             }
         }
-        "Powershell" | "Background_Terminal" => {
+        "Powershell" => {
+            let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+                return String::new();
+            };
+            let collapsed = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            let detached = args
+                .get("detached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if detached {
+                truncate_chars(&format!("[detached] {collapsed}"), SUMMARY_MAX_CHARS)
+            } else {
+                truncate_chars(&collapsed, SUMMARY_MAX_CHARS)
+            }
+        }
+        "Background_Terminal" => {
             let Some(cmd) = args.get("command").and_then(Value::as_str) else {
                 return String::new();
             };
@@ -707,6 +910,17 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 (true, false) => terminal_id.to_string(),
                 (true, true) => String::new(),
             }
+        }
+        "Ask_Choice" => {
+            let Some(question) = args
+                .get("question")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return String::new();
+            };
+            truncate_chars(question, SUMMARY_MAX_CHARS)
         }
         "Spawn_Subagent" => {
             let handle = args
@@ -772,8 +986,32 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 format!("@{target}")
             }
         }
+        mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => {
+            let label = mcp_name
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .map(|(srv, tool)| format!("{srv}/{tool}"))
+                .unwrap_or_else(|| mcp_name.to_string());
+            truncate_chars(&label, SUMMARY_MAX_CHARS)
+        }
         _ => String::new(),
     }
+}
+
+/// Extracts a concise single-line label for a tool call, delegating MCP tool summaries to `McpManager` when available.
+pub fn summarize_tool_call_with_mcp(
+    name: &str,
+    arguments_json: &str,
+    cwd: &Path,
+    mcp: Option<&crate::mcp::McpManager>,
+) -> String {
+    if crate::mcp::is_mcp_tool_name(name) {
+        if let Some(mcp_mgr) = mcp {
+            let args = parse_arguments(arguments_json, name).unwrap_or_else(|_| json!({}));
+            return mcp_mgr.summarize_mcp_call(name, &args);
+        }
+    }
+    summarize_tool_call(name, arguments_json, cwd)
 }
 
 /// Parses JSON arguments, executes the requested tool, and captures output, error state, and duration.
@@ -811,8 +1049,14 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         "Edit_File" => {
             result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args, backup_ref).await)
         }
-        "View_Image" => {
-            match images::exec_view_image(ctx.default_cwd, &args, ctx.chat_id, ctx.attachments)
+        "Move_File" => {
+            result_to_outcome(files::exec_move_file(ctx.default_cwd, &args, backup_ref).await)
+        }
+        "Delete_File" => {
+            result_to_outcome(files::exec_delete_file(ctx.default_cwd, &args, backup_ref).await)
+        }
+        "View_Media" | "View_Image" => {
+            match images::exec_view_media(ctx.default_cwd, &args, ctx.chat_id, ctx.attachments)
                 .await
             {
                 Ok(res) => {
@@ -829,15 +1073,18 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             search::exec_find_files(ctx.default_cwd, &args, ctx.cancel_rx.clone()).await,
         ),
         "Powershell" => {
-            if let Some(snapshots) = ctx.snapshots {
-                snapshots
-                    .ensure_turn_snapshot(
-                        ctx.chat_id,
-                        ctx.turn_seq,
-                        ctx.project_id,
-                        ctx.project_path,
-                    )
-                    .await;
+            let detached = args.get("detached").and_then(Value::as_bool) == Some(true);
+            if !detached {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots
+                        .ensure_turn_snapshot(
+                            ctx.chat_id,
+                            ctx.turn_seq,
+                            ctx.project_id,
+                            ctx.project_path,
+                        )
+                        .await;
+                }
             }
             match powershell::exec_powershell_with_pool(
                 ctx.default_cwd,
@@ -889,6 +1136,22 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
             result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args))
         }
+        "Ask_Choice" => match ctx.state {
+            Some(app_state) => match choice::exec_ask_choice(
+                &app_state.choices,
+                ctx.chat_id,
+                ctx.tool_call_id,
+                &args,
+                ctx.cancel_rx.clone(),
+                ctx.steer_rx.clone(),
+            )
+            .await
+            {
+                Ok((out, is_err)) => (out, is_err),
+                Err(err) => (err, true),
+            },
+            None => ("Choice registry state is unavailable".to_string(), true),
+        },
         "Spawn_Subagent" => match ctx.state {
             Some(app_state) => match subagents::exec_spawn_subagent(
                 app_state,
@@ -930,6 +1193,42 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 result_to_outcome(subagents::exec_stop_subagent(app_state, ctx.chat_id, &args).await)
             }
             None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
+            Some(app_state) => {
+                let permitted = ctx.chat.is_none_or(|chat| {
+                    app_state.mcp.is_tool_permitted(
+                        mcp_name,
+                        chat.read_only,
+                        chat.allowed_tools.as_deref(),
+                    )
+                });
+                if !permitted {
+                    (
+                        format!("Tool '{mcp_name}' is not permitted for this subagent"),
+                        true,
+                    )
+                } else {
+                    match app_state
+                        .mcp
+                        .execute_mcp_tool(
+                            ctx.chat_id,
+                            mcp_name,
+                            &args,
+                            ctx.attachments,
+                            ctx.cancel_rx.clone(),
+                        )
+                        .await
+                    {
+                        Ok((out, is_err, mcp_img)) => {
+                            image = mcp_img;
+                            (out, is_err)
+                        }
+                        Err(err) => (err, true),
+                    }
+                }
+            }
+            None => ("MCP manager state is unavailable".to_string(), true),
         },
         _ => (format!("Unknown tool: {name}"), true),
     };
@@ -995,7 +1294,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 13);
+        assert_eq!(defs.len(), 16);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1007,12 +1306,15 @@ mod tests {
                 "Read_File",
                 "Write_File",
                 "Edit_File",
-                "View_Image",
+                "Move_File",
+                "Delete_File",
+                "View_Media",
                 "Grep",
                 "Find_Files",
                 "Powershell",
                 "Background_Terminal",
                 "Manage_Terminal",
+                "Ask_Choice",
                 "Spawn_Subagent",
                 "Send_Agent_Message",
                 "List_Agents",
@@ -1031,31 +1333,49 @@ mod tests {
             defs[1]["function"]["parameters"]["required"],
             json!(["path", "content"])
         );
+        assert_eq!(defs[2]["function"]["parameters"]["required"], json!(["path"]));
         assert_eq!(
-            defs[2]["function"]["parameters"]["required"],
-            json!(["path", "target", "replacement"])
+            defs[2]["function"]["parameters"]["properties"]["edits"]["type"],
+            json!("array")
         );
-        assert_eq!(defs[3]["function"]["parameters"]["required"], json!(["path"]));
-        assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["pattern"]));
-        assert!(defs[5]["function"]["parameters"].get("required").is_none());
-        assert_eq!(defs[6]["function"]["parameters"]["required"], json!(["command"]));
-        assert_eq!(defs[7]["function"]["parameters"]["required"], json!(["command"]));
         assert_eq!(
-            defs[7]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
+            defs[3]["function"]["parameters"]["required"],
+            json!(["source", "destination"])
+        );
+        assert_eq!(defs[4]["function"]["parameters"]["required"], json!(["path"]));
+        assert_eq!(defs[5]["function"]["parameters"]["required"], json!(["path"]));
+        assert_eq!(defs[6]["function"]["parameters"]["required"], json!(["pattern"]));
+        assert!(defs[7]["function"]["parameters"].get("required").is_none());
+        assert_eq!(defs[8]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(
+            defs[8]["function"]["parameters"]["properties"]["detached"]["default"],
+            json!(false)
+        );
+        assert_eq!(defs[9]["function"]["parameters"]["required"], json!(["command"]));
+        assert_eq!(
+            defs[9]["function"]["parameters"]["properties"]["wake_on_exit"]["default"],
             json!(true)
         );
-        assert_eq!(defs[8]["function"]["parameters"]["required"], json!(["action"]));
+        assert_eq!(defs[10]["function"]["parameters"]["required"], json!(["action"]));
         assert_eq!(
-            defs[8]["function"]["parameters"]["properties"]["action"]["enum"],
+            defs[10]["function"]["parameters"]["properties"]["action"]["enum"],
             json!(["read", "kill", "stdin", "list"])
         );
-        assert_eq!(defs[9]["function"]["parameters"]["required"], json!(["task"]));
         assert_eq!(
-            defs[10]["function"]["parameters"]["required"],
+            defs[11]["function"]["parameters"]["required"],
+            json!(["question", "options"])
+        );
+        assert_eq!(defs[12]["function"]["parameters"]["required"], json!(["task"]));
+        assert_eq!(
+            defs[12]["function"]["parameters"]["properties"]["include_rules"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            defs[13]["function"]["parameters"]["required"],
             json!(["to", "message"])
         );
-        assert!(defs[11]["function"]["parameters"].get("required").is_none());
-        assert_eq!(defs[12]["function"]["parameters"]["required"], json!(["target"]));
+        assert!(defs[14]["function"]["parameters"].get("required").is_none());
+        assert_eq!(defs[15]["function"]["parameters"]["required"], json!(["target"]));
     }
 
     #[test]
@@ -1075,7 +1395,13 @@ mod tests {
             read_only: true,
             can_spawn: false,
             include_rules: false,
-            allowed_tools: Some(vec!["Read_File".to_string(), "Write_File".to_string()]),
+            allowed_tools: Some(vec![
+                "Read_File".to_string(),
+                "Write_File".to_string(),
+                "Move_File".to_string(),
+                "Delete_File".to_string(),
+                "Ask_Choice".to_string(),
+            ]),
             spawned_on_root_seq: Some(1),
             created_at: String::new(),
             updated_at: String::new(),
@@ -1090,6 +1416,30 @@ mod tests {
             names,
             vec!["Read_File", "Send_Agent_Message", "List_Agents"]
         );
+        assert!(!is_tool_permitted_for_chat(Some(&restricted), "Move_File"));
+        assert!(!is_tool_permitted_for_chat(Some(&restricted), "Delete_File"));
+        assert!(!is_tool_permitted_for_chat(Some(&restricted), "Ask_Choice"));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&restricted),
+            "mcp__github__list_issues"
+        ));
+
+        let root_chat = make_test_chat("root-1", None, None, true, "idle");
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Ask_Choice"));
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Move_File"));
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Delete_File"));
+        assert!(is_tool_permitted_for_chat(
+            Some(&root_chat),
+            "mcp__github__list_issues"
+        ));
+
+        let mut wildcard_mcp = make_test_chat("sub-mcp", Some("root-1"), Some("mcp"), false, "idle");
+        wildcard_mcp.allowed_tools = Some(vec!["mcp:*".to_string()]);
+        assert!(is_tool_permitted_for_chat(
+            Some(&wildcard_mcp),
+            "mcp__github__list_issues"
+        ));
+        assert!(!is_tool_permitted_for_chat(Some(&wildcard_mcp), "Ask_Choice"));
     }
 
     #[test]
@@ -1197,12 +1547,15 @@ mod tests {
             "Read_File",
             "Write_File",
             "Edit_File",
-            "View_Image",
+            "Move_File",
+            "Delete_File",
+            "View_Media",
             "Grep",
             "Find_Files",
             "Powershell",
             "Background_Terminal",
             "Manage_Terminal",
+            "Ask_Choice",
             "Spawn_Subagent",
             "Send_Agent_Message",
             "List_Agents",
@@ -1262,6 +1615,7 @@ mod tests {
         let (_steer_tx, steer_rx) = watch::channel(false);
         let ctx = ToolContext {
             chat_id: "chat-test",
+            tool_call_id: "",
             turn_seq: 1,
             project_id: None,
             project_path: None,

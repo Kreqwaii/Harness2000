@@ -140,7 +140,13 @@ pub async fn exec_write_file(
     ))
 }
 
-/// Performs an exact or line-ending-tolerant search-and-replace edit atomically.
+struct ParsedEdit {
+    target: String,
+    replacement: String,
+    replace_all: bool,
+}
+
+/// Performs single or multi-edit exact/line-ending-tolerant search-and-replace atomically.
 pub async fn exec_edit_file(
     cwd: &Path,
     args: &Value,
@@ -150,12 +156,23 @@ pub async fn exec_edit_file(
     if raw_path.trim().is_empty() {
         return Err("Missing or empty 'path' argument".to_string());
     }
-    let target = extract_required_string(args, "target")?;
-    if target.is_empty() {
-        return Err("Invalid 'target': must be a non-empty string".to_string());
-    }
-    let replacement = extract_required_string(args, "replacement")?;
-    let replace_all = extract_optional_bool(args, "replace_all")?.unwrap_or(false);
+
+    let multi_edits = parse_multi_edits(args)?;
+    let single_edit = if multi_edits.is_none() {
+        let target = extract_required_string(args, "target")?;
+        if target.is_empty() {
+            return Err("Invalid 'target': must be a non-empty string".to_string());
+        }
+        let replacement = extract_required_string(args, "replacement")?;
+        let replace_all = extract_optional_bool(args, "replace_all")?.unwrap_or(false);
+        Some(ParsedEdit {
+            target,
+            replacement,
+            replace_all,
+        })
+    } else {
+        None
+    };
 
     let resolved = resolve_tool_path(cwd, &raw_path);
     let display_path = strip_verbatim_prefix(&resolved);
@@ -170,7 +187,40 @@ pub async fn exec_edit_file(
         .await
         .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
 
-    let (updated, count) = apply_edit(&original, &target, &replacement, replace_all, &display_path)?;
+    let (updated, response) = if let Some(edits) = multi_edits {
+        let edits_len = edits.len();
+        let mut current = original;
+        let mut total_replacements = 0usize;
+        for (idx, edit) in edits.iter().enumerate() {
+            let (next, count) = apply_edit(
+                &current,
+                &edit.target,
+                &edit.replacement,
+                edit.replace_all,
+                &display_path,
+            )
+            .map_err(|err| format!("Edit #{} failed: {err}", idx + 1))?;
+            current = next;
+            total_replacements += count;
+        }
+        (
+            current,
+            format!("Edited {display_path} ({edits_len} edit(s), {total_replacements} replacement(s))"),
+        )
+    } else {
+        let edit = single_edit.expect("single_edit present when multi_edits is None");
+        let (updated, count) = apply_edit(
+            &original,
+            &edit.target,
+            &edit.replacement,
+            edit.replace_all,
+            &display_path,
+        )?;
+        (
+            updated,
+            format!("Edited {display_path} ({count} replacement(s))"),
+        )
+    };
 
     if let Some((snapshots, chat_id, turn_seq)) = backup {
         snapshots
@@ -183,7 +233,463 @@ pub async fn exec_edit_file(
         .ok_or_else(|| format!("Invalid target path '{display_path}': no parent directory"))?;
     atomic_write_bytes(&resolved, parent, &display_path, updated.as_bytes()).await?;
 
-    Ok(format!("Edited {display_path} ({count} replacement(s))"))
+    Ok(response)
+}
+
+fn parse_multi_edits(args: &Value) -> Result<Option<Vec<ParsedEdit>>, String> {
+    let Some(edits_val) = args.get("edits") else {
+        return Ok(None);
+    };
+    if edits_val.is_null() {
+        return Ok(None);
+    }
+
+    let arr = edits_val
+        .as_array()
+        .ok_or_else(|| "Invalid 'edits': expected an array of edit objects".to_string())?;
+    if arr.is_empty() {
+        return Err("Invalid 'edits': must be a non-empty array".to_string());
+    }
+
+    let mut parsed = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_object() {
+            return Err(format!("Invalid edit #{}: expected an object", idx + 1));
+        }
+        let target = extract_required_string(item, "target")
+            .map_err(|err| format!("Invalid edit #{}: {err}", idx + 1))?;
+        if target.is_empty() {
+            return Err(format!(
+                "Invalid edit #{} 'target': must be a non-empty string",
+                idx + 1
+            ));
+        }
+        let replacement = extract_required_string(item, "replacement")
+            .map_err(|err| format!("Invalid edit #{}: {err}", idx + 1))?;
+        let replace_all = extract_optional_bool(item, "replace_all")
+            .map_err(|err| format!("Invalid edit #{}: {err}", idx + 1))?
+            .unwrap_or(false);
+        parsed.push(ParsedEdit {
+            target,
+            replacement,
+            replace_all,
+        });
+    }
+
+    Ok(Some(parsed))
+}
+
+/// Moves or renames a file, symlink, or directory with snapshot backup and cross-drive fallback.
+pub async fn exec_move_file(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    let raw_src = extract_required_string(args, "source")?;
+    if raw_src.trim().is_empty() {
+        return Err("Missing or empty 'source' argument".to_string());
+    }
+    let raw_dst = extract_required_string(args, "destination")?;
+    if raw_dst.trim().is_empty() {
+        return Err("Missing or empty 'destination' argument".to_string());
+    }
+    let overwrite = extract_optional_bool(args, "overwrite")?.unwrap_or(false);
+
+    let src_resolved = resolve_tool_path(cwd, &raw_src);
+    let dst_resolved = resolve_tool_path(cwd, &raw_dst);
+    let src_display = strip_verbatim_prefix(&src_resolved);
+    let dst_display = strip_verbatim_prefix(&dst_resolved);
+
+    let src_meta = tokio::fs::symlink_metadata(&src_resolved)
+        .await
+        .map_err(|e| format!("Cannot access source '{src_display}': {e}"))?;
+
+    let dst_meta = match tokio::fs::symlink_metadata(&dst_resolved).await {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Cannot access destination '{dst_display}': {e}")),
+    };
+
+    if src_meta.is_dir() {
+        if is_same_or_inside(&dst_resolved, &src_resolved).await {
+            return Err(format!(
+                "Cannot move directory '{src_display}' into itself ('{dst_display}')"
+            ));
+        }
+
+        if let Some(ref meta) = dst_meta {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Cannot move directory '{src_display}' to existing file '{dst_display}'"
+                ));
+            }
+            if !overwrite {
+                return Err(format!(
+                    "Destination '{dst_display}' already exists; set overwrite=true to replace it"
+                ));
+            }
+        }
+
+        let src_files = collect_files_recursive(&src_resolved).await?;
+        let existing_dst_files = if dst_meta.is_some() {
+            collect_files_recursive(&dst_resolved).await?
+        } else {
+            Vec::new()
+        };
+
+        if let Some((snapshots, chat_id, turn_seq)) = backup {
+            for src_file in &src_files {
+                let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
+                    format!("Failed to compute relative path for '{}': {e}", src_file.display())
+                })?;
+                let dst_file = dst_resolved.join(rel);
+                snapshots
+                    .backup_file_before_modify(chat_id, turn_seq, src_file)
+                    .await?;
+                snapshots
+                    .backup_file_before_modify(chat_id, turn_seq, &dst_file)
+                    .await?;
+            }
+            for dst_file in &existing_dst_files {
+                snapshots
+                    .backup_file_before_modify(chat_id, turn_seq, dst_file)
+                    .await?;
+            }
+        }
+
+        ensure_parent_dirs(&dst_resolved, &dst_display).await?;
+        if dst_meta.is_some() && overwrite {
+            remove_dir_all_clearing_readonly(&dst_resolved)
+                .await
+                .map_err(|e| format!("Failed to replace existing '{dst_display}': {e}"))?;
+        }
+
+        if tokio::fs::rename(&src_resolved, &dst_resolved).await.is_err() {
+            copy_dir_recursive(&src_resolved, &dst_resolved).await?;
+            remove_dir_all_clearing_readonly(&src_resolved)
+                .await
+                .map_err(|e| format!("Failed to remove source directory '{src_display}': {e}"))?;
+        }
+
+        return Ok(format!("Moved {src_display} -> {dst_display}"));
+    }
+
+    if let Some(ref meta) = dst_meta {
+        if meta.is_dir() {
+            return Err(format!(
+                "Cannot move '{src_display}' to '{dst_display}': destination is a directory"
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "Destination '{dst_display}' already exists; set overwrite=true to replace it"
+            ));
+        }
+        if is_same_exact_file(&src_resolved, &dst_resolved).await {
+            return Ok(format!("Moved {src_display} -> {dst_display}"));
+        }
+    }
+
+    if let Some((snapshots, chat_id, turn_seq)) = backup {
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, &src_resolved)
+            .await?;
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, &dst_resolved)
+            .await?;
+    }
+
+    ensure_parent_dirs(&dst_resolved, &dst_display).await?;
+    if dst_meta.is_some() && overwrite {
+        clear_readonly(&dst_resolved).await;
+    }
+
+    move_file_with_fallback(&src_resolved, &dst_resolved, &src_display, &dst_display).await?;
+
+    Ok(format!("Moved {src_display} -> {dst_display}"))
+}
+
+/// Deletes a file, symlink, or (when `recursive=true`) directory with snapshot backup.
+pub async fn exec_delete_file(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    let raw_path = extract_required_string(args, "path")?;
+    if raw_path.trim().is_empty() {
+        return Err("Missing or empty 'path' argument".to_string());
+    }
+    let recursive = extract_optional_bool(args, "recursive")?.unwrap_or(false);
+
+    let resolved = resolve_tool_path(cwd, &raw_path);
+    let display_path = strip_verbatim_prefix(&resolved);
+
+    let meta = tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|e| format!("Cannot access '{display_path}': {e}"))?;
+
+    if meta.is_dir() {
+        if !recursive {
+            return Err(format!(
+                "Cannot delete directory '{display_path}': set recursive=true to delete a directory"
+            ));
+        }
+
+        let files = collect_files_recursive(&resolved).await?;
+        let count = files.len();
+
+        if let Some((snapshots, chat_id, turn_seq)) = backup {
+            for file in &files {
+                snapshots
+                    .backup_file_before_modify(chat_id, turn_seq, file)
+                    .await?;
+            }
+        }
+
+        remove_dir_all_clearing_readonly(&resolved)
+            .await
+            .map_err(|e| format!("Failed to delete directory '{display_path}': {e}"))?;
+
+        return Ok(format!(
+            "Deleted directory {display_path} ({count} file(s))"
+        ));
+    }
+
+    if let Some((snapshots, chat_id, turn_seq)) = backup {
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, &resolved)
+            .await?;
+    }
+
+    clear_readonly(&resolved).await;
+    tokio::fs::remove_file(&resolved)
+        .await
+        .map_err(|e| format!("Failed to delete '{display_path}': {e}"))?;
+
+    Ok(format!("Deleted {display_path}"))
+}
+
+async fn ensure_parent_dirs(target: &Path, display_path: &str) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                format!("Failed to create parent directories for '{display_path}': {e}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn move_file_with_fallback(
+    src: &Path,
+    dst: &Path,
+    src_display: &str,
+    dst_display: &str,
+) -> Result<(), String> {
+    if tokio::fs::rename(src, dst).await.is_ok() {
+        return Ok(());
+    }
+
+    let bytes = tokio::fs::read(src)
+        .await
+        .map_err(|e| format!("Failed to read '{src_display}' for move: {e}"))?;
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("Invalid destination path '{dst_display}': no parent directory"))?;
+    atomic_write_bytes(dst, parent, dst_display, &bytes).await?;
+
+    clear_readonly(src).await;
+    tokio::fs::remove_file(src)
+        .await
+        .map_err(|e| format!("Copied '{src_display}' to '{dst_display}' but failed to remove source: {e}"))?;
+    Ok(())
+}
+
+async fn copy_dir_recursive(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    let mut dirs = vec![src_root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let rel = dir
+            .strip_prefix(src_root)
+            .map_err(|e| format!("Path prefix mismatch during directory move: {e}"))?;
+        let target_dir = if rel.as_os_str().is_empty() {
+            dst_root.to_path_buf()
+        } else {
+            dst_root.join(rel)
+        };
+        tokio::fs::create_dir_all(&target_dir).await.map_err(|e| {
+            format!(
+                "Failed to create directory '{}': {e}",
+                strip_verbatim_prefix(&target_dir)
+            )
+        })?;
+
+        let mut reader = tokio::fs::read_dir(&dir).await.map_err(|e| {
+            format!(
+                "Failed to read directory '{}': {e}",
+                strip_verbatim_prefix(&dir)
+            )
+        })?;
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|e| format!("Failed iterating directory: {e}"))?
+        {
+            let entry_path = entry.path();
+            let meta = tokio::fs::symlink_metadata(&entry_path)
+                .await
+                .map_err(|e| format!("Failed reading metadata for '{}': {e}", entry_path.display()))?;
+            if meta.is_dir() {
+                dirs.push(entry_path);
+            } else {
+                let file_rel = entry_path
+                    .strip_prefix(src_root)
+                    .map_err(|e| format!("Path prefix mismatch: {e}"))?;
+                let dst_file = dst_root.join(file_rel);
+                let dst_display = strip_verbatim_prefix(&dst_file);
+                let bytes = tokio::fs::read(&entry_path).await.map_err(|e| {
+                    format!(
+                        "Failed reading '{}': {e}",
+                        strip_verbatim_prefix(&entry_path)
+                    )
+                })?;
+                let parent = dst_file.parent().unwrap_or(dst_root);
+                atomic_write_bytes(&dst_file, parent, &dst_display, &bytes).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn collect_files_recursive(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let mut reader = tokio::fs::read_dir(&dir).await.map_err(|e| {
+            format!(
+                "Failed to read directory '{}': {e}",
+                strip_verbatim_prefix(&dir)
+            )
+        })?;
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|e| format!("Failed iterating directory: {e}"))?
+        {
+            let path = entry.path();
+            let meta = tokio::fs::symlink_metadata(&path)
+                .await
+                .map_err(|e| format!("Failed reading metadata for '{}': {e}", path.display()))?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+async fn clear_readonly(path: &Path) {
+    if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = tokio::fs::set_permissions(path, perms).await;
+        }
+    }
+}
+
+async fn remove_dir_all_clearing_readonly(root: &Path) -> std::io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut all_dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        clear_readonly(&dir).await;
+        all_dirs.push(dir.clone());
+        if let Ok(mut reader) = tokio::fs::read_dir(&dir).await {
+            while let Ok(Some(entry)) = reader.next_entry().await {
+                let path = entry.path();
+                if let Ok(meta) = tokio::fs::symlink_metadata(&path).await {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else {
+                        clear_readonly(&path).await;
+                    }
+                }
+            }
+        }
+    }
+    for dir in all_dirs.into_iter().rev() {
+        clear_readonly(&dir).await;
+    }
+    tokio::fs::remove_dir_all(root).await
+}
+
+async fn normalize_with_existing_prefix(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canon) = tokio::fs::canonicalize(&current).await {
+            let mut base = PathBuf::from(strip_verbatim_prefix(&canon));
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                if !current.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    PathBuf::from(strip_verbatim_prefix(path))
+}
+
+fn normalized_components(path: &Path) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(parts.last().map(String::as_str), Some(last) if last != "\\" && !last.ends_with(':'))
+                {
+                    parts.pop();
+                }
+            }
+            _ => {
+                let raw = comp.as_os_str().to_string_lossy();
+                #[cfg(windows)]
+                parts.push(raw.to_lowercase());
+                #[cfg(not(windows))]
+                parts.push(raw.into_owned());
+            }
+        }
+    }
+    parts
+}
+
+async fn is_same_or_inside(candidate: &Path, root: &Path) -> bool {
+    let norm_root = normalize_with_existing_prefix(root).await;
+    let norm_cand = normalize_with_existing_prefix(candidate).await;
+    let root_parts = normalized_components(&norm_root);
+    let cand_parts = normalized_components(&norm_cand);
+    !root_parts.is_empty() && cand_parts.starts_with(&root_parts)
+}
+
+async fn is_same_exact_file(a: &Path, b: &Path) -> bool {
+    let Ok(ca) = tokio::fs::canonicalize(a).await else {
+        return false;
+    };
+    let Ok(cb) = tokio::fs::canonicalize(b).await else {
+        return false;
+    };
+    ca == cb && a.file_name() == b.file_name()
 }
 
 fn apply_edit(
@@ -709,5 +1215,180 @@ mod tests {
         .unwrap();
         assert!(dup_ok.ends_with("(2 replacement(s))"));
         assert_eq!(tokio::fs::read_to_string(&dup_file).await.unwrap(), "baz\nbar\nbaz\n");
+    }
+
+    #[tokio::test]
+    async fn edit_file_multi_edit_success_and_atomic_failure() {
+        let dir = TestDir::new();
+        let file = dir.path.join("multi.txt");
+        let initial = "alpha = 1\nbeta = 2\nalpha = 1\ngamma = 3\n";
+        tokio::fs::write(&file, initial).await.unwrap();
+
+        let empty_err = exec_edit_file(
+            &dir.path,
+            &json!({ "path": "multi.txt", "edits": [] }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.contains("non-empty"));
+
+        let fail_err = exec_edit_file(
+            &dir.path,
+            &json!({
+                "path": "multi.txt",
+                "edits": [
+                    { "target": "beta = 2", "replacement": "beta = 20" },
+                    { "target": "nonexistent_line", "replacement": "x" }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(fail_err.contains("Edit #2 failed"), "err was: {fail_err}");
+        // File must remain completely untouched on disk when any edit fails.
+        assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), initial);
+
+        let ok = exec_edit_file(
+            &dir.path,
+            &json!({
+                "path": "multi.txt",
+                "edits": [
+                    { "target": "alpha = 1", "replacement": "alpha = 10", "replace_all": true },
+                    { "target": "gamma = 3", "replacement": "gamma = 30" }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ok.ends_with("(2 edit(s), 3 replacement(s))"),
+            "unexpected output: {ok}"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(&file).await.unwrap(),
+            "alpha = 10\nbeta = 2\nalpha = 10\ngamma = 30\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_file_new_dest_overwrite_directory_and_errors() {
+        let dir = TestDir::new();
+        let src = dir.path.join("src.txt");
+        tokio::fs::write(&src, "hello move").await.unwrap();
+
+        let missing_err = exec_move_file(
+            &dir.path,
+            &json!({ "source": "nope.txt", "destination": "dest.txt" }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.contains("Cannot access source"));
+
+        let moved = exec_move_file(
+            &dir.path,
+            &json!({ "source": "src.txt", "destination": "nested/dest.txt" }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(moved.starts_with("Moved "));
+        assert!(!src.exists());
+        let nested_dst = dir.path.join("nested/dest.txt");
+        assert_eq!(tokio::fs::read_to_string(&nested_dst).await.unwrap(), "hello move");
+
+        let other = dir.path.join("other.txt");
+        tokio::fs::write(&other, "new content").await.unwrap();
+        let exists_err = exec_move_file(
+            &dir.path,
+            &json!({ "source": "other.txt", "destination": "nested/dest.txt" }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(exists_err.contains("set overwrite=true to replace it"));
+        assert!(other.exists());
+
+        exec_move_file(
+            &dir.path,
+            &json!({
+                "source": "other.txt",
+                "destination": "nested/dest.txt",
+                "overwrite": true
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!other.exists());
+        assert_eq!(tokio::fs::read_to_string(&nested_dst).await.unwrap(), "new content");
+
+        let folder_a = dir.path.join("folder_a");
+        tokio::fs::create_dir_all(folder_a.join("sub")).await.unwrap();
+        tokio::fs::write(folder_a.join("sub/item.txt"), "inside")
+            .await
+            .unwrap();
+
+        let into_self_err = exec_move_file(
+            &dir.path,
+            &json!({ "source": "folder_a", "destination": "folder_a/sub/moved" }),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(into_self_err.contains("into itself"));
+
+        exec_move_file(
+            &dir.path,
+            &json!({ "source": "folder_a", "destination": "folder_b" }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!folder_a.exists());
+        assert_eq!(
+            tokio::fs::read_to_string(dir.path.join("folder_b/sub/item.txt"))
+                .await
+                .unwrap(),
+            "inside"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_file_regular_and_recursive_directory() {
+        let dir = TestDir::new();
+        let file = dir.path.join("bye.txt");
+        tokio::fs::write(&file, "temp").await.unwrap();
+
+        let del_file = exec_delete_file(&dir.path, &json!({ "path": "bye.txt" }), None)
+            .await
+            .unwrap();
+        assert!(del_file.starts_with("Deleted "));
+        assert!(!file.exists());
+
+        let folder = dir.path.join("tree");
+        tokio::fs::create_dir_all(folder.join("deep")).await.unwrap();
+        tokio::fs::write(folder.join("a.txt"), "a").await.unwrap();
+        tokio::fs::write(folder.join("deep/b.txt"), "b").await.unwrap();
+
+        let dir_no_rec_err = exec_delete_file(&dir.path, &json!({ "path": "tree" }), None)
+            .await
+            .unwrap_err();
+        assert!(dir_no_rec_err.contains("set recursive=true"));
+        assert!(folder.exists());
+
+        let del_dir = exec_delete_file(
+            &dir.path,
+            &json!({ "path": "tree", "recursive": true }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(del_dir.contains("Deleted directory "));
+        assert!(del_dir.contains("(2 file(s))"));
+        assert!(!folder.exists());
     }
 }

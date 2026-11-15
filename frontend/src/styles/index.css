@@ -362,10 +362,14 @@ button:disabled {
 }
 
 .chat-item-spinner {
-  color: var(--amber);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   transition: opacity 110ms ease;
+}
+
+.chat-item-spinner.animate-spin {
+  animation-duration: 2.2s;
 }
 
 .chat-delete-btn,
@@ -408,11 +412,15 @@ button:disabled {
 .sidebar-footer {
   padding: 6px 8px 10px;
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .settings-btn,
 .sidebar-settings-btn {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -425,6 +433,29 @@ button:disabled {
   font-weight: 400;
   white-space: nowrap;
   transition: background 110ms ease, color 110ms ease;
+}
+
+.sidebar-rules-btn {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: none;
+  outline: none;
+  color: var(--text-secondary);
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.sidebar-rules-btn:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-bright);
+}
+
+.sidebar-rules-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px rgba(192, 202, 245, 0.22);
 }
 
 .settings-btn:hover,
@@ -3434,5 +3465,463 @@ button:disabled {
 .agent-wakeup-handle.clickable:hover {
   text-decoration: underline;
   color: var(--cyan);
+}
+
+/* ============================================================================
+ * Ask_Choice Inline Card
+ * ============================================================================ */
+
+.choice-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 13px;
+  margin: 6px 0;
+  max-width: 500px;
+  width: 100%;
+}
+
+.choice-question {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-bright);
+  margin-bottom: 8px;
+  line-height: 1.45;
+}
+
+.choice-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.choice-option-btn,
+.choice-option-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 7px;
+  padding: 7px 10px;
+  transition: background 110ms ease, border-color 110ms ease, opacity 110ms ease;
+}
+
+.choice-option-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.choice-option-btn:focus-visible {
+  outline: none;
+  border-color: rgba(122, 162, 247, 0.45);
+}
+
+.choice-option-btn:disabled {
+  cursor: default;
+}
+
+.choice-option-btn.selected,
+.choice-option-row.selected {
+  background: rgba(122, 162, 247, 0.08);
+  border-color: rgba(122, 162, 247, 0.28);
+}
+
+.choice-option-btn.dimmed,
+.choice-option-row.dimmed {
+  opacity: 0.55;
+}
+
+.choice-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.choice-option-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-bright);
+  line-height: 1.35;
+}
+
+.choice-option-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.choice-check-icon {
+  color: var(--blue);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.choice-status-icon {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.choice-error {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--red);
+}
+
+.choice-footer {
+  margin-top: 7px;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.3;
+}
+
+.choice-footer:empty {
+  display: none;
+}
+
+/* ============================================================================
+ * Multimodal Media Attachments (Audio / Video / PDF)
+ * ============================================================================ */
+
+.media-audio-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  min-width: 220px;
+  max-width: 340px;
+}
+
+.media-audio-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.media-audio-header svg {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.media-audio-player {
+  width: 100%;
+  height: 32px;
+}
+
+.media-video-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  max-width: 320px;
+}
+
+.media-video-player {
+  display: block;
+  max-width: 320px;
+  max-height: 200px;
+  width: 100%;
+  background: #0d0e14;
+}
+
+.media-video-caption {
+  padding: 5px 9px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-top: 1px solid var(--border);
+}
+
+.media-pdf-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  max-width: 280px;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.media-pdf-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-bright);
+}
+
+.media-pdf-chip svg {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.media-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.media-pdf-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+
+/* ============================================================================
+ * Settings Modal Tabs & MCP Server Editor
+ * ============================================================================ */
+
+.settings-header {
+  gap: 12px;
+}
+
+.settings-header-left {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.settings-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.settings-tab {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.settings-tab:hover {
+  color: var(--text-bright);
+}
+
+.settings-tab.active {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-bright);
+}
+
+.mcp-server-item-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.mcp-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mcp-status-dot.connected {
+  background: var(--green);
+}
+
+.mcp-status-dot.error {
+  background: var(--red);
+}
+
+.mcp-status-dot.connecting {
+  background: var(--amber);
+}
+
+.mcp-status-dot.muted {
+  background: var(--text-muted);
+}
+
+.mcp-top-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+}
+
+.mcp-name-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.mcp-enabled-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 35px;
+  padding: 0 2px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.mcp-enabled-toggle input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+  position: relative;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.mcp-enabled-toggle input[type='checkbox']:checked {
+  background: rgba(122, 162, 247, 0.85);
+  border-color: rgba(122, 162, 247, 0.9);
+}
+
+.mcp-enabled-toggle input[type='checkbox']:checked::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 4px;
+  width: 7px;
+  height: 4px;
+  border-left: 1.6px solid #13141c;
+  border-bottom: 1.6px solid #13141c;
+  transform: rotate(-45deg);
+}
+
+.mcp-segmented {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 2px;
+}
+
+.mcp-segment-btn {
+  padding: 5px 14px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.mcp-segment-btn:hover {
+  color: var(--text-bright);
+}
+
+.mcp-segment-btn.active {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-bright);
+}
+
+.form-textarea {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 68px;
+}
+
+.form-actions-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-tools-list {
+  max-height: 200px;
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mcp-tool-item {
+  padding: 7px 9px;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mcp-tool-item:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.mcp-tool-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.mcp-tool-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mcp-tool-badge {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.mcp-tool-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 

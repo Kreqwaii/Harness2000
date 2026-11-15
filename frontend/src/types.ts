@@ -331,3 +331,43 @@ export type SseEvent =
   | { event: 'title_updated'; data: SseTitleUpdatedPayload }
   | { event: 'done'; data: SseDonePayload }
   | { event: 'error'; data: SseErrorPayload };
+
+export type McpTransport = 'stdio' | 'http';
+export type McpServerStatus = 'connected' | 'connecting' | 'disabled' | 'error' | 'disconnected';
+
+export interface McpToolDto {
+  qualified_name: string;
+  original_name: string;
+  description: string;
+  read_only_hint: boolean;
+}
+
+export interface McpServerDto {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  cwd: string;
+  url: string;
+  headers: Record<string, string>;
+  status: McpServerStatus;
+  error: string | null;
+  tools: McpToolDto[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SaveMcpServerInput {
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  cwd: string;
+  url: string;
+  headers: Record<string, string>;
+}

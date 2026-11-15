@@ -46,8 +46,8 @@ const PALETTE = {
   busyDot: '#e0af68',
   hoverDot: '#8b8df8',
   neighborDot: '#c0caf5',
-  spawnIdle: [122, 162, 247] as const,
-  commIdle: [187, 154, 247] as const,
+  spawnIdle: [120, 124, 153] as const,
+  commIdle: [142, 146, 172] as const,
   busyLink: [224, 175, 104] as const,
   hoverSpawn: [139, 141, 248] as const,
   hoverComm: [187, 154, 247] as const,
@@ -808,13 +808,14 @@ export const SubagentGraph = memo(function SubagentGraph({
 
             const targetChat = liveChats.get(link.targetId);
             const sourceChat = liveChats.get(link.sourceId);
+            const targetBusy =
+              Boolean(streams[link.targetId]) || targetChat?.status === 'generating';
+            const sourceBusy =
+              Boolean(streams[link.sourceId]) || sourceChat?.status === 'generating';
             const linkBusy =
-              Boolean(streams[link.targetId]) ||
-              targetChat?.status === 'generating' ||
-              Boolean(streams[link.sourceId]) ||
-              sourceChat?.status === 'generating';
+              link.kind === 'spawn' ? targetBusy : targetBusy || sourceBusy;
 
-            const idleAlpha = linkBusy ? 0.58 : link.kind === 'comm' ? 0.32 : 0.24;
+            const idleAlpha = linkBusy ? 0.58 : link.kind === 'comm' ? 0.36 : 0.28;
             const dimAlpha = 0.06;
             const activeAlpha = 0.94;
 

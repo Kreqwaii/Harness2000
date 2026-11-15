@@ -16,12 +16,14 @@ use tokio::{
 use crate::{
     attachments::AttachmentStore,
     error::AppError,
+    mcp::McpManager,
     models::{
         append_turn_text_block, GlobalEvent, LiveTurnSnapshot, MessageImageDto, StageName,
         StageTiming, TurnBlock,
     },
     snapshots::SnapshotManager,
     tools::{
+        choice::ChoiceRegistry,
         powershell::WarmPowershellPool,
         terminal::{
             EventCallback, ExitCallback, TerminalExitNotice, TerminalManager, WakeupCallback,
@@ -191,6 +193,8 @@ pub struct AppState {
     pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
     pub snapshots: SnapshotManager,
     pub attachments: AttachmentStore,
+    pub choices: ChoiceRegistry,
+    pub mcp: McpManager,
     pub config_dir: PathBuf,
 }
 
@@ -262,6 +266,8 @@ impl AppState {
 
         let terminals = TerminalManager::new(on_event, on_wakeup, on_exit);
         let ps_pool = WarmPowershellPool::default();
+        let choices = ChoiceRegistry::new();
+        let mcp = McpManager::new(db.clone(), http.clone());
 
         let state = Self {
             db,
@@ -277,6 +283,8 @@ impl AppState {
             agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
             attachments,
+            choices,
+            mcp,
             config_dir,
         };
 
@@ -832,6 +840,8 @@ impl AppState {
 
     /// Signals hard cancellation for an active turn on `chat_id` and drops queued steer handoffs.
     pub fn stop_turn(&self, chat_id: &str) -> bool {
+        self.choices.cancel_chat(chat_id);
+
         let mut guard = self
             .active_turns
             .lock()

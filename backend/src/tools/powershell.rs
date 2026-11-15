@@ -15,8 +15,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::tools::job_object::{
-    build_powershell_command_expr, resolve_tool_path, strip_verbatim_prefix, WindowsJobObject,
-    CREATE_NO_WINDOW,
+    build_powershell_command_expr, resolve_tool_path, spawn_detached_powershell,
+    strip_verbatim_prefix, WindowsJobObject, CREATE_NO_WINDOW,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
@@ -26,6 +26,8 @@ const HEAD_CAP: usize = 128 * 1024;
 const TAIL_CAP: usize = 128 * 1024;
 const PIPE_READ_CHUNK_SIZE: usize = 8_192;
 const READER_DRAIN_TIMEOUT_MS: u64 = 500;
+const DETACHED_POLL_TOTAL_MS: u64 = 2_500;
+const DETACHED_POLL_STEP_MS: u64 = 20;
 const WARM_POOL_TARGET_SIZE: usize = 2;
 const WARM_READY_MARKER: &str = "__H2K_READY__";
 const WARM_BOOT_TIMEOUT_MS: u64 = 10_000;
@@ -357,6 +359,14 @@ fn parse_timeout_ms(args: &Value) -> Result<u64, String> {
     Ok(raw.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
 }
 
+fn parse_detached_flag(args: &Value) -> Result<bool, String> {
+    match args.get("detached") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("'detached' must be a boolean".to_string()),
+    }
+}
+
 async fn resolve_and_validate_cwd(
     default_cwd: &Path,
     args: &Value,
@@ -462,11 +472,17 @@ pub async fn exec_powershell_with_pool(
 
     let command = parse_command_arg(args)?;
     let timeout_ms = parse_timeout_ms(args)?;
+    let detached = parse_detached_flag(args)?;
     let resolved_cwd = resolve_and_validate_cwd(default_cwd, args).await?;
     let display_cwd = strip_verbatim_prefix(&resolved_cwd);
 
     if *cancel_rx.borrow() {
         return Err("[Stopped by user]".to_string());
+    }
+
+    if detached {
+        return exec_powershell_detached(command, &resolved_cwd, &display_cwd, &mut cancel_rx)
+            .await;
     }
 
     if let Some(warm) = pool.and_then(WarmPowershellPool::take_ready) {
@@ -628,6 +644,122 @@ async fn finish_powershell_execution(
             Ok((formatted, exit_code != 0))
         }
     }
+}
+
+async fn read_and_remove_diag_file(path: &Path) -> String {
+    let text = tokio::fs::read_to_string(path).await.unwrap_or_default();
+    let _ = tokio::fs::remove_file(path).await;
+    text
+}
+
+async fn exec_powershell_detached(
+    command: &str,
+    resolved_cwd: &Path,
+    display_cwd: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(String, bool), String> {
+    let diag_path = std::env::temp_dir().join(format!(
+        "harness2000_detached_diag_{}.txt",
+        uuid::Uuid::new_v4()
+    ));
+    let diag_display = strip_verbatim_prefix(&diag_path);
+    let diag_b64 = base64::engine::general_purpose::STANDARD.encode(diag_display.as_bytes());
+    let cmd_b64 = base64::engine::general_purpose::STANDARD.encode(command.as_bytes());
+
+    let wrapper_script = format!(
+        "$__diag = $utf8.GetString([System.Convert]::FromBase64String('{diag_b64}')); \
+         $__code = $utf8.GetString([System.Convert]::FromBase64String('{cmd_b64}')); \
+         try {{ \
+             $global:LASTEXITCODE = 0; \
+             & ([ScriptBlock]::Create($__code)); \
+             $__ok = $?; \
+             if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ \
+                 if (-not $__ok -and $Error.Count -gt 0) {{ \
+                     [System.IO.File]::WriteAllText($__diag, ($Error[0] | Out-String).Trim(), $utf8); \
+                 }} \
+                 exit $LASTEXITCODE \
+             }} \
+             if (-not $__ok) {{ \
+                 if ($Error.Count -gt 0) {{ \
+                     [System.IO.File]::WriteAllText($__diag, ($Error[0] | Out-String).Trim(), $utf8); \
+                 }} \
+                 exit 1 \
+             }} \
+         }} catch {{ \
+             $__msg = ($_ | Out-String).Trim(); \
+             if ($__msg) {{ \
+                 [System.IO.File]::WriteAllText($__diag, $__msg, $utf8); \
+             }} \
+             exit 1 \
+         }}"
+    );
+
+    let cmd_expr = build_powershell_command_expr(&wrapper_script);
+    let start = Instant::now();
+    let mut proc_handle = spawn_detached_powershell(resolved_cwd, &cmd_expr)?;
+    let poll_budget = Duration::from_millis(DETACHED_POLL_TOTAL_MS);
+    let poll_step = Duration::from_millis(DETACHED_POLL_STEP_MS);
+
+    loop {
+        if let Some(exit_code) = proc_handle.try_wait_exit()? {
+            let elapsed_ms = start.elapsed().as_millis();
+            let diag_text = read_and_remove_diag_file(&diag_path).await;
+            let body = if diag_text.trim().is_empty() {
+                "(no output)".to_string()
+            } else {
+                diag_text.trim().to_string()
+            };
+            proc_handle.close();
+            return Ok((
+                format!(
+                    "Exit code: {exit_code} ({elapsed_ms}ms, detached)\nWorking directory: {display_cwd}\n{body}"
+                ),
+                exit_code != 0,
+            ));
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed >= poll_budget {
+            break;
+        }
+
+        let sleep_dur = poll_budget.saturating_sub(elapsed).min(poll_step);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => {
+                let _ = tokio::fs::remove_file(&diag_path).await;
+                proc_handle.close();
+                return Err("[Stopped by user]".to_string());
+            }
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+
+    if let Some(exit_code) = proc_handle.try_wait_exit()? {
+        let elapsed_ms = start.elapsed().as_millis();
+        let diag_text = read_and_remove_diag_file(&diag_path).await;
+        let body = if diag_text.trim().is_empty() {
+            "(no output)".to_string()
+        } else {
+            diag_text.trim().to_string()
+        };
+        proc_handle.close();
+        return Ok((
+            format!(
+                "Exit code: {exit_code} ({elapsed_ms}ms, detached)\nWorking directory: {display_cwd}\n{body}"
+            ),
+            exit_code != 0,
+        ));
+    }
+
+    let pid = proc_handle.pid();
+    let _ = tokio::fs::remove_file(&diag_path).await;
+    proc_handle.close();
+
+    Ok((
+        format!("Detached process running (PID: {pid})\nWorking directory: {display_cwd}"),
+        false,
+    ))
 }
 
 #[cfg(test)]
@@ -896,5 +1028,111 @@ $text = -join ([char]0x041F, [char]0x0440, [char]0x0438, [char]0x0432, [char]0x0
         assert!(out.contains("CWD="), "output was: {out}");
         assert!(out.contains("custom_cwd"), "output was: {out}");
         assert!(out.contains("Привет-пул"), "output was: {out}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn detached_process_survives_return_and_reports_pid() {
+        struct PidCleanup(Option<u32>);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/PID", &pid.to_string(), "/T"])
+                        .output();
+                }
+            }
+        }
+
+        let dir = make_temp_dir("ps_detached");
+        let (_tx, rx) = watch::channel(false);
+        let (out, is_error) = exec_powershell_with_pool(
+            &dir,
+            &json!({
+                "command": "Start-Sleep -Seconds 30",
+                "detached": true
+            }),
+            rx,
+            None,
+        )
+        .await
+        .expect("detached powershell execution");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!is_error, "detached launch reported error: {out}");
+        assert!(
+            out.contains("Detached process running (PID: "),
+            "unexpected output: {out}"
+        );
+
+        let pid_str = out
+            .split("Detached process running (PID: ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("parse PID from output");
+        let pid: u32 = pid_str.parse().expect("valid numeric PID");
+        let mut guard = PidCleanup(Some(pid));
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let check = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("run tasklist");
+        let tasklist_out = String::from_utf8_lossy(&check.stdout);
+        assert!(
+            tasklist_out.contains(&pid.to_string()),
+            "expected detached PID {pid} to still be running; tasklist: {tasklist_out}"
+        );
+
+        let kill = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string(), "/T"])
+            .output()
+            .expect("run taskkill");
+        guard.0 = None;
+        assert!(
+            kill.status.success(),
+            "taskkill failed for detached PID {pid}: {}",
+            String::from_utf8_lossy(&kill.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn detached_quick_exit_captures_exit_code_and_diagnostic_error() {
+        let cwd = std::env::temp_dir();
+        let (_tx, rx) = watch::channel(false);
+
+        let (ok_out, ok_err) = exec_powershell_with_pool(
+            &cwd,
+            &json!({
+                "command": "exit 0",
+                "detached": true
+            }),
+            rx,
+            None,
+        )
+        .await
+        .expect("detached quick success");
+        assert!(!ok_err, "unexpected error flag: {ok_out}");
+        assert!(ok_out.contains("Exit code: 0"), "out: {ok_out}");
+        assert!(ok_out.contains("detached)"), "out: {ok_out}");
+
+        let (_tx2, rx2) = watch::channel(false);
+        let (fail_out, fail_err) = exec_powershell_with_pool(
+            &cwd,
+            &json!({
+                "command": "throw 'detached_boom'",
+                "detached": true
+            }),
+            rx2,
+            None,
+        )
+        .await
+        .expect("detached quick failure");
+        assert!(fail_err, "expected error flag for throw: {fail_out}");
+        assert!(fail_out.contains("Exit code: 1"), "out: {fail_out}");
+        assert!(fail_out.contains("detached_boom"), "out: {fail_out}");
     }
 }

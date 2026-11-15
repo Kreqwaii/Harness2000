@@ -9,9 +9,9 @@ use crate::{
     tools::job_object::{resolve_tool_path, strip_verbatim_prefix},
 };
 
-const MAX_VIEW_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_VIEW_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Attachment payload and inline data URL produced by a successful `View_Image` call.
+/// Attachment payload and inline data URL produced by a successful `View_Image` / `View_Media` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolImageAttachment {
     pub prepared: PreparedImage,
@@ -19,7 +19,7 @@ pub struct ToolImageAttachment {
     pub data_url: String,
 }
 
-/// Complete outcome returned by `exec_view_image` to the tool dispatcher and stream loop.
+/// Complete outcome returned by `exec_view_media` / `exec_view_image` to the tool dispatcher and stream loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewImageOutcome {
     pub output: String,
@@ -27,15 +27,26 @@ pub struct ViewImageOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ImageFormatInfo {
+struct MediaFormatInfo {
     mime_type: &'static str,
     ext: &'static str,
     dimensions: Option<(u32, u32)>,
 }
 
-/// Reads an image file (PNG, JPEG, WEBP, GIF) at original resolution, prepares it as a chat attachment,
-/// writes it to disk when an `AttachmentStore` is provided, and returns its metadata and data URL.
+/// Backwards-compatible alias for `exec_view_media`.
+#[cfg(test)]
 pub async fn exec_view_image(
+    cwd: &Path,
+    args: &Value,
+    chat_id: &str,
+    attachments: Option<&AttachmentStore>,
+) -> Result<ViewImageOutcome, String> {
+    exec_view_media(cwd, args, chat_id, attachments).await
+}
+
+/// Reads an image, PDF, audio, or video file, prepares it as a chat attachment,
+/// writes it to disk when an `AttachmentStore` is provided, and returns its metadata and data URL.
+pub async fn exec_view_media(
     cwd: &Path,
     args: &Value,
     chat_id: &str,
@@ -60,11 +71,11 @@ pub async fn exec_view_image(
         return Err(format!("Cannot view '{display_path}': path is a directory"));
     }
     if meta.len() == 0 {
-        return Err(format!("Cannot view '{display_path}': image file is empty"));
+        return Err(format!("Cannot view '{display_path}': media file is empty"));
     }
     if meta.len() > MAX_VIEW_IMAGE_BYTES {
         return Err(format!(
-            "Cannot view '{display_path}': image size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
+            "Cannot view '{display_path}': media size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
             meta.len()
         ));
     }
@@ -73,18 +84,18 @@ pub async fn exec_view_image(
         .await
         .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
     if bytes.is_empty() {
-        return Err(format!("Cannot view '{display_path}': image file is empty"));
+        return Err(format!("Cannot view '{display_path}': media file is empty"));
     }
     if (bytes.len() as u64) > MAX_VIEW_IMAGE_BYTES {
         return Err(format!(
-            "Cannot view '{display_path}': image size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
+            "Cannot view '{display_path}': media size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
             bytes.len()
         ));
     }
 
-    let info = detect_image_format(&bytes).ok_or_else(|| {
+    let info = detect_media_format(&bytes, &resolved).ok_or_else(|| {
         format!(
-            "Unsupported image format for '{display_path}': only PNG, JPEG, WEBP, and GIF are supported"
+            "Unsupported media format for '{display_path}': supported formats are PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, and MOV"
         )
     })?;
 
@@ -95,7 +106,7 @@ pub async fn exec_view_image(
     let leaf_name = resolved
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("image");
+        .unwrap_or("media");
     let prepared = AttachmentStore::create_disk_prepared_image(
         chat_id,
         leaf_name,
@@ -120,14 +131,21 @@ pub async fn exec_view_image(
         url: AttachmentStore::attachment_url(&prepared.id),
     };
 
-    let dim_text = match info.dimensions {
-        Some((w, h)) => format!("{w}x{h}, "),
-        None => String::new(),
+    let output = if info.mime_type.starts_with("image/") {
+        let dim_text = match info.dimensions {
+            Some((w, h)) => format!("{w}x{h}, "),
+            None => String::new(),
+        };
+        format!(
+            "Loaded image: {display_path} ({}, {dim_text}{byte_len} bytes). Visual content is attached below.",
+            info.mime_type
+        )
+    } else {
+        format!(
+            "Loaded media: {display_path} ({}, {byte_len} bytes). Media content is attached below.",
+            info.mime_type
+        )
     };
-    let output = format!(
-        "Loaded image: {display_path} ({}, {dim_text}{byte_len} bytes). Visual content is attached below.",
-        info.mime_type
-    );
 
     Ok(ViewImageOutcome {
         output,
@@ -139,9 +157,9 @@ pub async fn exec_view_image(
     })
 }
 
-fn detect_image_format(bytes: &[u8]) -> Option<ImageFormatInfo> {
+fn detect_media_format(bytes: &[u8], path: &Path) -> Option<MediaFormatInfo> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some(ImageFormatInfo {
+        return Some(MediaFormatInfo {
             mime_type: "image/png",
             ext: "png",
             dimensions: parse_png_dimensions(bytes),
@@ -149,7 +167,7 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormatInfo> {
     }
 
     if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some(ImageFormatInfo {
+        return Some(MediaFormatInfo {
             mime_type: "image/gif",
             ext: "gif",
             dimensions: parse_gif_dimensions(bytes),
@@ -157,7 +175,7 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormatInfo> {
     }
 
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormatInfo {
+        return Some(MediaFormatInfo {
             mime_type: "image/webp",
             ext: "webp",
             dimensions: parse_webp_dimensions(bytes),
@@ -165,10 +183,103 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormatInfo> {
     }
 
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return Some(ImageFormatInfo {
+        return Some(MediaFormatInfo {
             mime_type: "image/jpeg",
             ext: "jpg",
             dimensions: parse_jpeg_dimensions(bytes),
+        });
+    }
+
+    let pdf_scan_len = bytes.len().min(1024);
+    if bytes[..pdf_scan_len].windows(5).any(|w| w == b"%PDF-") {
+        return Some(MediaFormatInfo {
+            mime_type: "application/pdf",
+            ext: "pdf",
+            dimensions: None,
+        });
+    }
+
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some(MediaFormatInfo {
+            mime_type: "audio/wav",
+            ext: "wav",
+            dimensions: None,
+        });
+    }
+
+    if bytes.len() >= 4 && &bytes[..4] == b"OggS" {
+        return Some(MediaFormatInfo {
+            mime_type: "audio/ogg",
+            ext: "ogg",
+            dimensions: None,
+        });
+    }
+
+    if bytes.len() >= 4 && &bytes[..4] == b"fLaC" {
+        return Some(MediaFormatInfo {
+            mime_type: "audio/flac",
+            ext: "flac",
+            dimensions: None,
+        });
+    }
+
+    if bytes.len() >= 4 && bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Some(MediaFormatInfo {
+            mime_type: "video/webm",
+            ext: "webm",
+            dimensions: None,
+        });
+    }
+
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_id3 = bytes.len() >= 3 && &bytes[..3] == b"ID3";
+    let is_raw_mp3 = ext_lower == "mp3"
+        && bytes.len() >= 2
+        && bytes[0] == 0xFF
+        && (bytes[1] & 0xE0) == 0xE0
+        && (bytes[1] & 0x18) != 0x08
+        && (bytes[1] & 0x06) != 0x00;
+    if is_id3 || is_raw_mp3 {
+        return Some(MediaFormatInfo {
+            mime_type: "audio/mpeg",
+            ext: "mp3",
+            dimensions: None,
+        });
+    }
+
+    let is_ftyp = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+    let is_qt_atom = ext_lower == "mov"
+        && bytes.len() >= 8
+        && matches!(&bytes[4..8], b"moov" | b"mdat" | b"wide" | b"free");
+    if is_ftyp || is_qt_atom {
+        let brand = if bytes.len() >= 12 {
+            &bytes[8..12]
+        } else {
+            &[][..]
+        };
+        if (is_ftyp && (brand == b"M4A " || brand == b"M4B ")) || ext_lower == "m4a" {
+            return Some(MediaFormatInfo {
+                mime_type: "audio/mp4",
+                ext: "m4a",
+                dimensions: None,
+            });
+        }
+        if (is_ftyp && brand == b"qt  ") || ext_lower == "mov" {
+            return Some(MediaFormatInfo {
+                mime_type: "video/quicktime",
+                ext: "mov",
+                dimensions: None,
+            });
+        }
+        return Some(MediaFormatInfo {
+            mime_type: "video/mp4",
+            ext: "mp4",
+            dimensions: None,
         });
     }
 
@@ -396,7 +507,7 @@ mod tests {
         let bad = exec_view_image(&dir.path, &json!({ "path": "fake.png" }), "chat-1", None)
             .await
             .unwrap_err();
-        assert!(bad.contains("Unsupported image format"));
+        assert!(bad.contains("Unsupported"));
 
         tokio::fs::write(dir.path.join("bmp.bmp"), b"BM\x00\x00\x00\x00")
             .await
@@ -404,7 +515,138 @@ mod tests {
         let bmp_err = exec_view_image(&dir.path, &json!({ "path": "bmp.bmp" }), "chat-1", None)
             .await
             .unwrap_err();
-        assert!(bmp_err.contains("Unsupported image format"));
+        assert!(bmp_err.contains("Unsupported"));
+    }
+
+    #[tokio::test]
+    async fn view_media_loads_pdf_audio_and_video_formats() {
+        let dir = TempDir::new();
+
+        // PDF (with leading offset within first 1024 bytes)
+        let mut pdf_bytes = vec![b' '; 16];
+        pdf_bytes.extend_from_slice(b"%PDF-1.7\n%test");
+        tokio::fs::write(dir.path.join("doc.pdf"), &pdf_bytes)
+            .await
+            .unwrap();
+        let pdf_res = exec_view_media(&dir.path, &json!({ "path": "doc.pdf" }), "chat-1", None)
+            .await
+            .expect("load pdf");
+        assert!(pdf_res.output.contains("Loaded media:"));
+        assert!(pdf_res.output.contains("application/pdf"));
+        assert!(pdf_res
+            .attachment
+            .data_url
+            .starts_with("data:application/pdf;base64,"));
+        assert_eq!(pdf_res.attachment.prepared.mime_type, "application/pdf");
+        assert!(pdf_res.attachment.prepared.storage_rel_path.ends_with(".pdf"));
+
+        // WAV (RIFF....WAVE)
+        let mut wav_bytes = Vec::new();
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&36u32.to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        tokio::fs::write(dir.path.join("sound.wav"), &wav_bytes)
+            .await
+            .unwrap();
+        let wav_res = exec_view_media(&dir.path, &json!({ "path": "sound.wav" }), "chat-1", None)
+            .await
+            .expect("load wav");
+        assert!(wav_res.output.contains("Loaded media:"));
+        assert!(wav_res.output.contains("audio/wav"));
+        assert!(wav_res
+            .attachment
+            .data_url
+            .starts_with("data:audio/wav;base64,"));
+
+        // MP3 (ID3 tag + raw MPEG frame sync with .mp3 extension)
+        tokio::fs::write(dir.path.join("tagged.mp3"), b"ID3\x03\x00\x00\x00\x00\x00\x00")
+            .await
+            .unwrap();
+        let mp3_id3 = exec_view_media(&dir.path, &json!({ "path": "tagged.mp3" }), "chat-1", None)
+            .await
+            .expect("load id3 mp3");
+        assert!(mp3_id3.output.contains("audio/mpeg"));
+
+        tokio::fs::write(dir.path.join("raw.mp3"), [0xFF, 0xFB, 0x90, 0x00])
+            .await
+            .unwrap();
+        let mp3_raw = exec_view_media(&dir.path, &json!({ "path": "raw.mp3" }), "chat-1", None)
+            .await
+            .expect("load raw mp3");
+        assert!(mp3_raw.output.contains("audio/mpeg"));
+        assert!(mp3_raw
+            .attachment
+            .data_url
+            .starts_with("data:audio/mpeg;base64,"));
+
+        // OGG & FLAC
+        tokio::fs::write(dir.path.join("voice.ogg"), b"OggS\x00\x02")
+            .await
+            .unwrap();
+        let ogg_res = exec_view_media(&dir.path, &json!({ "path": "voice.ogg" }), "chat-1", None)
+            .await
+            .expect("load ogg");
+        assert!(ogg_res.output.contains("audio/ogg"));
+
+        tokio::fs::write(dir.path.join("track.flac"), b"fLaC\x00\x00\x00\x22")
+            .await
+            .unwrap();
+        let flac_res = exec_view_media(&dir.path, &json!({ "path": "track.flac" }), "chat-1", None)
+            .await
+            .expect("load flac");
+        assert!(flac_res.output.contains("audio/flac"));
+
+        // WEBM (EBML header)
+        tokio::fs::write(dir.path.join("clip.webm"), [0x1A, 0x45, 0xDF, 0xA3, 0x9F])
+            .await
+            .unwrap();
+        let webm_res = exec_view_media(&dir.path, &json!({ "path": "clip.webm" }), "chat-1", None)
+            .await
+            .expect("load webm");
+        assert!(webm_res.output.contains("video/webm"));
+        assert!(webm_res
+            .attachment
+            .data_url
+            .starts_with("data:video/webm;base64,"));
+
+        // ISO BMFF: MP4, M4A, MOV
+        tokio::fs::write(dir.path.join("video.mp4"), b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")
+            .await
+            .unwrap();
+        let mp4_res = exec_view_media(&dir.path, &json!({ "path": "video.mp4" }), "chat-1", None)
+            .await
+            .expect("load mp4");
+        assert!(mp4_res.output.contains("video/mp4"));
+        assert!(mp4_res
+            .attachment
+            .data_url
+            .starts_with("data:video/mp4;base64,"));
+
+        tokio::fs::write(dir.path.join("audio.m4a"), b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00")
+            .await
+            .unwrap();
+        let m4a_res = exec_view_media(&dir.path, &json!({ "path": "audio.m4a" }), "chat-1", None)
+            .await
+            .expect("load m4a");
+        assert!(m4a_res.output.contains("audio/mp4"));
+        assert!(m4a_res.attachment.prepared.storage_rel_path.ends_with(".m4a"));
+
+        tokio::fs::write(dir.path.join("capture.mov"), b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00")
+            .await
+            .unwrap();
+        let mov_res = exec_view_media(&dir.path, &json!({ "path": "capture.mov" }), "chat-1", None)
+            .await
+            .expect("load mov");
+        assert!(mov_res.output.contains("video/quicktime"));
+        assert!(mov_res.attachment.prepared.storage_rel_path.ends_with(".mov"));
+
+        tokio::fs::write(dir.path.join("atom.mov"), b"\x00\x00\x00\x10moov\x00\x00\x00\x08")
+            .await
+            .unwrap();
+        let mov_atom_res = exec_view_media(&dir.path, &json!({ "path": "atom.mov" }), "chat-1", None)
+            .await
+            .expect("load mov atom");
+        assert!(mov_atom_res.output.contains("video/quicktime"));
     }
 
     #[tokio::test]

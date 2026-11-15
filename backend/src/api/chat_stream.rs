@@ -912,7 +912,7 @@ fn push_tool_images_message(out: &mut Vec<LlmMessage>, images: &[(String, String
         return;
     }
     let names: Vec<&str> = images.iter().map(|(name, _)| name.as_str()).collect();
-    let label = format!("Attached image(s) from View_Image: {}", names.join(", "));
+    let label = format!("Attached media from View_Media: {}", names.join(", "));
     let urls: Vec<String> = images.iter().map(|(_, url)| url.clone()).collect();
     out.push(LlmMessage::user_with_images(&label, &urls));
 }
@@ -990,16 +990,6 @@ async fn run_turn_stream(
     };
     let (project_path, active_cwd) =
         resolve_chat_workspace(&state.db, chat.project_id.as_deref()).await;
-
-    state
-        .snapshots
-        .begin_turn_snapshot(
-            &chat_id,
-            turn_seq,
-            chat.project_id.as_deref(),
-            project_path.as_deref(),
-        )
-        .await;
 
     let mut current_turn_seq = turn_seq;
     let outcome = run_turn_stream_inner(
@@ -1239,7 +1229,7 @@ async fn run_turn_stream_inner(
         &image_data_urls,
         &agent_prompt_ctx,
     );
-    let tools_schema = tools::openai_tool_definitions_for_chat(Some(chat));
+    let tools_schema = tools::openai_tool_definitions_for_chat_with_mcp(Some(chat), Some(&state.mcp));
 
     let mut needs_title = chat.parent_chat_id.is_none()
         && chat.title.trim().is_empty()
@@ -1428,8 +1418,12 @@ async fn run_turn_stream_inner(
                     push_interrupted_tool_blocks(&mut blocks, &calls, active_cwd);
                 } else {
                     for call in &calls {
-                        let summary =
-                            tools::summarize_tool_call(&call.name, &call.arguments, active_cwd);
+                        let summary = tools::summarize_tool_call_with_mcp(
+                            &call.name,
+                            &call.arguments,
+                            active_cwd,
+                            Some(&state.mcp),
+                        );
                         blocks.push(TurnBlock::ToolCall {
                             id: call.id.clone(),
                             name: call.name.clone(),
@@ -1475,6 +1469,7 @@ async fn run_turn_stream_inner(
                             async move {
                                 let tool_ctx = ToolContext {
                                     chat_id: chat_id_ref,
+                                    tool_call_id: call.id.as_str(),
                                     turn_seq: turn_seq_val,
                                     project_id: project_id_ref,
                                     project_path,
@@ -2109,7 +2104,7 @@ mod tests {
         assert_eq!(
             injected["content"],
             json!([
-                { "type": "text", "text": "Attached image(s) from View_Image: shot.png" },
+                { "type": "text", "text": "Attached media from View_Media: shot.png" },
                 { "type": "image_url", "image_url": { "url": "data:image/png;base64,TOOLIMG" } }
             ])
         );

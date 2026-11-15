@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { Provider, UpdateProviderRequest } from '../types';
+import type {
+  McpServerDto,
+  McpTransport,
+  Provider,
+  SaveMcpServerInput,
+  UpdateProviderRequest,
+} from '../types';
 
 export interface SettingsModalProps {
   providers: Provider[];
@@ -412,14 +418,502 @@ function ProviderEditorPane({
   );
 }
 
+function formatKeyValueLines(record: Record<string, string> | undefined, sep: string): string {
+  if (!record) return '';
+  return Object.entries(record)
+    .map(([k, v]) => `${k}${sep}${v}`)
+    .join('\n');
+}
+
+function parseKeyValueLines(
+  raw: string,
+  sep: '=' | ':',
+  label: string,
+): { ok: true; value: Record<string, string> } | { ok: false; error: string } {
+  const result: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(sep);
+    if (idx <= 0) {
+      const expected = sep === '=' ? 'KEY=VALUE' : 'Key: Value';
+      return { ok: false, error: `Invalid ${label} line (expected ${expected}): ${trimmed}` };
+    }
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (!key) {
+      return { ok: false, error: `Empty ${label} key in line: ${trimmed}` };
+    }
+    result[key] = val;
+  }
+  return { ok: true, value: result };
+}
+
+function parseArgsLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+interface McpServerEditorPaneProps {
+  activeServer: McpServerDto | null;
+  servers: McpServerDto[];
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onSelectServerId: (id: string | null) => void;
+  onSetCreating: (creating: boolean) => void;
+  onServersUpdated: (updater: (prev: McpServerDto[]) => McpServerDto[]) => void;
+}
+
+function McpServerEditorPane({
+  activeServer,
+  servers,
+  busy,
+  setBusy,
+  onSelectServerId,
+  onSetCreating,
+  onServersUpdated,
+}: McpServerEditorPaneProps) {
+  const [name, setName] = useState(() => activeServer?.name ?? '');
+  const [enabled, setEnabled] = useState(() => activeServer?.enabled ?? true);
+  const [transport, setTransport] = useState<McpTransport>(
+    () => activeServer?.transport ?? 'stdio',
+  );
+  const [command, setCommand] = useState(() => activeServer?.command ?? '');
+  const [argsText, setArgsText] = useState(() => (activeServer?.args ?? []).join('\n'));
+  const [cwd, setCwd] = useState(() => activeServer?.cwd ?? '');
+  const [envText, setEnvText] = useState(() => formatKeyValueLines(activeServer?.env, '='));
+  const [url, setUrl] = useState(() => activeServer?.url ?? '');
+  const [headersText, setHeadersText] = useState(() =>
+    formatKeyValueLines(activeServer?.headers, ': '),
+  );
+
+  const [saving, setSaving] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const syncFromDto = (dto: McpServerDto) => {
+    setName(dto.name);
+    setEnabled(dto.enabled);
+    setTransport(dto.transport);
+    setCommand(dto.command);
+    setArgsText(dto.args.join('\n'));
+    setCwd(dto.cwd);
+    setEnvText(formatKeyValueLines(dto.env, '='));
+    setUrl(dto.url);
+    setHeadersText(formatKeyValueLines(dto.headers, ': '));
+  };
+
+  const handleSave = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setStatusMessage(null);
+    setErrorMessage(null);
+
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setErrorMessage('Server name is required.');
+      return;
+    }
+
+    const trimmedCommand = command.trim();
+    const trimmedUrl = url.trim();
+    if (transport === 'stdio' && !trimmedCommand) {
+      setErrorMessage('Command is required for Stdio transport.');
+      return;
+    }
+    if (transport === 'http' && !trimmedUrl) {
+      setErrorMessage('Server URL is required for HTTP transport.');
+      return;
+    }
+
+    const parsedEnv = parseKeyValueLines(envText, '=', 'environment');
+    if (!parsedEnv.ok) {
+      setErrorMessage(parsedEnv.error);
+      return;
+    }
+
+    const parsedHeaders = parseKeyValueLines(headersText, ':', 'header');
+    if (!parsedHeaders.ok) {
+      setErrorMessage(parsedHeaders.error);
+      return;
+    }
+
+    const input: SaveMcpServerInput = {
+      name: trimmedName,
+      transport,
+      enabled,
+      command: trimmedCommand,
+      args: parseArgsLines(argsText),
+      env: parsedEnv.value,
+      cwd: cwd.trim(),
+      url: trimmedUrl,
+      headers: parsedHeaders.value,
+    };
+
+    setSaving(true);
+    setBusy(true);
+    try {
+      if (!activeServer) {
+        const created = await api.createMcpServer(input);
+        onServersUpdated((prev) => [...prev, created]);
+        onSetCreating(false);
+        onSelectServerId(created.id);
+      } else {
+        const updated = await api.updateMcpServer(activeServer.id, input);
+        onServersUpdated((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        syncFromDto(updated);
+        setStatusMessage(
+          updated.status === 'connected'
+            ? `Saved and connected (${updated.tools.length} tools).`
+            : 'Server saved.',
+        );
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save MCP server.');
+    } finally {
+      setSaving(false);
+      setBusy(false);
+    }
+  };
+
+  const handleReconnect = async () => {
+    if (!activeServer) return;
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setReconnecting(true);
+    setBusy(true);
+    try {
+      const updated = await api.reconnectMcpServer(activeServer.id);
+      onServersUpdated((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      syncFromDto(updated);
+      if (updated.status === 'connected') {
+        setStatusMessage(`Connected (${updated.tools.length} tools).`);
+      } else if (!updated.enabled) {
+        setStatusMessage('Server is disabled.');
+      } else {
+        setStatusMessage(`Status: ${updated.status}`);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to reconnect MCP server.');
+    } finally {
+      setReconnecting(false);
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!activeServer) return;
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setDeleting(true);
+    setBusy(true);
+    try {
+      const deletedId = activeServer.id;
+      await api.deleteMcpServer(deletedId);
+      const remaining = servers.filter((s) => s.id !== deletedId);
+      onServersUpdated(() => remaining);
+      if (remaining.length > 0) {
+        onSelectServerId(remaining[0].id);
+        onSetCreating(false);
+      } else {
+        onSelectServerId(null);
+        onSetCreating(true);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to delete MCP server.');
+    } finally {
+      setDeleting(false);
+      setBusy(false);
+    }
+  };
+
+  const tools = activeServer?.tools ?? [];
+
+  return (
+    <div className="settings-editor-pane">
+      <form className="settings-section" onSubmit={handleSave}>
+        <h3 className="settings-section-title">
+          {activeServer ? 'Edit MCP Server' : 'New MCP Server'}
+        </h3>
+
+        <div className="mcp-top-row">
+          <div className="form-group mcp-name-field">
+            <label className="form-label" htmlFor="mcp-name-input">
+              Name
+            </label>
+            <input
+              id="mcp-name-input"
+              type="text"
+              className="form-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="filesystem"
+            />
+          </div>
+
+          <label className="mcp-enabled-toggle" htmlFor="mcp-enabled-checkbox">
+            <input
+              id="mcp-enabled-checkbox"
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+            />
+            <span>Enabled</span>
+          </label>
+        </div>
+
+        <div className="form-group">
+          <span className="form-label">Transport</span>
+          <div className="mcp-segmented" role="group" aria-label="Transport">
+            <button
+              type="button"
+              className={`mcp-segment-btn${transport === 'stdio' ? ' active' : ''}`}
+              onClick={() => setTransport('stdio')}
+            >
+              Stdio
+            </button>
+            <button
+              type="button"
+              className={`mcp-segment-btn${transport === 'http' ? ' active' : ''}`}
+              onClick={() => setTransport('http')}
+            >
+              HTTP
+            </button>
+          </div>
+        </div>
+
+        {transport === 'stdio' ? (
+          <>
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-command-input">
+                Command
+              </label>
+              <input
+                id="mcp-command-input"
+                type="text"
+                className="form-input"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder="npx, python, node, C:\path\server.exe"
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-args-input">
+                Arguments (one per line)
+              </label>
+              <textarea
+                id="mcp-args-input"
+                className="form-input form-textarea"
+                rows={3}
+                value={argsText}
+                onChange={(e) => setArgsText(e.target.value)}
+                placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;C:\Projects"
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-cwd-input">
+                Working Directory (optional)
+              </label>
+              <input
+                id="mcp-cwd-input"
+                type="text"
+                className="form-input"
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                placeholder="C:\Users\..."
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-env-input">
+                Environment (optional, KEY=VALUE per line)
+              </label>
+              <textarea
+                id="mcp-env-input"
+                className="form-input form-textarea"
+                rows={3}
+                value={envText}
+                onChange={(e) => setEnvText(e.target.value)}
+                placeholder="API_TOKEN=secret"
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-url-input">
+                Server URL
+              </label>
+              <input
+                id="mcp-url-input"
+                type="text"
+                className="form-input"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="http://127.0.0.1:13337/mcp"
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="mcp-headers-input">
+                Headers (optional, Key: Value per line)
+              </label>
+              <textarea
+                id="mcp-headers-input"
+                className="form-input form-textarea"
+                rows={3}
+                value={headersText}
+                onChange={(e) => setHeadersText(e.target.value)}
+                placeholder="Authorization: Bearer ..."
+              />
+            </div>
+          </>
+        )}
+
+        <div className="form-actions">
+          <div className="form-actions-left">
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {saving ? (
+                <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Save size={14} aria-hidden="true" />
+              )}
+              <span>Save</span>
+            </button>
+
+            {activeServer && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleReconnect}
+                disabled={busy}
+              >
+                <RefreshCw
+                  size={14}
+                  className={reconnecting ? 'animate-spin' : undefined}
+                  aria-hidden="true"
+                />
+                <span>Reconnect</span>
+              </button>
+            )}
+          </div>
+
+          {activeServer && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={handleDelete}
+              disabled={busy}
+            >
+              {deleting ? (
+                <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 size={14} aria-hidden="true" />
+              )}
+              <span>Delete</span>
+            </button>
+          )}
+        </div>
+      </form>
+
+      {statusMessage && <div className="settings-status">{statusMessage}</div>}
+      {errorMessage && <div className="settings-error">{errorMessage}</div>}
+      {activeServer?.error && <div className="settings-error">{activeServer.error}</div>}
+
+      {activeServer && (
+        <div className="models-section">
+          <h3 className="settings-section-title">Tools ({tools.length})</h3>
+          <div className="mcp-tools-list">
+            {tools.length === 0 ? (
+              <div className="chat-list-empty">No tools discovered yet</div>
+            ) : (
+              tools.map((tool) => (
+                <div key={tool.qualified_name} className="mcp-tool-item">
+                  <div className="mcp-tool-header">
+                    <span className="mcp-tool-name">{tool.original_name}</span>
+                    {tool.read_only_hint && <span className="mcp-tool-badge">read-only</span>}
+                  </div>
+                  {tool.description && (
+                    <div className="mcp-tool-desc">{tool.description}</div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type SettingsTab = 'providers' | 'mcp';
+
 export function SettingsModal({
   providers,
   onClose,
   onProvidersChanged,
 }: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
   const [selectedId, setSelectedId] = useState<string | null>(() => providers[0]?.id ?? null);
   const [isCreating, setIsCreating] = useState<boolean>(() => providers.length === 0);
   const [busy, setBusy] = useState(false);
+
+  const [mcpServers, setMcpServers] = useState<McpServerDto[]>([]);
+  const [mcpLoading, setMcpLoading] = useState(true);
+  const [mcpLoadError, setMcpLoadError] = useState<string | null>(null);
+  const [selectedMcpId, setSelectedMcpId] = useState<string | null>(null);
+  const [isCreatingMcp, setIsCreatingMcp] = useState<boolean>(false);
+
+  const applyMcpList = useCallback((list: McpServerDto[]) => {
+    setMcpServers(list);
+    setIsCreatingMcp((prevCreating) => {
+      if (list.length === 0) return true;
+      return prevCreating;
+    });
+    setSelectedMcpId((prevId) => {
+      if (prevId && list.some((s) => s.id === prevId)) return prevId;
+      return list[0]?.id ?? null;
+    });
+  }, []);
+
+  const refreshMcpServers = useCallback(async () => {
+    setMcpLoading(true);
+    setMcpLoadError(null);
+    try {
+      const list = await api.listMcpServers();
+      applyMcpList(list);
+    } catch (err) {
+      setMcpLoadError(err instanceof Error ? err.message : 'Failed to load MCP servers.');
+    } finally {
+      setMcpLoading(false);
+    }
+  }, [applyMcpList]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listMcpServers()
+      .then((list) => {
+        if (cancelled) return;
+        setMcpLoadError(null);
+        applyMcpList(list);
+        setMcpLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setMcpLoadError(err instanceof Error ? err.message : 'Failed to load MCP servers.');
+        setMcpLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyMcpList]);
 
   const activeProvider = useMemo(() => {
     if (isCreating) return null;
@@ -429,6 +923,15 @@ export function SettingsModal({
     }
     return providers[0] ?? null;
   }, [isCreating, providers, selectedId]);
+
+  const activeMcpServer = useMemo(() => {
+    if (isCreatingMcp) return null;
+    if (selectedMcpId) {
+      const found = mcpServers.find((s) => s.id === selectedMcpId);
+      if (found) return found;
+    }
+    return mcpServers[0] ?? null;
+  }, [isCreatingMcp, mcpServers, selectedMcpId]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -455,10 +958,35 @@ export function SettingsModal({
       }}
     >
       <div className="settings-modal">
-        <div className="modal-header">
-          <h2 id="settings-modal-title" className="modal-title">
-            Provider Settings
-          </h2>
+        <div className="modal-header settings-header">
+          <div className="settings-header-left">
+            <h2 id="settings-modal-title" className="modal-title">
+              Settings
+            </h2>
+            <div className="settings-tabs" role="tablist" aria-label="Settings tabs">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'providers'}
+                className={`settings-tab${activeTab === 'providers' ? ' active' : ''}`}
+                onClick={() => setActiveTab('providers')}
+              >
+                Providers
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'mcp'}
+                className={`settings-tab${activeTab === 'mcp' ? ' active' : ''}`}
+                onClick={() => {
+                  setActiveTab('mcp');
+                  void refreshMcpServers();
+                }}
+              >
+                MCP Servers
+              </button>
+            </div>
+          </div>
           <button
             type="button"
             className="icon-btn"
@@ -470,59 +998,135 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="settings-body">
-          <div className="settings-providers-pane">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => {
-                setIsCreating(true);
-                setSelectedId(null);
-              }}
-              disabled={busy}
-            >
-              <Plus size={15} aria-hidden="true" />
-              <span>Add Provider</span>
-            </button>
+        {activeTab === 'providers' ? (
+          <div className="settings-body">
+            <div className="settings-providers-pane">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setIsCreating(true);
+                  setSelectedId(null);
+                }}
+                disabled={busy}
+              >
+                <Plus size={15} aria-hidden="true" />
+                <span>Add Provider</span>
+              </button>
 
-            <div className="provider-list">
-              {providers.length === 0 ? (
-                <div className="chat-list-empty">No providers added yet</div>
-              ) : (
-                providers.map((provider) => {
-                  const isActive = !isCreating && provider.id === activeProvider?.id;
-                  return (
-                    <button
-                      key={provider.id}
-                      type="button"
-                      className={`provider-item${isActive ? ' active' : ''}`}
-                      onClick={() => {
-                        setIsCreating(false);
-                        setSelectedId(provider.id);
-                      }}
-                    >
-                      <span className="provider-item-name">{provider.name}</span>
-                      <span className="provider-item-meta">
-                        {provider.selected_models.length} models · {provider.base_url}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
+              <div className="provider-list">
+                {providers.length === 0 ? (
+                  <div className="chat-list-empty">No providers added yet</div>
+                ) : (
+                  providers.map((provider) => {
+                    const isActive = !isCreating && provider.id === activeProvider?.id;
+                    return (
+                      <button
+                        key={provider.id}
+                        type="button"
+                        className={`provider-item${isActive ? ' active' : ''}`}
+                        onClick={() => {
+                          setIsCreating(false);
+                          setSelectedId(provider.id);
+                        }}
+                      >
+                        <span className="provider-item-name">{provider.name}</span>
+                        <span className="provider-item-meta">
+                          {provider.selected_models.length} models · {provider.base_url}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
-          </div>
 
-          <ProviderEditorPane
-            key={activeProvider?.id ?? 'new'}
-            activeProvider={activeProvider}
-            providers={providers}
-            busy={busy}
-            setBusy={setBusy}
-            onSelectProviderId={setSelectedId}
-            onSetCreating={setIsCreating}
-            onProvidersChanged={onProvidersChanged}
-          />
-        </div>
+            <ProviderEditorPane
+              key={activeProvider?.id ?? 'new'}
+              activeProvider={activeProvider}
+              providers={providers}
+              busy={busy}
+              setBusy={setBusy}
+              onSelectProviderId={setSelectedId}
+              onSetCreating={setIsCreating}
+              onProvidersChanged={onProvidersChanged}
+            />
+          </div>
+        ) : (
+          <div className="settings-body">
+            <div className="settings-providers-pane">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setIsCreatingMcp(true);
+                  setSelectedMcpId(null);
+                }}
+                disabled={busy}
+              >
+                <Plus size={15} aria-hidden="true" />
+                <span>Add Server</span>
+              </button>
+
+              {mcpLoadError && <div className="settings-error">{mcpLoadError}</div>}
+
+              <div className="provider-list">
+                {mcpLoading && mcpServers.length === 0 ? (
+                  <div className="chat-list-empty">Loading MCP servers...</div>
+                ) : mcpServers.length === 0 ? (
+                  <div className="chat-list-empty">No MCP servers configured</div>
+                ) : (
+                  mcpServers.map((srv) => {
+                    const isActive = !isCreatingMcp && srv.id === activeMcpServer?.id;
+                    const statusClass =
+                      srv.status === 'connected'
+                        ? 'connected'
+                        : srv.status === 'error'
+                          ? 'error'
+                          : srv.status === 'connecting'
+                            ? 'connecting'
+                            : 'muted';
+                    return (
+                      <button
+                        key={srv.id}
+                        type="button"
+                        className={`provider-item${isActive ? ' active' : ''}`}
+                        onClick={() => {
+                          setIsCreatingMcp(false);
+                          setSelectedMcpId(srv.id);
+                        }}
+                      >
+                        <span className="mcp-server-item-title">
+                          <span
+                            className={`mcp-status-dot ${statusClass}`}
+                            aria-hidden="true"
+                          />
+                          <span className="provider-item-name">{srv.name}</span>
+                        </span>
+                        <span className="provider-item-meta">
+                          {srv.enabled
+                            ? `${srv.transport} · ${srv.tools.length} tools`
+                            : 'disabled'}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <McpServerEditorPane
+              key={activeMcpServer?.id ?? 'new-mcp'}
+              activeServer={activeMcpServer}
+              servers={mcpServers}
+              busy={busy}
+              setBusy={setBusy}
+              onSelectServerId={setSelectedMcpId}
+              onSetCreating={setIsCreatingMcp}
+              onServersUpdated={setMcpServers}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

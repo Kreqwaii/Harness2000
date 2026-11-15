@@ -13,6 +13,11 @@ use crate::{
     models::{RestoredImageDto, SendMessageImageRequest},
 };
 
+/// Maximum allowed decoded size for a single attachment (50 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum allowed combined decoded size across all attachments in a single message (100 MiB).
+pub const MAX_TOTAL_ATTACHMENTS_BYTES: usize = 100 * 1024 * 1024;
+
 /// Decoded and validated incoming image ready to persist to disk and SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedImage {
@@ -372,10 +377,17 @@ fn prepare_incoming_images_sync(
 ) -> Result<Vec<PreparedImage>, AppError> {
     validate_single_segment(chat_id, "chat_id")?;
     let mut prepared = Vec::with_capacity(incoming.len());
+    let mut total_bytes: usize = 0;
 
     for (idx, item) in incoming.iter().enumerate() {
         let (mime_type, ext) = normalize_image_mime(&item.mime_type)?;
         let bytes = decode_image_base64(&item.data_base64, idx)?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_TOTAL_ATTACHMENTS_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "Total attachment size exceeds {MAX_TOTAL_ATTACHMENTS_BYTES}-byte limit"
+            )));
+        }
         let filename = sanitize_filename(&item.filename, ext, idx);
         let id = Uuid::new_v4().to_string();
         let storage_rel_path = format!("{chat_id}/{id}.{ext}");
@@ -427,14 +439,23 @@ fn rollback_written_files(paths: &[PathBuf]) {
 }
 
 fn normalize_image_mime(raw: &str) -> Result<(&'static str, &'static str), AppError> {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
         "image/png" => Ok(("image/png", "png")),
         "image/jpeg" | "image/jpg" => Ok(("image/jpeg", "jpg")),
         "image/webp" => Ok(("image/webp", "webp")),
         "image/gif" => Ok(("image/gif", "gif")),
+        "application/pdf" => Ok(("application/pdf", "pdf")),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Ok(("audio/wav", "wav")),
+        "audio/mpeg" | "audio/mp3" => Ok(("audio/mpeg", "mp3")),
+        "audio/ogg" => Ok(("audio/ogg", "ogg")),
+        "audio/flac" | "audio/x-flac" => Ok(("audio/flac", "flac")),
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Ok(("audio/mp4", "m4a")),
+        "video/mp4" => Ok(("video/mp4", "mp4")),
+        "video/webm" => Ok(("video/webm", "webm")),
+        "video/quicktime" => Ok(("video/quicktime", "mov")),
         _ => Err(AppError::BadRequest(format!(
-            "Unsupported image MIME type '{}'; supported types are PNG, JPEG, WEBP, and GIF",
+            "Unsupported attachment MIME type '{}'; supported types are PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, and MOV",
             raw.trim()
         ))),
     }
@@ -448,7 +469,7 @@ fn decode_image_base64(raw: &str, idx: usize) -> Result<Vec<u8>, AppError> {
             .map(|(_, data)| data)
             .ok_or_else(|| {
                 AppError::BadRequest(format!(
-                    "Image #{} has malformed data URL (expected ';base64,')",
+                    "Attachment #{} has malformed data URL (expected ';base64,')",
                     idx + 1
                 ))
             })?,
@@ -458,7 +479,7 @@ fn decode_image_base64(raw: &str, idx: usize) -> Result<Vec<u8>, AppError> {
     let clean: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if clean.is_empty() {
         return Err(AppError::BadRequest(format!(
-            "Image #{} data cannot be empty",
+            "Attachment #{} data cannot be empty",
             idx + 1
         )));
     }
@@ -466,13 +487,24 @@ fn decode_image_base64(raw: &str, idx: usize) -> Result<Vec<u8>, AppError> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&clean)
         .map_err(|err| {
-            AppError::BadRequest(format!("Image #{} contains invalid base64: {err}", idx + 1))
+            AppError::BadRequest(format!(
+                "Attachment #{} contains invalid base64: {err}",
+                idx + 1
+            ))
         })?;
 
     if bytes.is_empty() {
         return Err(AppError::BadRequest(format!(
-            "Image #{} decoded to zero bytes",
+            "Attachment #{} decoded to zero bytes",
             idx + 1
+        )));
+    }
+
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Attachment #{} size ({} bytes) exceeds {MAX_ATTACHMENT_BYTES}-byte limit",
+            idx + 1,
+            bytes.len()
         )));
     }
 
@@ -564,6 +596,82 @@ mod tests {
         assert_eq!(prepared[1].filename, "image_2.png");
         assert_eq!(prepared[1].mime_type, "image/png");
         assert_eq!(prepared[1].bytes, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn normalize_mime_supports_pdf_audio_and_video_attachments() {
+        let reqs = vec![
+            SendMessageImageRequest {
+                filename: "report.pdf".to_string(),
+                mime_type: "application/pdf".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4"),
+            },
+            SendMessageImageRequest {
+                filename: "clip.wav".to_string(),
+                mime_type: "audio/x-wav".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"RIFF1234WAVE"),
+            },
+            SendMessageImageRequest {
+                filename: "song.mp3".to_string(),
+                mime_type: "audio/mp3".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"ID3mp3"),
+            },
+            SendMessageImageRequest {
+                filename: "movie.mp4".to_string(),
+                mime_type: "video/mp4".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"\x00\x00\x00\x18ftypisom"),
+            },
+            SendMessageImageRequest {
+                filename: "voice.ogg".to_string(),
+                mime_type: "audio/ogg".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"OggS"),
+            },
+            SendMessageImageRequest {
+                filename: "lossless.flac".to_string(),
+                mime_type: "audio/x-flac".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"fLaC"),
+            },
+            SendMessageImageRequest {
+                filename: "memo.m4a".to_string(),
+                mime_type: "audio/x-m4a".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"m4a-data"),
+            },
+            SendMessageImageRequest {
+                filename: "stream.webm".to_string(),
+                mime_type: "video/webm".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"\x1A\x45\xDF\xA3"),
+            },
+            SendMessageImageRequest {
+                filename: "screen.mov".to_string(),
+                mime_type: "video/quicktime".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"qt-data"),
+            },
+        ];
+
+        let prepared = prepare_incoming_images_sync("chat-media", &reqs).expect("prepare media");
+        assert_eq!(prepared.len(), 9);
+
+        let expected = [
+            ("application/pdf", ".pdf", b"%PDF-1.4".as_slice()),
+            ("audio/wav", ".wav", b"RIFF1234WAVE".as_slice()),
+            ("audio/mpeg", ".mp3", b"ID3mp3".as_slice()),
+            ("video/mp4", ".mp4", b"\x00\x00\x00\x18ftypisom".as_slice()),
+            ("audio/ogg", ".ogg", b"OggS".as_slice()),
+            ("audio/flac", ".flac", b"fLaC".as_slice()),
+            ("audio/mp4", ".m4a", b"m4a-data".as_slice()),
+            ("video/webm", ".webm", b"\x1A\x45\xDF\xA3".as_slice()),
+            ("video/quicktime", ".mov", b"qt-data".as_slice()),
+        ];
+
+        for (item, (mime, ext, raw_bytes)) in prepared.iter().zip(expected.iter()) {
+            assert_eq!(item.mime_type, *mime);
+            assert!(item.storage_rel_path.starts_with("chat-media/"));
+            assert!(item.storage_rel_path.ends_with(ext));
+            assert_eq!(item.bytes.as_slice(), *raw_bytes);
+        }
+
+        assert_eq!(MAX_ATTACHMENT_BYTES, 50 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_ATTACHMENTS_BYTES, 100 * 1024 * 1024);
     }
 
     #[test]

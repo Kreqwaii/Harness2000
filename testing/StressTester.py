@@ -15,7 +15,9 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3313,7 +3315,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 has_view_image_schema = (
                     len(vi1_reqs) >= 1
                     and any(
-                        t.get("function", {}).get("name") == "View_Image"
+                        t.get("function", {}).get("name") == "View_Media"
                         for t in (vi1_reqs[0]["body"].get("tools") or [])
                     )
                 )
@@ -3365,7 +3367,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     and vi1_img_dto.get("filename") == "capture.png"
                     and vi1_img_dto.get("mime_type") == "image/png"
                     and vi1_bad_res.get("is_error") is True
-                    and "Unsupported image format" in str(vi1_bad_res.get("result", ""))
+                    and "Unsupported media format" in str(vi1_bad_res.get("result", ""))
                     and step2_injected_ok
                     and vi_get_st == 200
                     and vi_get_bytes == png_bytes
@@ -4178,6 +4180,1008 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     if os.path.exists(swarm_rule_path):
                         os.remove(swarm_rule_path)
                     http_json(base_url, "DELETE", f"/api/projects/{proj_swarm_id}")
+
+            # =====================================================================
+            # Section A: Edit_File Multi-Edit (edits array)
+            # =====================================================================
+            logger.info("\n=== Section A: Edit_File Multi-Edit ===")
+            with temp_dir_force(prefix="harness_sec_a_") as raw_sec_a_dir:
+                sec_a_dir = os.path.realpath(raw_sec_a_dir)
+                multi_path = os.path.join(sec_a_dir, "multi.txt")
+                with open(multi_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("alpha\nbeta\ngamma\ndelta\n")
+
+                _, chat_sec_a = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_a_id = chat_sec_a["id"]
+
+                a1_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Edit_File",
+                                "args": {
+                                    "path": multi_path,
+                                    "edits": [
+                                        {"target": "alpha", "replacement": "ALPHA"},
+                                        {"target": "ALPHA\nbeta", "replacement": "ALPHA_BETA"},
+                                        {"target": "delta", "replacement": "DELTA_2"},
+                                    ],
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "Applied 3 sequential edits.",
+                }
+                st_a1, events_a1, err_a1 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_a_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(a1_spec)}"},
+                )
+                a1_res = next(
+                    (p for n, p in events_a1 if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                with open(multi_path, "r", encoding="utf-8") as f:
+                    a1_disk = f.read()
+                with contextlib.closing(sqlite3.connect(test_db)) as db_conn:
+                    a1_backup_rows = db_conn.execute(
+                        "SELECT COUNT(*) FROM turn_file_backups WHERE chat_id = ? AND seq = 1",
+                        (chat_a_id,),
+                    ).fetchone()[0]
+                logger.check(
+                    "Edit_File edits array applies 3 sequential edits with single backup row",
+                    st_a1 == 200
+                    and err_a1 is None
+                    and a1_res.get("is_error") is False
+                    and "3 edit(s)" in str(a1_res.get("result", ""))
+                    and a1_disk == "ALPHA_BETA\ngamma\nDELTA_2\n"
+                    and a1_backup_rows == 1,
+                    f"st={st_a1} backups={a1_backup_rows} disk={a1_disk!r} res={a1_res}",
+                )
+
+                # Turn 2: Edit #2 fails -> atomic error, zero partial modification, zero new backup row
+                a2_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Edit_File",
+                                "args": {
+                                    "path": multi_path,
+                                    "edits": [
+                                        {"target": "ALPHA_BETA", "replacement": "BROKEN_PARTIAL"},
+                                        {"target": "MISSING_TARGET_XYZ", "replacement": "NOOP"},
+                                    ],
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "Reported failed multi-edit.",
+                }
+                st_a2, events_a2, err_a2 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_a_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(a2_spec)}"},
+                )
+                a2_res = next(
+                    (p for n, p in events_a2 if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                with open(multi_path, "r", encoding="utf-8") as f:
+                    a2_disk = f.read()
+                with contextlib.closing(sqlite3.connect(test_db)) as db_conn:
+                    a2_backup_rows = db_conn.execute(
+                        "SELECT COUNT(*) FROM turn_file_backups WHERE chat_id = ? AND seq = 3",
+                        (chat_a_id,),
+                    ).fetchone()[0]
+                logger.check(
+                    "Edit_File multi-edit failure leaves disk untouched with no partial edits",
+                    st_a2 == 200
+                    and err_a2 is None
+                    and a2_res.get("is_error") is True
+                    and "Edit #2 failed" in str(a2_res.get("result", ""))
+                    and a2_disk == "ALPHA_BETA\ngamma\nDELTA_2\n"
+                    and a2_backup_rows == 0,
+                    f"st={st_a2} backups={a2_backup_rows} disk={a2_disk!r} res={a2_res}",
+                )
+
+            # =====================================================================
+            # Section B: Move_File & Delete_File + Lightweight Rewind
+            # =====================================================================
+            logger.info("\n=== Section B: Move_File, Delete_File & Lightweight Rewind ===")
+            with temp_dir_force(prefix="harness_sec_b_") as raw_sec_b_dir:
+                sec_b_dir = os.path.realpath(raw_sec_b_dir)
+                src_doc_path = os.path.join(sec_b_dir, "src_doc.txt")
+                moved_doc_path = os.path.join(sec_b_dir, "nested", "sub", "moved_doc.txt")
+                doomed_path = os.path.join(sec_b_dir, "doomed.txt")
+                src_bytes = b"MOVE_ME_BYTES\r\n"
+                doomed_bytes = b"DELETE_ME_BYTES\r\n"
+                with open(src_doc_path, "wb") as f:
+                    f.write(src_bytes)
+                with open(doomed_path, "wb") as f:
+                    f.write(doomed_bytes)
+
+                _, proj_b = http_json(
+                    base_url, "POST", "/api/projects", {"name": "Proj Sec B", "path": sec_b_dir}
+                )
+                proj_b_id = proj_b["id"]
+                try:
+                    _, chat_b = http_json(
+                        base_url,
+                        "POST",
+                        "/api/chats",
+                        {
+                            "provider_id": provider_id,
+                            "model": "mock-fast-v1",
+                            "reasoning_level": "off",
+                            "project_id": proj_b_id,
+                        },
+                    )
+                    chat_b_id = chat_b["id"]
+
+                    b_spec = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Move_File",
+                                    "args": {
+                                        "source": "src_doc.txt",
+                                        "destination": "nested/sub/moved_doc.txt",
+                                    },
+                                },
+                                {
+                                    "name": "Delete_File",
+                                    "args": {"path": "doomed.txt"},
+                                },
+                            ]
+                        ],
+                        "reply": "Moved and deleted files.",
+                    }
+                    st_b1, events_b1, err_b1 = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_b_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(b_spec)}"},
+                    )
+                    b_results = [
+                        p for n, p in events_b1 if n == "tool_call_result" and isinstance(p, dict)
+                    ]
+                    moved_bytes = (
+                        open(moved_doc_path, "rb").read() if os.path.isfile(moved_doc_path) else b""
+                    )
+                    with contextlib.closing(sqlite3.connect(test_db)) as db_conn:
+                        b_snap_rows = db_conn.execute(
+                            "SELECT COUNT(*) FROM turn_snapshots WHERE chat_id = ?",
+                            (chat_b_id,),
+                        ).fetchone()[0]
+                        b_backup_rows = db_conn.execute(
+                            "SELECT COUNT(*) FROM turn_file_backups WHERE chat_id = ? AND seq = 1",
+                            (chat_b_id,),
+                        ).fetchone()[0]
+                    logger.check(
+                        "Move_File & Delete_File succeed without triggering Shadow-Git (0 turn_snapshots)",
+                        st_b1 == 200
+                        and err_b1 is None
+                        and len(b_results) == 2
+                        and all(r.get("is_error") is False for r in b_results)
+                        and not os.path.exists(src_doc_path)
+                        and moved_bytes == src_bytes
+                        and not os.path.exists(doomed_path)
+                        and b_snap_rows == 0
+                        and b_backup_rows >= 3,
+                        f"st={st_b1} snap={b_snap_rows} backups={b_backup_rows}",
+                    )
+
+                    rw_b_code, _ = http_json(
+                        base_url,
+                        "POST",
+                        f"/api/chats/{chat_b_id}/rewind",
+                        {"message_seq": 1},
+                    )
+                    restored_src = (
+                        open(src_doc_path, "rb").read() if os.path.isfile(src_doc_path) else b""
+                    )
+                    restored_doomed = (
+                        open(doomed_path, "rb").read() if os.path.isfile(doomed_path) else b""
+                    )
+                    logger.check(
+                        "Rewind restores moved & deleted files byte-for-byte and removes empty dest dirs",
+                        rw_b_code == 200
+                        and restored_src == src_bytes
+                        and not os.path.exists(moved_doc_path)
+                        and not os.path.exists(os.path.join(sec_b_dir, "nested", "sub"))
+                        and not os.path.exists(os.path.join(sec_b_dir, "nested"))
+                        and restored_doomed == doomed_bytes,
+                        f"rw={rw_b_code} src_ok={restored_src == src_bytes} nested_exists={os.path.exists(os.path.join(sec_b_dir, 'nested'))} doomed_ok={restored_doomed == doomed_bytes}",
+                    )
+                finally:
+                    http_json(base_url, "DELETE", f"/api/projects/{proj_b_id}")
+
+            # =====================================================================
+            # Section C: Powershell detached: true
+            # =====================================================================
+            logger.info("\n=== Section C: Powershell Detached Process ===")
+            with temp_dir_force(prefix="harness_sec_c_") as raw_sec_c_dir:
+                sec_c_dir = os.path.realpath(raw_sec_c_dir)
+                sleeper_py = os.path.join(sec_c_dir, "sleeper.py")
+                pid_file = os.path.join(sec_c_dir, "child_pid.txt")
+                with open(sleeper_py, "w", encoding="utf-8") as f:
+                    f.write(
+                        "import os, time\n"
+                        f"with open({pid_file!r}, 'w', encoding='utf-8') as out:\n"
+                        "    out.write(str(os.getpid()))\n"
+                        "time.sleep(30)\n"
+                    )
+
+                _, chat_c = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_c_id = chat_c["id"]
+
+                ps_cmd = f"& '{sys.executable}' '{sleeper_py}'"
+                c_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": ps_cmd, "detached": True},
+                            }
+                        ]
+                    ],
+                    "reply": "Detached sleeper launched.",
+                }
+                ps_pid = 0
+                child_pid = 0
+                try:
+                    t_c0 = time.monotonic()
+                    st_c, events_c, err_c = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_c_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(c_spec)}"},
+                        timeout=15.0,
+                    )
+                    c_elapsed = time.monotonic() - t_c0
+                    c_res = next(
+                        (p for n, p in events_c if n == "tool_call_result" and isinstance(p, dict)),
+                        {},
+                    )
+                    c_res_text = str(c_res.get("result", ""))
+                    m_pid = re.search(r"PID:\s*(\d+)", c_res_text)
+                    ps_pid = int(m_pid.group(1)) if m_pid else 0
+
+                    deadline_c = time.monotonic() + 2.0
+                    while time.monotonic() < deadline_c and not os.path.isfile(pid_file):
+                        time.sleep(0.05)
+                    if os.path.isfile(pid_file):
+                        try:
+                            child_pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
+                        except Exception:
+                            child_pid = 0
+
+                    ps_alive_after_done = is_pid_alive(ps_pid) if ps_pid else False
+                    child_alive_after_done = is_pid_alive(child_pid) if child_pid else False
+                    logger.check(
+                        "Powershell detached=true returns quickly and spawned PID survives past turn done",
+                        st_c == 200
+                        and err_c is None
+                        and any(n == "done" for n, _ in events_c)
+                        and c_elapsed < 10.0
+                        and c_res.get("is_error") is False
+                        and "Detached process running" in c_res_text
+                        and ps_pid > 0
+                        and child_pid > 0
+                        and ps_alive_after_done
+                        and child_alive_after_done,
+                        f"st={st_c} elapsed={c_elapsed:.2f}s ps_pid={ps_pid} child_pid={child_pid} alive=({ps_alive_after_done},{child_alive_after_done})",
+                    )
+                finally:
+                    for kill_pid in (child_pid, ps_pid):
+                        if kill_pid > 0 and is_pid_alive(kill_pid):
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(kill_pid)],
+                                capture_output=True,
+                                check=False,
+                            )
+                            wait_pid_dead(kill_pid, timeout=3.0)
+
+            # =====================================================================
+            # Section D: Full 16-Tool Schema & Spawn_Subagent include_rules Check
+            # =====================================================================
+            logger.info("\n=== Section D: Tool Schemas & include_rules ===")
+            _, chat_d = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+            )
+            req_idx_d = len(mock_state.snapshot_chats())
+            st_d, _, err_d = http_sse(
+                base_url,
+                f"/api/chats/{chat_d['id']}/send",
+                {"content": "Inspect tool definitions"},
+            )
+            d_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_d:]
+                if r["body"].get("stream") is True
+            ]
+            raw_tools_d = d_reqs[0]["body"].get("tools") or [] if d_reqs else []
+            tools_map_d = {
+                t["function"]["name"]: t["function"]
+                for t in raw_tools_d
+                if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            }
+            expected_core_tools = {
+                "Read_File",
+                "Write_File",
+                "Edit_File",
+                "Move_File",
+                "Delete_File",
+                "View_Media",
+                "Grep",
+                "Find_Files",
+                "Powershell",
+                "Background_Terminal",
+                "Manage_Terminal",
+                "Ask_Choice",
+                "Spawn_Subagent",
+                "Send_Agent_Message",
+                "List_Agents",
+                "Stop_Subagent",
+            }
+            sub_props = tools_map_d.get("Spawn_Subagent", {}).get("parameters", {}).get("properties", {})
+            ps_props = tools_map_d.get("Powershell", {}).get("parameters", {}).get("properties", {})
+            edit_props = tools_map_d.get("Edit_File", {}).get("parameters", {}).get("properties", {})
+            move_props = tools_map_d.get("Move_File", {}).get("parameters", {}).get("properties", {})
+            del_props = tools_map_d.get("Delete_File", {}).get("parameters", {}).get("properties", {})
+            choice_props = tools_map_d.get("Ask_Choice", {}).get("parameters", {}).get("properties", {})
+            logger.check(
+                "Root chat tool schemas expose all 16 tools and new parameters (include_rules, detached, edits, etc.)",
+                st_d == 200
+                and err_d is None
+                and expected_core_tools.issubset(set(tools_map_d.keys()))
+                and sub_props.get("include_rules", {}).get("type") == "boolean"
+                and sub_props.get("include_rules", {}).get("default") is False
+                and ps_props.get("detached", {}).get("type") == "boolean"
+                and ps_props.get("detached", {}).get("default") is False
+                and edit_props.get("edits", {}).get("type") == "array"
+                and {"source", "destination", "overwrite"}.issubset(set(move_props.keys()))
+                and {"path", "recursive"}.issubset(set(del_props.keys()))
+                and choice_props.get("question", {}).get("type") == "string"
+                and choice_props.get("options", {}).get("type") == "array",
+                f"tools={sorted(tools_map_d.keys())} include_rules={sub_props.get('include_rules')}",
+            )
+
+            # =====================================================================
+            # Section E: View_Media (PDF, WAV, MP4)
+            # =====================================================================
+            logger.info("\n=== Section E: View_Media (PDF, WAV, MP4) ===")
+            with temp_dir_force(prefix="harness_sec_e_") as raw_sec_e_dir:
+                sec_e_dir = os.path.realpath(raw_sec_e_dir)
+                pdf_bytes = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+                wav_bytes = (
+                    b"RIFF"
+                    + struct.pack("<I", 40)
+                    + b"WAVEfmt "
+                    + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
+                    + b"data"
+                    + struct.pack("<I", 4)
+                    + b"\x00\x00\x00\x00"
+                )
+                mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41"
+
+                pdf_path = os.path.join(sec_e_dir, "doc.pdf")
+                wav_path = os.path.join(sec_e_dir, "clip.wav")
+                mp4_path = os.path.join(sec_e_dir, "vid.mp4")
+                for p_media, b_media in ((pdf_path, pdf_bytes), (wav_path, wav_bytes), (mp4_path, mp4_bytes)):
+                    with open(p_media, "wb") as f:
+                        f.write(b_media)
+
+                pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+                wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+                mp4_b64 = base64.b64encode(mp4_bytes).decode("ascii")
+
+                _, chat_e = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_e_id = chat_e["id"]
+                e_spec = {
+                    "steps": [
+                        [
+                            {"name": "View_Media", "args": {"path": pdf_path}},
+                            {"name": "View_Media", "args": {"path": wav_path}},
+                            {"name": "View_Media", "args": {"path": mp4_path}},
+                        ]
+                    ],
+                    "reply": "Processed PDF, WAV, and MP4.",
+                }
+                req_idx_e1 = len(mock_state.snapshot_chats())
+                st_e1, events_e1, err_e1 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_e_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(e_spec)}"},
+                )
+                e1_by_id = {
+                    p.get("id"): p
+                    for n, p in events_e1
+                    if n == "tool_call_result" and isinstance(p, dict)
+                }
+                e1_results = [
+                    e1_by_id.get("call_rw_0_0", {}),
+                    e1_by_id.get("call_rw_0_1", {}),
+                    e1_by_id.get("call_rw_0_2", {}),
+                ]
+                e1_dtos = [r.get("image") for r in e1_results if isinstance(r.get("image"), dict)]
+                e1_mimes = [d.get("mime_type") for d in e1_dtos]
+
+                http_media_ok = True
+                for dto, exp_mime, exp_bytes in (
+                    (e1_dtos[0] if len(e1_dtos) > 0 else {}, "application/pdf", pdf_bytes),
+                    (e1_dtos[1] if len(e1_dtos) > 1 else {}, "audio/wav", wav_bytes),
+                    (e1_dtos[2] if len(e1_dtos) > 2 else {}, "video/mp4", mp4_bytes),
+                ):
+                    url_m = dto.get("url", "")
+                    m_st, m_hdrs, m_body = http_bytes(base_url, url_m) if url_m else (0, {}, b"")
+                    if m_st != 200 or m_hdrs.get("content-type") != exp_mime or m_body != exp_bytes:
+                        http_media_ok = False
+
+                e1_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_e1:]
+                    if r["body"].get("stream") is True
+                ]
+                e1_step2_msgs = e1_reqs[1]["body"].get("messages", []) if len(e1_reqs) >= 2 else []
+                expected_data_uris = {
+                    f"data:application/pdf;base64,{pdf_b64}",
+                    f"data:audio/wav;base64,{wav_b64}",
+                    f"data:video/mp4;base64,{mp4_b64}",
+                }
+                e1_seen_uris = {
+                    p.get("image_url", {}).get("url")
+                    for m in e1_step2_msgs
+                    if m.get("role") == "user" and isinstance(m.get("content"), list)
+                    for p in m["content"]
+                    if isinstance(p, dict) and p.get("type") == "image_url"
+                }
+                logger.check(
+                    "View_Media loads PDF, WAV, MP4, serves exact Content-Type/bytes, and injects data URIs",
+                    st_e1 == 200
+                    and err_e1 is None
+                    and len(e1_results) == 3
+                    and all(r.get("is_error") is False for r in e1_results)
+                    and e1_mimes == ["application/pdf", "audio/wav", "video/mp4"]
+                    and http_media_ok
+                    and expected_data_uris.issubset(e1_seen_uris),
+                    f"st={st_e1} mimes={e1_mimes} http_ok={http_media_ok} uris={len(e1_seen_uris)}",
+                )
+
+                # Remove source files and verify Turn 2 retains all three media data URIs
+                for p_media in (pdf_path, wav_path, mp4_path):
+                    os.remove(p_media)
+                req_idx_e2 = len(mock_state.snapshot_chats())
+                st_e2, events_e2, err_e2 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_e_id}/send",
+                    {"content": "Follow-up after deleting source media files"},
+                )
+                e2_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_e2:]
+                    if r["body"].get("stream") is True
+                ]
+                e2_msgs = e2_reqs[0]["body"].get("messages", []) if e2_reqs else []
+                e2_seen_uris = {
+                    p.get("image_url", {}).get("url")
+                    for m in e2_msgs
+                    if m.get("role") == "user" and isinstance(m.get("content"), list)
+                    for p in m["content"]
+                    if isinstance(p, dict) and p.get("type") == "image_url"
+                }
+                logger.check(
+                    "View_Media Turn 2 retains PDF, WAV, and MP4 base64 data URIs after source removal",
+                    st_e2 == 200
+                    and err_e2 is None
+                    and any(n == "done" for n, _ in events_e2)
+                    and expected_data_uris.issubset(e2_seen_uris),
+                    f"st={st_e2} uris={len(e2_seen_uris)}",
+                )
+
+            # =====================================================================
+            # Section F: Ask_Choice Interactive Lifecycle
+            # =====================================================================
+            logger.info("\n=== Section F: Ask_Choice Interactive Lifecycle ===")
+            choice_script = {
+                "steps": [
+                    [
+                        {
+                            "name": "Ask_Choice",
+                            "args": {
+                                "question": "Which storage engine?",
+                                "options": [
+                                    {"label": "SQLite WAL", "description": "Zero config"},
+                                    {"label": "Postgres", "description": "Client-server"},
+                                    {"label": "DuckDB", "description": "OLAP"},
+                                ],
+                            },
+                        }
+                    ]
+                ],
+                "reply": "Choice confirmed.",
+            }
+
+            # Subcase 1: Click option via POST /api/chats/:id/choice
+            _, chat_f1 = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+            )
+            chat_f1_id = chat_f1["id"]
+            f1_started = threading.Event()
+            f1_holder: dict = {}
+
+            def on_f1_event(ev_name: str, payload: dict | str) -> None:
+                if (
+                    ev_name == "tool_call_start"
+                    and isinstance(payload, dict)
+                    and payload.get("name") == "Ask_Choice"
+                ):
+                    f1_holder["call_id"] = payload.get("id", "")
+                    f1_started.set()
+
+            def run_f1() -> None:
+                f1_holder["sse"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_f1_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(choice_script)}"},
+                    timeout=15.0,
+                    on_event=on_f1_event,
+                )
+
+            t_f1 = threading.Thread(target=run_f1, daemon=True)
+            t_f1.start()
+            f1_got_start = f1_started.wait(timeout=10.0)
+            f1_call_id = f1_holder.get("call_id", "")
+            choice_code = 0
+            choice_body: dict | list | None = None
+            for _ in range(20):
+                choice_code, choice_body = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_f1_id}/choice",
+                    {"tool_call_id": f1_call_id, "selection": "SQLite WAL"},
+                )
+                if choice_code != 409:
+                    break
+                time.sleep(0.025)
+            t_f1.join(timeout=10.0)
+            st_f1, events_f1, err_f1 = f1_holder.get("sse", (0, [], "missing"))
+            f1_res = next(
+                (p for n, p in events_f1 if n == "tool_call_result" and isinstance(p, dict)),
+                {},
+            )
+            logger.check(
+                "Ask_Choice Subcase 1: option click resolves tool and completes turn",
+                f1_got_start
+                and choice_code == 200
+                and isinstance(choice_body, dict)
+                and choice_body.get("selection") == "SQLite WAL"
+                and st_f1 == 200
+                and err_f1 is None
+                and f1_res.get("is_error") is False
+                and "Selected: SQLite WAL" in str(f1_res.get("result", ""))
+                and any(n == "done" for n, _ in events_f1),
+                f"start={f1_got_start} choice={choice_code} st={st_f1} res={f1_res}",
+            )
+
+            # Subcase 2: Smart Steer while waiting
+            _, chat_f2 = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+            )
+            chat_f2_id = chat_f2["id"]
+            f2_started = threading.Event()
+            f2_holder: dict = {}
+
+            def on_f2_event(ev_name: str, payload: dict | str) -> None:
+                if (
+                    ev_name == "tool_call_start"
+                    and isinstance(payload, dict)
+                    and payload.get("name") == "Ask_Choice"
+                ):
+                    f2_holder["call_id"] = payload.get("id", "")
+                    f2_started.set()
+
+            def run_f2() -> None:
+                f2_holder["sse"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_f2_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(choice_script)}"},
+                    timeout=15.0,
+                    on_event=on_f2_event,
+                )
+
+            t_f2 = threading.Thread(target=run_f2, daemon=True)
+            t_f2.start()
+            f2_got_start = f2_started.wait(timeout=10.0)
+            time.sleep(0.06)
+            st_f2_steer, events_f2_steer, err_f2_steer = http_sse(
+                base_url,
+                f"/api/chats/{chat_f2_id}/send",
+                {"content": "Steered instead of clicking option"},
+                timeout=15.0,
+            )
+            t_f2.join(timeout=10.0)
+            st_f2, events_f2, err_f2 = f2_holder.get("sse", (0, [], "missing"))
+            f2_res = next(
+                (p for n, p in events_f2 if n == "tool_call_result" and isinstance(p, dict)),
+                {},
+            )
+            f2_late_code, _ = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{chat_f2_id}/choice",
+                {"tool_call_id": f2_holder.get("call_id", ""), "selection": "Postgres"},
+            )
+            logger.check(
+                "Ask_Choice Subcase 2: Smart Steer unblocks Ask_Choice cleanly and completes steered turn",
+                f2_got_start
+                and st_f2 == 200
+                and err_f2 is None
+                and "custom message" in str(f2_res.get("result", "")).lower()
+                and st_f2_steer == 200
+                and err_f2_steer is None
+                and any(n == "done" for n, _ in events_f2_steer)
+                and f2_late_code == 409,
+                f"start={f2_got_start} steer_st={st_f2_steer} res={f2_res} late={f2_late_code}",
+            )
+
+            # Subcase 3: Stop while waiting
+            _, chat_f3 = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+            )
+            chat_f3_id = chat_f3["id"]
+            f3_started = threading.Event()
+            f3_holder: dict = {}
+
+            def on_f3_event(ev_name: str, payload: dict | str) -> None:
+                if (
+                    ev_name == "tool_call_start"
+                    and isinstance(payload, dict)
+                    and payload.get("name") == "Ask_Choice"
+                ):
+                    f3_holder["call_id"] = payload.get("id", "")
+                    f3_started.set()
+
+            def run_f3() -> None:
+                f3_holder["sse"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_f3_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(choice_script)}"},
+                    timeout=15.0,
+                    on_event=on_f3_event,
+                )
+
+            t_f3 = threading.Thread(target=run_f3, daemon=True)
+            t_f3.start()
+            f3_got_start = f3_started.wait(timeout=10.0)
+            time.sleep(0.06)
+            t_stop0 = time.monotonic()
+            f3_stop_code, f3_stop_body = http_json(
+                base_url, "POST", f"/api/chats/{chat_f3_id}/stop"
+            )
+            t_f3.join(timeout=5.0)
+            f3_stop_elapsed = time.monotonic() - t_stop0
+            f3_after_code, _ = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{chat_f3_id}/choice",
+                {"tool_call_id": f3_holder.get("call_id", ""), "selection": "DuckDB"},
+            )
+            logger.check(
+                "Ask_Choice Subcase 3: Stop cancels pending choice in <2s and subsequent choice returns 409",
+                f3_got_start
+                and f3_stop_code == 200
+                and isinstance(f3_stop_body, dict)
+                and f3_stop_body.get("stopped") is True
+                and not t_f3.is_alive()
+                and f3_stop_elapsed < 2.0
+                and f3_after_code == 409,
+                f"start={f3_got_start} stop={f3_stop_code} elapsed={f3_stop_elapsed:.2f}s after={f3_after_code}",
+            )
+
+            # =====================================================================
+            # Section G: Native MCP Client (stdio + http + Warm Reuse)
+            # =====================================================================
+            logger.info("\n=== Section G: Native MCP Client (stdio + http + Warm Reuse) ===")
+
+            class MockMcpHttpHandler(http.server.BaseHTTPRequestHandler):
+                init_count = 0
+
+                def log_message(self, format: str, *args) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    req = json.loads(raw.decode("utf-8"))
+                    method = req.get("method", "")
+                    req_id = req.get("id")
+                    if req_id is None:
+                        self.send_response(202)
+                        self.send_header("mcp-session-id", "mock-http-sess-1")
+                        self.end_headers()
+                        return
+                    if method == "initialize":
+                        MockMcpHttpHandler.init_count += 1
+                        result = {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mock-http-mcp", "version": "1.0"},
+                        }
+                    elif method == "tools/list":
+                        result = {
+                            "tools": [
+                                {
+                                    "name": "http_echo",
+                                    "description": "Echo via mock HTTP MCP",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"msg": {"type": "string"}},
+                                        "required": ["msg"],
+                                    },
+                                }
+                            ]
+                        }
+                    elif method == "tools/call":
+                        params = req.get("params") or {}
+                        args_obj = params.get("arguments") or {}
+                        sess_hdr = self.headers.get("mcp-session-id", "")
+                        result = {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"http_mcp_ok:{args_obj.get('msg', '')}:sess={sess_hdr}",
+                                }
+                            ],
+                            "isError": False,
+                        }
+                    else:
+                        result = {}
+                    body_bytes = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("mcp-session-id", "mock-http-sess-1")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+
+            mcp_http_port = pick_free_port()
+            mcp_http_server = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", mcp_http_port), MockMcpHttpHandler
+            )
+            mcp_http_thread = threading.Thread(target=mcp_http_server.serve_forever, daemon=True)
+            mcp_http_thread.start()
+
+            http_srv_id = ""
+            stdio_srv_id = ""
+            with temp_dir_force(prefix="harness_sec_g_") as raw_sec_g_dir:
+                sec_g_dir = os.path.realpath(raw_sec_g_dir)
+                stdio_script = os.path.join(sec_g_dir, "mock_stdio_mcp.py")
+                with open(stdio_script, "w", encoding="utf-8") as f:
+                    f.write(
+                        "import json, os, sys\n"
+                        "init_count = 0\n"
+                        "for line in sys.stdin:\n"
+                        "    line = line.strip()\n"
+                        "    if not line:\n"
+                        "        continue\n"
+                        "    req = json.loads(line)\n"
+                        "    if 'id' not in req:\n"
+                        "        continue\n"
+                        "    m = req.get('method', '')\n"
+                        "    if m == 'initialize':\n"
+                        "        init_count += 1\n"
+                        "        res = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mock-stdio-mcp', 'version': '1.0'}}\n"
+                        "    elif m == 'tools/list':\n"
+                        "        res = {'tools': [{'name': 'stdio_probe', 'description': 'Probe PID & init count', 'inputSchema': {'type': 'object', 'properties': {'tag': {'type': 'string'}}}}]}\n"
+                        "    elif m == 'tools/call':\n"
+                        "        tag = ((req.get('params') or {}).get('arguments') or {}).get('tag', '')\n"
+                        "        res = {'content': [{'type': 'text', 'text': json.dumps({'pid': os.getpid(), 'init_count': init_count, 'tag': tag})}], 'isError': False}\n"
+                        "    else:\n"
+                        "        res = {}\n"
+                        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}) + '\\n')\n"
+                        "    sys.stdout.flush()\n"
+                    )
+
+                try:
+                    c_http_code, c_http_dto = http_json(
+                        base_url,
+                        "POST",
+                        "/api/mcp-servers",
+                        {
+                            "name": "mock_http",
+                            "transport": "http",
+                            "url": f"http://127.0.0.1:{mcp_http_port}/mcp",
+                        },
+                    )
+                    http_srv_id = c_http_dto.get("id", "") if isinstance(c_http_dto, dict) else ""
+                    http_tool_names = [
+                        t.get("qualified_name")
+                        for t in (c_http_dto.get("tools") or [])
+                        if isinstance(c_http_dto, dict)
+                    ]
+
+                    c_stdio_code, c_stdio_dto = http_json(
+                        base_url,
+                        "POST",
+                        "/api/mcp-servers",
+                        {
+                            "name": "mock_stdio",
+                            "transport": "stdio",
+                            "command": sys.executable,
+                            "args": [stdio_script],
+                        },
+                    )
+                    stdio_srv_id = c_stdio_dto.get("id", "") if isinstance(c_stdio_dto, dict) else ""
+                    stdio_tool_names = [
+                        t.get("qualified_name")
+                        for t in (c_stdio_dto.get("tools") or [])
+                        if isinstance(c_stdio_dto, dict)
+                    ]
+
+                    logger.check(
+                        "MCP HTTP and stdio servers register, connect, and discover qualified tools",
+                        c_http_code == 200
+                        and isinstance(c_http_dto, dict)
+                        and c_http_dto.get("status") == "connected"
+                        and "mcp__mock_http__http_echo" in http_tool_names
+                        and c_stdio_code == 200
+                        and isinstance(c_stdio_dto, dict)
+                        and c_stdio_dto.get("status") == "connected"
+                        and "mcp__mock_stdio__stdio_probe" in stdio_tool_names,
+                        f"http=({c_http_code},{c_http_dto.get('status') if isinstance(c_http_dto, dict) else None}) stdio=({c_stdio_code},{c_stdio_dto.get('status') if isinstance(c_stdio_dto, dict) else None})",
+                    )
+
+                    _, chat_mcp = http_json(
+                        base_url,
+                        "POST",
+                        "/api/chats",
+                        {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                    )
+                    chat_mcp_id = chat_mcp["id"]
+
+                    mcp_t1_spec = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "mcp__mock_http__http_echo",
+                                    "args": {"msg": "hello_http"},
+                                },
+                                {
+                                    "name": "mcp__mock_stdio__stdio_probe",
+                                    "args": {"tag": "turn1"},
+                                },
+                            ]
+                        ],
+                        "reply": "MCP Turn 1 complete.",
+                    }
+                    req_idx_g1 = len(mock_state.snapshot_chats())
+                    st_g1, events_g1, err_g1 = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_mcp_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(mcp_t1_spec)}"},
+                    )
+                    g1_results = [
+                        p for n, p in events_g1 if n == "tool_call_result" and isinstance(p, dict)
+                    ]
+                    g1_http_res = next(
+                        (p for p in g1_results if p.get("id") == "call_rw_0_0"), {}
+                    )
+                    g1_stdio_res = next(
+                        (p for p in g1_results if p.get("id") == "call_rw_0_1"), {}
+                    )
+                    probe1 = {}
+                    try:
+                        probe1 = json.loads(str(g1_stdio_res.get("result", "{}")))
+                    except Exception:
+                        probe1 = {}
+                    g1_reqs = [
+                        r
+                        for r in mock_state.snapshot_chats()[req_idx_g1:]
+                        if r["body"].get("stream") is True
+                    ]
+                    g1_step2_tool_texts = [
+                        m.get("content", "")
+                        for m in (g1_reqs[1]["body"].get("messages", []) if len(g1_reqs) >= 2 else [])
+                        if m.get("role") == "tool"
+                    ]
+                    logger.check(
+                        "MCP Turn 1 executes HTTP and stdio tools and feeds outputs into LLM context",
+                        st_g1 == 200
+                        and err_g1 is None
+                        and any(n == "done" for n, _ in events_g1)
+                        and g1_http_res.get("is_error") is False
+                        and "http_mcp_ok:hello_http:sess=mock-http-sess-1" in str(g1_http_res.get("result", ""))
+                        and g1_stdio_res.get("is_error") is False
+                        and probe1.get("init_count") == 1
+                        and probe1.get("tag") == "turn1"
+                        and probe1.get("pid", 0) > 0
+                        and any("http_mcp_ok:hello_http" in t for t in g1_step2_tool_texts)
+                        and any('"tag": "turn1"' in t for t in g1_step2_tool_texts),
+                        f"st={st_g1} http={g1_http_res} probe1={probe1}",
+                    )
+
+                    # Turn 2: call stdio MCP tool again -> same PID & init_count == 1 (warm reuse)
+                    mcp_t2_spec = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "mcp__mock_stdio__stdio_probe",
+                                    "args": {"tag": "turn2"},
+                                }
+                            ]
+                        ],
+                        "reply": "MCP Turn 2 complete.",
+                    }
+                    st_g2, events_g2, err_g2 = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_mcp_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(mcp_t2_spec)}"},
+                    )
+                    g2_stdio_res = next(
+                        (p for n, p in events_g2 if n == "tool_call_result" and isinstance(p, dict)),
+                        {},
+                    )
+                    probe2 = {}
+                    try:
+                        probe2 = json.loads(str(g2_stdio_res.get("result", "{}")))
+                    except Exception:
+                        probe2 = {}
+                    logger.check(
+                        "MCP Turn 2 reuses warm stdio child session (identical PID and initialize_count == 1)",
+                        st_g2 == 200
+                        and err_g2 is None
+                        and any(n == "done" for n, _ in events_g2)
+                        and probe2.get("pid") == probe1.get("pid")
+                        and probe2.get("init_count") == 1
+                        and probe2.get("tag") == "turn2",
+                        f"st={st_g2} probe1={probe1} probe2={probe2}",
+                    )
+
+                    # DELETE stdio server -> terminates child PID promptly
+                    del_stdio_code, _ = http_json(
+                        base_url, "DELETE", f"/api/mcp-servers/{stdio_srv_id}"
+                    )
+                    stdio_srv_id = ""
+                    stdio_pid = int(probe1.get("pid") or 0)
+                    stdio_dead = wait_pid_dead(stdio_pid, timeout=3.0) if stdio_pid > 0 else False
+                    logger.check(
+                        "DELETE /api/mcp-servers/:id terminates stdio child process promptly",
+                        del_stdio_code == 200 and stdio_dead,
+                        f"del={del_stdio_code} pid={stdio_pid} dead={stdio_dead}",
+                    )
+                finally:
+                    if stdio_srv_id:
+                        http_json(base_url, "DELETE", f"/api/mcp-servers/{stdio_srv_id}")
+                    if http_srv_id:
+                        http_json(base_url, "DELETE", f"/api/mcp-servers/{http_srv_id}")
+                    mcp_http_server.shutdown()
+                    mcp_http_server.server_close()
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

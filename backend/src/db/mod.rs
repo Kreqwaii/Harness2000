@@ -1,4 +1,5 @@
 pub mod chats;
+pub mod mcp;
 pub mod projects;
 pub mod providers;
 pub mod subagents;

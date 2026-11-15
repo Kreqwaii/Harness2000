@@ -5,6 +5,7 @@ mod customizations;
 mod db;
 mod error;
 mod llm;
+pub mod mcp;
 mod models;
 mod snapshots;
 mod state;
@@ -36,6 +37,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         config.attachments_dir.clone(),
         config.config_dir.clone(),
     );
+    state.mcp.spawn_startup_connect();
     let app = api::router(state);
 
     let addr = format!("{}:{}", config.host, config.port);

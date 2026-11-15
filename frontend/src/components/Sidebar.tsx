@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ChatSummary, Project } from '../types';
+import { api } from '../api/client';
 
 export interface SidebarProps {
   projects: Project[];
@@ -493,6 +494,20 @@ export const Sidebar = memo(function Sidebar({
           >
             <Settings size={16} aria-hidden="true" />
             <span>Settings</span>
+          </button>
+          <button
+            type="button"
+            className="sidebar-rules-btn"
+            onClick={() =>
+              void api.openRulesFolder().catch((err) => {
+                console.error('Failed to open Rules folder:', err);
+              })
+            }
+            title="Open Rules folder"
+            aria-label="Open Rules folder"
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <FolderOpen size={16} aria-hidden="true" />
           </button>
         </div>
       </div>
