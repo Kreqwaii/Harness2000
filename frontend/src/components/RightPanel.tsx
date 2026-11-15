@@ -21,6 +21,7 @@ import type {
   LiveStreamState,
   Message,
   Provider,
+  QueuedSteerMessage,
   ReasoningLevel,
   RightPanelView,
 } from '../types';
@@ -39,6 +40,7 @@ export interface RightPanelProps {
   agentMessages: AgentMessage[];
   activeSubagentId: string | null;
   subagentMessages: Message[];
+  subagentQueuedMessages?: QueuedSteerMessage[];
   subagentLiveStream: LiveStreamState | null;
   loadingSubagentMessages: boolean;
   liveStreamsByChat: Record<string, LiveStreamState>;
@@ -102,6 +104,7 @@ export const RightPanel = memo(function RightPanel({
   agentMessages,
   activeSubagentId,
   subagentMessages,
+  subagentQueuedMessages,
   subagentLiveStream,
   loadingSubagentMessages,
   liveStreamsByChat,
@@ -513,6 +516,7 @@ export const RightPanel = memo(function RightPanel({
           <MessageList
             chatId={activeSubagent.id}
             messages={subagentMessages}
+            queuedMessages={subagentQueuedMessages}
             liveStream={subagentLiveStream}
             isGenerating={isSideGenerating}
             loading={loadingSubagentMessages}

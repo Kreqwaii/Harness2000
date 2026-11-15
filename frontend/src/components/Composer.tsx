@@ -495,11 +495,12 @@ export const Composer = memo(
     }, [openMenu]);
 
     const hasVisualContent = hasComposerVisualContent(draft);
+    const hasSendableInput = hasSendableDraftContent(draft) || images.length > 0;
     const canSend =
-      !isGenerating &&
-      (hasSendableDraftContent(draft) || images.length > 0) &&
+      hasSendableInput &&
       selectedProvider !== null &&
       selectedModel.trim().length > 0;
+    const showStopButton = isGenerating && !hasSendableInput;
 
     const syncFromDomInput = useCallback(() => {
       const editor = editorRef.current;
@@ -1171,7 +1172,7 @@ export const Composer = memo(
               </div>
             </div>
 
-            {isGenerating ? (
+            {showStopButton ? (
               <button
                 type="button"
                 className="stop-btn"

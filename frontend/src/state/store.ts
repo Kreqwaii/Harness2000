@@ -13,6 +13,7 @@ import type {
   Message,
   Project,
   Provider,
+  QueuedSteerMessage,
   ReasoningLevel,
   RightPanelView,
   SseActiveTurnsSyncPayload,
@@ -49,6 +50,7 @@ export interface HarnessState {
   activeSubagentIdByRoot: Record<string, string | null>;
   loadingSubagentMessages: boolean;
   messagesByChat: Record<string, Message[]>;
+  queuedSteersByChat: Record<string, QueuedSteerMessage[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
   composerDraftByChat: Record<string, ComposerSegment[]>;
   composerImagesByChat: Record<string, ComposerImage[]>;
@@ -112,6 +114,7 @@ let state: HarnessState = {
   activeSubagentIdByRoot: {},
   loadingSubagentMessages: false,
   messagesByChat: {},
+  queuedSteersByChat: {},
   liveStreamsByChat: {},
   composerDraftByChat: {},
   composerImagesByChat: {},
@@ -123,14 +126,58 @@ let state: HarnessState = {
 };
 
 const listeners = new Set<() => void>();
-const streamControllers = new Map<string, AbortController>();
+const streamControllers = new Map<string, Set<AbortController>>();
+const pendingIdleDirectRunIds = new Map<string, number>();
 const streamRunIds = new Map<string, number>();
 const serverRunIds = new Map<string, string>();
 const serverLastSeqs = new Map<string, number>();
 const completedRunIds = new Set<string>();
+const supersededRunIds = new Set<string>();
 const pendingDoneByChat = new Map<string, PendingDoneInfo>();
 const deletedChatIds = new Set<string>();
 const pendingTitleWaiters = new Set<string>();
+
+function hasStreamControllers(chatId: string): boolean {
+  return (streamControllers.get(chatId)?.size ?? 0) > 0;
+}
+
+function addStreamController(chatId: string, controller: AbortController): void {
+  let set = streamControllers.get(chatId);
+  if (!set) {
+    set = new Set<AbortController>();
+    streamControllers.set(chatId, set);
+  }
+  set.add(controller);
+}
+
+function removeStreamController(chatId: string, controller: AbortController): void {
+  const set = streamControllers.get(chatId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) {
+    streamControllers.delete(chatId);
+  }
+}
+
+function abortStreamControllers(chatId: string): void {
+  const set = streamControllers.get(chatId);
+  if (!set) return;
+  for (const ctrl of set) {
+    ctrl.abort();
+  }
+  streamControllers.delete(chatId);
+  pendingIdleDirectRunIds.delete(chatId);
+}
+
+function markRunSuperseded(runId: string): void {
+  if (!runId || supersededRunIds.has(runId)) return;
+  supersededRunIds.add(runId);
+  while (supersededRunIds.size > COMPLETED_RUN_IDS_LIMIT) {
+    const oldest = supersededRunIds.values().next().value;
+    if (oldest === undefined) break;
+    supersededRunIds.delete(oldest);
+  }
+}
 
 let nextRunId = 1;
 let selectRequestSeq = 0;
@@ -452,7 +499,12 @@ function appendUniqueMessage(existing: Message[] | undefined, msg: Message): Mes
   if (list.some((m) => m.id === msg.id)) {
     return list.map((m) => (m.id === msg.id ? msg : m));
   }
-  return [...list, msg];
+  if (list.length === 0 || list[list.length - 1].seq <= msg.seq) {
+    return [...list, msg];
+  }
+  const next = [...list, msg];
+  next.sort((a, b) => a.seq - b.seq);
+  return next;
 }
 
 function appendUniqueAgentMessage(
@@ -503,15 +555,19 @@ function applyCompletedStream(
         }
       : prev.messagesByChat;
 
+  const hasQueuedNextTurn =
+    hasStreamControllers(chatId) && (prev.queuedSteersByChat[chatId]?.length ?? 0) > 0;
+  const nextStatus: 'idle' | 'generating' = hasQueuedNextTurn ? 'generating' : 'idle';
+
   const currentChat = prev.chats.find((c) => c.id === chatId);
   const nextChats = currentChat
     ? moveChatToTop(prev.chats, chatId, {
-        status: 'idle',
+        status: nextStatus,
         updated_at: message?.created_at ?? currentChat.updated_at ?? new Date().toISOString(),
       })
     : prev.chats;
 
-  const nextSubagents = updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle');
+  const nextSubagents = updateSubagentStatusInMap(prev.subagentsByRoot, chatId, nextStatus);
 
   return {
     ...prev,
@@ -701,18 +757,88 @@ function applyChatTitleUpdate(chatId: string, title: string, onlyIfEmpty = false
   });
 }
 
+function handleSupersededRunEvent(
+  chatId: string,
+  serverRunId: string,
+  event: string,
+  data: unknown,
+): void {
+  if (event === 'user_saved') {
+    if (!isRecord(data)) return;
+    const userMsg = (
+      'id' in data ? data : (data.message as Message | undefined)
+    ) as Message | undefined;
+    if (!userMsg || typeof userMsg.id !== 'string') return;
+    setState((prev) => {
+      if (
+        prev.messagesByChat[chatId] === undefined &&
+        prev.activeChatId !== chatId &&
+        !isSubagentViewed(prev, chatId)
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        messagesByChat: {
+          ...prev.messagesByChat,
+          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], userMsg),
+        },
+      };
+    });
+    return;
+  }
+
+  if (event === 'done') {
+    markRunCompleted(serverRunId);
+    supersededRunIds.delete(serverRunId);
+    const payload = (isRecord(data) ? data : {}) as Partial<SseDonePayload>;
+    if (payload.title_pending) {
+      void awaitPendingTitle(chatId);
+    }
+    const message = payload.message ?? null;
+    if (!message) return;
+    setState((prev) => {
+      if (
+        prev.messagesByChat[chatId] === undefined &&
+        prev.activeChatId !== chatId &&
+        !isSubagentViewed(prev, chatId)
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        messagesByChat: {
+          ...prev.messagesByChat,
+          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], message),
+        },
+      };
+    });
+    return;
+  }
+
+  if (event === 'error') {
+    markRunCompleted(serverRunId);
+    supersededRunIds.delete(serverRunId);
+  }
+}
+
 function registerAndCheckServerEvent(
   chatId: string,
   serverRunId: string,
   seq?: number,
+  eventName?: string,
 ): boolean {
   if (completedRunIds.has(serverRunId)) {
     return false;
   }
   const prevServerRunId = serverRunIds.get(chatId);
   if (prevServerRunId !== serverRunId) {
+    if (prevServerRunId !== undefined) {
+      markRunSuperseded(prevServerRunId);
+    }
     const sharingPendingDirectRun =
-      prevServerRunId === undefined && streamControllers.has(chatId);
+      prevServerRunId === undefined && pendingIdleDirectRunIds.has(chatId);
+    pendingIdleDirectRunIds.delete(chatId);
     serverRunIds.set(chatId, serverRunId);
     if (seq !== undefined) {
       serverLastSeqs.set(chatId, seq);
@@ -720,8 +846,43 @@ function registerAndCheckServerEvent(
       serverLastSeqs.delete(chatId);
     }
     if (!sharingPendingDirectRun) {
-      streamRunIds.set(chatId, nextRunId++);
+      const pendingDone = pendingDoneByChat.get(chatId);
       pendingDoneByChat.delete(chatId);
+      streamRunIds.set(chatId, nextRunId++);
+      const shouldResetLive = eventName !== 'done' && eventName !== 'error';
+      if (pendingDone?.message || shouldResetLive) {
+        const now = performance.now();
+        setState((prev) => {
+          const canAppend =
+            prev.messagesByChat[chatId] !== undefined ||
+            prev.activeChatId === chatId ||
+            isSubagentViewed(prev, chatId);
+          const nextMessages =
+            pendingDone?.message && canAppend
+              ? {
+                  ...prev.messagesByChat,
+                  [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], pendingDone.message),
+                }
+              : prev.messagesByChat;
+          const nextLive = shouldResetLive
+            ? {
+                ...prev.liveStreamsByChat,
+                [chatId]: createInitialLiveStream(now),
+              }
+            : prev.liveStreamsByChat;
+          return {
+            ...prev,
+            chats: shouldResetLive
+              ? prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'generating' } : c))
+              : prev.chats,
+            subagentsByRoot: shouldResetLive
+              ? updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'generating')
+              : prev.subagentsByRoot,
+            messagesByChat: nextMessages,
+            liveStreamsByChat: nextLive,
+          };
+        });
+      }
     }
     return true;
   }
@@ -777,10 +938,14 @@ function applyFetchedChatDetail(
       !state.liveStreamsByChat[chatId];
     if (isAheadOrMissing) {
       const sharingPendingDirectRun =
-        prevServerRunId === undefined && streamControllers.has(chatId);
+        prevServerRunId === undefined && pendingIdleDirectRunIds.has(chatId);
+      pendingIdleDirectRunIds.delete(chatId);
       serverRunIds.set(chatId, lt.run_id);
       serverLastSeqs.set(chatId, lt.last_seq);
       if (!sharingPendingDirectRun && prevServerRunId !== lt.run_id) {
+        if (prevServerRunId !== undefined) {
+          markRunSuperseded(prevServerRunId);
+        }
         streamRunIds.set(chatId, nextRunId++);
         pendingDoneByChat.delete(chatId);
       }
@@ -789,7 +954,7 @@ function applyFetchedChatDetail(
   } else if (
     !liveActiveOnServer &&
     detail.chat.status === 'idle' &&
-    !streamControllers.has(chatId) &&
+    !hasStreamControllers(chatId) &&
     !pendingDoneByChat.has(chatId)
   ) {
     clearServerRunTracking(chatId);
@@ -842,7 +1007,7 @@ function applyFetchedChatDetail(
       !liveActiveOnServer &&
       detail.chat.status === 'idle' &&
       prev.liveStreamsByChat[chatId] &&
-      !streamControllers.has(chatId) &&
+      !hasStreamControllers(chatId) &&
       !pendingDoneByChat.has(chatId)
     ) {
       nextLive = { ...prev.liveStreamsByChat };
@@ -1179,7 +1344,12 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
   const { chat_id: chatId, run_id: serverRunId, seq, event, data } = payload;
   if (!chatId || !serverRunId || deletedChatIds.has(chatId)) return;
 
-  if (!registerAndCheckServerEvent(chatId, serverRunId, seq)) {
+  if (supersededRunIds.has(serverRunId)) {
+    handleSupersededRunEvent(chatId, serverRunId, event, data);
+    return;
+  }
+
+  if (!registerAndCheckServerEvent(chatId, serverRunId, seq, event)) {
     return;
   }
 
@@ -1220,7 +1390,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
 
   for (const snap of payload.turns) {
     if (!snap?.chat_id || deletedChatIds.has(snap.chat_id)) continue;
-    if (completedRunIds.has(snap.run_id)) continue;
+    if (completedRunIds.has(snap.run_id) || supersededRunIds.has(snap.run_id)) continue;
 
     activeChatIds.add(snap.chat_id);
 
@@ -1235,10 +1405,14 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
     }
 
     const sharingPendingDirectRun =
-      prevServerRunId === undefined && streamControllers.has(snap.chat_id);
+      prevServerRunId === undefined && pendingIdleDirectRunIds.has(snap.chat_id);
+    pendingIdleDirectRunIds.delete(snap.chat_id);
     serverRunIds.set(snap.chat_id, snap.run_id);
     serverLastSeqs.set(snap.chat_id, snap.last_seq);
     if (!sharingPendingDirectRun && prevServerRunId !== snap.run_id) {
+      if (prevServerRunId !== undefined) {
+        markRunSuperseded(prevServerRunId);
+      }
       streamRunIds.set(snap.chat_id, nextRunId++);
       pendingDoneByChat.delete(snap.chat_id);
     }
@@ -1265,7 +1439,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
     for (const chatId of Object.keys(prev.liveStreamsByChat)) {
       if (activeChatIds.has(chatId)) continue;
       if (pendingDoneByChat.has(chatId)) continue;
-      if (streamControllers.has(chatId) && !serverRunIds.has(chatId)) continue;
+      if (hasStreamControllers(chatId) && !serverRunIds.has(chatId)) continue;
 
       delete nextLive[chatId];
       liveChanged = true;
@@ -1281,7 +1455,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
         }
         return chat;
       }
-      if (chat.status === 'generating' && !nextLive[chat.id]) {
+      if (chat.status === 'generating' && !nextLive[chat.id] && !hasStreamControllers(chat.id)) {
         chatsChanged = true;
         chatsToReconcile.push(chat.id);
         return { ...chat, status: 'idle' as const };
@@ -1300,7 +1474,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
           }
           return sub;
         }
-        if (sub.status === 'generating' && !nextLive[sub.id]) {
+        if (sub.status === 'generating' && !nextLive[sub.id] && !hasStreamControllers(sub.id)) {
           rowChanged = true;
           chatsToReconcile.push(sub.id);
           return { ...sub, status: 'idle' as const };
@@ -1384,11 +1558,7 @@ function startGlobalEventSubscription(): void {
           const removedSet = new Set(removedIds);
           for (const rid of removedIds) {
             deletedChatIds.add(rid);
-            const ctrl = streamControllers.get(rid);
-            if (ctrl) {
-              ctrl.abort();
-              streamControllers.delete(rid);
-            }
+            abortStreamControllers(rid);
             streamRunIds.delete(rid);
             clearServerRunTracking(rid);
             pendingDoneByChat.delete(rid);
@@ -1403,11 +1573,13 @@ function startGlobalEventSubscription(): void {
             );
 
             const nextMessages = { ...prev.messagesByChat };
+            const nextQueued = { ...prev.queuedSteersByChat };
             const nextLive = { ...prev.liveStreamsByChat };
             const nextDrafts = { ...prev.composerDraftByChat };
             const nextDraftImages = { ...prev.composerImagesByChat };
             for (const rid of removedIds) {
               delete nextMessages[rid];
+              delete nextQueued[rid];
               delete nextLive[rid];
               delete nextDrafts[rid];
               delete nextDraftImages[rid];
@@ -1425,6 +1597,7 @@ function startGlobalEventSubscription(): void {
               agentMessagesByRoot: { ...prev.agentMessagesByRoot, [rootId]: nextEdgesForRoot },
               activeSubagentIdByRoot: nextActiveSubByRoot,
               messagesByChat: nextMessages,
+              queuedSteersByChat: nextQueued,
               liveStreamsByChat: nextLive,
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
@@ -1906,11 +2079,7 @@ export const harnessActions = {
     const allRemoved = [id, ...childSubIds];
     for (const rid of allRemoved) {
       deletedChatIds.add(rid);
-      const controller = streamControllers.get(rid);
-      if (controller) {
-        controller.abort();
-        streamControllers.delete(rid);
-      }
+      abortStreamControllers(rid);
       streamRunIds.delete(rid);
       clearServerRunTracking(rid);
       pendingDoneByChat.delete(rid);
@@ -1924,11 +2093,13 @@ export const harnessActions = {
       setState((prev) => {
         const remainingChats = prev.chats.filter((c) => c.id !== id);
         const nextMessages = { ...prev.messagesByChat };
+        const nextQueued = { ...prev.queuedSteersByChat };
         const nextLive = { ...prev.liveStreamsByChat };
         const nextDrafts = { ...prev.composerDraftByChat };
         const nextDraftImages = { ...prev.composerImagesByChat };
         for (const rid of allRemoved) {
           delete nextMessages[rid];
+          delete nextQueued[rid];
           delete nextLive[rid];
           delete nextDrafts[rid];
           delete nextDraftImages[rid];
@@ -1955,6 +2126,7 @@ export const harnessActions = {
           agentMessagesByRoot: nextAgentMsgs,
           activeSubagentIdByRoot: nextActiveSub,
           messagesByChat: nextMessages,
+          queuedSteersByChat: nextQueued,
           liveStreamsByChat: nextLive,
           composerDraftByChat: nextDrafts,
           composerImagesByChat: nextDraftImages,
@@ -2074,20 +2246,46 @@ export const harnessActions = {
       resolvedChatId = created.id;
     }
 
-    if (state.liveStreamsByChat[resolvedChatId]) {
-      return;
+    const targetChat = findChatOrSubagent(state, resolvedChatId);
+    const wasAlreadyGenerating =
+      Boolean(state.liveStreamsByChat[resolvedChatId]) ||
+      targetChat?.status === 'generating' ||
+      hasStreamControllers(resolvedChatId);
+
+    let activeLocalRunId: number | null = null;
+    if (!wasAlreadyGenerating) {
+      const initialRunId = nextRunId++;
+      activeLocalRunId = initialRunId;
+      streamRunIds.set(resolvedChatId, initialRunId);
+      pendingIdleDirectRunIds.set(resolvedChatId, initialRunId);
+      clearServerRunTracking(resolvedChatId);
+      pendingDoneByChat.delete(resolvedChatId);
     }
 
-    const runId = nextRunId++;
-    streamRunIds.set(resolvedChatId, runId);
-    clearServerRunTracking(resolvedChatId);
-    pendingDoneByChat.delete(resolvedChatId);
-
+    const steerTempId = wasAlreadyGenerating ? `steer-${nextRunId++}` : null;
     const controller = new AbortController();
-    streamControllers.set(resolvedChatId, controller);
+    addStreamController(resolvedChatId, controller);
 
     const now = performance.now();
-    const targetChat = findChatOrSubagent(state, resolvedChatId);
+
+    const removeQueuedSteer = (): void => {
+      if (!steerTempId) return;
+      setState((prev) => {
+        const list = prev.queuedSteersByChat[resolvedChatId];
+        if (!list || !list.some((item) => item.id === steerTempId)) return prev;
+        const filtered = list.filter((item) => item.id !== steerTempId);
+        const nextQueued = { ...prev.queuedSteersByChat };
+        if (filtered.length === 0) {
+          delete nextQueued[resolvedChatId];
+        } else {
+          nextQueued[resolvedChatId] = filtered;
+        }
+        return {
+          ...prev,
+          queuedSteersByChat: nextQueued,
+        };
+      });
+    };
 
     setState((prev) => {
       const nextDrafts = { ...prev.composerDraftByChat };
@@ -2098,6 +2296,20 @@ export const harnessActions = {
         delete nextDrafts[''];
         delete nextDraftImages[''];
       }
+
+      const nextQueued = steerTempId
+        ? {
+            ...prev.queuedSteersByChat,
+            [resolvedChatId]: [
+              ...(prev.queuedSteersByChat[resolvedChatId] ?? []),
+              {
+                id: steerTempId,
+                segments: normalizedSegments,
+                images,
+              },
+            ],
+          }
+        : prev.queuedSteersByChat;
 
       return {
         ...prev,
@@ -2112,30 +2324,47 @@ export const harnessActions = {
         ),
         composerDraftByChat: nextDrafts,
         composerImagesByChat: nextDraftImages,
-        liveStreamsByChat: {
-          ...prev.liveStreamsByChat,
-          [resolvedChatId]: createInitialLiveStream(now),
-        },
+        queuedSteersByChat: nextQueued,
+        liveStreamsByChat: wasAlreadyGenerating
+          ? prev.liveStreamsByChat
+          : {
+              ...prev.liveStreamsByChat,
+              [resolvedChatId]: createInitialLiveStream(now),
+            },
       };
     });
 
-    const isCurrentRun = (): boolean => streamRunIds.get(resolvedChatId) === runId;
+    const isCurrentRun = (): boolean =>
+      activeLocalRunId !== null && streamRunIds.get(resolvedChatId) === activeLocalRunId;
     let userSavedReceived = false;
     let directServerRunId: string | undefined;
 
     const applyDirectEvent = (event: string, data: unknown, meta?: SseEventMeta): void => {
+      const eventRunId = meta?.runId ?? directServerRunId;
+      if (eventRunId && supersededRunIds.has(eventRunId)) {
+        handleSupersededRunEvent(resolvedChatId, eventRunId, event, data);
+        return;
+      }
       if (meta?.runId) {
         directServerRunId = meta.runId;
-        if (!registerAndCheckServerEvent(resolvedChatId, meta.runId, meta.seq)) {
+        if (!registerAndCheckServerEvent(resolvedChatId, meta.runId, meta.seq, event)) {
+          if (activeLocalRunId === null && serverRunIds.get(resolvedChatId) === meta.runId) {
+            activeLocalRunId = streamRunIds.get(resolvedChatId) ?? null;
+          }
           return;
         }
+        if (serverRunIds.get(resolvedChatId) === meta.runId) {
+          activeLocalRunId = streamRunIds.get(resolvedChatId) ?? activeLocalRunId;
+        }
       }
+      const targetRunId = activeLocalRunId ?? streamRunIds.get(resolvedChatId);
+      if (targetRunId === undefined) return;
       applyChatStreamEvent(
         resolvedChatId,
-        streamRunIds.get(resolvedChatId) ?? runId,
+        targetRunId,
         event,
         data,
-        meta?.runId ?? directServerRunId,
+        eventRunId,
       );
     };
 
@@ -2160,6 +2389,7 @@ export const harnessActions = {
         {
           onUserSaved: (message, meta) => {
             userSavedReceived = true;
+            removeQueuedSteer();
             applyDirectEvent('user_saved', message, meta);
           },
           onStage: (payload, meta) => applyDirectEvent('stage', payload, meta),
@@ -2208,7 +2438,15 @@ export const harnessActions = {
         }
       }
     } catch (err) {
-      if (isAbortError(err) || !isCurrentRun()) {
+      removeQueuedSteer();
+      if (isAbortError(err)) {
+        return;
+      }
+      if (wasAlreadyGenerating && !userSavedReceived && activeLocalRunId === null) {
+        void refreshChatQuietly(resolvedChatId);
+        return;
+      }
+      if (!isCurrentRun()) {
         return;
       }
 
@@ -2256,13 +2494,24 @@ export const harnessActions = {
       });
       void refreshChatQuietly(resolvedChatId);
     } finally {
-      if (streamControllers.get(resolvedChatId) === controller) {
-        streamControllers.delete(resolvedChatId);
+      removeQueuedSteer();
+      removeStreamController(resolvedChatId, controller);
+      if (
+        activeLocalRunId !== null &&
+        pendingIdleDirectRunIds.get(resolvedChatId) === activeLocalRunId
+      ) {
+        pendingIdleDirectRunIds.delete(resolvedChatId);
       }
     }
   },
 
   async stopGeneration(chatId: string): Promise<void> {
+    setState((prev) => {
+      if (!prev.queuedSteersByChat[chatId]) return prev;
+      const nextQueued = { ...prev.queuedSteersByChat };
+      delete nextQueued[chatId];
+      return { ...prev, queuedSteersByChat: nextQueued };
+    });
     try {
       await api.stopChat(chatId);
       await refreshChatQuietly(chatId);
@@ -2494,10 +2743,13 @@ if (hmr) {
       globalEventsController.abort();
       globalEventsController = null;
     }
-    for (const controller of streamControllers.values()) {
-      controller.abort();
+    for (const set of streamControllers.values()) {
+      for (const controller of set) {
+        controller.abort();
+      }
     }
     streamControllers.clear();
+    pendingIdleDirectRunIds.clear();
 
     if (rafId !== null) {
       cancelAnimationFrame(rafId);

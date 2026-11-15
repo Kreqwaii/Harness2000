@@ -187,6 +187,7 @@ pub async fn exec_spawn_subagent(
     caller_chat_id: &str,
     args: &Value,
     mut cancel_rx: watch::Receiver<bool>,
+    mut steer_rx: watch::Receiver<bool>,
 ) -> Result<(String, bool), String> {
     if *cancel_rx.borrow() {
         return Err("[Stopped by user]".to_string());
@@ -314,17 +315,17 @@ pub async fn exec_spawn_subagent(
         .try_begin_agent_wait(&caller.id, &subagent.id)
         .ok_or_else(|| "Unexpected wait cycle on newly spawned subagent".to_string())?;
 
-    let (tx, rx) = oneshot::channel::<AgentWaitOutcome>();
+    let (tx, mut rx) = oneshot::channel::<AgentWaitOutcome>();
     let shared_tx = Arc::new(Mutex::new(Some(tx)));
     let notice = AgentInboxNotice {
         sender_chat_id: caller.id.clone(),
-        sender_name: caller_handle,
+        sender_name: caller_handle.clone(),
         recipient_chat_id: subagent.id.clone(),
         content: task.to_string(),
         origin_root_seq,
         is_auto_finish: false,
         notify_sender_on_finish: false,
-        reply_tx: Some(shared_tx),
+        reply_tx: Some(Arc::clone(&shared_tx)),
     };
     crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
 
@@ -336,7 +337,42 @@ pub async fn exec_spawn_subagent(
             state.stop_turn(&subagent.id);
             return Err("[Stopped by user]".to_string());
         }
-        res = rx => {
+        _ = wait_cancelled(&mut steer_rx) => {
+            drop(wait_guard);
+            if *cancel_rx.borrow() {
+                state.clear_pending_wakeups(&subagent.id);
+                state.stop_turn(&subagent.id);
+                return Err("[Stopped by user]".to_string());
+            }
+            if let Ok(out) = rx.try_recv() {
+                out
+            } else {
+                if let Some(buffered_reply) = state.detach_sync_waiter(
+                    &caller.id,
+                    &caller_handle,
+                    &subagent.id,
+                    origin_root_seq,
+                    &shared_tx,
+                    true,
+                ) {
+                    return Ok((
+                        format!(
+                            "Subagent '@{sub_handle}' (id: {}, model: {}) replied:\n\n{}",
+                            subagent.id, subagent.model, buffered_reply
+                        ),
+                        false,
+                    ));
+                }
+                return Ok((
+                    format!(
+                        "Wait interrupted by incoming user message. Subagent '@{sub_handle}' (id: {}, model: {}) continues running in the background and will notify you when finished.",
+                        subagent.id, subagent.model
+                    ),
+                    false,
+                ));
+            }
+        }
+        res = &mut rx => {
             drop(wait_guard);
             match res {
                 Ok(out) => out,
@@ -385,6 +421,7 @@ pub async fn exec_send_agent_message(
     caller_chat_id: &str,
     args: &Value,
     mut cancel_rx: watch::Receiver<bool>,
+    mut steer_rx: watch::Receiver<bool>,
 ) -> Result<(String, bool), String> {
     if *cancel_rx.borrow() {
         return Err("[Stopped by user]".to_string());
@@ -503,17 +540,17 @@ pub async fn exec_send_agent_message(
         ));
     };
 
-    let (tx, rx) = oneshot::channel::<AgentWaitOutcome>();
+    let (tx, mut rx) = oneshot::channel::<AgentWaitOutcome>();
     let shared_tx = Arc::new(Mutex::new(Some(tx)));
     let notice = AgentInboxNotice {
         sender_chat_id: caller.id.clone(),
-        sender_name: caller_handle,
+        sender_name: caller_handle.clone(),
         recipient_chat_id: recipient.id.clone(),
         content: message.to_string(),
         origin_root_seq,
         is_auto_finish: false,
         notify_sender_on_finish: false,
-        reply_tx: Some(shared_tx),
+        reply_tx: Some(Arc::clone(&shared_tx)),
     };
     crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
 
@@ -523,7 +560,40 @@ pub async fn exec_send_agent_message(
             drop(wait_guard);
             return Err("[Stopped by user]".to_string());
         }
-        res = rx => {
+        _ = wait_cancelled(&mut steer_rx) => {
+            drop(wait_guard);
+            if *cancel_rx.borrow() {
+                return Err("[Stopped by user]".to_string());
+            }
+            if let Ok(out) = rx.try_recv() {
+                out
+            } else {
+                if let Some(buffered_reply) = state.detach_sync_waiter(
+                    &caller.id,
+                    &caller_handle,
+                    &recipient.id,
+                    origin_root_seq,
+                    &shared_tx,
+                    true,
+                ) {
+                    return Ok((
+                        format!(
+                            "Reply from '@{recipient_handle}' (id: {}):\n\n{}",
+                            recipient.id, buffered_reply
+                        ),
+                        false,
+                    ));
+                }
+                return Ok((
+                    format!(
+                        "Wait interrupted by incoming user message. '@{recipient_handle}' (id: {}) continues processing in the background and will notify you when finished.",
+                        recipient.id
+                    ),
+                    false,
+                ));
+            }
+        }
+        res = &mut rx => {
             drop(wait_guard);
             match res {
                 Ok(out) => out,

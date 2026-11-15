@@ -45,6 +45,7 @@ pub struct ToolContext<'a> {
     pub state: Option<&'a AppState>,
     pub chat: Option<&'a ChatSummary>,
     pub cancel_rx: watch::Receiver<bool>,
+    pub steer_rx: watch::Receiver<bool>,
 }
 
 /// Normalized result returned to the agent loop after running a single tool call.
@@ -835,6 +836,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 ctx.chat_id,
                 &args,
                 ctx.cancel_rx.clone(),
+                ctx.steer_rx.clone(),
             )
             .await
             {
@@ -849,6 +851,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 ctx.chat_id,
                 &args,
                 ctx.cancel_rx.clone(),
+                ctx.steer_rx.clone(),
             )
             .await
             {
@@ -1196,6 +1199,7 @@ mod tests {
         let cwd = test_cwd();
         let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
         let (_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
         let ctx = ToolContext {
             chat_id: "chat-test",
             turn_seq: 1,
@@ -1206,6 +1210,7 @@ mod tests {
             state: None,
             chat: None,
             cancel_rx,
+            steer_rx,
         };
 
         let unknown = execute_tool(&ctx, "Does_Not_Exist", "{}").await;

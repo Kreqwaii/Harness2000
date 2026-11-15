@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -177,7 +177,7 @@ pub enum LiveTurnPatch<'a> {
 pub struct AppState {
     pub db: sqlx::SqlitePool,
     pub http: reqwest::Client,
-    pub active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub active_turns: Arc<Mutex<HashMap<String, ActiveTurnEntry>>>,
     pub active_turn_snapshots: Arc<Mutex<HashMap<String, ActiveTurnState>>>,
     pub active_titles: Arc<Mutex<HashMap<String, TitleTaskEntry>>>,
     pub events_tx: broadcast::Sender<GlobalEvent>,
@@ -190,11 +190,21 @@ pub struct AppState {
     pub config_dir: PathBuf,
 }
 
+/// Control channels and FIFO handoff queue for a single chat's active turn.
+pub struct ActiveTurnEntry {
+    hard_cancel_tx: watch::Sender<bool>,
+    steer_interrupt_tx: watch::Sender<bool>,
+    llm_cancel_tx: watch::Sender<bool>,
+    waiters: VecDeque<oneshot::Sender<TurnPermit>>,
+}
+
 /// RAII guard representing an active generation turn for a single chat.
 pub struct TurnPermit {
     chat_id: String,
-    active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    rx: watch::Receiver<bool>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveTurnEntry>>>,
+    hard_rx: watch::Receiver<bool>,
+    steer_rx: watch::Receiver<bool>,
+    llm_rx: watch::Receiver<bool>,
 }
 
 impl AppState {
@@ -540,6 +550,84 @@ impl AppState {
         guard.insert(chat_id.to_string(), TurnCommState::default());
     }
 
+    /// Ensures a `TurnCommState` entry exists without wiping preserved waiters on a steered handoff.
+    pub fn ensure_turn_comm(&self, chat_id: &str) {
+        let mut guard = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(chat_id.to_string()).or_default();
+    }
+
+    /// Detaches a synchronous `Spawn_Subagent` / `Send_Agent_Message` waiter when the caller is steered,
+    /// leaving the target agent running and promoting completion auto-notification so replies are never lost.
+    pub fn detach_sync_waiter(
+        &self,
+        waiter_id: &str,
+        waiter_name: &str,
+        target_id: &str,
+        origin_root_seq: Option<i64>,
+        shared_tx: &SharedReplySender,
+        notify_on_finish: bool,
+    ) -> Option<String> {
+        {
+            let mut wakeups = self
+                .pending_wakeups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(queue) = wakeups.get_mut(target_id) {
+                for item in queue.iter_mut() {
+                    if let WakeupNotice::Agent(notice) = item {
+                        if notice
+                            .reply_tx
+                            .as_ref()
+                            .is_some_and(|tx| Arc::ptr_eq(tx, shared_tx))
+                        {
+                            notice.reply_tx = None;
+                            if notify_on_finish {
+                                notice.notify_sender_on_finish = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut comms = self
+            .active_turn_comms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = comms.get_mut(target_id)?;
+
+        let mut buffered_reply = None;
+        if let Some(waiters) = entry.sync_waiters.get_mut(waiter_id) {
+            waiters.retain(|tx| !Arc::ptr_eq(tx, shared_tx));
+            if waiters.is_empty() {
+                entry.sync_waiters.remove(waiter_id);
+                if let Some(replies) = entry.explicit_replies_for_waiters.remove(waiter_id) {
+                    if !replies.is_empty() {
+                        buffered_reply = Some(replies.join("\n\n"));
+                    }
+                }
+            }
+        }
+
+        if notify_on_finish
+            && !entry
+                .auto_notify_targets
+                .iter()
+                .any(|(sid, _, _)| sid == waiter_id)
+        {
+            entry.auto_notify_targets.push((
+                waiter_id.to_string(),
+                waiter_name.to_string(),
+                origin_root_seq,
+            ));
+        }
+
+        buffered_reply
+    }
+
     /// Registers incoming `AgentInboxNotice` callbacks into the active turn's communication state.
     pub fn attach_agent_notices_to_turn(&self, chat_id: &str, notices: &[AgentInboxNotice]) {
         if notices.is_empty() {
@@ -666,25 +754,88 @@ impl AppState {
             )));
         }
 
-        let (tx, rx) = watch::channel(false);
-        guard.insert(chat_id.to_string(), tx);
+        let (hard_tx, hard_rx) = watch::channel(false);
+        let (steer_tx, steer_rx) = watch::channel(false);
+        let (llm_tx, llm_rx) = watch::channel(false);
+        guard.insert(
+            chat_id.to_string(),
+            ActiveTurnEntry {
+                hard_cancel_tx: hard_tx,
+                steer_interrupt_tx: steer_tx,
+                llm_cancel_tx: llm_tx,
+                waiters: VecDeque::new(),
+            },
+        );
 
         Ok(TurnPermit {
             chat_id: chat_id.to_string(),
             active_turns: Arc::clone(&self.active_turns),
-            rx,
+            hard_rx,
+            steer_rx,
+            llm_rx,
         })
     }
 
-    /// Signals cancellation for an active turn on `chat_id`, returning whether a turn existed.
+    /// Acquires a turn permit for a user message: starts immediately if idle, or triggers a smart steer
+    /// interrupt on the active turn (aborting LLM stream and subagent waits while letting active tools finish)
+    /// and awaits direct FIFO permit handoff.
+    pub async fn acquire_turn_with_steer(&self, chat_id: &str) -> Result<(TurnPermit, bool), AppError> {
+        let waiter_rx = {
+            let mut guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if let Some(entry) = guard.get_mut(chat_id) {
+                let _ = entry.steer_interrupt_tx.send(true);
+                let _ = entry.llm_cancel_tx.send(true);
+                let (tx, rx) = oneshot::channel();
+                entry.waiters.push_back(tx);
+                rx
+            } else {
+                let (hard_tx, hard_rx) = watch::channel(false);
+                let (steer_tx, steer_rx) = watch::channel(false);
+                let (llm_tx, llm_rx) = watch::channel(false);
+                guard.insert(
+                    chat_id.to_string(),
+                    ActiveTurnEntry {
+                        hard_cancel_tx: hard_tx,
+                        steer_interrupt_tx: steer_tx,
+                        llm_cancel_tx: llm_tx,
+                        waiters: VecDeque::new(),
+                    },
+                );
+                return Ok((
+                    TurnPermit {
+                        chat_id: chat_id.to_string(),
+                        active_turns: Arc::clone(&self.active_turns),
+                        hard_rx,
+                        steer_rx,
+                        llm_rx,
+                    },
+                    false,
+                ));
+            }
+        };
+
+        let permit = waiter_rx.await.map_err(|_| {
+            AppError::Conflict(format!("Generation for chat {chat_id} was stopped"))
+        })?;
+        Ok((permit, true))
+    }
+
+    /// Signals hard cancellation for an active turn on `chat_id` and drops queued steer handoffs.
     pub fn stop_turn(&self, chat_id: &str) -> bool {
-        let guard = self
+        let mut guard = self
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if let Some(tx) = guard.get(chat_id) {
-            let _ = tx.send(true);
+        if let Some(entry) = guard.get_mut(chat_id) {
+            let _ = entry.hard_cancel_tx.send(true);
+            let _ = entry.steer_interrupt_tx.send(true);
+            let _ = entry.llm_cancel_tx.send(true);
+            entry.waiters.clear();
             return true;
         }
         false
@@ -863,9 +1014,35 @@ fn build_global_turn_event(
 }
 
 impl TurnPermit {
-    /// Returns a watch receiver that flips to `true` when `stop_turn` is called.
+    /// Returns a watch receiver that flips to `true` when hard `stop_turn` is called.
     pub fn subscribe(&self) -> watch::Receiver<bool> {
-        self.rx.clone()
+        self.hard_rx.clone()
+    }
+
+    /// Returns a watch receiver that flips to `true` on either smart user steer or hard stop.
+    pub fn subscribe_steer(&self) -> watch::Receiver<bool> {
+        self.steer_rx.clone()
+    }
+
+    /// Returns a watch receiver that aborts the in-flight LLM stream on either smart steer or hard stop.
+    pub fn subscribe_llm_cancel(&self) -> watch::Receiver<bool> {
+        self.llm_rx.clone()
+    }
+
+    /// Returns true if hard stop (`stop_turn`) was requested for this turn.
+    pub fn is_hard_stopped(&self) -> bool {
+        *self.hard_rx.borrow()
+    }
+
+    /// Returns true if at least one follow-up user turn is queued waiting for permit handoff.
+    pub fn has_waiting_handoff(&self) -> bool {
+        let guard = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(&self.chat_id)
+            .is_some_and(|entry| entry.waiters.iter().any(|w| !w.is_closed()))
     }
 }
 
@@ -875,6 +1052,33 @@ impl Drop for TurnPermit {
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get_mut(&self.chat_id) else {
+            return;
+        };
+
+        while let Some(waiter_tx) = entry.waiters.pop_front() {
+            if waiter_tx.is_closed() {
+                continue;
+            }
+            let has_more_waiters = entry.waiters.iter().any(|w| !w.is_closed());
+            let (hard_tx, hard_rx) = watch::channel(false);
+            let (steer_tx, steer_rx) = watch::channel(has_more_waiters);
+            let (llm_tx, llm_rx) = watch::channel(has_more_waiters);
+            entry.hard_cancel_tx = hard_tx;
+            entry.steer_interrupt_tx = steer_tx;
+            entry.llm_cancel_tx = llm_tx;
+            let next_permit = TurnPermit {
+                chat_id: self.chat_id.clone(),
+                active_turns: Arc::clone(&self.active_turns),
+                hard_rx,
+                steer_rx,
+                llm_rx,
+            };
+            if waiter_tx.send(next_permit).is_ok() {
+                return;
+            }
+        }
+
         guard.remove(&self.chat_id);
     }
 }
@@ -1045,5 +1249,87 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_turn_with_steer_hands_off_fifo_and_preserves_hard_cancel() {
+        let state = test_state().await;
+        let (p1, was_steered_1) = state.acquire_turn_with_steer("chat-1").await.expect("p1");
+        assert!(!was_steered_1);
+        assert!(!p1.is_hard_stopped());
+        assert!(!*p1.subscribe_steer().borrow());
+        assert!(!*p1.subscribe_llm_cancel().borrow());
+
+        let s2 = state.clone();
+        let wait_2 = tokio::spawn(async move { s2.acquire_turn_with_steer("chat-1").await });
+        tokio::task::yield_now().await;
+
+        let s3 = state.clone();
+        let wait_3 = tokio::spawn(async move { s3.acquire_turn_with_steer("chat-1").await });
+        tokio::task::yield_now().await;
+
+        assert!(!p1.is_hard_stopped());
+        assert!(*p1.subscribe_steer().borrow());
+        assert!(*p1.subscribe_llm_cancel().borrow());
+        assert!(p1.has_waiting_handoff());
+
+        drop(p1);
+        let (p2, was_steered_2) = wait_2.await.expect("join 2").expect("p2");
+        assert!(was_steered_2);
+        assert!(state.is_generating("chat-1"));
+        assert!(!p2.is_hard_stopped());
+        // p3 is still waiting behind p2, so p2 starts pre-steered.
+        assert!(*p2.subscribe_steer().borrow());
+        assert!(p2.has_waiting_handoff());
+
+        drop(p2);
+        let (p3, was_steered_3) = wait_3.await.expect("join 3").expect("p3");
+        assert!(was_steered_3);
+        assert!(!p3.is_hard_stopped());
+        assert!(!*p3.subscribe_steer().borrow());
+        assert!(!p3.has_waiting_handoff());
+
+        drop(p3);
+        assert!(!state.is_generating("chat-1"));
+    }
+
+    #[tokio::test]
+    async fn detach_sync_waiter_promotes_auto_notify_and_returns_buffered_reply() {
+        let state = test_state().await;
+        state.reset_turn_comm("sub-1");
+
+        let (tx, _rx) = oneshot::channel::<AgentWaitOutcome>();
+        let shared_tx = Arc::new(Mutex::new(Some(tx)));
+        let notice = AgentInboxNotice {
+            sender_chat_id: "main-1".to_string(),
+            sender_name: "main".to_string(),
+            recipient_chat_id: "sub-1".to_string(),
+            content: "task".to_string(),
+            origin_root_seq: Some(1),
+            is_auto_finish: false,
+            notify_sender_on_finish: false,
+            reply_tx: Some(Arc::clone(&shared_tx)),
+        };
+        state.attach_agent_notices_to_turn("sub-1", &[notice]);
+
+        assert!(state.record_outgoing_agent_message("sub-1", "main-1", "early reply", false));
+
+        let buffered = state.detach_sync_waiter(
+            "main-1",
+            "main",
+            "sub-1",
+            Some(1),
+            &shared_tx,
+            true,
+        );
+        assert_eq!(buffered.as_deref(), Some("early reply"));
+
+        // Subsequent Send_Agent_Message must not be blackholed into sync_waiters.
+        assert!(!state.record_outgoing_agent_message("sub-1", "main-1", "later msg", false));
+
+        let comm = state.take_turn_comm("sub-1");
+        assert!(!comm.sync_waiters.contains_key("main-1"));
+        assert_eq!(comm.auto_notify_targets.len(), 1);
+        assert_eq!(comm.auto_notify_targets[0].0, "main-1");
     }
 }

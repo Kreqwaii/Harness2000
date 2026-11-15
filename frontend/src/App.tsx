@@ -15,6 +15,7 @@ import type {
   ComposerSegment,
   LightboxImage,
   Message,
+  QueuedSteerMessage,
   ReasoningLevel,
 } from './types';
 import {
@@ -25,6 +26,7 @@ import {
 import { hasSendableDraftContent } from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_QUEUED_STEERS: QueuedSteerMessage[] = [];
 const EMPTY_SUBAGENTS: ChatSummary[] = [];
 const EMPTY_AGENT_MESSAGES: AgentMessage[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
@@ -81,6 +83,10 @@ export function App() {
     ? (state.messagesByChat[activeSubagentId] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES;
 
+  const subagentQueuedMessages = activeSubagentId
+    ? (state.queuedSteersByChat[activeSubagentId] ?? EMPTY_QUEUED_STEERS)
+    : EMPTY_QUEUED_STEERS;
+
   const subagentLiveStream = activeSubagentId
     ? (state.liveStreamsByChat[activeSubagentId] ?? null)
     : null;
@@ -133,11 +139,13 @@ export function App() {
   const messages = state.activeChatId
     ? (state.messagesByChat[state.activeChatId] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES;
+  const queuedMessages = state.activeChatId
+    ? (state.queuedSteersByChat[state.activeChatId] ?? EMPTY_QUEUED_STEERS)
+    : EMPTY_QUEUED_STEERS;
   const liveStream = state.activeChatId
     ? (state.liveStreamsByChat[state.activeChatId] ?? null)
     : null;
-  const isGenerating =
-    Boolean(liveStream) || activeChat?.status === 'generating' || runningSubagentsCount > 0;
+  const isGenerating = Boolean(liveStream) || activeChat?.status === 'generating';
 
   const liveChatIdsKey = useMemo(() => {
     const ids = new Set<string>(Object.keys(state.liveStreamsByChat));
@@ -627,8 +635,10 @@ export function App() {
         <MessageList
           chatId={state.activeChatId}
           messages={messages}
+          queuedMessages={queuedMessages}
           liveStream={liveStream}
           isGenerating={Boolean(liveStream) || activeChat?.status === 'generating'}
+          disableRewind={runningSubagentsCount > 0}
           loading={state.loadingMessages}
           onCopy={handleCopy}
           onRewind={handleRewind}
@@ -679,6 +689,7 @@ export function App() {
         agentMessages={activeAgentMessages}
         activeSubagentId={activeSubagentId}
         subagentMessages={subagentMessages}
+        subagentQueuedMessages={subagentQueuedMessages}
         subagentLiveStream={subagentLiveStream}
         loadingSubagentMessages={state.loadingSubagentMessages}
         liveStreamsByChat={state.liveStreamsByChat}

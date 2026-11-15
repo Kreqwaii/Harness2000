@@ -52,6 +52,7 @@ use crate::{
 const SSE_CHANNEL_CAPACITY: usize = 256;
 const LLM_CHANNEL_CAPACITY: usize = 256;
 const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
+const INTERRUPTED_TOOL_RESULT: &str = "[Interrupted by incoming user message]";
 const ENDED_AFTER_TOOLS_FALLBACK: &str = "[Turn ended after tool execution]";
 
 #[derive(Serialize)]
@@ -291,9 +292,23 @@ pub async fn send_message(
     }
 
     let mut chat = db::chats::get_chat(&state.db, &chat_id).await?;
-    let permit = state.try_begin_turn(&chat_id)?;
-    state.reset_turn_comm(&chat_id);
+    let precheck_chat = ChatSummary {
+        provider_id: req.provider_id.clone().or_else(|| chat.provider_id.clone()),
+        model: req.model.clone().unwrap_or_else(|| chat.model.clone()),
+        reasoning: req.reasoning.unwrap_or(chat.reasoning),
+        ..chat.clone()
+    };
+    let _ = resolve_provider_and_model(&state.db, &precheck_chat).await?;
+    let prepared_images = AttachmentStore::prepare_incoming_images(&chat_id, &req.images).await?;
 
+    let (permit, was_steered_handoff) = state.acquire_turn_with_steer(&chat_id).await?;
+    if was_steered_handoff {
+        state.ensure_turn_comm(&chat_id);
+    } else {
+        state.reset_turn_comm(&chat_id);
+    }
+
+    chat = db::chats::get_chat(&state.db, &chat_id).await?;
     if req.provider_id.is_some() || req.model.is_some() || req.reasoning.is_some() {
         let update = UpdateChatRequest {
             title: None,
@@ -306,7 +321,6 @@ pub async fn send_message(
     }
 
     let (provider, model) = resolve_provider_and_model(&state.db, &chat).await?;
-    let prepared_images = AttachmentStore::prepare_incoming_images(&chat_id, &req.images).await?;
 
     let title_image_urls: Vec<String> = if title_prompt.is_empty() && !prepared_images.is_empty() {
         prepared_images
@@ -336,6 +350,62 @@ pub async fn send_message(
         state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
     }
 
+    let mut flushed_wakeups: Vec<MessageDto> = Vec::new();
+    let queued_before_user = state.take_pending_wakeups(&chat_id);
+    if !queued_before_user.is_empty() {
+        let agent_notices: Vec<AgentInboxNotice> = queued_before_user
+            .iter()
+            .filter_map(|item| match item {
+                WakeupNotice::Agent(a) => Some(a.clone()),
+                WakeupNotice::Terminal(_) => None,
+            })
+            .collect();
+        state.attach_agent_notices_to_turn(&chat_id, &agent_notices);
+
+        let mut refreshed = HashSet::new();
+        for item in &queued_before_user {
+            if let WakeupNotice::Terminal(notice) = item {
+                if refreshed.insert(notice.turn_seq) {
+                    state
+                        .snapshots
+                        .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
+                        .await;
+                }
+            }
+        }
+
+        for item in queued_before_user {
+            let (wakeup_text, wakeup_src, explicit_origin) = match item {
+                WakeupNotice::Terminal(notice) => (
+                    format_terminal_wakeup_text(&notice),
+                    notice.id,
+                    None,
+                ),
+                WakeupNotice::Agent(notice) => (
+                    format_agent_wakeup_text(&notice),
+                    format!("agent:{}", notice.sender_name),
+                    notice.origin_root_seq,
+                ),
+            };
+            if let Ok(wakeup_msg) = db::chats::insert_message_with_origin(
+                &state.db,
+                &chat_id,
+                "user",
+                "",
+                &wakeup_text,
+                None,
+                Some(&wakeup_src),
+                explicit_origin,
+                None,
+                false,
+            )
+            .await
+            {
+                flushed_wakeups.push(wakeup_msg);
+            }
+        }
+    }
+
     let user_msg = match db::chats::insert_user_message_with_attachments(
         &state.db,
         &chat_id,
@@ -363,6 +433,15 @@ pub async fn send_message(
         is_wakeup: false,
         direct_tx: Some(sse_tx),
     };
+    for wakeup_msg in flushed_wakeups {
+        sink.try_emit_event(
+            "user_saved",
+            &json!({ "message": wakeup_msg }),
+            LiveTurnPatch::UserSaved {
+                seq: wakeup_msg.seq,
+            },
+        );
+    }
     sink.try_emit_event(
         "user_saved",
         &json!({ "message": user_msg }),
@@ -732,6 +811,8 @@ fn build_llm_messages_with_context(
                 if !has_tool_calls {
                     if !msg.content.is_empty() {
                         out.push(LlmMessage::assistant(msg.content));
+                    } else if msg.stopped && !msg.thinking.is_empty() {
+                        out.push(LlmMessage::assistant(STOPPED_TOOL_RESULT));
                     }
                     continue;
                 }
@@ -851,6 +932,19 @@ fn flush_tool_run(
 }
 
 fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], cwd: &Path) {
+    push_cancelled_tool_blocks(blocks, calls, cwd, STOPPED_TOOL_RESULT);
+}
+
+fn push_interrupted_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], cwd: &Path) {
+    push_cancelled_tool_blocks(blocks, calls, cwd, INTERRUPTED_TOOL_RESULT);
+}
+
+fn push_cancelled_tool_blocks(
+    blocks: &mut Vec<TurnBlock>,
+    calls: &[RawToolCall],
+    cwd: &Path,
+    reason: &str,
+) {
     for call in calls {
         let summary = tools::summarize_tool_call(&call.name, &call.arguments, cwd);
         blocks.push(TurnBlock::ToolCall {
@@ -859,7 +953,7 @@ fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], 
             summary,
             arguments: call.arguments.clone(),
             extra_content: call.extra_content.clone(),
-            result: Some(STOPPED_TOOL_RESULT.to_string()),
+            result: Some(reason.to_string()),
             is_error: true,
             duration_ms: Some(0),
             image: None,
@@ -921,91 +1015,94 @@ async fn run_turn_stream(
             .await;
     }
 
-    let comm = state.take_turn_comm(&chat_id);
-    let self_handle = agent_handle_of(&chat);
+    let handing_off_to_steer = !permit.is_hard_stopped() && permit.has_waiting_handoff();
+    if !handing_off_to_steer {
+        let comm = state.take_turn_comm(&chat_id);
+        let self_handle = agent_handle_of(&chat);
 
-    match &outcome {
-        TurnRunResult::Completed { stopped, content } => {
-            for (waiter_id, senders) in comm.sync_waiters {
-                let explicit = comm
-                    .explicit_replies_for_waiters
-                    .get(&waiter_id)
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.join("\n\n"));
-                let reply_text = explicit.unwrap_or_else(|| content.clone());
-                for shared_tx in senders {
-                    if let Some(tx) = shared_tx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take()
-                    {
-                        let _ = tx.send(AgentWaitOutcome {
-                            agent_id: chat_id.clone(),
-                            agent_name: self_handle.clone(),
-                            output: reply_text.clone(),
-                            stopped: *stopped,
-                            is_error: false,
-                        });
+        match &outcome {
+            TurnRunResult::Completed { stopped, content } => {
+                for (waiter_id, senders) in comm.sync_waiters {
+                    let explicit = comm
+                        .explicit_replies_for_waiters
+                        .get(&waiter_id)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.join("\n\n"));
+                    let reply_text = explicit.unwrap_or_else(|| content.clone());
+                    for shared_tx in senders {
+                        if let Some(tx) = shared_tx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(AgentWaitOutcome {
+                                agent_id: chat_id.clone(),
+                                agent_name: self_handle.clone(),
+                                output: reply_text.clone(),
+                                stopped: *stopped,
+                                is_error: false,
+                            });
+                        }
+                    }
+                }
+
+                if !*stopped {
+                    let root_chat_id = root_id_of(&chat).to_string();
+                    let report_text = if content.trim().is_empty() {
+                        "(completed task with no additional text)".to_string()
+                    } else {
+                        content.clone()
+                    };
+                    for (target_id, target_name, origin_seq) in comm.auto_notify_targets {
+                        if comm.sent_to.contains(&target_id) || target_id == chat_id {
+                            continue;
+                        }
+                        if let Ok(edge) = insert_agent_message(
+                            &state.db,
+                            &root_chat_id,
+                            &chat_id,
+                            &self_handle,
+                            &target_id,
+                            &target_name,
+                            &report_text,
+                            origin_seq,
+                        )
+                        .await
+                        {
+                            state.broadcast_event(GlobalEvent::AgentMessageSent(edge));
+                        }
+                        deliver_agent_wakeup(
+                            state.clone(),
+                            AgentInboxNotice {
+                                sender_chat_id: chat_id.clone(),
+                                sender_name: self_handle.clone(),
+                                recipient_chat_id: target_id,
+                                content: report_text.clone(),
+                                origin_root_seq: origin_seq,
+                                is_auto_finish: true,
+                                notify_sender_on_finish: false,
+                                reply_tx: None,
+                            },
+                        );
                     }
                 }
             }
-
-            if !*stopped {
-                let root_chat_id = root_id_of(&chat).to_string();
-                let report_text = if content.trim().is_empty() {
-                    "(completed task with no additional text)".to_string()
-                } else {
-                    content.clone()
-                };
-                for (target_id, target_name, origin_seq) in comm.auto_notify_targets {
-                    if comm.sent_to.contains(&target_id) || target_id == chat_id {
-                        continue;
-                    }
-                    if let Ok(edge) = insert_agent_message(
-                        &state.db,
-                        &root_chat_id,
-                        &chat_id,
-                        &self_handle,
-                        &target_id,
-                        &target_name,
-                        &report_text,
-                        origin_seq,
-                    )
-                    .await
-                    {
-                        state.broadcast_event(GlobalEvent::AgentMessageSent(edge));
-                    }
-                    deliver_agent_wakeup(
-                        state.clone(),
-                        AgentInboxNotice {
-                            sender_chat_id: chat_id.clone(),
-                            sender_name: self_handle.clone(),
-                            recipient_chat_id: target_id,
-                            content: report_text.clone(),
-                            origin_root_seq: origin_seq,
-                            is_auto_finish: true,
-                            notify_sender_on_finish: false,
-                            reply_tx: None,
-                        },
-                    );
-                }
-            }
-        }
-        TurnRunResult::Failed { error } => {
-            for senders in comm.sync_waiters.into_values() {
-                for shared_tx in senders {
-                    if let Some(tx) = shared_tx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .take()
-                    {
-                        let _ = tx.send(AgentWaitOutcome {
-                            agent_id: chat_id.clone(),
-                            agent_name: self_handle.clone(),
-                            output: error.clone(),
-                            stopped: false,
-                            is_error: true,
-                        });
+            TurnRunResult::Failed { error } => {
+                for senders in comm.sync_waiters.into_values() {
+                    for shared_tx in senders {
+                        if let Some(tx) = shared_tx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(AgentWaitOutcome {
+                                agent_id: chat_id.clone(),
+                                agent_name: self_handle.clone(),
+                                output: error.clone(),
+                                stopped: false,
+                                is_error: true,
+                            });
+                        }
                     }
                 }
             }
@@ -1025,7 +1122,9 @@ async fn run_turn_stream(
         state.broadcast_event(GlobalEvent::SubagentUpdated(updated_sub));
     }
 
-    if matches!(outcome, TurnRunResult::Completed { stopped: false, .. }) {
+    if !state.is_generating(&chat_id)
+        && matches!(outcome, TurnRunResult::Completed { stopped: false, .. })
+    {
         let queued = state.take_pending_wakeups(&chat_id);
         if !queued.is_empty() {
             tokio::spawn(handle_wakeup_batch(state, chat_id, queued));
@@ -1149,6 +1248,8 @@ async fn run_turn_stream_inner(
     loop {
         let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
         let cancel_rx = permit.subscribe();
+        let steer_rx = permit.subscribe_steer();
+        let llm_cancel_rx = permit.subscribe_llm_cancel();
 
         tokio::spawn(client::stream_chat_with_tools_and_session(
             state.http.clone(),
@@ -1159,7 +1260,7 @@ async fn run_turn_stream_inner(
             llm_messages.clone(),
             Some(tools_schema.clone()),
             Some(chat_id.clone()),
-            cancel_rx.clone(),
+            llm_cancel_rx,
             llm_tx,
         ));
 
@@ -1311,6 +1412,9 @@ async fn run_turn_stream_inner(
                 if *cancel_rx.borrow() {
                     stopped = true;
                     push_stopped_tool_blocks(&mut blocks, &calls, active_cwd);
+                } else if *steer_rx.borrow() {
+                    stopped = true;
+                    push_interrupted_tool_blocks(&mut blocks, &calls, active_cwd);
                 } else {
                     for call in &calls {
                         let summary =
@@ -1348,6 +1452,7 @@ async fn run_turn_stream_inner(
                     let turn_seq_val = *current_turn_seq;
                     let outcomes = futures::future::join_all(calls.iter().map(|call| {
                         let cancel_rx = cancel_rx.clone();
+                        let steer_rx = steer_rx.clone();
                         let chat_id_ref = chat_id.as_str();
                         let terminals_ref = &state.terminals;
                         let snapshots_ref = &state.snapshots;
@@ -1363,6 +1468,7 @@ async fn run_turn_stream_inner(
                                 state: Some(state),
                                 chat: Some(chat),
                                 cancel_rx,
+                                steer_rx,
                             };
                             tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await
                         }
@@ -1421,7 +1527,7 @@ async fn run_turn_stream_inner(
                     }
                     push_tool_images_message(&mut llm_messages, &step_images);
 
-                    if *cancel_rx.borrow() {
+                    if *cancel_rx.borrow() || *steer_rx.borrow() {
                         stopped = true;
                     }
                 }
@@ -1543,7 +1649,8 @@ async fn run_turn_stream_inner(
             }
         }
 
-        if stopped {
+        let hard_stopped = permit.is_hard_stopped();
+        if hard_stopped {
             state.cancel_title_generation(&chat_id);
         } else {
             turn_succeeded.store(true, Ordering::Release);
@@ -1564,7 +1671,7 @@ async fn run_turn_stream_inner(
             }
         }
 
-        let title_pending = !stopped && !title_emitted && state.is_generating_title(&chat_id);
+        let title_pending = !hard_stopped && !title_emitted && state.is_generating_title(&chat_id);
         let timings = tracker.finish();
 
         let saved_message =
@@ -1590,7 +1697,9 @@ async fn run_turn_stream_inner(
                             .attachments
                             .cleanup_pending_and_files(&turn_tool_attachments)
                             .await;
-                        let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                        if !permit.has_waiting_handoff() {
+                            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+                        }
                         let err_str = err.to_string();
                         tracing::error!(
                             chat_id = %chat_id,
@@ -1613,8 +1722,10 @@ async fn run_turn_stream_inner(
                 None
             };
 
-        if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
-            tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
+        if !permit.has_waiting_handoff() {
+            if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
+                tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
+            }
         }
 
         state

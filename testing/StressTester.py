@@ -1474,19 +1474,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             got_output = started_evt.wait(timeout=10.0)
             logger.check("slow stream started emitting chunks", got_output)
 
-            # Concurrent send and rewind must return 409 Conflict.
-            conflict_code, conflict_body = http_json(
-                base_url,
-                "POST",
-                f"/api/chats/{chat_stop_id}/send",
-                {"content": "Concurrent send"},
-            )
-            logger.check(
-                "concurrent /send on generating chat returns 409",
-                conflict_code == 409,
-                f"status={conflict_code} body={conflict_body}",
-            )
-
+            # Rewind while generating must return 409 Conflict.
             rewind_conflict_code, _ = http_json(
                 base_url,
                 "POST",
@@ -1520,6 +1508,229 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and "Partial output start" in stop_msgs[1].get("content", ""),
                 f"stop_resp={stop_resp} saved_content={stop_msgs[1].get('content') if len(stop_msgs) > 1 else None!r}",
             )
+
+            # 8b. Smart Steer Interrupt (mid-stream abort, clean active-tool finish, non-destructive subagent wait break)
+            logger.info("\n=== Smart Steer Interrupt ===")
+            _, chat_steer = http_json(base_url, "POST", "/api/chats", {})
+            chat_steer_id = chat_steer["id"]
+            steer_stream_started = threading.Event()
+            steer_t1_holder: dict = {}
+
+            def run_steer_t1() -> None:
+                steer_t1_holder["result"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_steer_id}/send",
+                    {"content": "[CASE:SLOW_STOP] Long stream before steer"},
+                    timeout=20.0,
+                    on_event=lambda ev, _p: steer_stream_started.set() if ev == "content" else None,
+                )
+
+            t_steer_1 = threading.Thread(target=run_steer_t1, daemon=True)
+            t_steer_1.start()
+            steer_stream_started.wait(timeout=10.0)
+
+            t_steer_start_ts = time.monotonic()
+            st2_code, st2_events, st2_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_steer_id}/send",
+                {"content": "Steer mid-stream redirect"},
+                timeout=15.0,
+            )
+            steer_elapsed_ms = (time.monotonic() - t_steer_start_ts) * 1000.0
+            t_steer_1.join(timeout=10.0)
+            _, steer_detail = http_json(base_url, "GET", f"/api/chats/{chat_steer_id}")
+            steer_msgs = steer_detail.get("messages", []) if isinstance(steer_detail, dict) else []
+            logger.check(
+                "smart steer aborts active LLM stream immediately, preserves partial turn, and completes new turn",
+                st2_code == 200
+                and st2_err is None
+                and steer_elapsed_ms < 2500.0
+                and len(steer_msgs) == 4
+                and steer_msgs[0].get("role") == "user"
+                and steer_msgs[1].get("role") == "assistant"
+                and steer_msgs[1].get("stopped") is True
+                and "Partial output start" in steer_msgs[1].get("content", "")
+                and steer_msgs[2].get("role") == "user"
+                and steer_msgs[2].get("content") == "Steer mid-stream redirect"
+                and steer_msgs[3].get("role") == "assistant"
+                and steer_msgs[3].get("stopped") is False
+                and "Steer mid-stream redirect" in steer_msgs[3].get("content", ""),
+                f"st2={st2_code} elapsed_ms={steer_elapsed_ms:.1f} msgs={[(m.get('role'), m.get('stopped'), m.get('content', '')[:30]) for m in steer_msgs]}",
+            )
+
+            with tempfile.TemporaryDirectory(prefix="h2k_steer_smart_") as steer_dir:
+                _, steer_proj = http_json(
+                    base_url, "POST", "/api/projects", {"name": "SteerProj", "path": steer_dir}
+                )
+                steer_proj_id = steer_proj["id"]
+                try:
+                    # Smart tool completion: active Powershell tool finishes cleanly, step 2 of Turn 1 is skipped
+                    _, chat_tool_steer = http_json(
+                        base_url, "POST", "/api/chats", {"project_id": steer_proj_id}
+                    )
+                    cts_id = chat_tool_steer["id"]
+                    tool_marker_path = os.path.join(steer_dir, "active_tool_done.txt")
+                    skipped_step_path = os.path.join(steer_dir, "should_not_run_step2.txt")
+                    tool_steer_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Powershell",
+                                    "args": {
+                                        "command": "Start-Sleep -Milliseconds 350; Set-Content -Path 'active_tool_done.txt' -Value 'CLEAN_FINISH' -NoNewline"
+                                    },
+                                }
+                            ],
+                            [
+                                {
+                                    "name": "Write_File",
+                                    "args": {"path": "should_not_run_step2.txt", "content": "BAD"},
+                                }
+                            ],
+                        ],
+                        "reply": "Unreachable turn 1 reply",
+                    }
+                    tool_started_evt = threading.Event()
+                    t_tool_1 = threading.Thread(
+                        target=lambda: http_sse(
+                            base_url,
+                            f"/api/chats/{cts_id}/send",
+                            {"content": "[CASE:RW_SCRIPT] " + json.dumps(tool_steer_script)},
+                            timeout=20.0,
+                            on_event=lambda ev, _p: tool_started_evt.set()
+                            if ev == "tool_call_start"
+                            else None,
+                        ),
+                        daemon=True,
+                    )
+                    t_tool_1.start()
+                    tool_started_evt.wait(timeout=10.0)
+                    time.sleep(0.05)
+
+                    cts2_code, _, cts2_err = http_sse(
+                        base_url,
+                        f"/api/chats/{cts_id}/send",
+                        {"content": "Follow-up right after active tool"},
+                        timeout=20.0,
+                    )
+                    t_tool_1.join(timeout=10.0)
+                    _, cts_detail = http_json(base_url, "GET", f"/api/chats/{cts_id}")
+                    cts_msgs = cts_detail.get("messages", []) if isinstance(cts_detail, dict) else []
+                    tool_file_val = (
+                        open(tool_marker_path, "r", encoding="utf-8").read()
+                        if os.path.isfile(tool_marker_path)
+                        else ""
+                    )
+                    logger.check(
+                        "smart steer lets in-flight tool finish cleanly without running next tool step",
+                        cts2_code == 200
+                        and cts2_err is None
+                        and tool_file_val == "CLEAN_FINISH"
+                        and not os.path.exists(skipped_step_path)
+                        and len(cts_msgs) == 4
+                        and cts_msgs[2].get("content") == "Follow-up right after active tool"
+                        and "Follow-up right after active tool" in cts_msgs[3].get("content", ""),
+                        f"cts2={cts2_code} tool_val={tool_file_val!r} step2_exists={os.path.exists(skipped_step_path)} msgs={len(cts_msgs)}",
+                    )
+
+                    # Smart subagent wait=true interrupt: unblocks @main immediately while subagent keeps running & notifies on finish
+                    _, chat_sub_steer = http_json(
+                        base_url, "POST", "/api/chats", {"project_id": steer_proj_id}
+                    )
+                    css_id = chat_sub_steer["id"]
+                    survivor_file = os.path.join(steer_dir, "survivor_sub.txt")
+                    sub_inner_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Powershell",
+                                    "args": {
+                                        "command": "Start-Sleep -Milliseconds 500; Set-Content -Path 'survivor_sub.txt' -Value 'SUB_SURVIVED' -NoNewline"
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Subagent survivor finished report.",
+                    }
+                    main_wait_script = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "survivor",
+                                        "task": "[CASE:RW_SCRIPT] " + json.dumps(sub_inner_script),
+                                        "wait": True,
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Main finished waiting normally.",
+                    }
+                    spawn_started_evt = threading.Event()
+                    t_sub_1 = threading.Thread(
+                        target=lambda: http_sse(
+                            base_url,
+                            f"/api/chats/{css_id}/send",
+                            {"content": "[CASE:RW_SCRIPT] " + json.dumps(main_wait_script)},
+                            timeout=20.0,
+                            on_event=lambda ev, _p: spawn_started_evt.set()
+                            if ev == "tool_call_start"
+                            else None,
+                        ),
+                        daemon=True,
+                    )
+                    t_sub_1.start()
+                    spawn_started_evt.wait(timeout=10.0)
+                    # Wait until @survivor exists and is generating
+                    deadline_sub = time.monotonic() + 5.0
+                    while time.monotonic() < deadline_sub:
+                        _, sw_info = http_json(base_url, "GET", f"/api/chats/{css_id}/subagents")
+                        if any(
+                            s.get("agent_name") == "survivor"
+                            for s in (sw_info.get("subagents", []) if isinstance(sw_info, dict) else [])
+                        ):
+                            break
+                        time.sleep(0.03)
+
+                    css2_code, _, css2_err = http_sse(
+                        base_url,
+                        f"/api/chats/{css_id}/send",
+                        {"content": "Break wait on main without killing survivor"},
+                        timeout=15.0,
+                    )
+                    t_sub_1.join(timeout=10.0)
+
+                    # Wait for @survivor to finish its 500ms job and auto-notify @main
+                    survived_and_notified = False
+                    deadline_surv = time.monotonic() + 8.0
+                    while time.monotonic() < deadline_surv:
+                        _, d_css = http_json(base_url, "GET", f"/api/chats/{css_id}")
+                        msgs_now = d_css.get("messages", []) if isinstance(d_css, dict) else []
+                        has_report = any(
+                            "Subagent @survivor Finished Task" in m.get("content", "")
+                            for m in msgs_now
+                        )
+                        if os.path.isfile(survivor_file) and has_report and d_css.get("chat", {}).get("status") == "idle":
+                            survived_and_notified = True
+                            break
+                        time.sleep(0.05)
+
+                    surv_val = (
+                        open(survivor_file, "r", encoding="utf-8").read()
+                        if os.path.isfile(survivor_file)
+                        else ""
+                    )
+                    logger.check(
+                        "smart steer breaks Spawn_Subagent(wait=true) immediately without killing subagent and preserves completion wakeup",
+                        css2_code == 200
+                        and css2_err is None
+                        and surv_val == "SUB_SURVIVED"
+                        and survived_and_notified,
+                        f"css2={css2_code} surv_val={surv_val!r} notified={survived_and_notified}",
+                    )
+                finally:
+                    http_json(base_url, "DELETE", f"/api/projects/{steer_proj_id}")
 
             # 9. Parallel chats isolation
             logger.info("\n=== Parallel Chats Isolation ===")

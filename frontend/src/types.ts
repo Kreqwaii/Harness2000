@@ -158,6 +158,12 @@ export type ComposerSegment =
   | { type: 'text'; text: string }
   | { type: 'quote'; id: string; text: string };
 
+export interface QueuedSteerMessage {
+  id: string;
+  segments: ComposerSegment[];
+  images: ComposerImage[];
+}
+
 export interface Message {
   id: string;
   chat_id: string;

@@ -36,6 +36,7 @@ import type {
   LiveTurnBlock,
   Message,
   MessageImage,
+  QueuedSteerMessage,
   TurnBlock,
 } from '../types';
 import {
@@ -49,8 +50,10 @@ import { StageTimer } from './StageTimer';
 export interface MessageListProps {
   chatId?: string | null;
   messages: Message[];
+  queuedMessages?: QueuedSteerMessage[];
   liveStream: LiveStreamState | null;
   isGenerating?: boolean;
+  disableRewind?: boolean;
   loading: boolean;
   hideRewind?: boolean;
   emptyTitle?: string;
@@ -999,8 +1002,10 @@ const MessageHistory = memo(function MessageHistory({
 export function MessageList({
   chatId,
   messages,
+  queuedMessages,
   liveStream,
   isGenerating,
+  disableRewind,
   loading,
   hideRewind,
   emptyTitle,
@@ -1031,6 +1036,7 @@ export function MessageList({
   const prevOuterScrollTopRef = useRef<number>(0);
   const prevChatIdRef = useRef<string | null | undefined>(chatId);
   const prevMessageCountRef = useRef<number>(messages.length);
+  const prevQueuedCountRef = useRef<number>(queuedMessages?.length ?? 0);
   const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
   const effectiveGenerating = isGenerating ?? liveStream !== null;
 
@@ -1147,16 +1153,19 @@ export function MessageList({
 
   useLayoutEffect(() => {
     const hasLive = Boolean(liveStream);
+    const queuedCount = queuedMessages?.length ?? 0;
     const chatChanged = chatId !== prevChatIdRef.current;
     const grewMessages = messages.length > prevMessageCountRef.current;
+    const grewQueued = queuedCount > prevQueuedCountRef.current;
     const startedLive = hasLive && !prevHasLiveRef.current;
 
-    if (chatChanged || grewMessages || startedLive) {
+    if (chatChanged || grewMessages || grewQueued || startedLive) {
       stickToBottomRef.current = true;
     }
 
     prevChatIdRef.current = chatId;
     prevMessageCountRef.current = messages.length;
+    prevQueuedCountRef.current = queuedCount;
     prevHasLiveRef.current = hasLive;
 
     const el = scrollRef.current;
@@ -1167,6 +1176,7 @@ export function MessageList({
   }, [
     chatId,
     messages,
+    queuedMessages,
     liveStream,
     effectiveGenerating,
     liveStream?.displayedContent,
@@ -1175,7 +1185,7 @@ export function MessageList({
     liveStream?.blocks,
   ]);
 
-  if (loading && messages.length === 0 && !liveStream) {
+  if (loading && messages.length === 0 && !liveStream && !queuedMessages?.length) {
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
@@ -1188,7 +1198,7 @@ export function MessageList({
     );
   }
 
-  if (messages.length === 0 && !liveStream && !effectiveGenerating) {
+  if (messages.length === 0 && !liveStream && !effectiveGenerating && !queuedMessages?.length) {
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
@@ -1215,7 +1225,7 @@ export function MessageList({
       <div className="message-column" ref={messageColumnRef}>
         <MessageHistory
           messages={messages}
-          disabledRewind={effectiveGenerating}
+          disabledRewind={effectiveGenerating || Boolean(disableRewind)}
           hideRewind={hideRewind}
           onCopy={onCopy}
           onRewind={onRewind}
@@ -1252,6 +1262,48 @@ export function MessageList({
             <StageTimer live={liveStream} />
           </div>
         )}
+
+        {queuedMessages &&
+          queuedMessages.map((qm) => (
+            <div key={qm.id} className="message-user" style={{ opacity: 0.72 }}>
+              <div className="message-user-bubble">
+                {qm.images.length > 0 && (
+                  <div className="message-user-images">
+                    {qm.images.map((img, idx) => (
+                      <button
+                        key={img.id}
+                        type="button"
+                        className="message-user-img-btn"
+                        onClick={() =>
+                          onPreviewImages(
+                            qm.images.map((i) => ({ src: i.previewUrl, alt: i.filename })),
+                            idx,
+                          )
+                        }
+                        title={img.filename}
+                        aria-label={`Preview ${img.filename}`}
+                      >
+                        <img src={img.previewUrl} alt={img.filename} loading="lazy" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {qm.segments.length > 0 && (
+                  <div className="message-user-text">
+                    {qm.segments.map((seg, idx) =>
+                      seg.type === 'text' ? (
+                        <span key={`qt-${idx}`}>{seg.text}</span>
+                      ) : (
+                        <span key={`qq-${idx}`} className="msg-quote-chip" title={seg.text}>
+                          {formatQuotePreview(seg.text)}
+                        </span>
+                      ),
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
 
         {!liveStream && effectiveGenerating && (
           <div className="message-assistant message-assistant-live">
