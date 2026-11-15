@@ -6,8 +6,8 @@ use crate::snapshots::SnapshotManager;
 use crate::tools::job_object::{resolve_tool_path, strip_verbatim_prefix};
 
 const BINARY_PROBE_BYTES: usize = 8192;
-const MAX_READ_LINES: usize = 800;
-const MAX_READ_BYTES: usize = 65_536;
+const MAX_READ_LINES: usize = 10_000;
+const MAX_READ_BYTES: usize = 512 * 1024;
 
 /// Reads a text file with line numbers, binary/BOM handling, and line/byte caps.
 pub async fn exec_read_file(cwd: &Path, args: &Value) -> Result<String, String> {
@@ -567,7 +567,7 @@ mod tests {
         let dir = TestDir::new();
 
         let mut many_lines = String::new();
-        for i in 1..=850 {
+        for i in 1..=10_050 {
             many_lines.push_str(&format!("line {i}\n"));
         }
         let many_path = dir.path.join("many.txt");
@@ -576,10 +576,10 @@ mod tests {
         let out = exec_read_file(&dir.path, &json!({ "path": "many.txt" }))
             .await
             .unwrap();
-        assert!(out.contains("Showing lines 1-800 of 850"));
-        assert!(out.contains("start_line=801"));
+        assert!(out.contains("Showing lines 1-10000 of 10050"));
+        assert!(out.contains("start_line=10001"));
 
-        let big_line = "x".repeat(20_000);
+        let big_line = "x".repeat(180_000);
         let big_content = format!("{big_line}\n{big_line}\n{big_line}\n{big_line}\n");
         let big_path = dir.path.join("big.txt");
         tokio::fs::write(&big_path, &big_content).await.unwrap();
@@ -587,10 +587,10 @@ mod tests {
         let big_out = exec_read_file(&dir.path, &json!({ "path": "big.txt" }))
             .await
             .unwrap();
-        assert!(big_out.contains("Showing lines 1-3 of 4"));
-        assert!(big_out.contains("start_line=4"));
+        assert!(big_out.contains("Showing lines 1-2 of 4"));
+        assert!(big_out.contains("start_line=3"));
 
-        let huge_single = format!("{}\nnext", "a".repeat(80_000));
+        let huge_single = format!("{}\nnext", "a".repeat(600_000));
         let huge_path = dir.path.join("huge_single.txt");
         tokio::fs::write(&huge_path, &huge_single).await.unwrap();
         let huge_out = exec_read_file(&dir.path, &json!({ "path": "huge_single.txt" }))

@@ -895,6 +895,14 @@ fn build_llm_messages_with_context(
         }
     }
 
+    if let Some(active_tail) = tools::format_active_agents_tail(agent_ctx) {
+        if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == "user") {
+            last_user.append_text_suffix(&active_tail);
+        } else {
+            out.push(LlmMessage::user(active_tail));
+        }
+    }
+
     out
 }
 
@@ -1450,37 +1458,46 @@ async fn run_turn_stream_inner(
                     }
 
                     let turn_seq_val = *current_turn_seq;
-                    let outcomes = futures::future::join_all(calls.iter().map(|call| {
-                        let cancel_rx = cancel_rx.clone();
-                        let steer_rx = steer_rx.clone();
-                        let chat_id_ref = chat_id.as_str();
-                        let terminals_ref = &state.terminals;
-                        let snapshots_ref = &state.snapshots;
-                        let attachments_ref = &state.attachments;
-                        async move {
-                            let tool_ctx = ToolContext {
-                                chat_id: chat_id_ref,
-                                turn_seq: turn_seq_val,
-                                default_cwd: active_cwd,
-                                terminals: terminals_ref,
-                                snapshots: Some(snapshots_ref),
-                                attachments: Some(attachments_ref),
-                                state: Some(state),
-                                chat: Some(chat),
-                                cancel_rx,
-                                steer_rx,
-                            };
-                            tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await
-                        }
-                    }))
-                    .await;
+                    let mut pending_tools: futures::stream::FuturesUnordered<_> = calls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, call)| {
+                            let cancel_rx = cancel_rx.clone();
+                            let steer_rx = steer_rx.clone();
+                            let chat_id_ref = chat_id.as_str();
+                            let project_id_ref = chat.project_id.as_deref();
+                            let terminals_ref = &state.terminals;
+                            let snapshots_ref = &state.snapshots;
+                            let attachments_ref = &state.attachments;
+                            async move {
+                                let tool_ctx = ToolContext {
+                                    chat_id: chat_id_ref,
+                                    turn_seq: turn_seq_val,
+                                    project_id: project_id_ref,
+                                    project_path,
+                                    default_cwd: active_cwd,
+                                    terminals: terminals_ref,
+                                    snapshots: Some(snapshots_ref),
+                                    attachments: Some(attachments_ref),
+                                    state: Some(state),
+                                    chat: Some(chat),
+                                    cancel_rx,
+                                    steer_rx,
+                                };
+                                (idx, tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await)
+                            }
+                        })
+                        .collect();
 
-                    let mut step_images: Vec<(String, String)> = Vec::new();
-                    for (call, outcome) in calls.iter().zip(outcomes) {
+                    let mut ordered_tool_outputs: Vec<Option<String>> = vec![None; calls.len()];
+                    let mut ordered_tool_images: Vec<Option<(MessageImageDto, String, PreparedImage)>> =
+                        (0..calls.len()).map(|_| None).collect();
+
+                    while let Some((idx, outcome)) = futures::StreamExt::next(&mut pending_tools).await {
+                        let call = &calls[idx];
                         let tool_image_dto = outcome.image.map(|att| {
-                            let dto = att.dto;
-                            step_images.push((dto.filename.clone(), att.data_url));
-                            turn_tool_attachments.push(att.prepared);
+                            let dto = att.dto.clone();
+                            ordered_tool_images[idx] = Some((att.dto, att.data_url, att.prepared));
                             dto
                         });
 
@@ -1523,7 +1540,17 @@ async fn run_turn_stream_inner(
                         )
                         .await;
 
-                        llm_messages.push(LlmMessage::tool(call.id.clone(), outcome.output));
+                        ordered_tool_outputs[idx] = Some(outcome.output);
+                    }
+
+                    let mut step_images: Vec<(String, String)> = Vec::new();
+                    for (idx, call) in calls.iter().enumerate() {
+                        if let Some((dto, data_url, prepared)) = ordered_tool_images[idx].take() {
+                            step_images.push((dto.filename, data_url));
+                            turn_tool_attachments.push(prepared);
+                        }
+                        let output = ordered_tool_outputs[idx].take().unwrap_or_default();
+                        llm_messages.push(LlmMessage::tool(call.id.clone(), output));
                     }
                     push_tool_images_message(&mut llm_messages, &step_images);
 
@@ -1630,15 +1657,6 @@ async fn run_turn_stream_inner(
 
                         if let Some(seq) = next_turn_seq {
                             *current_turn_seq = seq;
-                            state
-                                .snapshots
-                                .begin_turn_snapshot(
-                                    &chat_id,
-                                    seq,
-                                    chat.project_id.as_deref(),
-                                    project_path,
-                                )
-                                .await;
                         }
                     }
 
@@ -2213,5 +2231,78 @@ mod tests {
         assert_eq!(out_stopped[4].role, "assistant");
         assert_eq!(out_stopped[4].text_content(), Some(STOPPED_TOOL_RESULT));
         assert_eq!(out_stopped[5].role, "user");
+    }
+
+    #[test]
+    fn build_llm_messages_places_active_agents_at_tail_keeping_system_and_history_static() {
+        let cwd = Path::new("C:\\work\\proj");
+        let teammate = ChatSummary {
+            id: "sub-1".to_string(),
+            title: String::new(),
+            project_id: None,
+            provider_id: None,
+            model: "gemini-4".to_string(),
+            reasoning: crate::models::ReasoningLevel::Medium,
+            status: "generating".to_string(),
+            root_chat_id: Some("root-1".to_string()),
+            parent_chat_id: Some("root-1".to_string()),
+            agent_name: Some("scout".to_string()),
+            agent_role: "Inspect files".to_string(),
+            read_only: true,
+            can_spawn: false,
+            include_rules: false,
+            allowed_tools: None,
+            spawned_on_root_seq: Some(1),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let teammates = [teammate];
+        let agent_ctx = AgentPromptContext {
+            self_chat: None,
+            parent_handle: None,
+            providers: &[],
+            teammates: &teammates,
+        };
+
+        let mut second_user = msg("user", "second prompt", Vec::new());
+        second_user.seq = 3;
+        let mut assistant_reply = msg("assistant", "working on it", Vec::new());
+        assistant_reply.seq = 2;
+
+        let out = build_llm_messages_with_context(
+            vec![
+                msg("user", "first prompt", Vec::new()),
+                assistant_reply,
+                second_user,
+            ],
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+            &agent_ctx,
+        );
+
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].role, "system");
+        assert!(!out[0]
+            .text_content()
+            .unwrap_or_default()
+            .contains("<active_agents>"));
+
+        assert_eq!(out[1].role, "user");
+        assert_eq!(out[1].text_content(), Some("first prompt"));
+        assert!(!out[1]
+            .text_content()
+            .unwrap_or_default()
+            .contains("<active_agents>"));
+
+        assert_eq!(out[2].role, "assistant");
+        assert_eq!(out[2].text_content(), Some("working on it"));
+
+        assert_eq!(out[3].role, "user");
+        let tail_text = out[3].text_content().unwrap_or_default();
+        assert!(tail_text.starts_with("second prompt"));
+        assert!(tail_text.contains("<active_agents>"));
+        assert!(tail_text.contains("@scout"));
     }
 }

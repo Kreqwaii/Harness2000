@@ -43,6 +43,7 @@ pub struct SnapshotManager {
     snapshots_dir: PathBuf,
     project_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     backup_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    captured_turns: Arc<Mutex<HashSet<(String, i64)>>>,
 }
 
 impl SnapshotManager {
@@ -53,6 +54,7 @@ impl SnapshotManager {
             snapshots_dir,
             project_locks: Arc::new(Mutex::new(HashMap::new())),
             backup_locks: Arc::new(Mutex::new(HashMap::new())),
+            captured_turns: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -89,6 +91,27 @@ impl SnapshotManager {
         )
     }
 
+    /// Lazily ensures a pre-turn shadow-git snapshot exists before the first shell tool runs in `(chat_id, seq)`.
+    pub async fn ensure_turn_snapshot(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        project_id: Option<&str>,
+        project_path: Option<&Path>,
+    ) {
+        {
+            let guard = self
+                .captured_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.contains(&(chat_id.to_string(), seq)) {
+                return;
+            }
+        }
+        self.begin_turn_snapshot(chat_id, seq, project_id, project_path)
+            .await;
+    }
+
     /// Captures the pre-turn shadow-git tree for a project-bound turn.
     pub async fn begin_turn_snapshot(
         &self,
@@ -116,6 +139,16 @@ impl SnapshotManager {
 
         let lock = self.lock_for_project(pid);
         let _guard = lock.lock().await;
+
+        {
+            let guard = self
+                .captured_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.contains(&(chat_id.to_string(), seq)) {
+                return;
+            }
+        }
 
         let shadow_dir = self.shadow_repo_dir(pid);
         let proj_owned = proj_path.to_path_buf();
@@ -170,6 +203,12 @@ impl SnapshotManager {
         .await
         {
             tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed saving pre-turn snapshot");
+        } else if before_tree.is_some() {
+            let mut guard = self
+                .captured_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.insert((chat_id.to_string(), seq));
         }
     }
 
@@ -243,7 +282,7 @@ impl SnapshotManager {
 
         if !delta_paths.is_empty() {
             let other_chat_paths = self
-                .load_concurrent_other_chat_paths(pid, chat_id, &row.created_at)
+                .load_concurrent_other_chat_paths(pid, &proj_path, chat_id, &row.created_at)
                 .await;
             let own_tool_rel_paths = self
                 .load_own_tool_rel_paths(chat_id, seq, &proj_path)
@@ -459,6 +498,27 @@ impl SnapshotManager {
             restored_keys.extend(keys);
         }
 
+        if stop_root.is_none() && !backups_with_ts.is_empty() {
+            if let Some((first_cid, _)) = targets.first() {
+                if let Ok(Some(proj_str)) = sqlx::query_scalar::<_, String>(
+                    "SELECT p.path FROM chats c JOIN projects p ON p.id = c.project_id WHERE c.id = ?",
+                )
+                .bind(first_cid)
+                .fetch_optional(&self.db)
+                .await
+                {
+                    let raw_proj = PathBuf::from(proj_str);
+                    if let Ok((_, clean_proj)) = tokio::task::spawn_blocking(move || {
+                        file_backups::normalize_backup_target(&raw_proj)
+                    })
+                    .await
+                    {
+                        stop_root = Some(clean_proj);
+                    }
+                }
+            }
+        }
+
         let backups_root = self.backups_root();
         let mut seen_backup_keys = HashSet::new();
         for (_, backup) in backups_with_ts {
@@ -535,6 +595,7 @@ impl SnapshotManager {
     async fn load_concurrent_other_chat_paths(
         &self,
         project_id: &str,
+        project_path: &Path,
         own_chat_id: &str,
         turn_created_at: &str,
     ) -> HashSet<String> {
@@ -556,6 +617,42 @@ impl SnapshotManager {
                 out.extend(paths);
             }
         }
+
+        let backup_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT b.file_path
+             FROM turn_file_backups b
+             JOIN chats c ON c.id = b.chat_id
+             WHERE c.project_id = ? AND b.chat_id != ? AND b.created_at >= ?",
+        )
+        .bind(project_id)
+        .bind(own_chat_id)
+        .bind(turn_created_at)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+
+        if !backup_rows.is_empty() {
+            let owned_proj = project_path.to_path_buf();
+            if let Ok((_, canon_proj)) = tokio::task::spawn_blocking(move || {
+                file_backups::normalize_backup_target(&owned_proj)
+            })
+            .await
+            {
+                for raw in backup_rows {
+                    if let Ok(rel) = Path::new(&raw).strip_prefix(&canon_proj) {
+                        let normalized = rel
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        if !normalized.is_empty() {
+                            out.insert(normalized);
+                        }
+                    }
+                }
+            }
+        }
+
         out
     }
 
@@ -574,7 +671,17 @@ impl SnapshotManager {
         .await
         .unwrap_or_default();
 
-        let (_, canon_proj) = file_backups::normalize_backup_target(project_path);
+        if rows.is_empty() {
+            return HashSet::new();
+        }
+
+        let owned_proj = project_path.to_path_buf();
+        let Ok((_, canon_proj)) =
+            tokio::task::spawn_blocking(move || file_backups::normalize_backup_target(&owned_proj))
+                .await
+        else {
+            return HashSet::new();
+        };
         let mut out = HashSet::new();
         for raw in rows {
             if let Ok(rel) = Path::new(&raw).strip_prefix(&canon_proj) {
@@ -804,5 +911,110 @@ mod tests {
         assert_eq!(std::fs::read(&del_target).unwrap(), b"original_content");
         assert!(!nested_new.exists());
         assert!(!project_dir.join("new_dir").exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_turn_snapshot_is_idempotent_and_write_only_rewind_cleans_project_subdirs() {
+        let env = TestEnv::new().await;
+        let project_dir = env.root.join("proj_lazy");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+
+        let proj = db::projects::create_or_get_project(
+            &env.pool,
+            &project_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .expect("create project");
+        let chat = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .expect("create chat");
+
+        // 1. ensure_turn_snapshot captures once per (chat_id, seq) and is a no-op on repeat calls.
+        std::fs::write(project_dir.join("tracked.txt"), "v0").unwrap();
+        env.snapshots
+            .ensure_turn_snapshot(&chat.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+
+        let first_updated_at: String = sqlx::query_scalar(
+            "SELECT updated_at FROM turn_snapshots WHERE chat_id = ? AND seq = 1",
+        )
+        .bind(&chat.id)
+        .fetch_one(&env.pool)
+        .await
+        .expect("snapshot row exists");
+
+        {
+            let guard = env.snapshots.captured_turns.lock().unwrap();
+            assert!(guard.contains(&(chat.id.clone(), 1)));
+        }
+
+        // Repeat call in same turn must be a no-op (updated_at unchanged).
+        env.snapshots
+            .ensure_turn_snapshot(&chat.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+        let second_updated_at: String = sqlx::query_scalar(
+            "SELECT updated_at FROM turn_snapshots WHERE chat_id = ? AND seq = 1",
+        )
+        .bind(&chat.id)
+        .fetch_one(&env.pool)
+        .await
+        .expect("snapshot row still exists");
+        assert_eq!(first_updated_at, second_updated_at);
+
+        // 2. Rewinding a project chat turn that ONLY used backup_file_before_modify
+        //    (zero turn_snapshots rows) restores modified files AND removes empty created subdirs.
+        let chat_write_only = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .expect("create write-only chat");
+
+        let existing = project_dir.join("existing.txt");
+        let nested_new = project_dir.join("nested").join("sub").join("created.txt");
+        std::fs::write(&existing, "before").unwrap();
+
+        env.snapshots
+            .backup_file_before_modify(&chat_write_only.id, 1, &existing)
+            .await
+            .expect("backup existing");
+        std::fs::write(&existing, "after").unwrap();
+
+        env.snapshots
+            .backup_file_before_modify(&chat_write_only.id, 1, &nested_new)
+            .await
+            .expect("backup nested_new");
+        std::fs::create_dir_all(nested_new.parent().unwrap()).unwrap();
+        std::fs::write(&nested_new, "brand_new").unwrap();
+
+        let snap_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM turn_snapshots WHERE chat_id = ?",
+        )
+        .bind(&chat_write_only.id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(snap_count, 0);
+
+        env.snapshots
+            .restore_for_rewind(&chat_write_only.id, 1)
+            .await
+            .expect("restore write-only turn");
+
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before");
+        assert!(!nested_new.exists());
+        assert!(!project_dir.join("nested").join("sub").exists());
+        assert!(!project_dir.join("nested").exists());
+        assert!(project_dir.exists());
     }
 }

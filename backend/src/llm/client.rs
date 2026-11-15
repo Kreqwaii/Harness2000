@@ -172,6 +172,42 @@ impl LlmMessage {
         }
     }
 
+    /// Appends transient text context onto an existing user message without mutating earlier history.
+    pub fn append_text_suffix(&mut self, suffix: &str) {
+        if suffix.is_empty() {
+            return;
+        }
+        match &mut self.content {
+            Some(LlmContent::Text(existing)) => {
+                if !existing.is_empty() {
+                    existing.push_str("\n\n");
+                }
+                existing.push_str(suffix);
+            }
+            Some(LlmContent::Parts(parts)) => {
+                if let Some(LlmContentPart::Text { text }) = parts
+                    .iter_mut()
+                    .find(|p| matches!(p, LlmContentPart::Text { .. }))
+                {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(suffix);
+                } else {
+                    parts.insert(
+                        0,
+                        LlmContentPart::Text {
+                            text: suffix.to_string(),
+                        },
+                    );
+                }
+            }
+            None => {
+                self.content = Some(LlmContent::Text(suffix.to_string()));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn text_content(&self) -> Option<&str> {
         self.content.as_ref().and_then(LlmContent::as_str)

@@ -22,6 +22,7 @@ pub struct CreateSubagentParams {
     pub project_id: Option<String>,
     pub read_only: bool,
     pub can_spawn: bool,
+    pub include_rules: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub spawned_on_root_seq: Option<i64>,
 }
@@ -226,8 +227,8 @@ pub async fn create_subagent(
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, allowed_tools_json, spawned_on_root_seq, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -241,6 +242,7 @@ pub async fn create_subagent(
     .bind(&role_trimmed)
     .bind(if params.read_only { 1_i64 } else { 0_i64 })
     .bind(if params.can_spawn { 1_i64 } else { 0_i64 })
+    .bind(if params.include_rules { 1_i64 } else { 0_i64 })
     .bind(&allowed_tools_json)
     .bind(params.spawned_on_root_seq)
     .bind(&now)
@@ -264,6 +266,7 @@ pub async fn create_subagent(
         agent_role: role_trimmed,
         read_only: params.read_only,
         can_spawn: params.can_spawn,
+        include_rules: params.include_rules,
         allowed_tools: cleaned_tools,
         spawned_on_root_seq: params.spawned_on_root_seq,
         created_at: now.clone(),
@@ -651,6 +654,7 @@ mod tests {
                 project_id: None,
                 read_only: true,
                 can_spawn: false,
+                include_rules: false,
                 allowed_tools: Some(vec!["Read_File".to_string(), "Grep".to_string()]),
                 spawned_on_root_seq: Some(1),
             },
@@ -661,6 +665,7 @@ mod tests {
         assert_eq!(s1.title, "@Reverser");
         assert!(s1.read_only);
         assert!(!s1.can_spawn);
+        assert!(!s1.include_rules);
 
         let s2 = create_subagent(
             &pool,
@@ -675,6 +680,7 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                include_rules: true,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
             },
@@ -682,6 +688,7 @@ mod tests {
         .await
         .expect("spawn s2");
         assert_eq!(s2.agent_name.as_deref(), Some("reverser-2"));
+        assert!(s2.include_rules);
 
         let s_main_reserved = create_subagent(
             &pool,
@@ -696,6 +703,7 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
             },
@@ -754,6 +762,7 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
             },
@@ -800,6 +809,7 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(3),
             },

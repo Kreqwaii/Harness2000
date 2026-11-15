@@ -1,9 +1,34 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::tools::job_object::strip_verbatim_prefix;
+
+const FRESH_WRITE_GUARD_MS: u128 = 50;
+
+type CustomizationsCacheKey = (Option<PathBuf>, Option<PathBuf>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified_ns: u128,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCustomizations {
+    stamps: Vec<FileStamp>,
+    loaded: LoadedCustomizations,
+}
+
+fn customizations_cache() -> &'static Mutex<HashMap<CustomizationsCacheKey, CachedCustomizations>> {
+    static CACHE: OnceLock<Mutex<HashMap<CustomizationsCacheKey, CachedCustomizations>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Trigger mode declared in a rule markdown file's YAML frontmatter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +63,186 @@ pub struct LoadedCustomizations {
     pub skills: Vec<SkillEntry>,
 }
 
-/// Loads all rules and skills from global `config_dir` and optional `project_path` with zero size limits.
+/// Loads all rules and skills from global `config_dir` and optional `project_path` with zero size limits,
+/// serving from an in-memory `mtime`/size cache when no files have changed on disk.
 pub fn load_customizations(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+) -> LoadedCustomizations {
+    let key: CustomizationsCacheKey = (
+        config_dir.map(Path::to_path_buf),
+        project_path.map(Path::to_path_buf),
+    );
+    let (stamps, has_recent_write) = compute_customizations_stamps(config_dir, project_path);
+
+    if !has_recent_write {
+        let guard = customizations_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            if entry.stamps == stamps {
+                return entry.loaded.clone();
+            }
+        }
+    }
+
+    let loaded = load_customizations_uncached(config_dir, project_path);
+    let mut guard = customizations_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        key,
+        CachedCustomizations {
+            stamps,
+            loaded: loaded.clone(),
+        },
+    );
+    loaded
+}
+
+fn compute_customizations_stamps(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+) -> (Vec<FileStamp>, bool) {
+    let now = SystemTime::now();
+    let mut stamps = Vec::new();
+    let mut has_recent_write = false;
+
+    if let Some(project_root) = project_path {
+        record_standalone_stamp(
+            &project_root.join("AGENTS.md"),
+            now,
+            &mut stamps,
+            &mut has_recent_write,
+        );
+        record_standalone_stamp(
+            &project_root.join("GEMINI.md"),
+            now,
+            &mut stamps,
+            &mut has_recent_write,
+        );
+        for subdir in [".agents", ".agent"] {
+            let base = project_root.join(subdir);
+            record_rules_dir_stamps(&base.join("rules"), now, &mut stamps, &mut has_recent_write);
+            record_skills_dir_stamps(
+                &base.join("skills"),
+                now,
+                &mut stamps,
+                &mut has_recent_write,
+            );
+        }
+    }
+
+    if let Some(global_config) = config_dir {
+        record_rules_dir_stamps(
+            &global_config.join("rules"),
+            now,
+            &mut stamps,
+            &mut has_recent_write,
+        );
+        record_skills_dir_stamps(
+            &global_config.join("skills"),
+            now,
+            &mut stamps,
+            &mut has_recent_write,
+        );
+    }
+
+    stamps.sort_by(|a, b| a.path.cmp(&b.path));
+    (stamps, has_recent_write)
+}
+
+fn push_meta_stamp(
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    now: SystemTime,
+    stamps: &mut Vec<FileStamp>,
+    has_recent_write: &mut bool,
+) {
+    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+    if now
+        .duration_since(modified)
+        .unwrap_or(Duration::ZERO)
+        .as_millis()
+        <= FRESH_WRITE_GUARD_MS
+    {
+        *has_recent_write = true;
+    }
+    let modified_ns = modified
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    stamps.push(FileStamp {
+        path,
+        len: meta.len(),
+        modified_ns,
+    });
+}
+
+fn record_standalone_stamp(
+    path: &Path,
+    now: SystemTime,
+    stamps: &mut Vec<FileStamp>,
+    has_recent_write: &mut bool,
+) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            push_meta_stamp(path.to_path_buf(), &meta, now, stamps, has_recent_write);
+        }
+    }
+}
+
+fn record_rules_dir_stamps(
+    dir: &Path,
+    now: SystemTime,
+    stamps: &mut Vec<FileStamp>,
+    has_recent_write: &mut bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        if meta.is_dir() {
+            record_rules_dir_stamps(&path, now, stamps, has_recent_write);
+        } else if meta.is_file() && is_markdown_file(&path) {
+            push_meta_stamp(path, &meta, now, stamps, has_recent_write);
+        }
+    }
+}
+
+fn record_skills_dir_stamps(
+    dir: &Path,
+    now: SystemTime,
+    stamps: &mut Vec<FileStamp>,
+    has_recent_write: &mut bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let skill_md = path.join("SKILL.md");
+        if let Ok(skill_meta) = std::fs::metadata(&skill_md) {
+            if skill_meta.is_file() {
+                push_meta_stamp(skill_md, &skill_meta, now, stamps, has_recent_write);
+                continue;
+            }
+        }
+        record_skills_dir_stamps(&path, now, stamps, has_recent_write);
+    }
+}
+
+fn load_customizations_uncached(
     config_dir: Option<&Path>,
     project_path: Option<&Path>,
 ) -> LoadedCustomizations {

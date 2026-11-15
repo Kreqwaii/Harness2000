@@ -77,6 +77,7 @@ export interface ChatSummary {
   agent_role?: string;
   read_only?: boolean;
   can_spawn?: boolean;
+  include_rules?: boolean;
   allowed_tools?: string[] | null;
   spawned_on_root_seq?: number | null;
   created_at: string;

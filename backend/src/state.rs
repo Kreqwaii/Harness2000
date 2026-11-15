@@ -21,8 +21,11 @@ use crate::{
         StageTiming, TurnBlock,
     },
     snapshots::SnapshotManager,
-    tools::terminal::{
-        EventCallback, ExitCallback, TerminalExitNotice, TerminalManager, WakeupCallback,
+    tools::{
+        powershell::WarmPowershellPool,
+        terminal::{
+            EventCallback, ExitCallback, TerminalExitNotice, TerminalManager, WakeupCallback,
+        },
     },
 };
 
@@ -182,6 +185,7 @@ pub struct AppState {
     pub active_titles: Arc<Mutex<HashMap<String, TitleTaskEntry>>>,
     pub events_tx: broadcast::Sender<GlobalEvent>,
     pub terminals: TerminalManager,
+    pub ps_pool: WarmPowershellPool,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<WakeupNotice>>>>,
     pub active_turn_comms: Arc<Mutex<HashMap<String, TurnCommState>>>,
     pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
@@ -257,6 +261,7 @@ impl AppState {
         });
 
         let terminals = TerminalManager::new(on_event, on_wakeup, on_exit);
+        let ps_pool = WarmPowershellPool::default();
 
         let state = Self {
             db,
@@ -266,6 +271,7 @@ impl AppState {
             active_titles: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             terminals,
+            ps_pool,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
             active_turn_comms: Arc::new(Mutex::new(HashMap::new())),
             agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),

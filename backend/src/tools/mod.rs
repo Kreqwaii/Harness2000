@@ -38,6 +38,8 @@ pub struct AgentPromptContext<'a> {
 pub struct ToolContext<'a> {
     pub chat_id: &'a str,
     pub turn_seq: i64,
+    pub project_id: Option<&'a str>,
+    pub project_path: Option<&'a Path>,
     pub default_cwd: &'a Path,
     pub terminals: &'a TerminalManager,
     pub snapshots: Option<&'a SnapshotManager>,
@@ -62,7 +64,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
     vec![
         tool_schema(
             "Read_File",
-            "Read a UTF-8 or UTF-16 text file with 1-based line numbers. Supports optional start_line and end_line slices (up to 800 lines or 64 KB per call).",
+            "Read a UTF-8 or UTF-16 text file with 1-based line numbers. Supports optional start_line and end_line slices (up to 10,000 lines or 512 KB per call).",
             json!({
                 "type": "object",
                 "properties": {
@@ -500,19 +502,25 @@ pub fn build_agent_system_prompt(
          - Quick commands: use `Powershell` for fast commands and one-off checks.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
-         - Subagents & swarm collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously in the background). Any agent can message any other agent (`@main`, parent, peer, or child) via `Send_Agent_Message` (waking idle agents automatically) and inspect teammates via `List_Agents`.\n\
+         - Subagents & swarm collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously in the background; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Any agent can message any other agent (`@main`, parent, peer, or child) via `Send_Agent_Message` (waking idle agents automatically) and inspect teammates via `List_Agents`.\n\
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Image`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
-    append_agent_network_section(&mut prompt, agent_ctx);
+    let include_rules = agent_ctx
+        .self_chat
+        .map(|chat| chat.include_rules)
+        .unwrap_or(true);
+    if include_rules {
+        let loaded = crate::customizations::load_customizations(config_dir, project_path);
+        crate::customizations::append_prompt_sections(&mut prompt, &loaded);
+    }
 
-    let loaded = crate::customizations::load_customizations(config_dir, project_path);
-    crate::customizations::append_prompt_sections(&mut prompt, &loaded);
+    append_agent_network_section(&mut prompt, agent_ctx);
     prompt
 }
 
 fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_>) {
-    if ctx.self_chat.is_none() && ctx.providers.is_empty() && ctx.teammates.is_empty() {
+    if ctx.self_chat.is_none() && ctx.providers.is_empty() {
         return;
     }
 
@@ -568,30 +576,38 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
         }
     }
 
-    if !ctx.teammates.is_empty() {
-        prompt.push_str("Active agents in this session:\n");
-        for mate in ctx.teammates {
-            let handle = agent_handle_of(mate);
-            let is_self = ctx.self_chat.is_some_and(|s| s.id == mate.id);
-            let role_preview = if mate.parent_chat_id.is_none() {
-                "root orchestrator".to_string()
-            } else if mate.agent_role.trim().is_empty() {
-                "subagent".to_string()
-            } else {
-                mate.agent_role.trim().chars().take(72).collect()
-            };
-            prompt.push_str(&format!(
-                "- `@{handle}` (id: `{}`, model: `{}`, status: `{}`, role: {}){}\n",
-                mate.id,
-                mate.model,
-                mate.status,
-                role_preview,
-                if is_self { " [YOU]" } else { "" }
-            ));
-        }
+    prompt.push_str("</agent_network>");
+}
+
+/// Formats the live session agent roster for transient injection at the very tail of the request,
+/// keeping the system prompt and historical messages byte-for-byte cache-stable across turns.
+pub fn format_active_agents_tail(ctx: &AgentPromptContext<'_>) -> Option<String> {
+    if ctx.teammates.is_empty() {
+        return None;
     }
 
-    prompt.push_str("</agent_network>");
+    let mut out = String::from("<active_agents>\nActive agents in this session:\n");
+    for mate in ctx.teammates {
+        let handle = agent_handle_of(mate);
+        let is_self = ctx.self_chat.is_some_and(|s| s.id == mate.id);
+        let role_preview = if mate.parent_chat_id.is_none() {
+            "root orchestrator".to_string()
+        } else if mate.agent_role.trim().is_empty() {
+            "subagent".to_string()
+        } else {
+            mate.agent_role.trim().chars().take(72).collect()
+        };
+        out.push_str(&format!(
+            "- `@{handle}` (id: `{}`, model: `{}`, status: `{}`, role: {}){}\n",
+            mate.id,
+            mate.model,
+            mate.status,
+            role_preview,
+            if is_self { " [YOU]" } else { "" }
+        ));
+    }
+    out.push_str("</active_agents>");
+    Some(out)
 }
 
 fn format_display_path(cwd: &Path, raw_path: &str) -> String {
@@ -812,24 +828,67 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         "Find_Files" => result_to_outcome(
             search::exec_find_files(ctx.default_cwd, &args, ctx.cancel_rx.clone()).await,
         ),
-        "Powershell" => match powershell::exec_powershell(
-            ctx.default_cwd,
-            &args,
-            ctx.cancel_rx.clone(),
-        )
-        .await
-        {
-            Ok((output, is_error)) => (output, is_error),
-            Err(err) => (err, true),
-        },
-        "Background_Terminal" => match ctx
-            .terminals
-            .start_terminal(ctx.chat_id, ctx.turn_seq, ctx.default_cwd, &args)
-        {
-            Ok((_summary, message)) => (message, false),
-            Err(err) => (err, true),
-        },
-        "Manage_Terminal" => result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args)),
+        "Powershell" => {
+            if let Some(snapshots) = ctx.snapshots {
+                snapshots
+                    .ensure_turn_snapshot(
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        ctx.project_id,
+                        ctx.project_path,
+                    )
+                    .await;
+            }
+            match powershell::exec_powershell_with_pool(
+                ctx.default_cwd,
+                &args,
+                ctx.cancel_rx.clone(),
+                ctx.state.map(|s| &s.ps_pool),
+            )
+            .await
+            {
+                Ok((output, is_error)) => (output, is_error),
+                Err(err) => (err, true),
+            }
+        }
+        "Background_Terminal" => {
+            if let Some(snapshots) = ctx.snapshots {
+                snapshots
+                    .ensure_turn_snapshot(
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        ctx.project_id,
+                        ctx.project_path,
+                    )
+                    .await;
+            }
+            match ctx
+                .terminals
+                .start_terminal(ctx.chat_id, ctx.turn_seq, ctx.default_cwd, &args)
+            {
+                Ok((_summary, message)) => (message, false),
+                Err(err) => (err, true),
+            }
+        }
+        "Manage_Terminal" => {
+            if args
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("stdin"))
+            {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots
+                        .ensure_turn_snapshot(
+                            ctx.chat_id,
+                            ctx.turn_seq,
+                            ctx.project_id,
+                            ctx.project_path,
+                        )
+                        .await;
+                }
+            }
+            result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args))
+        }
         "Spawn_Subagent" => match ctx.state {
             Some(app_state) => match subagents::exec_spawn_subagent(
                 app_state,
@@ -1015,6 +1074,7 @@ mod tests {
             agent_role: "Scout".to_string(),
             read_only: true,
             can_spawn: false,
+            include_rules: false,
             allowed_tools: Some(vec!["Read_File".to_string(), "Write_File".to_string()]),
             spawned_on_root_seq: Some(1),
             created_at: String::new(),
@@ -1203,6 +1263,8 @@ mod tests {
         let ctx = ToolContext {
             chat_id: "chat-test",
             turn_seq: 1,
+            project_id: None,
+            project_path: None,
             default_cwd: &cwd,
             terminals: &terminals,
             snapshots: None,
@@ -1227,5 +1289,134 @@ mod tests {
 
         let empty_args = execute_tool(&ctx, "Read_File", "{}").await;
         assert!(empty_args.is_error);
+    }
+
+    fn make_test_chat(
+        id: &str,
+        parent_chat_id: Option<&str>,
+        agent_name: Option<&str>,
+        include_rules: bool,
+        status: &str,
+    ) -> ChatSummary {
+        ChatSummary {
+            id: id.to_string(),
+            title: agent_name
+                .map(|n| format!("@{n}"))
+                .unwrap_or_else(|| "Main".to_string()),
+            project_id: None,
+            provider_id: None,
+            model: "gemini-4-argon-high".to_string(),
+            reasoning: ReasoningLevel::Medium,
+            status: status.to_string(),
+            root_chat_id: Some("root-1".to_string()),
+            parent_chat_id: parent_chat_id.map(str::to_string),
+            agent_name: agent_name.map(str::to_string),
+            agent_role: "Inspect backend".to_string(),
+            read_only: false,
+            can_spawn: true,
+            include_rules,
+            allowed_tools: None,
+            spawned_on_root_seq: parent_chat_id.map(|_| 1),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn build_agent_system_prompt_places_rules_before_agent_network_and_moves_active_agents_to_tail() {
+        let root = std::env::temp_dir().join(format!("h2k_prompt_order_{}", uuid::Uuid::new_v4()));
+        let rules_dir = root.join("config").join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(
+            rules_dir.join("always.md"),
+            "---\ntrigger: always_on\ndescription: Static rule\n---\nSTATIC_RULE_BODY",
+        )
+        .unwrap();
+
+        let main_chat = make_test_chat("root-1", None, None, true, "generating");
+        let worker_chat = make_test_chat("sub-1", Some("root-1"), Some("worker"), false, "idle");
+        let teammates = vec![main_chat.clone(), worker_chat];
+        let agent_ctx = AgentPromptContext {
+            self_chat: Some(&main_chat),
+            parent_handle: None,
+            providers: &[],
+            teammates: &teammates,
+        };
+
+        let prompt = build_agent_system_prompt(Some(&root.join("config")), None, &root, &agent_ctx);
+        let rules_pos = prompt
+            .find("<always_on_rules>")
+            .expect("rules section should be present");
+        let network_pos = prompt
+            .find("<agent_network>")
+            .expect("agent_network section should be present");
+        assert!(
+            rules_pos < network_pos,
+            "<always_on_rules> must appear before <agent_network>"
+        );
+        assert!(
+            !prompt.contains("Active agents in this session:"),
+            "mutable active agents list must not appear in static system prompt"
+        );
+
+        let tail = format_active_agents_tail(&agent_ctx).expect("tail should be Some");
+        assert!(tail.starts_with("<active_agents>\nActive agents in this session:\n"));
+        assert!(tail.contains("`@main`"));
+        assert!(tail.contains("`@worker`"));
+        assert!(tail.contains("[YOU]"));
+        assert!(tail.ends_with("</active_agents>"));
+
+        let empty_tail = format_active_agents_tail(&AgentPromptContext::default());
+        assert!(empty_tail.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_agent_system_prompt_respects_subagent_include_rules_flag() {
+        let root = std::env::temp_dir().join(format!("h2k_prompt_rules_{}", uuid::Uuid::new_v4()));
+        let rules_dir = root.join("config").join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(
+            rules_dir.join("always.md"),
+            "---\ntrigger: always_on\ndescription: Rule\n---\nINCLUDED_RULE_MARKER",
+        )
+        .unwrap();
+
+        let sub_without_rules =
+            make_test_chat("sub-fast", Some("root-1"), Some("fast"), false, "generating");
+        let prompt_without = build_agent_system_prompt(
+            Some(&root.join("config")),
+            None,
+            &root,
+            &AgentPromptContext {
+                self_chat: Some(&sub_without_rules),
+                parent_handle: Some("main"),
+                providers: &[],
+                teammates: &[],
+            },
+        );
+        assert!(!prompt_without.contains("<always_on_rules>"));
+        assert!(!prompt_without.contains("INCLUDED_RULE_MARKER"));
+        assert!(prompt_without.contains("<agent_network>"));
+
+        let sub_with_rules =
+            make_test_chat("sub-arch", Some("root-1"), Some("arch"), true, "generating");
+        let prompt_with = build_agent_system_prompt(
+            Some(&root.join("config")),
+            None,
+            &root,
+            &AgentPromptContext {
+                self_chat: Some(&sub_with_rules),
+                parent_handle: Some("main"),
+                providers: &[],
+                teammates: &[],
+            },
+        );
+        assert!(prompt_with.contains("<always_on_rules>"));
+        assert!(prompt_with.contains("INCLUDED_RULE_MARKER"));
+        assert!(prompt_with.contains("<agent_network>"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

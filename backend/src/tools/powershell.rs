@@ -1,12 +1,16 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -18,10 +22,204 @@ use crate::tools::job_object::{
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 300_000;
-const HEAD_CAP: usize = 32_768;
-const TAIL_CAP: usize = 32_768;
+const HEAD_CAP: usize = 128 * 1024;
+const TAIL_CAP: usize = 128 * 1024;
 const PIPE_READ_CHUNK_SIZE: usize = 8_192;
 const READER_DRAIN_TIMEOUT_MS: u64 = 500;
+const WARM_POOL_TARGET_SIZE: usize = 2;
+const WARM_READY_MARKER: &str = "__H2K_READY__";
+const WARM_BOOT_TIMEOUT_MS: u64 = 10_000;
+
+const WARM_BOOTSTRAP_SCRIPT: &str = "$ProgressPreference = 'SilentlyContinue'; \
+$utf8 = [System.Text.UTF8Encoding]::new($false); \
+[Console]::InputEncoding = $utf8; \
+[Console]::OutputEncoding = $utf8; \
+$OutputEncoding = $utf8; \
+$env:PYTHONIOENCODING = 'utf-8'; \
+$env:PYTHONUTF8 = '1'; \
+$null = [System.Convert]::FromBase64String('MQ=='); \
+& ([ScriptBlock]::Create('Set-Location -LiteralPath $PWD.Path')); \
+[Console]::Out.WriteLine('__H2K_READY__'); \
+[Console]::Out.Flush(); \
+$__h2k = [Console]::In.ReadLine(); \
+if ([string]::IsNullOrEmpty($__h2k)) { exit 0 }; \
+$__sep = $__h2k.IndexOf('|'); \
+$__cwd = $utf8.GetString([System.Convert]::FromBase64String($__h2k.Substring(0, $__sep))); \
+$__code = $utf8.GetString([System.Convert]::FromBase64String($__h2k.Substring($__sep + 1))); \
+[System.IO.Directory]::SetCurrentDirectory($__cwd); \
+Set-Location -LiteralPath $__cwd; \
+& ([ScriptBlock]::Create($__code))";
+
+struct WarmWorker {
+    job: WindowsJobObject,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: ChildStderr,
+}
+
+struct WarmPoolInner {
+    target_size: usize,
+    ready: Mutex<VecDeque<WarmWorker>>,
+    warming: AtomicUsize,
+}
+
+/// Maintains a small standby pool of pre-booted `powershell.exe` processes so `Powershell` tool calls avoid .NET cold-start latency.
+#[derive(Clone)]
+pub struct WarmPowershellPool {
+    inner: Arc<WarmPoolInner>,
+}
+
+impl Default for WarmPowershellPool {
+    fn default() -> Self {
+        Self::new(WARM_POOL_TARGET_SIZE)
+    }
+}
+
+impl WarmPowershellPool {
+    /// Creates a warm pool targeting `target_size` idle workers and starts background pre-warming immediately if inside a Tokio runtime.
+    pub fn new(target_size: usize) -> Self {
+        let pool = Self {
+            inner: Arc::new(WarmPoolInner {
+                target_size,
+                ready: Mutex::new(VecDeque::with_capacity(target_size)),
+                warming: AtomicUsize::new(0),
+            }),
+        };
+        pool.replenish();
+        pool
+    }
+
+    fn take_ready(&self) -> Option<WarmWorker> {
+        let mut candidate = None;
+        {
+            let mut guard = self.inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(mut worker) = guard.pop_front() {
+                if matches!(worker.child.try_wait(), Ok(None)) {
+                    candidate = Some(worker);
+                    break;
+                }
+                worker.job.terminate();
+            }
+        }
+        self.replenish();
+        candidate
+    }
+
+    fn replenish(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        loop {
+            let ready_len = self
+                .inner
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            let warming = self.inner.warming.load(Ordering::Acquire);
+            if ready_len + warming >= self.inner.target_size {
+                break;
+            }
+            if self
+                .inner
+                .warming
+                .compare_exchange(warming, warming + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            let inner = Arc::clone(&self.inner);
+            handle.spawn(async move {
+                let spawned = tokio::time::timeout(
+                    Duration::from_millis(WARM_BOOT_TIMEOUT_MS),
+                    spawn_warm_worker(),
+                )
+                .await;
+                inner.warming.fetch_sub(1, Ordering::AcqRel);
+
+                if let Ok(Ok(worker)) = spawned {
+                    let mut guard = inner.ready.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < inner.target_size {
+                        guard.push_back(worker);
+                    } else {
+                        worker.job.terminate();
+                    }
+                }
+            });
+        }
+    }
+}
+
+async fn spawn_warm_worker() -> Result<WarmWorker, String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        WARM_BOOTSTRAP_SCRIPT,
+    ])
+    .env("PYTHONIOENCODING", "utf-8")
+    .env("PYTHONUTF8", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let job = WindowsJobObject::new()
+        .map_err(|err| format!("Failed to create Windows job object: {err}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to spawn warm powershell.exe: {err}"))?;
+
+    #[cfg(windows)]
+    if let Some(raw_handle) = child.raw_handle() {
+        if let Err(err) = job.assign_process(raw_handle) {
+            let _ = child.start_kill();
+            return Err(format!("Failed to assign warm process to job object: {err}"));
+        }
+    }
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Missing warm powershell stdin".to_string())?;
+    let stdout_raw = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Missing warm powershell stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Missing warm powershell stderr".to_string())?;
+
+    let mut stdout = BufReader::new(stdout_raw);
+    let mut marker_line = String::new();
+    let n = stdout
+        .read_line(&mut marker_line)
+        .await
+        .map_err(|err| format!("Failed reading warm powershell readiness: {err}"))?;
+    if n == 0 || marker_line.trim() != WARM_READY_MARKER {
+        job.terminate();
+        return Err("Warm powershell exited before readiness marker".to_string());
+    }
+
+    Ok(WarmWorker {
+        job,
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
 
 struct HeadTailBuffer {
     head: Vec<u8>,
@@ -242,10 +440,21 @@ enum WaitOutcome {
 }
 
 /// Executes a PowerShell command inside a Windows Job Object with bounded output capture and cooperative cancellation.
+#[cfg(test)]
 pub async fn exec_powershell(
     default_cwd: &Path,
     args: &Value,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(String, bool), String> {
+    exec_powershell_with_pool(default_cwd, args, cancel_rx, None).await
+}
+
+/// Executes a PowerShell command using a pre-warmed worker from `pool` when available, falling back seamlessly to a fresh process.
+pub async fn exec_powershell_with_pool(
+    default_cwd: &Path,
+    args: &Value,
     mut cancel_rx: watch::Receiver<bool>,
+    pool: Option<&WarmPowershellPool>,
 ) -> Result<(String, bool), String> {
     if *cancel_rx.borrow() {
         return Err("[Stopped by user]".to_string());
@@ -258,6 +467,36 @@ pub async fn exec_powershell(
 
     if *cancel_rx.borrow() {
         return Err("[Stopped by user]".to_string());
+    }
+
+    if let Some(warm) = pool.and_then(WarmPowershellPool::take_ready) {
+        let mut worker = warm;
+        let cwd_b64 = base64::engine::general_purpose::STANDARD.encode(display_cwd.as_bytes());
+        let cmd_b64 = base64::engine::general_purpose::STANDARD.encode(command.as_bytes());
+        let payload = format!("{cwd_b64}|{cmd_b64}\n");
+
+        let start = Instant::now();
+        if worker.stdin.write_all(payload.as_bytes()).await.is_ok()
+            && worker.stdin.shutdown().await.is_ok()
+        {
+            drop(worker.stdin);
+            let output_buf = Arc::new(Mutex::new(HeadTailBuffer::new()));
+            let stdout_task = Some(spawn_pipe_reader(worker.stdout, Arc::clone(&output_buf)));
+            let stderr_task = Some(spawn_pipe_reader(worker.stderr, Arc::clone(&output_buf)));
+            return finish_powershell_execution(
+                worker.job,
+                worker.child,
+                stdout_task,
+                stderr_task,
+                output_buf,
+                start,
+                timeout_ms,
+                &display_cwd,
+                &mut cancel_rx,
+            )
+            .await;
+        }
+        worker.job.terminate();
     }
 
     let cmd_expr = build_powershell_command_expr(command);
@@ -308,9 +547,35 @@ pub async fn exec_powershell(
         .take()
         .map(|err| spawn_pipe_reader(err, Arc::clone(&output_buf)));
 
+    finish_powershell_execution(
+        job,
+        child,
+        stdout_task,
+        stderr_task,
+        output_buf,
+        start,
+        timeout_ms,
+        &display_cwd,
+        &mut cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_powershell_execution(
+    job: WindowsJobObject,
+    mut child: Child,
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+    output_buf: Arc<Mutex<HeadTailBuffer>>,
+    start: Instant,
+    timeout_ms: u64,
+    display_cwd: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(String, bool), String> {
     let wait_outcome = tokio::select! {
         biased;
-        _ = wait_for_cancel(&mut cancel_rx) => WaitOutcome::Cancelled,
+        _ = wait_for_cancel(cancel_rx) => WaitOutcome::Cancelled,
         _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => WaitOutcome::TimedOut,
         res = child.wait() => WaitOutcome::Exited(res),
     };
@@ -387,7 +652,7 @@ mod tests {
         assert_eq!(small.into_string(), "hello мир");
 
         let mut large = HeadTailBuffer::new();
-        let block = "Привет-мир-".repeat(10_000);
+        let block = "Привет-мир-".repeat(20_000);
         large.push(block.as_bytes());
         let rendered = large.into_string();
         assert!(rendered.contains("output truncated:"));
@@ -584,5 +849,52 @@ $text = -join ([char]0x041F, [char]0x0440, [char]0x0438, [char]0x0432, [char]0x0
         assert!(!out.contains("#< CLIXML"), "CLIXML leaked into output: {out}");
         assert!(out.contains("utf-8 utf-8"), "expected utf-8 stdio in python: {out}");
         assert!(out.contains("Привет"), "expected Cyrillic roundtrip: {out}");
+    }
+
+    #[tokio::test]
+    async fn warm_pool_reuses_prebooted_workers_with_cwd_and_utf8() {
+        let base = make_temp_dir("ps_warm_pool");
+        let nested = base.join("custom_cwd");
+        std::fs::create_dir_all(&nested).expect("create custom cwd");
+
+        let pool = WarmPowershellPool::new(2);
+        let wait_start = Instant::now();
+        loop {
+            let ready_count = pool
+                .inner
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if ready_count >= 1 {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "timed out waiting for warm powershell worker to become ready"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let (_tx, rx) = watch::channel(false);
+        let (out, is_error) = exec_powershell_with_pool(
+            &base,
+            &json!({
+                "command": "$cwd = (Get-Location).Path; Write-Output \"CWD=$cwd\"; Write-Output 'Привет-пул'; exit 7",
+                "cwd": "custom_cwd"
+            }),
+            rx,
+            Some(&pool),
+        )
+        .await
+        .expect("warm pool powershell execution");
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(is_error);
+        assert!(out.contains("Exit code: 7"), "output was: {out}");
+        assert!(out.contains("CWD="), "output was: {out}");
+        assert!(out.contains("custom_cwd"), "output was: {out}");
+        assert!(out.contains("Привет-пул"), "output was: {out}");
     }
 }

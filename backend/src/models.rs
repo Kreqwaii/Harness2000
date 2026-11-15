@@ -246,6 +246,8 @@ pub struct ChatSummary {
     pub read_only: bool,
     #[serde(default = "default_true")]
     pub can_spawn: bool,
+    #[serde(default = "default_true")]
+    pub include_rules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

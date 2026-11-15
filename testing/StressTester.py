@@ -2077,6 +2077,49 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"bin_err={bin_err_out!r} ranged={read_ranged_out!r}",
             )
 
+            # 9d-bis. Real-time per-tool SSE completion (fast Read_File must NOT wait on slow sibling Powershell)
+            rt_result_times: dict[str, float] = {}
+            rt_t0 = time.perf_counter()
+
+            def on_rt_sse(ev_name: str, ev_payload) -> None:
+                if ev_name == "tool_call_result" and isinstance(ev_payload, dict):
+                    cid = str(ev_payload.get("id", ""))
+                    if cid:
+                        rt_result_times[cid] = (time.perf_counter() - rt_t0) * 1000.0
+
+            p_rt_batch = "[CASE:RW_SCRIPT] " + json.dumps(
+                {
+                    "steps": [
+                        [
+                            {"name": "Read_File", "args": {"path": target_utf8_file}},
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Start-Sleep -Milliseconds 700; Write-Output 'slow_done'"},
+                            },
+                        ]
+                    ],
+                    "reply": "rt_batch_ok",
+                }
+            )
+            st_rt, _, err_rt = http_sse(
+                base_url,
+                f"/api/chats/{chat_proj_id}/send",
+                {"content": p_rt_batch, "reasoning": "off"},
+                on_event=on_rt_sse,
+            )
+            t_fast_read_ms = rt_result_times.get("call_rw_0_0", 99999.0)
+            t_slow_ps_ms = rt_result_times.get("call_rw_0_1", 0.0)
+            rt_lead_ms = t_slow_ps_ms - t_fast_read_ms
+            logger.check(
+                "fast Read_File emits tool_call_result immediately without waiting on slow parallel sibling",
+                st_rt == 200
+                and err_rt is None
+                and "call_rw_0_0" in rt_result_times
+                and "call_rw_0_1" in rt_result_times
+                and rt_lead_ms >= 350.0,
+                f"t_read_ms={t_fast_read_ms:.1f} t_ps_ms={t_slow_ps_ms:.1f} lead_ms={rt_lead_ms:.1f}",
+            )
+
             # 9e. Powershell Stop + Job Object Child Tree Termination
             logger.info("\n=== Powershell Stop & Job Object Child Tree Kill ===")
             _, chat_ps = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
@@ -3569,6 +3612,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                                         "role": "Lead system architect",
                                         "model": "mock-fast-v1",
                                         "reasoning": "low",
+                                        "include_rules": True,
                                         "wait": True,
                                         "task": "[CASE:RW_SCRIPT] " + json.dumps(architect_script),
                                     },
@@ -3596,15 +3640,67 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     }
                     main_spawn_out = str(sw_tool_res.get("call_rw_0_0", {}).get("result", ""))
 
-                    # Verify subagent system prompts inherited SWARM_GLOBAL_RULE_99 and <agent_network>
-                    sub_sys_prompts = [
+                    # Verify opt-in rule inheritance (include_rules=True on @architect, default False on @scout)
+                    # and <active_agents> placement in final user message rather than system prompt
+                    all_sw_sys_prompts = [
                         (r["body"].get("messages") or [{}])[0].get("content", "")
                         for r in sw_reqs
-                        if "Identity: You are subagent" in (r["body"].get("messages") or [{}])[0].get("content", "")
                     ]
-                    inherited_rules_ok = len(sub_sys_prompts) >= 2 and all(
-                        "SWARM_GLOBAL_RULE_99" in sp and "<agent_network>" in sp
-                        for sp in sub_sys_prompts
+                    arch_sys_prompts = [
+                        sp
+                        for sp in all_sw_sys_prompts
+                        if "Identity: You are subagent `@architect`" in sp
+                    ]
+                    scout_sys_prompts = [
+                        sp
+                        for sp in all_sw_sys_prompts
+                        if "Identity: You are subagent `@scout`" in sp
+                    ]
+                    arch_rules_ok = len(arch_sys_prompts) >= 1 and all(
+                        "SWARM_GLOBAL_RULE_99" in sp
+                        and "<always_on_rules>" in sp
+                        and "<agent_network>" in sp
+                        and sp.index("<always_on_rules>") < sp.index("<agent_network>")
+                        for sp in arch_sys_prompts
+                    )
+                    scout_no_rules_ok = len(scout_sys_prompts) >= 1 and all(
+                        "<agent_network>" in sp and "SWARM_GLOBAL_RULE_99" not in sp
+                        for sp in scout_sys_prompts
+                    )
+                    no_active_in_sys_ok = len(all_sw_sys_prompts) >= 3 and all(
+                        "Active agents in this session:" not in sp for sp in all_sw_sys_prompts
+                    )
+                    sub_user_tail_reqs = [
+                        r
+                        for r in sw_reqs
+                        if "Identity: You are subagent"
+                        in (r["body"].get("messages") or [{}])[0].get("content", "")
+                        and (r["body"].get("messages") or [{}])[-1].get("role") == "user"
+                    ]
+                    active_in_user_tail_ok = len(sub_user_tail_reqs) >= 2 and all(
+                        "<active_agents>" in str((r["body"].get("messages") or [{}])[-1].get("content", ""))
+                        and "</active_agents>"
+                        in str((r["body"].get("messages") or [{}])[-1].get("content", ""))
+                        and "Active agents in this session:"
+                        in str((r["body"].get("messages") or [{}])[-1].get("content", ""))[
+                            str((r["body"].get("messages") or [{}])[-1].get("content", "")).index(
+                                "<active_agents>"
+                            ) : str((r["body"].get("messages") or [{}])[-1].get("content", "")).index(
+                                "</active_agents>"
+                            )
+                        ]
+                        for r in sub_user_tail_reqs
+                    )
+                    inherited_rules_ok = (
+                        arch_rules_ok
+                        and scout_no_rules_ok
+                        and no_active_in_sys_ok
+                        and active_in_user_tail_ok
+                    )
+                    logger.check(
+                        "subagent include_rules opt-in ordering (<always_on_rules> before <agent_network>) and <active_agents> in user tail",
+                        inherited_rules_ok,
+                        f"arch_ok={arch_rules_ok} scout_ok={scout_no_rules_ok} no_sys_active={no_active_in_sys_ok} user_tail_active={active_in_user_tail_ok}",
                     )
 
                     code_sub_api, swarm_topo = http_json(

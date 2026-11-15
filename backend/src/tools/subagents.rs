@@ -244,6 +244,10 @@ pub async fn exec_spawn_subagent(
         .get("can_spawn")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let include_rules = args
+        .get("include_rules")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let allowed_tools = parse_optional_allowed_tools(args)?;
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
 
@@ -264,6 +268,7 @@ pub async fn exec_spawn_subagent(
             project_id: caller.project_id.clone(),
             read_only,
             can_spawn,
+            include_rules,
             allowed_tools,
             spawned_on_root_seq: origin_root_seq,
         },

@@ -26,6 +26,7 @@ pub(crate) struct ChatRow {
     pub agent_role: String,
     pub read_only: i64,
     pub can_spawn: i64,
+    pub include_rules: i64,
     pub allowed_tools_json: Option<String>,
     pub spawned_on_root_seq: Option<i64>,
     pub created_at: String,
@@ -33,7 +34,7 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, allowed_tools_json, spawned_on_root_seq, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -105,6 +106,7 @@ impl From<ChatRow> for ChatSummary {
             agent_role: row.agent_role,
             read_only: row.read_only != 0,
             can_spawn: row.can_spawn != 0,
+            include_rules: row.include_rules != 0,
             allowed_tools,
             spawned_on_root_seq: row.spawned_on_root_seq,
             created_at: row.created_at,
@@ -290,6 +292,7 @@ pub async fn create_chat(
         agent_role: String::new(),
         read_only: false,
         can_spawn: true,
+        include_rules: true,
         allowed_tools: None,
         spawned_on_root_seq: None,
         created_at: now.clone(),
