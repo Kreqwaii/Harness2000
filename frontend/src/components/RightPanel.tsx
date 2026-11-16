@@ -429,16 +429,6 @@ export const RightPanel = memo(function RightPanel({
                 </div>
               );
             })}
-
-            <button
-              type="button"
-              className={`right-panel-add-tab-btn${activeTab === null ? ' active' : ''}`}
-              onClick={onOpenLauncher}
-              title="Open Workspace menu"
-              aria-label="Open Workspace menu"
-            >
-              <Plus size={14} />
-            </button>
           </div>
         )}
 
@@ -452,6 +442,17 @@ export const RightPanel = memo(function RightPanel({
             >
               <Square size={10} fill="currentColor" />
               <span>Stop</span>
+            </button>
+          )}
+          {tabs.length > 0 && (
+            <button
+              type="button"
+              className={`icon-btn${activeTab === null ? ' active' : ''}`}
+              onClick={onOpenLauncher}
+              title="Open Workspace menu"
+              aria-label="Open Workspace menu"
+            >
+              <Plus size={15} />
             </button>
           )}
           <button
