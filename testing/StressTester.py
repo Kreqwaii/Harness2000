@@ -5675,20 +5675,38 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 crash_diag,
             )
 
-            # Проверка 3: Upstream proxy drop mid-turn after tool execution emits saved_message in SSE error and preserves progress in SQLite
-            _, chat_drop = http_json(base_url, "POST", "/api/chats", {})
+            # Проверка 3: Upstream proxy drop mid-turn after tool execution emits saved_message in SSE error, preserves progress in SQLite, and already reports status=idle inside the error SSE callback (even with Shadow-Git snapshot finalization)
+            _, chat_drop = http_json(base_url, "POST", "/api/chats", {"project_id": proj_id})
             chat_drop_id = chat_drop["id"]
             drop_spec = {
                 "step_thinking": "Analyzing before proxy drop.",
                 "step_content": "Running step 1 before proxy fails.",
-                "steps": [[{"name": "List_Agents", "args": {}}]],
+                "steps": [
+                    [
+                        {
+                            "name": "Powershell",
+                            "args": {"command": "Set-Content -Path 'drop_ckpt.txt' -Value 'ok'"},
+                        }
+                    ]
+                ],
                 "fail_on_round": 1,
             }
+            on_error_chat_status: list[str] = []
+
+            def on_drop_sse_event(ev_name: str, _ev_payload) -> None:
+                if ev_name == "error":
+                    _, immediate_detail = http_json(base_url, "GET", f"/api/chats/{chat_drop_id}")
+                    if isinstance(immediate_detail, dict):
+                        on_error_chat_status.append(
+                            str(immediate_detail.get("chat", {}).get("status", ""))
+                        )
+
             drop_sse_code, drop_sse_events, drop_sse_err = http_sse(
                 base_url,
                 f"/api/chats/{chat_drop_id}/send",
                 {"content": "[CASE:RW_SCRIPT] " + json.dumps(drop_spec)},
                 timeout=20.0,
+                on_event=on_drop_sse_event,
             )
             drop_err_events = [p for n, p in drop_sse_events if n == "error"]
             drop_err_saved = (
@@ -5701,25 +5719,125 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             drop_blocks = drop_asst_msgs[0].get("blocks", []) if drop_asst_msgs else []
             drop_has_completed_tool = any(
                 b.get("type") == "tool_call"
-                and b.get("name") == "List_Agents"
+                and b.get("name") == "Powershell"
                 and bool(b.get("result"))
                 and b.get("is_error") is False
                 for b in drop_blocks
             )
             logger.check(
-                "Upstream proxy drop mid-turn emits saved_message in SSE error and preserves completed tool blocks in SQLite",
+                "Upstream proxy drop mid-turn emits saved_message in SSE error, preserves completed tool blocks, and never leaks generating status on immediate GET /api/chats/:id",
                 drop_sse_code == 200
                 and drop_sse_err is None
                 and isinstance(drop_err_saved, dict)
                 and drop_err_saved.get("stopped") is True
+                and on_error_chat_status == ["idle"]
                 and len(drop_asst_msgs) == 1
                 and drop_asst_msgs[0].get("id") == drop_err_saved.get("id")
                 and "Analyzing before proxy drop." in (drop_asst_msgs[0].get("thinking") or "")
                 and "Running step 1 before proxy fails." in (drop_asst_msgs[0].get("content") or "")
                 and drop_has_completed_tool
                 and drop_detail.get("chat", {}).get("status") == "idle",
-                f"err_saved={bool(drop_err_saved)} asst_msgs={len(drop_asst_msgs)} tool_ok={drop_has_completed_tool}",
+                f"err_saved={bool(drop_err_saved)} immediate_status={on_error_chat_status} asst_msgs={len(drop_asst_msgs)} tool_ok={drop_has_completed_tool}",
             )
+
+            # Проверка 4: Localhost LLM proxy brief restart (os error 10061) mid-turn automatically retries connect and completes turn without losing state
+            restart_proxy_port = pick_free_port()
+            restart_proxy_state = MockProviderState(SECRET_API_KEY)
+            restart_srv_1 = ThreadingMockHTTPServer(
+                ("127.0.0.1", restart_proxy_port), MockOpenAIHandler, restart_proxy_state
+            )
+            restart_thr_1 = threading.Thread(target=restart_srv_1.serve_forever, daemon=True)
+            restart_thr_1.start()
+            restart_srv_2 = None
+            bounced_once = False
+            try:
+                _, rp_prov = http_json(
+                    base_url,
+                    "POST",
+                    "/api/providers",
+                    {
+                        "name": "RestartingLocalProxy",
+                        "base_url": f"http://127.0.0.1:{restart_proxy_port}/",
+                        "api_key": SECRET_API_KEY,
+                    },
+                )
+                rp_prov_id = rp_prov["id"]
+                http_json(
+                    base_url,
+                    "PUT",
+                    f"/api/providers/{rp_prov_id}/models",
+                    {"selected_models": ["mock-fast-v1"]},
+                )
+                _, chat_rp = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": rp_prov_id, "model": "mock-fast-v1"},
+                )
+                chat_rp_id = chat_rp["id"]
+
+                def bounce_local_proxy_on_tool(ev_name: str, _ev_payload) -> None:
+                    nonlocal bounced_once, restart_srv_2
+                    if ev_name == "tool_call_start" and not bounced_once:
+                        bounced_once = True
+
+                        def bring_back() -> None:
+                            nonlocal restart_srv_2
+                            restart_srv_1.shutdown()
+                            restart_srv_1.server_close()
+                            # Exceed Windows 2.0s loopback SYN timeout so attempt #1 hits real os error 10061.
+                            time.sleep(2.4)
+                            srv = ThreadingMockHTTPServer(
+                                ("127.0.0.1", restart_proxy_port),
+                                MockOpenAIHandler,
+                                restart_proxy_state,
+                            )
+                            restart_srv_2 = srv
+                            srv.serve_forever()
+
+                        threading.Thread(target=bring_back, daemon=True).start()
+
+                rp_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Start-Sleep -Milliseconds 150; Write-Output 'proxy-restarting'"},
+                            }
+                        ]
+                    ],
+                    "reply": "Survived local proxy restart.",
+                }
+                rp_code, rp_events, rp_err = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_rp_id}/send",
+                    {"content": "[CASE:RW_SCRIPT] " + json.dumps(rp_spec)},
+                    timeout=25.0,
+                    on_event=bounce_local_proxy_on_tool,
+                )
+                rp_done = [p for n, p in rp_events if n == "done"]
+                rp_errors = [p for n, p in rp_events if n == "error"]
+                _, rp_detail = http_json(base_url, "GET", f"/api/chats/{chat_rp_id}")
+                rp_asst = [m for m in rp_detail.get("messages", []) if m.get("role") == "assistant"]
+                logger.check(
+                    "Localhost LLM proxy restart (os error 10061) mid-turn retries TCP connect and completes turn seamlessly",
+                    rp_code == 200
+                    and rp_err is None
+                    and len(rp_errors) == 0
+                    and len(rp_done) == 1
+                    and len(rp_asst) == 1
+                    and "Survived local proxy restart." in (rp_asst[0].get("content") or ""),
+                    f"done={len(rp_done)} errors={rp_errors} asst={len(rp_asst)}",
+                )
+                http_json(base_url, "DELETE", f"/api/providers/{rp_prov_id}")
+            finally:
+                with contextlib.suppress(Exception):
+                    restart_srv_1.shutdown()
+                    restart_srv_1.server_close()
+                if restart_srv_2 is not None:
+                    with contextlib.suppress(Exception):
+                        restart_srv_2.shutdown()
+                        restart_srv_2.server_close()
 
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")

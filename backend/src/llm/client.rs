@@ -16,6 +16,35 @@ const MODELS_TIMEOUT_SECS: u64 = 15;
 const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
 const TITLE_MAX_CHARS: usize = 60;
+const LOCAL_PROXY_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 2500];
+
+fn is_local_proxy_url(url: &str) -> bool {
+    let after_scheme = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_retryable_local_proxy_send_error(err: &reqwest::Error) -> bool {
+    if err.is_connect() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("channel closed")
+        || msg.contains("connection closed before message completed")
+        || msg.contains("connection was forcibly closed")
+        || msg.contains("os error 10054")
+        || msg.contains("os error 10053")
+        || msg.contains("os error 10061")
+        || msg.contains("broken pipe")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawToolCall {
@@ -519,7 +548,7 @@ pub async fn stream_chat_with_tools_and_session(
     };
 
     let url = build_completions_url(&normalized);
-    let payload_bytes =
+    let mut payload_bytes =
         match build_chat_payload_with_tools(&model, reasoning, &messages, tools.as_deref()) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -548,35 +577,72 @@ pub async fn stream_chat_with_tools_and_session(
 
     let waiting_sent = Arc::new(AtomicBool::new(false));
     let body_len = payload_bytes.len();
-    let body = reqwest::Body::wrap_stream(RequestBodyStream::new(
-        payload_bytes,
-        tx.clone(),
-        waiting_sent.clone(),
-    ));
+    let allow_local_retry = is_local_proxy_url(&url);
+    let mut attempt: usize = 0;
 
-    let mut req_builder = http
-        .post(&url)
-        .bearer_auth(&api_key)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::CONTENT_LENGTH, body_len);
-    if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        req_builder = req_builder.header("X-Session-Id", sid);
-    }
+    let response = loop {
+        let attempt_payload = if allow_local_retry {
+            payload_bytes.clone()
+        } else {
+            std::mem::take(&mut payload_bytes)
+        };
+        let body = reqwest::Body::wrap_stream(RequestBodyStream::new(
+            attempt_payload,
+            tx.clone(),
+            waiting_sent.clone(),
+        ));
 
-    let response = tokio::select! {
-        biased;
-        _ = wait_for_cancel(&mut cancel_rx) => {
-            let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
-            return;
+        let mut req_builder = http
+            .post(&url)
+            .bearer_auth(&api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_LENGTH, body_len);
+        if let Some(sid) = session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            req_builder = req_builder.header("X-Session-Id", sid);
         }
-        res = req_builder.body(body).send() => {
-            match res {
-                Ok(resp) => resp,
-                Err(err) => {
-                    tracing::error!(error = %err, url = %url, "Chat completion request failed");
-                    let _ = tx.send(LlmStreamEvent::Failed(format!("Request failed: {err}"))).await;
-                    return;
+
+        let send_res = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                return;
+            }
+            res = req_builder.body(body).send() => res,
+        };
+
+        match send_res {
+            Ok(resp) => break resp,
+            Err(err) => {
+                if allow_local_retry
+                    && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len()
+                    && is_retryable_local_proxy_send_error(&err)
+                {
+                    let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        attempt = attempt,
+                        delay_ms = delay_ms,
+                        error = %err,
+                        url = %url,
+                        "Local LLM proxy unreachable during request send; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&mut cancel_rx) => {
+                            let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    if !allow_local_retry {
+                        unreachable!();
+                    }
+                    continue;
                 }
+
+                tracing::error!(error = %err, url = %url, "Chat completion request failed");
+                let _ = tx.send(LlmStreamEvent::Failed(format!("Request failed: {err}"))).await;
+                return;
             }
         }
     };

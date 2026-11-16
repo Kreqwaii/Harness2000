@@ -250,12 +250,22 @@ impl StageTracker {
 
 enum StepOutcome {
     Finished { stopped: bool },
-    Aborted,
+    Aborted {
+        error: String,
+        payload: serde_json::Value,
+    },
 }
 
 enum TurnRunResult {
-    Completed { stopped: bool, content: String },
-    Failed { error: String },
+    Completed {
+        stopped: bool,
+        content: String,
+        terminal_payload: serde_json::Value,
+    },
+    Failed {
+        error: String,
+        terminal_payload: serde_json::Value,
+    },
 }
 
 fn resolve_incoming_prompt(req: &SendMessageRequest) -> (String, String, Option<Vec<MessageSegment>>) {
@@ -634,6 +644,7 @@ pub fn handle_wakeup_batch(
                     }
                     resolve_turn_comm_on_abort(&state, &chat, &err.to_string());
                     tracing::error!(chat_id = %chat_id, error = %err, "Failed to persist wakeup message");
+                    drop(permit);
                     sink.finish_and_emit("error", &json!({ "message": err.to_string() }))
                         .await;
                     return;
@@ -1079,6 +1090,15 @@ async fn run_turn_stream(
             .await;
     }
 
+    let (terminal_event_name, terminal_payload) = match &outcome {
+        TurnRunResult::Completed {
+            terminal_payload, ..
+        } => ("done", terminal_payload.clone()),
+        TurnRunResult::Failed {
+            terminal_payload, ..
+        } => ("error", terminal_payload.clone()),
+    };
+
     let handing_off_to_steer = !permit.is_hard_stopped() && permit.has_waiting_handoff();
     let should_auto_delete = !handing_off_to_steer
         && chat.auto_delete_on_finish
@@ -1089,11 +1109,15 @@ async fn run_turn_stream(
         let comm = state.take_turn_comm(&chat_id);
         let self_handle = agent_handle_of(&chat);
         drop(permit);
+        sink.finish_and_emit(terminal_event_name, &terminal_payload)
+            .await;
 
         let _ = crate::api::chats::purge_chat_and_descendants(&state, &chat_id, true).await;
 
         match &outcome {
-            TurnRunResult::Completed { stopped, content } => {
+            TurnRunResult::Completed {
+                stopped, content, ..
+            } => {
                 for (waiter_id, senders) in comm.sync_waiters {
                     let explicit = comm
                         .explicit_replies_for_waiters
@@ -1144,7 +1168,7 @@ async fn run_turn_stream(
                     }
                 }
             }
-            TurnRunResult::Failed { error } => {
+            TurnRunResult::Failed { error, .. } => {
                 for senders in comm.sync_waiters.into_values() {
                     for shared_tx in senders {
                         if let Some(tx) = shared_tx
@@ -1167,12 +1191,18 @@ async fn run_turn_stream(
         return;
     }
 
-    if !handing_off_to_steer {
-        let comm = state.take_turn_comm(&chat_id);
+    let pending_comm = (!handing_off_to_steer).then(|| state.take_turn_comm(&chat_id));
+    drop(permit);
+    sink.finish_and_emit(terminal_event_name, &terminal_payload)
+        .await;
+
+    if let Some(comm) = pending_comm {
         let self_handle = agent_handle_of(&chat);
 
         match &outcome {
-            TurnRunResult::Completed { stopped, content } => {
+            TurnRunResult::Completed {
+                stopped, content, ..
+            } => {
                 for (waiter_id, senders) in comm.sync_waiters {
                     let explicit = comm
                         .explicit_replies_for_waiters
@@ -1238,7 +1268,7 @@ async fn run_turn_stream(
                     }
                 }
             }
-            TurnRunResult::Failed { error } => {
+            TurnRunResult::Failed { error, .. } => {
                 for senders in comm.sync_waiters.into_values() {
                     for shared_tx in senders {
                         if let Some(tx) = shared_tx
@@ -1260,7 +1290,6 @@ async fn run_turn_stream(
         }
     }
 
-    drop(permit);
     if !chat.is_root_chat() {
         let mut updated_sub = db::chats::get_chat(&state.db, &chat_id)
             .await
@@ -1308,12 +1337,10 @@ async fn run_turn_stream_inner(
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
             let err_str = err.to_string();
-            sink.finish_and_emit(
-                "error",
-                &json!({ "message": err_str, "timings": timings }),
-            )
-            .await;
-            return TurnRunResult::Failed { error: err_str };
+            return TurnRunResult::Failed {
+                terminal_payload: json!({ "message": err_str, "timings": timings }),
+                error: err_str,
+            };
         }
     };
 
@@ -1363,12 +1390,10 @@ async fn run_turn_stream_inner(
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
             tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
             let err_str = err.to_string();
-            sink.finish_and_emit(
-                "error",
-                &json!({ "message": err_str, "timings": timings }),
-            )
-            .await;
-            return TurnRunResult::Failed { error: err_str };
+            return TurnRunResult::Failed {
+                terminal_payload: json!({ "message": err_str, "timings": timings }),
+                error: err_str,
+            };
         }
     };
     if chat.is_side_chat {
@@ -1484,7 +1509,6 @@ async fn run_turn_stream_inner(
         let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
-        let mut abort_error: Option<String> = None;
 
         let step_outcome = loop {
             let event = tokio::select! {
@@ -1532,17 +1556,15 @@ async fn run_turn_stream_inner(
                     .await;
                 let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                 tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
-                sink.finish_and_emit(
-                    "error",
-                    &json!({
-                        "message": msg_err,
-                        "timings": timings,
-                        "saved_message": saved_message,
-                    }),
-                )
-                .await;
-                abort_error = Some(msg_err);
-                break StepOutcome::Aborted;
+                let payload = json!({
+                    "message": msg_err,
+                    "timings": timings,
+                    "saved_message": saved_message,
+                });
+                break StepOutcome::Aborted {
+                    error: msg_err,
+                    payload,
+                };
             };
 
             match stream_event {
@@ -1699,26 +1721,25 @@ async fn run_turn_stream_inner(
                         error = %err_msg,
                         "Chat turn failed"
                     );
-                    sink.finish_and_emit(
-                        "error",
-                        &json!({
-                            "message": err_msg,
-                            "timings": timings,
-                            "saved_message": saved_message,
-                        }),
-                    )
-                    .await;
-                    abort_error = Some(err_msg);
-                    break StepOutcome::Aborted;
+                    let payload = json!({
+                        "message": err_msg,
+                        "timings": timings,
+                        "saved_message": saved_message,
+                    });
+                    break StepOutcome::Aborted {
+                        error: err_msg,
+                        payload,
+                    };
                 }
             }
         };
 
         let mut stopped = match step_outcome {
             StepOutcome::Finished { stopped } => stopped,
-            StepOutcome::Aborted => {
+            StepOutcome::Aborted { error, payload } => {
                 return TurnRunResult::Failed {
-                    error: abort_error.unwrap_or_else(|| "Turn aborted".to_string()),
+                    error,
+                    terminal_payload: payload,
                 };
             }
         };
@@ -2032,16 +2053,15 @@ async fn run_turn_stream_inner(
                                         error = %err_str,
                                         "Failed to persist queued wakeup message"
                                     );
-                                    sink.finish_and_emit(
-                                        "error",
-                                        &json!({
-                                            "message": err_str,
-                                            "timings": timings,
-                                            "saved_message": saved_message,
-                                        }),
-                                    )
-                                    .await;
-                                    return TurnRunResult::Failed { error: err_str };
+                                    let payload = json!({
+                                        "message": err_str,
+                                        "timings": timings,
+                                        "saved_message": saved_message,
+                                    });
+                                    return TurnRunResult::Failed {
+                                        error: err_str,
+                                        terminal_payload: payload,
+                                    };
                                 }
                             }
                         }
@@ -2121,12 +2141,10 @@ async fn run_turn_stream_inner(
                             error = %err_str,
                             "Failed to persist assistant message"
                         );
-                        sink.finish_and_emit(
-                            "error",
-                            &json!({ "message": err_str, "timings": timings }),
-                        )
-                        .await;
-                        return TurnRunResult::Failed { error: err_str };
+                        return TurnRunResult::Failed {
+                            terminal_payload: json!({ "message": err_str, "timings": timings }),
+                            error: err_str,
+                        };
                     }
                 }
             } else {
@@ -2160,20 +2178,15 @@ async fn run_turn_stream_inner(
             "Completed chat turn"
         );
 
-        sink.finish_and_emit(
-            "done",
-            &json!({
+        return TurnRunResult::Completed {
+            stopped,
+            content: content_buf,
+            terminal_payload: json!({
                 "message": saved_message,
                 "timings": timings,
                 "stopped": stopped,
                 "title_pending": title_pending,
             }),
-        )
-        .await;
-
-        return TurnRunResult::Completed {
-            stopped,
-            content: content_buf,
         };
     }
 }
