@@ -567,6 +567,13 @@ export const Composer = memo(
       [commitSegmentsChange, getActiveOrSavedSelection, getChatStacks],
     );
 
+    const showBtwSlashHint =
+      draft.length === 1 &&
+      draft[0].type === 'text' &&
+      /^\/[a-z]*$/i.test(draft[0].text.trimStart()) &&
+      '/btw'.startsWith(draft[0].text.trimStart().toLowerCase()) &&
+      draft[0].text.trimStart().toLowerCase() !== '/btw';
+
     const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (event.nativeEvent.isComposing || isComposingRef.current) {
         return;
@@ -583,6 +590,13 @@ export const Composer = memo(
       if (mod && !event.altKey && keyLower === 'y') {
         event.preventDefault();
         handleUndoRedo(true);
+        return;
+      }
+
+      if (event.key === 'Tab' && showBtwSlashHint) {
+        event.preventDefault();
+        const completed: ComposerSegment[] = [{ type: 'text', text: '/btw ' }];
+        commitSegmentsChange(completed, 5, 5, true);
         return;
       }
 
@@ -869,10 +883,30 @@ export const Composer = memo(
 
     const placeholderText = !hasProviders
       ? 'Configure a provider in Settings to start chatting...'
-      : 'Ask anything';
+      : 'Ask anything (/btw for side chat)';
+
+    const applyBtwSlashCompletion = () => {
+      const completed: ComposerSegment[] = [{ type: 'text', text: '/btw ' }];
+      commitSegmentsChange(completed, 5, 5, true);
+      editorRef.current?.focus();
+    };
 
     return (
       <div className="composer-wrap">
+        {showBtwSlashHint && (
+          <div className="composer-slash-popover" role="listbox" aria-label="Slash commands">
+            <button
+              type="button"
+              className="composer-slash-item"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={applyBtwSlashCompletion}
+            >
+              <span className="composer-slash-cmd">/btw</span>
+              <span className="composer-slash-desc">Side Chat</span>
+            </button>
+          </div>
+        )}
+
         {inspectedQuote && (
           <div
             ref={quotePreviewRef}

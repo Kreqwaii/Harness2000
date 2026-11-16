@@ -26,13 +26,14 @@ use terminal::TerminalManager;
 
 const SUMMARY_MAX_CHARS: usize = 90;
 
-/// Swarm metadata injected into an agent's system prompt so it knows its identity, models, and teammates.
+/// Swarm metadata injected into an agent's system prompt so it knows its identity, models, teammates, and active external chats.
 #[derive(Default)]
 pub struct AgentPromptContext<'a> {
     pub self_chat: Option<&'a ChatSummary>,
     pub parent_handle: Option<&'a str>,
     pub providers: &'a [ProviderDto],
     pub teammates: &'a [ChatSummary],
+    pub external_chats: &'a [ChatSummary],
 }
 
 /// Execution context shared across all tool invocations within a chat turn.
@@ -439,12 +440,17 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     "allowed_tools": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional explicit list of tool names to grant (Send_Agent_Message and List_Agents are always kept enabled)."
+                        "description": "Optional explicit list of tool names to grant (Send_Agent_Message, List_Agents, and Read_Agent_Chat are always kept enabled)."
                     },
                     "wait": {
                         "type": "boolean",
                         "default": true,
                         "description": "When true (default), waits for the subagent's turn to finish and returns its output directly. Set false to run it asynchronously in the background (it can message you or teammates freely and wakes you when done)."
+                    },
+                    "delete": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, automatically deletes this subagent from the database and UI right after it finishes its turn and delivers its report (ideal for one-shot log, search, or build workers)."
                     }
                 },
                 "required": ["task"]
@@ -452,13 +458,13 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Send_Agent_Message",
-            "Send a direct message to any agent in this session ('main', parent, sibling, or child subagent) by @name or ID. Automatically wakes idle recipients.",
+            "Send a direct message to any agent in this session ('main', '@btw-1', or '@subagent') or to any other chat/agent by ID (short 8-char ID prefix or full ID). Automatically wakes idle recipients.",
             json!({
                 "type": "object",
                 "properties": {
                     "to": {
                         "type": "string",
-                        "description": "Target agent handle (e.g. 'main', 'reverser', '@reverser') or chat ID."
+                        "description": "Target agent handle in current session (e.g. 'main', '@reverser', '@btw-1') or target chat/agent ID (short 8-char ID prefix or full ID)."
                     },
                     "message": {
                         "type": "string",
@@ -475,10 +481,19 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "List_Agents",
-            "List all active agents in the current session ('@main' and all spawned subagents), their models, live statuses, lineage, and recent inter-agent messages.",
+            "List active agents in the current session plus all chats active right now or in the last hour. Pass all=true to list every chat and agent in the entire database.",
             json!({
                 "type": "object",
                 "properties": {
+                    "all": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, lists all chats, side chats, and subagents across the entire database (including inactive chats older than 1 hour)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filter by ID, title, or handle."
+                    },
                     "include_recent_messages": {
                         "type": "boolean",
                         "default": true,
@@ -488,19 +503,73 @@ pub fn openai_tool_definitions() -> Vec<Value> {
             }),
         ),
         tool_schema(
-            "Stop_Subagent",
-            "Stop an active subagent (and optionally its child subagents) by @name or ID.",
+            "Read_Agent_Chat",
+            "Read the message transcript of any other chat, '/btw' side chat, or subagent by ID (short 8-char ID prefix, full ID, or local @handle).",
             json!({
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Subagent handle or chat ID to stop."
+                        "description": "Target chat or agent ID (short 8-char ID prefix, full ID, or @handle in current session)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Number of most recent messages to return when start_seq/end_seq are omitted (default: 20)."
+                    },
+                    "start_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based starting message sequence number."
+                    },
+                    "end_seq": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based inclusive ending message sequence number."
+                    },
+                    "include_tool_results": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, includes truncated tool call outputs in addition to tool names and assistant text."
+                    }
+                },
+                "required": ["target"]
+            }),
+        ),
+        tool_schema(
+            "Stop_Subagent",
+            "Stop an active subagent or another chat by @name or ID (cannot stop yourself or your own parent/ancestor).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target @handle or chat ID (short 8-char ID prefix or full ID) to stop."
                     },
                     "cascade": {
                         "type": "boolean",
                         "default": true,
                         "description": "Also stop any child subagents spawned beneath the target (default: true)."
+                    }
+                },
+                "required": ["target"]
+            }),
+        ),
+        tool_schema(
+            "Delete_Subagent",
+            "Permanently delete a subagent that YOU spawned (stops it, kills its background terminals, and removes its DB record). Cannot delete main chats, '/btw' side chats, or subagents owned by other chats.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Handle (@name) or ID of a subagent spawned by you."
+                    },
+                    "cascade": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Also delete any child subagents spawned beneath the target (default: true)."
                     }
                 },
                 "required": ["target"]
@@ -515,11 +584,19 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
         return true;
     };
 
-    if matches!(tool_name, "Send_Agent_Message" | "List_Agents") {
+    if matches!(
+        tool_name,
+        "Send_Agent_Message" | "List_Agents" | "Read_Agent_Chat"
+    ) {
         return true;
     }
 
-    if !chat.can_spawn && matches!(tool_name, "Spawn_Subagent" | "Stop_Subagent") {
+    if !chat.can_spawn
+        && matches!(
+            tool_name,
+            "Spawn_Subagent" | "Stop_Subagent" | "Delete_Subagent"
+        )
+    {
         return false;
     }
 
@@ -668,7 +745,7 @@ pub fn build_agent_system_prompt(
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
-         - Subagents & swarm collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously in the background; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Any agent can message any other agent (`@main`, parent, peer, or child) via `Send_Agent_Message` (waking idle agents automatically) and inspect teammates via `List_Agents`.\n\
+         - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
@@ -695,18 +772,29 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
 
     if let Some(chat) = ctx.self_chat {
         let self_handle = agent_handle_of(chat);
-        if chat.parent_chat_id.is_none() {
+        if chat.is_root_chat() {
             prompt.push_str(&format!(
-                "Identity: You are `@main` (root orchestrator, id: `{}`, model: `{}`, reasoning: `{}`).\n",
+                "Identity: You are `@main` (root orchestrator, id: `{}`, short_id: `{}`, model: `{}`, reasoning: `{}`).\n",
                 chat.id,
+                chat.short_id(),
+                chat.model,
+                chat.reasoning.as_str()
+            ));
+        } else if chat.is_side_chat {
+            prompt.push_str(&format!(
+                "Identity: You are side chat `@{self_handle}` (id: `{}`, short_id: `{}`, branched from `@main` context snapshot, model: `{}`, reasoning: `{}`).\n\
+                 Side-chat behavior: Earlier messages come from the frozen `@main` snapshot for context; answer and act on the side-chat messages directly. You can coordinate with `@main` or any other chat by ID via `Send_Agent_Message` and `Read_Agent_Chat`.\n",
+                chat.id,
+                chat.short_id(),
                 chat.model,
                 chat.reasoning.as_str()
             ));
         } else {
             let parent = ctx.parent_handle.unwrap_or("main");
             prompt.push_str(&format!(
-                "Identity: You are subagent `@{self_handle}` (id: `{}`, spawned by `@{parent}`, model: `{}`, reasoning: `{}`).\n",
+                "Identity: You are subagent `@{self_handle}` (id: `{}`, short_id: `{}`, spawned by `@{parent}`, model: `{}`, reasoning: `{}`).\n",
                 chat.id,
+                chat.short_id(),
                 chat.model,
                 chat.reasoning.as_str()
             ));
@@ -723,7 +811,7 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
                 ));
             }
             prompt.push_str(
-                "Communication: You can talk directly to `@main`, your parent, or any other subagent using `Send_Agent_Message`. If the user writes to you directly in your side chat, answer them directly.\n",
+                "Communication: You can talk directly to `@main`, your parent, or any other chat/agent by ID using `Send_Agent_Message`, and inspect other chats with `Read_Agent_Chat`. If the user writes to you directly in your side chat, answer them directly.\n",
             );
         }
     }
@@ -746,33 +834,75 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
     prompt.push_str("</agent_network>");
 }
 
-/// Formats the live session agent roster for transient injection at the very tail of the request,
+/// Formats the live session agent roster plus globally active/recent chats for transient injection at the tail of the request,
 /// keeping the system prompt and historical messages byte-for-byte cache-stable across turns.
 pub fn format_active_agents_tail(ctx: &AgentPromptContext<'_>) -> Option<String> {
-    if ctx.teammates.is_empty() {
+    if ctx.teammates.is_empty() && ctx.external_chats.is_empty() {
         return None;
     }
 
-    let mut out = String::from("<active_agents>\nActive agents in this session:\n");
-    for mate in ctx.teammates {
-        let handle = agent_handle_of(mate);
-        let is_self = ctx.self_chat.is_some_and(|s| s.id == mate.id);
-        let role_preview = if mate.parent_chat_id.is_none() {
-            "root orchestrator".to_string()
-        } else if mate.agent_role.trim().is_empty() {
-            "subagent".to_string()
-        } else {
-            mate.agent_role.trim().chars().take(72).collect()
-        };
-        out.push_str(&format!(
-            "- `@{handle}` (id: `{}`, model: `{}`, status: `{}`, role: {}){}\n",
-            mate.id,
-            mate.model,
-            mate.status,
-            role_preview,
-            if is_self { " [YOU]" } else { "" }
-        ));
+    let mut out = String::from("<active_agents>\n");
+    if !ctx.teammates.is_empty() {
+        out.push_str("Active agents in this session:\n");
+        for mate in ctx.teammates {
+            let handle = agent_handle_of(mate);
+            let is_self = ctx.self_chat.is_some_and(|s| s.id == mate.id);
+            let role_preview = if mate.is_root_chat() {
+                "root orchestrator".to_string()
+            } else if mate.is_side_chat {
+                if mate.title.trim().is_empty() {
+                    "side chat".to_string()
+                } else {
+                    let t: String = mate.title.trim().chars().take(60).collect();
+                    format!("side chat \"{t}\"")
+                }
+            } else if mate.agent_role.trim().is_empty() {
+                "subagent".to_string()
+            } else {
+                mate.agent_role.trim().chars().take(72).collect()
+            };
+            out.push_str(&format!(
+                "- `@{handle}` (id: `{}`, model: `{}`, status: `{}`, role: {}){}\n",
+                mate.id,
+                mate.model,
+                mate.status,
+                role_preview,
+                if is_self { " [YOU]" } else { "" }
+            ));
+        }
     }
+
+    if !ctx.external_chats.is_empty() {
+        if !ctx.teammates.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Other active/recent chats (last 1h — address by ID via Send_Agent_Message / Read_Agent_Chat):\n");
+        for ext in ctx.external_chats {
+            let kind = if ext.is_root_chat() {
+                "main chat".to_string()
+            } else if ext.is_side_chat {
+                format!("side chat @{}", agent_handle_of(ext))
+            } else {
+                format!("subagent @{}", agent_handle_of(ext))
+            };
+            let title_label: String = if ext.title.trim().is_empty() {
+                "(untitled)".to_string()
+            } else {
+                ext.title.trim().chars().take(72).collect()
+            };
+            out.push_str(&format!(
+                "- id: `{}` (full_id: `{}`, kind: {}, title: \"{}\", model: `{}`, status: `{}`, updated: `{}`)\n",
+                ext.short_id(),
+                ext.id,
+                kind,
+                title_label,
+                ext.model,
+                ext.status,
+                ext.updated_at
+            ));
+        }
+    }
+
     out.push_str("</active_agents>");
     Some(out)
 }
@@ -972,8 +1102,27 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 truncate_chars(&format!("-> @{to}: {preview}"), SUMMARY_MAX_CHARS)
             }
         }
-        "List_Agents" => "session swarm".to_string(),
-        "Stop_Subagent" => {
+        "List_Agents" => {
+            if args.get("all").and_then(Value::as_bool) == Some(true) {
+                "all chats".to_string()
+            } else {
+                "active network".to_string()
+            }
+        }
+        "Read_Agent_Chat" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            if target.is_empty() {
+                String::new()
+            } else {
+                format!("chat {target}")
+            }
+        }
+        "Stop_Subagent" | "Delete_Subagent" => {
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
@@ -1188,10 +1337,22 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
             None => ("Subagent runtime state is unavailable".to_string(), true),
         },
+        "Read_Agent_Chat" => match ctx.state {
+            Some(app_state) => result_to_outcome(
+                subagents::exec_read_agent_chat(app_state, ctx.chat_id, &args).await,
+            ),
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
         "Stop_Subagent" => match ctx.state {
             Some(app_state) => {
                 result_to_outcome(subagents::exec_stop_subagent(app_state, ctx.chat_id, &args).await)
             }
+            None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        "Delete_Subagent" => match ctx.state {
+            Some(app_state) => result_to_outcome(
+                subagents::exec_delete_subagent(app_state, ctx.chat_id, &args).await,
+            ),
             None => ("Subagent runtime state is unavailable".to_string(), true),
         },
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
@@ -1294,7 +1455,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 18);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1318,7 +1479,9 @@ mod tests {
                 "Spawn_Subagent",
                 "Send_Agent_Message",
                 "List_Agents",
+                "Read_Agent_Chat",
                 "Stop_Subagent",
+                "Delete_Subagent",
             ]
         );
 
@@ -1371,11 +1534,17 @@ mod tests {
             json!(false)
         );
         assert_eq!(
+            defs[12]["function"]["parameters"]["properties"]["delete"]["default"],
+            json!(false)
+        );
+        assert_eq!(
             defs[13]["function"]["parameters"]["required"],
             json!(["to", "message"])
         );
         assert!(defs[14]["function"]["parameters"].get("required").is_none());
         assert_eq!(defs[15]["function"]["parameters"]["required"], json!(["target"]));
+        assert_eq!(defs[16]["function"]["parameters"]["required"], json!(["target"]));
+        assert_eq!(defs[17]["function"]["parameters"]["required"], json!(["target"]));
     }
 
     #[test]
@@ -1403,6 +1572,8 @@ mod tests {
                 "Ask_Choice".to_string(),
             ]),
             spawned_on_root_seq: Some(1),
+            is_side_chat: false,
+            auto_delete_on_finish: false,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1414,8 +1585,17 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["Read_File", "Send_Agent_Message", "List_Agents"]
+            vec![
+                "Read_File",
+                "Send_Agent_Message",
+                "List_Agents",
+                "Read_Agent_Chat"
+            ]
         );
+        assert!(!is_tool_permitted_for_chat(
+            Some(&restricted),
+            "Delete_Subagent"
+        ));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Move_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Delete_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Ask_Choice"));
@@ -1671,6 +1851,8 @@ mod tests {
             include_rules,
             allowed_tools: None,
             spawned_on_root_seq: parent_chat_id.map(|_| 1),
+            is_side_chat: false,
+            auto_delete_on_finish: false,
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -1695,6 +1877,7 @@ mod tests {
             parent_handle: None,
             providers: &[],
             teammates: &teammates,
+            external_chats: &[],
         };
 
         let prompt = build_agent_system_prompt(Some(&root.join("config")), None, &root, &agent_ctx);
@@ -1748,6 +1931,7 @@ mod tests {
                 parent_handle: Some("main"),
                 providers: &[],
                 teammates: &[],
+                external_chats: &[],
             },
         );
         assert!(!prompt_without.contains("<always_on_rules>"));
@@ -1765,6 +1949,7 @@ mod tests {
                 parent_handle: Some("main"),
                 providers: &[],
                 teammates: &[],
+                external_chats: &[],
             },
         );
         assert!(prompt_with.contains("<always_on_rules>"));

@@ -4,9 +4,9 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::db::chats::{ChatRow, CHAT_SELECT_COLUMNS};
+use crate::db::chats::{get_chat_snapshot_messages, list_messages, ChatRow, CHAT_SELECT_COLUMNS};
 use crate::error::AppError;
-use crate::models::{AgentMessageDto, ChatSummary, ReasoningLevel};
+use crate::models::{AgentMessageDto, ChatSummary, CreateSideChatRequest, ReasoningLevel};
 
 const MAX_AGENT_NAME_CHARS: usize = 36;
 
@@ -25,6 +25,7 @@ pub struct CreateSubagentParams {
     pub include_rules: bool,
     pub allowed_tools: Option<Vec<String>>,
     pub spawned_on_root_seq: Option<i64>,
+    pub auto_delete_on_finish: bool,
 }
 
 /// Computed rollback plan across all subagents belonging to a root chat when rewinding to `target_root_seq`.
@@ -72,9 +73,9 @@ pub fn root_id_of(chat: &ChatSummary) -> &str {
     chat.root_chat_id.as_deref().unwrap_or(&chat.id)
 }
 
-/// Returns the display handle (without leading `@`) for any chat in a swarm (`"main"` for root).
+/// Returns the display handle (without leading `@`) for any chat in a swarm (`"main"` for a root chat).
 pub fn agent_handle_of(chat: &ChatSummary) -> String {
-    if chat.parent_chat_id.is_none() {
+    if chat.is_root_chat() {
         return "main".to_string();
     }
     chat.agent_name
@@ -152,7 +153,9 @@ pub async fn create_subagent(
     let mut tx = pool.begin().await?;
 
     // Acquire WAL write lock first against the root chat to serialize concurrent handle allocation.
-    let root_exists = sqlx::query("UPDATE chats SET updated_at = updated_at WHERE id = ? AND parent_chat_id IS NULL")
+    let root_exists = sqlx::query(
+        "UPDATE chats SET updated_at = updated_at WHERE id = ? AND parent_chat_id IS NULL AND is_side_chat = 0",
+    )
         .bind(&params.root_chat_id)
         .execute(&mut *tx)
         .await?;
@@ -227,8 +230,8 @@ pub async fn create_subagent(
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -245,6 +248,7 @@ pub async fn create_subagent(
     .bind(if params.include_rules { 1_i64 } else { 0_i64 })
     .bind(&allowed_tools_json)
     .bind(params.spawned_on_root_seq)
+    .bind(if params.auto_delete_on_finish { 1_i64 } else { 0_i64 })
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -269,13 +273,167 @@ pub async fn create_subagent(
         include_rules: params.include_rules,
         allowed_tools: cleaned_tools,
         spawned_on_root_seq: params.spawned_on_root_seq,
+        is_side_chat: false,
+        auto_delete_on_finish: params.auto_delete_on_finish,
         created_at: now.clone(),
         updated_at: now,
     })
 }
 
-/// Lists all subagent chats belonging to `root_chat_id` ordered by creation order.
+/// Branches a new `/btw` side chat off `source_chat_id`, freezing a snapshot of its context at creation time.
+pub async fn create_side_chat(
+    pool: &SqlitePool,
+    source_chat_id: &str,
+    req: &CreateSideChatRequest,
+) -> Result<ChatSummary, AppError> {
+    let source = crate::db::chats::get_chat(pool, source_chat_id).await?;
+    let root_chat_id = root_id_of(&source).to_string();
+
+    let mut full_snapshot = get_chat_snapshot_messages(pool, &source.id).await?;
+    let source_messages = list_messages(pool, &source.id).await?;
+    full_snapshot.extend(source_messages);
+    let snapshot_json = serde_json::to_string(&full_snapshot)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize side chat snapshot: {e}")))?;
+
+    let mut tx = pool.begin().await?;
+
+    let root_exists = sqlx::query(
+        "UPDATE chats SET updated_at = updated_at WHERE id = ? AND parent_chat_id IS NULL AND is_side_chat = 0",
+    )
+    .bind(&root_chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if root_exists.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!(
+            "Root chat '{root_chat_id}' not found"
+        )));
+    }
+
+    let existing_names: Vec<String> = sqlx::query_scalar(
+        "SELECT agent_name FROM chats WHERE root_chat_id = ? AND agent_name IS NOT NULL",
+    )
+    .bind(&root_chat_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let existing_lower: HashSet<String> = existing_names
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut idx = 1_usize;
+    let agent_name = loop {
+        let candidate = format!("btw-{idx}");
+        if !existing_lower.contains(&candidate) {
+            break candidate;
+        }
+        idx += 1;
+    };
+
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let provider_id = req
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| source.provider_id.clone());
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| source.model.clone());
+    let reasoning = req.reasoning.unwrap_or(source.reasoning);
+    let project_id = source.project_id.clone();
+
+    sqlx::query(
+        "INSERT INTO chats
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, created_at, updated_at)
+         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, NULL, NULL, 1, 0, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&provider_id)
+    .bind(&model)
+    .bind(reasoning.as_str())
+    .bind(&project_id)
+    .bind(&root_chat_id)
+    .bind(&agent_name)
+    .bind(&snapshot_json)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(ChatSummary {
+        id,
+        title: String::new(),
+        provider_id,
+        model,
+        reasoning,
+        project_id,
+        status: "idle".to_string(),
+        root_chat_id: Some(root_chat_id),
+        parent_chat_id: None,
+        agent_name: Some(agent_name),
+        agent_role: String::new(),
+        read_only: false,
+        can_spawn: true,
+        include_rules: true,
+        allowed_tools: None,
+        spawned_on_root_seq: None,
+        is_side_chat: true,
+        auto_delete_on_finish: false,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+/// Lists all subagent chats belonging to `root_chat_id` ordered by creation order (excludes `/btw` side chats).
 pub async fn list_swarm_subagents(
+    pool: &SqlitePool,
+    root_chat_id: &str,
+) -> Result<Vec<ChatSummary>, AppError> {
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
+         FROM chats
+         WHERE root_chat_id = ? AND is_side_chat = 0
+         ORDER BY created_at ASC, rowid ASC"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query)
+        .bind(root_chat_id)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
+/// Lists all `/btw` side chats belonging to `root_chat_id` ordered by creation order.
+pub async fn list_side_chats(
+    pool: &SqlitePool,
+    root_chat_id: &str,
+) -> Result<Vec<ChatSummary>, AppError> {
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
+         FROM chats
+         WHERE root_chat_id = ? AND is_side_chat = 1
+         ORDER BY created_at ASC, rowid ASC"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query)
+        .bind(root_chat_id)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
+/// Lists all peers (both subagents and `/btw` side chats) belonging to `root_chat_id`.
+pub async fn list_root_session_peers(
     pool: &SqlitePool,
     root_chat_id: &str,
 ) -> Result<Vec<ChatSummary>, AppError> {
@@ -293,7 +451,8 @@ pub async fn list_swarm_subagents(
     Ok(rows.into_iter().map(ChatSummary::from).collect())
 }
 
-/// Returns `target_chat_id` followed by all transitive descendant subagent IDs beneath it.
+/// Returns `target_chat_id` followed by all transitive `parent_chat_id` descendant subagent IDs beneath it.
+/// Side chats (`parent_chat_id = NULL`) are isolated from the main chat's stop/rewind tree.
 pub async fn list_subtree_chat_ids(
     pool: &SqlitePool,
     target_chat_id: &str,
@@ -301,15 +460,6 @@ pub async fn list_subtree_chat_ids(
     let target = crate::db::chats::get_chat(pool, target_chat_id).await?;
     let root_id = root_id_of(&target);
     let subagents = list_swarm_subagents(pool, root_id).await?;
-
-    if target.parent_chat_id.is_none() {
-        let mut all = Vec::with_capacity(1 + subagents.len());
-        all.push(target.id);
-        for sub in subagents {
-            all.push(sub.id);
-        }
-        return Ok(all);
-    }
 
     let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
     for sub in subagents {
@@ -333,7 +483,56 @@ pub async fn list_subtree_chat_ids(
     Ok(result)
 }
 
-/// Resolves an agent handle (`"main"`, `"@reverser"`, `"reverser"`) or exact `chat_id` within `root_chat_id`.
+/// Returns all chat IDs that will be removed from SQLite when deleting `target_chat_id`
+/// (for a main root chat, includes all its side chats and subagents due to `ON DELETE CASCADE`).
+pub async fn list_delete_chat_ids(
+    pool: &SqlitePool,
+    target_chat_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let target = crate::db::chats::get_chat(pool, target_chat_id).await?;
+    if target.is_root_chat() {
+        let peers = list_root_session_peers(pool, &target.id).await?;
+        let mut all = Vec::with_capacity(1 + peers.len());
+        all.push(target.id);
+        for p in peers {
+            all.push(p.id);
+        }
+        return Ok(all);
+    }
+    list_subtree_chat_ids(pool, target_chat_id).await
+}
+
+/// Returns true iff `target_chat_id` is a strict `parent_chat_id` descendant spawned beneath `ancestor_chat_id`.
+pub async fn is_strict_spawned_descendant(
+    pool: &SqlitePool,
+    ancestor_chat_id: &str,
+    target_chat_id: &str,
+) -> Result<bool, AppError> {
+    if ancestor_chat_id == target_chat_id {
+        return Ok(false);
+    }
+    let mut cur_id = target_chat_id.to_string();
+    let mut visited = HashSet::new();
+    while visited.insert(cur_id.clone()) {
+        let parent_opt: Option<String> =
+            sqlx::query_scalar("SELECT parent_chat_id FROM chats WHERE id = ?")
+                .bind(&cur_id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        let Some(parent_id) = parent_opt else {
+            return Ok(false);
+        };
+        if parent_id == ancestor_chat_id {
+            return Ok(true);
+        }
+        cur_id = parent_id;
+    }
+    Ok(false)
+}
+
+/// Resolves an agent handle (`"main"`, `"@reverser"`, `"@btw-1"`) within `root_chat_id`.
+#[cfg(test)]
 pub async fn resolve_agent_in_swarm(
     pool: &SqlitePool,
     root_chat_id: &str,
@@ -353,11 +552,11 @@ pub async fn resolve_agent_in_swarm(
         return crate::db::chats::get_chat(pool, root_chat_id).await;
     }
 
-    let subagents = list_swarm_subagents(pool, root_chat_id).await?;
-    if let Some(by_id) = subagents.iter().find(|s| s.id == raw || s.id == stripped) {
+    let peers = list_root_session_peers(pool, root_chat_id).await?;
+    if let Some(by_id) = peers.iter().find(|s| s.id == raw || s.id == stripped) {
         return Ok(by_id.clone());
     }
-    if let Some(by_name) = subagents.into_iter().find(|s| {
+    if let Some(by_name) = peers.into_iter().find(|s| {
         s.agent_name
             .as_deref()
             .is_some_and(|n| n.eq_ignore_ascii_case(stripped))
@@ -370,12 +569,154 @@ pub async fn resolve_agent_in_swarm(
     )))
 }
 
+/// Resolves any agent or chat globally: local session handle (`@main`, `@scout`, `@btw-1`), exact UUID, or unique short ID prefix (`>= 4` hex chars).
+pub async fn resolve_agent_global(
+    pool: &SqlitePool,
+    caller_root_chat_id: &str,
+    target_query: &str,
+) -> Result<ChatSummary, AppError> {
+    let raw = target_query.trim();
+    if raw.is_empty() {
+        return Err(AppError::BadRequest(
+            "Target chat/agent id cannot be empty".to_string(),
+        ));
+    }
+
+    let stripped = raw.trim_start_matches(['@', '#']).trim();
+    let lower = stripped.to_ascii_lowercase();
+
+    if matches!(lower.as_str(), "main" | "root" | "orchestrator") || stripped == caller_root_chat_id
+    {
+        return crate::db::chats::get_chat(pool, caller_root_chat_id).await;
+    }
+
+    // 1. Exact UUID match across all chats.
+    let exact_query = format!("SELECT {CHAT_SELECT_COLUMNS} FROM chats WHERE id = ? OR id = ? LIMIT 1");
+    if let Some(row) = sqlx::query_as::<_, ChatRow>(&exact_query)
+        .bind(raw)
+        .bind(stripped)
+        .fetch_optional(pool)
+        .await?
+    {
+        return Ok(ChatSummary::from(row));
+    }
+
+    // 2. Local session @handle match (own subagents and own @btw-N side chats).
+    let peers = list_root_session_peers(pool, caller_root_chat_id).await?;
+    if let Some(by_name) = peers.into_iter().find(|s| {
+        s.agent_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(stripped))
+    }) {
+        return Ok(by_name);
+    }
+
+    // 3. Unique short ID prefix match across all chats (strictly ID-based, min 4 hex/hyphen chars).
+    let is_id_prefix = stripped.len() >= 4
+        && stripped
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    if is_id_prefix {
+        let like_pattern = format!("{lower}%");
+        let prefix_query = format!(
+            "SELECT {CHAT_SELECT_COLUMNS} FROM chats WHERE LOWER(id) LIKE ? ORDER BY updated_at DESC LIMIT 5"
+        );
+        let matches = sqlx::query_as::<_, ChatRow>(&prefix_query)
+            .bind(&like_pattern)
+            .fetch_all(pool)
+            .await?;
+
+        if matches.len() == 1 {
+            return Ok(ChatSummary::from(matches.into_iter().next().unwrap()));
+        }
+        if matches.len() > 1 {
+            let ids = matches
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(AppError::BadRequest(format!(
+                "Ambiguous short ID prefix '{stripped}' matched multiple chats: [{ids}]. Pass a longer ID prefix."
+            )));
+        }
+    }
+
+    Err(AppError::NotFound(format!(
+        "Agent or chat '{raw}' not found. Address other chats by their ID (short 8-char prefix or full ID) from <active_agents> or List_Agents."
+    )))
+}
+
+/// Lists all chats/agents across the entire workspace that were active since `since_rfc3339` or have `status = 'generating'`.
+pub async fn list_recent_or_generating_chats(
+    pool: &SqlitePool,
+    since_rfc3339: &str,
+) -> Result<Vec<ChatSummary>, AppError> {
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
+         FROM chats
+         WHERE status = 'generating' OR updated_at >= ?
+         ORDER BY updated_at DESC, created_at DESC"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query)
+        .bind(since_rfc3339)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
+/// Lists all chats, side chats, and subagents in the database (optionally filtered by substring `search` on id, title, or handle).
+pub async fn list_all_chats_global(
+    pool: &SqlitePool,
+    search: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ChatSummary>, AppError> {
+    let capped = limit.clamp(1, 500) as i64;
+    let trimmed = search.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(q) = trimmed {
+        let pattern = format!("%{}%", q.to_ascii_lowercase());
+        let query = format!(
+            "SELECT {CHAT_SELECT_COLUMNS}
+             FROM chats
+             WHERE LOWER(id) LIKE ? OR LOWER(title) LIKE ? OR LOWER(COALESCE(agent_name, '')) LIKE ?
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?"
+        );
+        let rows = sqlx::query_as::<_, ChatRow>(&query)
+            .bind(&pattern)
+            .bind(&pattern)
+            .bind(&pattern)
+            .bind(capped)
+            .fetch_all(pool)
+            .await?;
+        return Ok(rows.into_iter().map(ChatSummary::from).collect());
+    }
+
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
+         FROM chats
+         ORDER BY updated_at DESC, created_at DESC
+         LIMIT ?"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query)
+        .bind(capped)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
 /// Resolves the active `origin_root_seq` for outgoing spawns/messages originating from `chat`.
+/// Side chats (`is_side_chat`) and subagents spawned beneath side chats always return `None` so main-chat Rewind never touches them.
 pub async fn resolve_current_origin_root_seq(
     pool: &SqlitePool,
     chat: &ChatSummary,
 ) -> Result<Option<i64>, AppError> {
-    if chat.parent_chat_id.is_none() {
+    if chat.is_side_chat {
+        return Ok(None);
+    }
+    if chat.is_root_chat() {
         let seq: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(seq) FROM messages WHERE chat_id = ? AND role = 'user' AND wakeup_source IS NULL",
         )
@@ -383,6 +724,12 @@ pub async fn resolve_current_origin_root_seq(
         .fetch_one(pool)
         .await?;
         return Ok(seq);
+    }
+
+    if let Some(ref root_id) = chat.root_chat_id {
+        if !is_strict_spawned_descendant(pool, root_id, &chat.id).await? {
+            return Ok(None);
+        }
     }
 
     let latest_msg_origin: Option<i64> = sqlx::query_scalar(
@@ -475,12 +822,21 @@ pub async fn list_agent_messages(
 }
 
 /// Computes which subagents must be deleted vs partially rewound when `root_chat_id` rewinds to `target_root_seq`.
+/// Side chats and any subagents spawned beneath side chats are excluded from main-chat rewind.
 pub async fn plan_swarm_rewind(
     pool: &SqlitePool,
     root_chat_id: &str,
     target_root_seq: i64,
 ) -> Result<SwarmRewindPlan, AppError> {
-    let subagents = list_swarm_subagents(pool, root_chat_id).await?;
+    let root_subtree_ids: HashSet<String> = list_subtree_chat_ids(pool, root_chat_id)
+        .await?
+        .into_iter()
+        .collect();
+    let subagents: Vec<ChatSummary> = list_swarm_subagents(pool, root_chat_id)
+        .await?
+        .into_iter()
+        .filter(|s| root_subtree_ids.contains(&s.id))
+        .collect();
     if subagents.is_empty() {
         return Ok(SwarmRewindPlan::default());
     }
@@ -657,6 +1013,7 @@ mod tests {
                 include_rules: false,
                 allowed_tools: Some(vec!["Read_File".to_string(), "Grep".to_string()]),
                 spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
             },
         )
         .await
@@ -683,6 +1040,7 @@ mod tests {
                 include_rules: true,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
             },
         )
         .await
@@ -706,6 +1064,7 @@ mod tests {
                 include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
             },
         )
         .await
@@ -765,6 +1124,7 @@ mod tests {
                 include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
             },
         )
         .await
@@ -812,6 +1172,7 @@ mod tests {
                 include_rules: false,
                 allowed_tools: None,
                 spawned_on_root_seq: Some(3),
+                auto_delete_on_finish: false,
             },
         )
         .await
@@ -843,5 +1204,85 @@ mod tests {
         let edges = list_agent_messages(&pool, &root.id).await.unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].content, "task 1");
+    }
+
+    #[tokio::test]
+    async fn side_chats_snapshot_context_stay_isolated_from_rewind_and_resolve_by_short_id() {
+        let pool = setup_test_pool().await;
+        let root = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::High, None)
+            .await
+            .expect("root");
+        let other_root = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Low, None)
+            .await
+            .expect("other_root");
+
+        insert_message_with_origin(&pool, &root.id, "user", "", "Main turn 1", None, None, None, None, false)
+            .await
+            .unwrap();
+        insert_message_with_origin(&pool, &root.id, "assistant", "", "Main reply 1", None, None, None, None, false)
+            .await
+            .unwrap();
+
+        let btw1 = create_side_chat(&pool, &root.id, &CreateSideChatRequest::default())
+            .await
+            .expect("create btw1");
+        assert!(btw1.is_side_chat);
+        assert!(!btw1.is_root_chat());
+        assert_eq!(btw1.agent_name.as_deref(), Some("btw-1"));
+        assert_eq!(btw1.title, "");
+
+        let snap = get_chat_snapshot_messages(&pool, &btw1.id).await.unwrap();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].content, "Main turn 1");
+
+        insert_message_with_origin(&pool, &btw1.id, "user", "", "Side question", None, None, None, None, false)
+            .await
+            .unwrap();
+
+        let btw_child = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: btw1.id.clone(),
+                requested_name: Some("helper".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: None,
+                read_only: true,
+                can_spawn: false,
+                include_rules: false,
+                allowed_tools: None,
+                spawned_on_root_seq: None,
+                auto_delete_on_finish: true,
+            },
+        )
+        .await
+        .expect("btw_child");
+        assert!(btw_child.auto_delete_on_finish);
+
+        // Main chat list excludes side chats; swarm subagents excludes side chats; side_chats lists btw1.
+        let roots = list_chats(&pool).await.unwrap();
+        assert_eq!(roots.len(), 2);
+        let side_list = list_side_chats(&pool, &root.id).await.unwrap();
+        assert_eq!(side_list.len(), 1);
+        assert_eq!(side_list[0].id, btw1.id);
+
+        // Rewinding root to seq 1 must NOT touch btw1 or btw_child.
+        let plan = plan_swarm_rewind(&pool, &root.id, 1).await.unwrap();
+        assert!(plan.deleted_subagent_ids.is_empty());
+        assert!(plan.partial_subagent_rewinds.is_empty());
+
+        // Strict spawned descendant checks.
+        assert!(!is_strict_spawned_descendant(&pool, &root.id, &btw1.id).await.unwrap());
+        assert!(!is_strict_spawned_descendant(&pool, &root.id, &btw_child.id).await.unwrap());
+        assert!(is_strict_spawned_descendant(&pool, &btw1.id, &btw_child.id).await.unwrap());
+
+        // Global ID prefix resolution finds other_root by 8-char short ID.
+        let resolved_other = resolve_agent_global(&pool, &root.id, other_root.short_id())
+            .await
+            .expect("resolve other root by short id");
+        assert_eq!(resolved_other.id, other_root.id);
     }
 }

@@ -80,6 +80,8 @@ export interface ChatSummary {
   include_rules?: boolean;
   allowed_tools?: string[] | null;
   spawned_on_root_seq?: number | null;
+  is_side_chat?: boolean;
+  auto_delete_on_finish?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -99,10 +101,22 @@ export interface AgentMessage {
 export interface SubagentSwarmResponse {
   root_chat_id: string;
   subagents: ChatSummary[];
+  side_chats?: ChatSummary[];
   messages: AgentMessage[];
 }
 
 export type RightPanelView = 'home' | 'subagents';
+
+export type RightPanelTab =
+  | { id: 'graph'; kind: 'graph' }
+  | { id: string; kind: 'side_chat'; chatId: string }
+  | { id: string; kind: 'subagent'; chatId: string };
+
+export interface CreateSideChatRequest {
+  provider_id?: string | null;
+  model?: string;
+  reasoning?: ReasoningLevel;
+}
 
 export interface CreateChatRequest {
   project_id?: string | null;

@@ -11,8 +11,8 @@ use crate::{
     db,
     error::AppError,
     models::{
-        ChatDetailResponse, ChatSummary, CreateChatRequest, GlobalEvent, ReasoningLevel,
-        RewindRequest, RewindResponse, SubagentSwarmResponse, SubmitChoiceRequest,
+        ChatDetailResponse, ChatSummary, CreateChatRequest, CreateSideChatRequest, GlobalEvent,
+        ReasoningLevel, RewindRequest, RewindResponse, SubagentSwarmResponse, SubmitChoiceRequest,
         UpdateChatRequest,
     },
     state::AppState,
@@ -93,10 +93,12 @@ pub async fn get_chat(
 
     if let Some(ref snap) = live_turn {
         let finished_now = !state.has_live_turn_run(&id, &snap.run_id);
-        let already_in_db = snap
-            .after_seq
-            .is_some_and(|after| messages.iter().any(|m| m.seq > after && m.role == "assistant"));
-        if finished_now || already_in_db {
+        let finalized_in_db = snap.after_seq.is_some_and(|after| {
+            messages
+                .iter()
+                .any(|m| m.seq > after && m.role == "assistant" && m.timings.is_some())
+        });
+        if finished_now || finalized_in_db {
             live_turn = None;
             if finished_now {
                 chat = db::chats::get_chat(&state.db, &id).await?;
@@ -105,6 +107,14 @@ pub async fn get_chat(
             chat = overlay_status(&state, chat);
         } else {
             chat.status = "generating".to_string();
+            if let Some(ref cp_id) = snap.checkpoint_message_id {
+                messages.retain(|m| &m.id != cp_id);
+            }
+            if let Some(after) = snap.after_seq {
+                messages.retain(|m| {
+                    !(m.seq > after && m.role == "assistant" && m.timings.is_none())
+                });
+            }
         }
     } else {
         chat = overlay_status(&state, chat);
@@ -127,10 +137,33 @@ pub async fn update_chat(
         state.cancel_title_generation(&id);
     }
     let chat = db::chats::update_chat(&state.db, &id, &req).await?;
-    Ok(Json(overlay_status(&state, chat)))
+    let overlaid = overlay_status(&state, chat);
+    if !overlaid.is_root_chat() {
+        state.broadcast_event(GlobalEvent::SubagentUpdated(overlaid.clone()));
+    }
+    Ok(Json(overlaid))
 }
 
-/// Returns the full subagent graph and communication history for the root session containing `id`.
+/// Branches a new `/btw` side chat off `id` with a frozen snapshot of its current context.
+pub async fn create_side_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    req: Option<Json<CreateSideChatRequest>>,
+) -> Result<(StatusCode, Json<ChatSummary>), AppError> {
+    let payload = req.map(|Json(r)| r).unwrap_or_default();
+    let side_chat = db::subagents::create_side_chat(&state.db, &id, &payload).await?;
+    let overlaid = overlay_status(&state, side_chat);
+    state.broadcast_event(GlobalEvent::SubagentUpdated(overlaid.clone()));
+    tracing::info!(
+        side_chat_id = %overlaid.id,
+        source_chat_id = %id,
+        handle = ?overlaid.agent_name,
+        "Created /btw side chat"
+    );
+    Ok((StatusCode::CREATED, Json(overlaid)))
+}
+
+/// Returns the full subagent graph, `/btw` side chats, and communication history for the root session containing `id`.
 pub async fn get_chat_subagents(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -142,13 +175,59 @@ pub async fn get_chat_subagents(
         .into_iter()
         .map(|sub| overlay_status(&state, sub))
         .collect();
+    let side_chats = db::subagents::list_side_chats(&state.db, &root_chat_id)
+        .await?
+        .into_iter()
+        .map(|sc| overlay_status(&state, sc))
+        .collect();
     let messages = db::subagents::list_agent_messages(&state.db, &root_chat_id).await?;
 
     Ok(Json(SubagentSwarmResponse {
         root_chat_id,
         subagents,
+        side_chats,
         messages,
     }))
+}
+
+/// Stops active turns, kills background terminals, removes DB records, and cleans disk artifacts for `id` and its descendants.
+pub async fn purge_chat_and_descendants(
+    state: &AppState,
+    id: &str,
+    kill_terminals: bool,
+) -> Result<Vec<String>, AppError> {
+    let chat = db::chats::get_chat(&state.db, id).await?;
+    let root_chat_id = db::subagents::root_id_of(&chat).to_string();
+    let delete_ids = db::subagents::list_delete_chat_ids(&state.db, id).await?;
+
+    for cid in &delete_ids {
+        state.choices.cancel_chat(cid);
+        state.clear_pending_wakeups(cid);
+        state.stop_turn(cid);
+        state.cancel_title_generation(cid);
+        if kill_terminals {
+            let removed_terminals = state.terminals.kill_and_remove_from_seq(cid, i64::MIN).await;
+            for (term_id, _) in removed_terminals {
+                state.broadcast_event(GlobalEvent::TerminalRemoved { id: term_id });
+            }
+        }
+    }
+
+    db::chats::delete_chat(&state.db, id).await?;
+
+    for cid in &delete_ids {
+        state.snapshots.cleanup_chat_artifacts(cid).await;
+        state.attachments.cleanup_chat_dir(cid).await;
+    }
+
+    if !chat.is_root_chat() {
+        state.broadcast_event(GlobalEvent::SubagentsRemoved {
+            root_chat_id,
+            chat_ids: delete_ids.clone(),
+        });
+    }
+
+    Ok(delete_ids)
 }
 
 /// Stops any active turns across the chat's subtree and deletes it along with disk artifacts.
@@ -156,31 +235,7 @@ pub async fn delete_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let chat = db::chats::get_chat(&state.db, &id).await?;
-    let root_chat_id = db::subagents::root_id_of(&chat).to_string();
-    let subtree_ids = db::subagents::list_subtree_chat_ids(&state.db, &id).await?;
-
-    for cid in &subtree_ids {
-        state.choices.cancel_chat(cid);
-        state.clear_pending_wakeups(cid);
-        state.stop_turn(cid);
-        state.cancel_title_generation(cid);
-    }
-
-    db::chats::delete_chat(&state.db, &id).await?;
-
-    for cid in &subtree_ids {
-        state.snapshots.cleanup_chat_artifacts(cid).await;
-        state.attachments.cleanup_chat_dir(cid).await;
-    }
-
-    if chat.parent_chat_id.is_some() {
-        state.broadcast_event(GlobalEvent::SubagentsRemoved {
-            root_chat_id,
-            chat_ids: subtree_ids,
-        });
-    }
-
+    purge_chat_and_descendants(&state, &id, false).await?;
     tracing::info!(chat_id = %id, "Deleted chat");
     Ok(Json(json!({ "ok": true })))
 }
@@ -224,7 +279,7 @@ pub async fn rewind_chat(
     Json(req): Json<RewindRequest>,
 ) -> Result<Json<RewindResponse>, AppError> {
     let chat = db::chats::get_chat(&state.db, &id).await?;
-    let lock_ids = if chat.parent_chat_id.is_none() {
+    let lock_ids = if chat.is_root_chat() {
         db::subagents::list_subtree_chat_ids(&state.db, &id).await?
     } else {
         vec![id.clone()]
@@ -243,7 +298,7 @@ pub async fn rewind_chat(
 
     db::chats::validate_rewind_target(&state.db, &id, req.message_seq).await?;
 
-    let is_root = chat.parent_chat_id.is_none();
+    let is_root = chat.is_root_chat();
     let swarm_plan = if is_root {
         db::subagents::plan_swarm_rewind(&state.db, &id, req.message_seq).await?
     } else {

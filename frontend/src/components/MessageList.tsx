@@ -23,6 +23,8 @@ import {
   Image as ImageIcon,
   ListChecks,
   Loader2,
+  MessageSquare,
+  MessageSquarePlus,
   OctagonX,
   Plug,
   RotateCcw,
@@ -68,6 +70,7 @@ export interface MessageListProps {
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onQuoteText: (text: string) => void;
+  onAskBtw?: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: (handle: string) => void;
   hasProviders: boolean;
@@ -77,7 +80,8 @@ export interface MessageListProps {
 const COPY_FEEDBACK_MS = 1800;
 const AUTO_SCROLL_THRESHOLD_PX = 48;
 const DETACH_SCROLL_UP_PX = 4;
-const SELECTION_POPOVER_WIDTH = 86;
+const SELECTION_POPOVER_WIDTH_SINGLE = 86;
+const SELECTION_POPOVER_WIDTH_DUAL = 188;
 const SELECTION_POPOVER_HEIGHT = 30;
 const SELECTION_POPOVER_MARGIN = 8;
 const SELECTION_POPOVER_GAP = 8;
@@ -150,6 +154,7 @@ function clampValue(value: number, min: number, max: number): number {
 function computeSelectionPopover(
   scrollEl: HTMLElement,
   columnEl: HTMLElement,
+  popoverWidth: number,
 ): SelectionQuotePopoverState | null {
   const selection = window.getSelection();
   if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
@@ -177,13 +182,13 @@ function computeSelectionPopover(
   const minTop = scrollRect.top + SELECTION_POPOVER_MARGIN;
   const maxTop = scrollRect.bottom - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_MARGIN;
   const minLeft = scrollRect.left + SELECTION_POPOVER_MARGIN;
-  const maxLeft = scrollRect.right - SELECTION_POPOVER_WIDTH - SELECTION_POPOVER_MARGIN;
+  const maxLeft = scrollRect.right - popoverWidth - SELECTION_POPOVER_MARGIN;
 
   let top: number;
   let left: number;
 
   if (rangeRect.height <= TALL_SELECTION_THRESHOLD_PX) {
-    left = (rangeRect.left + rangeRect.right) / 2 - SELECTION_POPOVER_WIDTH / 2;
+    left = (rangeRect.left + rangeRect.right) / 2 - popoverWidth / 2;
     const aboveTop = rangeRect.top - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_GAP;
     const belowTop = rangeRect.bottom + SELECTION_POPOVER_GAP;
     top = aboveTop >= minTop ? aboveTop : belowTop;
@@ -204,7 +209,7 @@ function computeSelectionPopover(
         ? (visibleRects[0] ?? rangeRect)
         : (visibleRects[visibleRects.length - 1] ?? rangeRect);
 
-    left = anchorRect.left + anchorRect.width / 2 - SELECTION_POPOVER_WIDTH / 2;
+    left = anchorRect.left + anchorRect.width / 2 - popoverWidth / 2;
     const aboveTop = anchorRect.top - SELECTION_POPOVER_HEIGHT - SELECTION_POPOVER_GAP;
     const belowTop = anchorRect.bottom + SELECTION_POPOVER_GAP;
     if (backward) {
@@ -288,8 +293,12 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <Send size={13} aria-hidden="true" />;
     case 'List_Agents':
       return <Users size={13} aria-hidden="true" />;
+    case 'Read_Agent_Chat':
+      return <MessageSquare size={13} aria-hidden="true" />;
     case 'Stop_Subagent':
       return <OctagonX size={13} aria-hidden="true" />;
+    case 'Delete_Subagent':
+      return <Trash2 size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }
@@ -1330,6 +1339,7 @@ export function MessageList({
   onCopy,
   onRewind,
   onQuoteText,
+  onAskBtw,
   onPreviewImages,
   onOpenAgentByHandle,
   hasProviders,
@@ -1337,7 +1347,7 @@ export function MessageList({
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const messageColumnRef = useRef<HTMLDivElement | null>(null);
-  const selectionPopoverRef = useRef<HTMLButtonElement | null>(null);
+  const selectionPopoverRef = useRef<HTMLDivElement | null>(null);
   const isPointerSelectingRef = useRef<boolean>(false);
   const rafIdRef = useRef<number | null>(null);
   const currentChatKey = chatId ?? '';
@@ -1357,6 +1367,7 @@ export function MessageList({
   const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
   const effectiveGenerating = isGenerating ?? liveStream !== null;
 
+  const hasAskBtw = Boolean(onAskBtw);
   const updateSelectionPopover = useCallback(() => {
     const scrollEl = scrollRef.current;
     const columnEl = messageColumnRef.current;
@@ -1364,7 +1375,8 @@ export function MessageList({
       setSelectionState((prev) => (prev === null ? prev : null));
       return;
     }
-    const next = computeSelectionPopover(scrollEl, columnEl);
+    const width = hasAskBtw ? SELECTION_POPOVER_WIDTH_DUAL : SELECTION_POPOVER_WIDTH_SINGLE;
+    const next = computeSelectionPopover(scrollEl, columnEl, width);
     const activeChatKey = currentChatKeyRef.current;
     setSelectionState((prev) => {
       if (!next) return prev === null ? prev : null;
@@ -1379,7 +1391,7 @@ export function MessageList({
       }
       return { chatKey: activeChatKey, popover: next };
     });
-  }, []);
+  }, [hasAskBtw]);
 
   useEffect(() => {
     currentChatKeyRef.current = currentChatKey;
@@ -1451,6 +1463,17 @@ export function MessageList({
     }
     onQuoteText(text);
   }, [onQuoteText, selectionPopover]);
+
+  const handleAskBtwSelectionClick = useCallback(() => {
+    if (!selectionPopover || !onAskBtw) return;
+    const text = selectionPopover.text;
+    setSelectionState(null);
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+    }
+    onAskBtw(text);
+  }, [onAskBtw, selectionPopover]);
 
   const handleScroll = (e: UIEvent<HTMLDivElement>) => {
     if (e.target !== e.currentTarget) return;
@@ -1636,22 +1659,41 @@ export function MessageList({
       </div>
 
       {selectionPopover && (
-        <button
+        <div
           ref={selectionPopoverRef}
-          type="button"
           className="selection-quote-popover"
           style={{ top: selectionPopover.top, left: selectionPopover.left }}
           onMouseDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
           }}
-          onClick={handleQuoteSelectionClick}
-          title="Quote selection in chat"
-          aria-label="Quote selection in chat"
         >
-          <QuoteMarkIcon />
-          <span>Quote</span>
-        </button>
+          <button
+            type="button"
+            className="selection-popover-btn"
+            onClick={handleQuoteSelectionClick}
+            title="Quote selection in chat"
+            aria-label="Quote selection in chat"
+          >
+            <QuoteMarkIcon />
+            <span>Quote</span>
+          </button>
+          {onAskBtw && (
+            <>
+              <span className="selection-popover-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="selection-popover-btn selection-popover-btn-btw"
+                onClick={handleAskBtwSelectionClick}
+                title="Open selection in a new /btw side chat"
+                aria-label="Ask in /btw side chat"
+              >
+                <MessageSquarePlus size={13} aria-hidden="true" />
+                <span>Ask /btw</span>
+              </button>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

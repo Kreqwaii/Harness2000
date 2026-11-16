@@ -144,6 +144,8 @@ pub struct LiveTurnSnapshot {
     pub last_seq: u64,
     #[serde(skip)]
     pub after_seq: Option<i64>,
+    #[serde(skip)]
+    pub checkpoint_message_id: Option<String>,
     pub active_stage: StageName,
     pub completed_stages: Vec<StageTiming>,
     pub stage_elapsed_ms: u64,
@@ -223,7 +225,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Chat metadata summary returned in list and detail responses (covers both root chats and subagents).
+/// Chat metadata summary returned in list and detail responses (covers root chats, side chats, and subagents).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSummary {
     pub id: String,
@@ -252,8 +254,35 @@ pub struct ChatSummary {
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_on_root_seq: Option<i64>,
+    #[serde(default)]
+    pub is_side_chat: bool,
+    #[serde(default)]
+    pub auto_delete_on_finish: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl ChatSummary {
+    /// Returns true only for top-level main chats (excludes both subagents and `/btw` side chats).
+    pub fn is_root_chat(&self) -> bool {
+        self.parent_chat_id.is_none() && !self.is_side_chat
+    }
+
+    /// Returns a compact 8-character identifier prefix for cross-chat agent addressing.
+    pub fn short_id(&self) -> &str {
+        &self.id[..self.id.len().min(8)]
+    }
+}
+
+/// Request payload for branching a new parallel `/btw` side chat from an existing chat's context snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateSideChatRequest {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<ReasoningLevel>,
 }
 
 /// Inter-agent communication record linking two agents inside a root chat swarm.
@@ -271,11 +300,13 @@ pub struct AgentMessageDto {
     pub created_at: String,
 }
 
-/// Complete subagent graph topology and message edges for a root chat session.
+/// Complete subagent graph topology, side chats, and message edges for a root chat session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentSwarmResponse {
     pub root_chat_id: String,
     pub subagents: Vec<ChatSummary>,
+    #[serde(default)]
+    pub side_chats: Vec<ChatSummary>,
     pub messages: Vec<AgentMessageDto>,
 }
 

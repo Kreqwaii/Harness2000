@@ -40,6 +40,8 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
         .await
         .map_err(|e| AppError::Internal(format!("Migration failed: {e}")))?;
 
+    chats::recover_interrupted_assistant_messages(&pool).await?;
+
     sqlx::query("UPDATE chats SET status = 'idle' WHERE status = 'generating'")
         .execute(&pool)
         .await?;

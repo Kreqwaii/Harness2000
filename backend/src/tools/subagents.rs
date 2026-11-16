@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use chrono::{Duration, Utc};
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
@@ -7,12 +8,13 @@ use crate::{
     db::{
         self,
         subagents::{
-            agent_handle_of, create_subagent, insert_agent_message, list_agent_messages,
-            list_subtree_chat_ids, list_swarm_subagents, resolve_agent_in_swarm,
+            agent_handle_of, create_subagent, insert_agent_message, is_strict_spawned_descendant,
+            list_agent_messages, list_all_chats_global, list_recent_or_generating_chats,
+            list_root_session_peers, list_subtree_chat_ids, resolve_agent_global,
             resolve_current_origin_root_seq, root_id_of, CreateSubagentParams,
         },
     },
-    models::{ChatSummary, GlobalEvent, ProviderDto, ReasoningLevel},
+    models::{ChatSummary, GlobalEvent, ProviderDto, ReasoningLevel, TurnBlock},
     state::{AgentInboxNotice, AgentWaitOutcome, AppState},
 };
 
@@ -250,6 +252,11 @@ pub async fn exec_spawn_subagent(
         .unwrap_or(false);
     let allowed_tools = parse_optional_allowed_tools(args)?;
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+    let auto_delete_on_finish = args
+        .get("delete")
+        .or_else(|| args.get("auto_delete"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let origin_root_seq = resolve_current_origin_root_seq(&state.db, &caller)
         .await
@@ -271,6 +278,7 @@ pub async fn exec_spawn_subagent(
             include_rules,
             allowed_tools,
             spawned_on_root_seq: origin_root_seq,
+            auto_delete_on_finish,
         },
     )
     .await
@@ -305,9 +313,14 @@ pub async fn exec_spawn_subagent(
             reply_tx: None,
         };
         crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
+        let delete_note = if auto_delete_on_finish {
+            " (auto-deletes after reporting)"
+        } else {
+            ""
+        };
         return Ok((
             format!(
-                "Spawned subagent '@{sub_handle}' (id: {}, model: {}, reasoning: {}) in background.\nIt is running asynchronously and will message or wake you when ready.",
+                "Spawned subagent '@{sub_handle}' (id: {}, model: {}, reasoning: {}){delete_note} in background.\nIt is running asynchronously and will message or wake you when ready.",
                 subagent.id,
                 subagent.model,
                 subagent.reasoning.as_str()
@@ -457,10 +470,21 @@ pub async fn exec_send_agent_message(
     let root_chat_id = root_id_of(&caller).to_string();
     let caller_handle = agent_handle_of(&caller);
 
-    let recipient = resolve_agent_in_swarm(&state.db, &root_chat_id, to_raw)
+    let recipient = resolve_agent_global(&state.db, &root_chat_id, to_raw)
         .await
         .map_err(|e| e.to_string())?;
-    let recipient_handle = agent_handle_of(&recipient);
+    let recipient_root_id = root_id_of(&recipient).to_string();
+    let is_cross_session = recipient_root_id != root_chat_id;
+    let recipient_handle = if is_cross_session {
+        recipient.short_id().to_string()
+    } else {
+        agent_handle_of(&recipient)
+    };
+    let sender_label_for_inbox = if is_cross_session {
+        format!("{} [chat {}]", caller_handle, caller.short_id())
+    } else {
+        caller_handle.clone()
+    };
 
     if recipient.id == caller.id {
         return Err(format!(
@@ -506,10 +530,14 @@ pub async fn exec_send_agent_message(
     if !wait {
         let notice = AgentInboxNotice {
             sender_chat_id: caller.id.clone(),
-            sender_name: caller_handle,
+            sender_name: sender_label_for_inbox,
             recipient_chat_id: recipient.id.clone(),
             content: message.to_string(),
-            origin_root_seq,
+            origin_root_seq: if is_cross_session {
+                None
+            } else {
+                origin_root_seq
+            },
             is_auto_finish: false,
             notify_sender_on_finish: false,
             reply_tx: None,
@@ -528,10 +556,14 @@ pub async fn exec_send_agent_message(
         // Recipient is already synchronously awaiting caller: deliver asynchronously to prevent deadlock.
         let notice = AgentInboxNotice {
             sender_chat_id: caller.id.clone(),
-            sender_name: caller_handle.clone(),
+            sender_name: sender_label_for_inbox,
             recipient_chat_id: recipient.id.clone(),
             content: message.to_string(),
-            origin_root_seq,
+            origin_root_seq: if is_cross_session {
+                None
+            } else {
+                origin_root_seq
+            },
             is_auto_finish: false,
             notify_sender_on_finish: false,
             reply_tx: None,
@@ -549,10 +581,14 @@ pub async fn exec_send_agent_message(
     let shared_tx = Arc::new(Mutex::new(Some(tx)));
     let notice = AgentInboxNotice {
         sender_chat_id: caller.id.clone(),
-        sender_name: caller_handle.clone(),
+        sender_name: sender_label_for_inbox.clone(),
         recipient_chat_id: recipient.id.clone(),
         content: message.to_string(),
-        origin_root_seq,
+        origin_root_seq: if is_cross_session {
+            None
+        } else {
+            origin_root_seq
+        },
         is_auto_finish: false,
         notify_sender_on_finish: false,
         reply_tx: Some(Arc::clone(&shared_tx)),
@@ -630,7 +666,7 @@ pub async fn exec_send_agent_message(
     ))
 }
 
-/// Lists all agents in the caller's root session along with live status, lineage, models, and recent messages.
+/// Lists agents in the caller's session plus active/recent chats (last 1h), or all chats when `all: true`.
 pub async fn exec_list_agents(
     state: &AppState,
     caller_chat_id: &str,
@@ -645,14 +681,14 @@ pub async fn exec_list_agents(
     let root_chat = db::chats::get_chat(&state.db, &root_chat_id)
         .await
         .map_err(|e| format!("Failed to load root chat: {e}"))?;
-    let subagents = list_swarm_subagents(&state.db, &root_chat_id)
+    let peers = list_root_session_peers(&state.db, &root_chat_id)
         .await
-        .map_err(|e| format!("Failed to list subagents: {e}"))?;
+        .map_err(|e| format!("Failed to list session peers: {e}"))?;
 
     let mut handles_by_id = std::collections::HashMap::new();
     handles_by_id.insert(root_chat.id.clone(), "main".to_string());
-    for sub in &subagents {
-        handles_by_id.insert(sub.id.clone(), agent_handle_of(sub));
+    for peer in &peers {
+        handles_by_id.insert(peer.id.clone(), agent_handle_of(peer));
     }
 
     let root_status = if state.is_generating(&root_chat.id) {
@@ -662,52 +698,142 @@ pub async fn exec_list_agents(
     };
 
     let mut out = format!(
-        "Current agent identity: @{caller_handle} (id: {})\nActive session agents ({} total):\n",
+        "Current agent identity: @{caller_handle} (id: {}, short_id: {})\nActive session agents ({} total):\n",
         caller.id,
-        1 + subagents.len()
+        caller.short_id(),
+        1 + peers.len()
     );
+    let root_title = if root_chat.title.trim().is_empty() {
+        String::new()
+    } else {
+        format!(", title: \"{}\"", root_chat.title.trim())
+    };
     out.push_str(&format!(
-        "- @main (id: {}, role: root orchestrator, model: {}, reasoning: {}, status: {}){}\n",
+        "- @main (id: {}, short_id: {}, role: root orchestrator{root_title}, model: {}, reasoning: {}, status: {}){}\n",
         root_chat.id,
+        root_chat.short_id(),
         root_chat.model,
         root_chat.reasoning.as_str(),
         root_status,
         if caller.id == root_chat.id { " [YOU]" } else { "" }
     ));
 
-    for sub in &subagents {
-        let handle = agent_handle_of(sub);
-        let parent_handle = sub
+    for peer in &peers {
+        let handle = agent_handle_of(peer);
+        let status = if state.is_generating(&peer.id) {
+            "generating"
+        } else {
+            "idle"
+        };
+        if peer.is_side_chat {
+            let side_title = if peer.title.trim().is_empty() {
+                "(untitled)".to_string()
+            } else {
+                peer.title.trim().to_string()
+            };
+            out.push_str(&format!(
+                "- @{handle} (id: {}, short_id: {}, kind: side chat, title: \"{side_title}\", model: {}, reasoning: {}, status: {}){}\n",
+                peer.id,
+                peer.short_id(),
+                peer.model,
+                peer.reasoning.as_str(),
+                status,
+                if caller.id == peer.id { " [YOU]" } else { "" }
+            ));
+            continue;
+        }
+
+        let parent_handle = peer
             .parent_chat_id
             .as_deref()
             .and_then(|pid| handles_by_id.get(pid))
             .map(String::as_str)
             .unwrap_or("main");
-        let status = if state.is_generating(&sub.id) {
-            "generating"
-        } else {
-            "idle"
-        };
-        let role_note = if sub.agent_role.is_empty() {
+        let role_note = if peer.agent_role.is_empty() {
             String::new()
         } else {
-            let preview: String = sub.agent_role.chars().take(80).collect();
+            let preview: String = peer.agent_role.chars().take(80).collect();
             format!(", role: \"{preview}\"")
         };
-        let flags = match (sub.read_only, sub.can_spawn) {
+        let flags = match (peer.read_only, peer.can_spawn) {
             (true, false) => ", mode: read-only, leaf",
             (true, true) => ", mode: read-only",
             (false, false) => ", mode: leaf",
             (false, true) => "",
         };
         out.push_str(&format!(
-            "- @{handle} (id: {}, spawned_by: @{parent_handle}, model: {}, reasoning: {}, status: {}{role_note}{flags}){}\n",
-            sub.id,
-            sub.model,
-            sub.reasoning.as_str(),
+            "- @{handle} (id: {}, short_id: {}, spawned_by: @{parent_handle}, model: {}, reasoning: {}, status: {}{role_note}{flags}){}\n",
+            peer.id,
+            peer.short_id(),
+            peer.model,
+            peer.reasoning.as_str(),
             status,
-            if caller.id == sub.id { " [YOU]" } else { "" }
+            if caller.id == peer.id { " [YOU]" } else { "" }
         ));
+    }
+
+    let show_all = args
+        .get("all")
+        .or_else(|| args.get("include_all_chats"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let query_filter = args.get("query").and_then(Value::as_str);
+
+    let global_candidates = if show_all {
+        list_all_chats_global(&state.db, query_filter, 200)
+            .await
+            .unwrap_or_default()
+    } else {
+        let since = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        list_recent_or_generating_chats(&state.db, &since)
+            .await
+            .unwrap_or_default()
+    };
+
+    let external: Vec<ChatSummary> = global_candidates
+        .into_iter()
+        .filter(|c| c.id != root_chat_id && c.root_chat_id.as_deref() != Some(root_chat_id.as_str()))
+        .collect();
+
+    if !external.is_empty() || show_all {
+        let heading = if show_all {
+            format!("\nAll other chats in database ({} found — address by ID):\n", external.len())
+        } else {
+            format!(
+                "\nOther active/recent chats (last 1h, {} found — address by ID):\n",
+                external.len()
+            )
+        };
+        out.push_str(&heading);
+        for ext in &external {
+            let live_status = if state.is_generating(&ext.id) {
+                "generating"
+            } else {
+                "idle"
+            };
+            let kind = if ext.is_root_chat() {
+                "main chat".to_string()
+            } else if ext.is_side_chat {
+                format!("side chat @{}", agent_handle_of(ext))
+            } else {
+                format!("subagent @{}", agent_handle_of(ext))
+            };
+            let title_str = if ext.title.trim().is_empty() {
+                "(untitled)".to_string()
+            } else {
+                ext.title.trim().chars().take(80).collect()
+            };
+            out.push_str(&format!(
+                "- id: {} (full_id: {}, kind: {}, title: \"{}\", model: {}, status: {}, updated_at: {})\n",
+                ext.short_id(),
+                ext.id,
+                kind,
+                title_str,
+                ext.model,
+                live_status,
+                ext.updated_at
+            ));
+        }
     }
 
     let include_messages = args
@@ -740,7 +866,146 @@ pub async fn exec_list_agents(
     Ok(out.trim_end().to_string())
 }
 
-/// Stops an active subagent (and optionally its descendants) within the caller's root session.
+/// Reads the message transcript of another chat, side chat, or subagent by ID or local handle.
+pub async fn exec_read_agent_chat(
+    state: &AppState,
+    caller_chat_id: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let caller = db::chats::get_chat(&state.db, caller_chat_id)
+        .await
+        .map_err(|e| format!("Failed to load caller chat: {e}"))?;
+    let root_chat_id = root_id_of(&caller).to_string();
+
+    let target_raw = args
+        .get("target")
+        .or_else(|| args.get("chat_id"))
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'target' argument (chat/agent ID or @handle)".to_string())?;
+
+    let target = resolve_agent_global(&state.db, &root_chat_id, target_raw)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let all_messages = db::chats::list_messages(&state.db, &target.id)
+        .await
+        .map_err(|e| format!("Failed to load messages for '{}': {e}", target.id))?;
+
+    let start_seq = args.get("start_seq").and_then(Value::as_i64);
+    let end_seq = args.get("end_seq").and_then(Value::as_i64);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 100))
+        .unwrap_or(20);
+    let include_tool_results = args
+        .get("include_tool_results")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let slice: Vec<_> = if start_seq.is_some() || end_seq.is_some() {
+        let min_s = start_seq.unwrap_or(1);
+        let max_s = end_seq.unwrap_or(i64::MAX);
+        all_messages
+            .iter()
+            .filter(|m| m.seq >= min_s && m.seq <= max_s)
+            .take(100)
+            .collect()
+    } else {
+        let skip = all_messages.len().saturating_sub(limit);
+        all_messages.iter().skip(skip).collect()
+    };
+
+    let live_status = if state.is_generating(&target.id) {
+        "generating"
+    } else {
+        "idle"
+    };
+    let kind = if target.is_root_chat() {
+        "main chat".to_string()
+    } else if target.is_side_chat {
+        format!(
+            "side chat @{} (branched from {})",
+            agent_handle_of(&target),
+            target.root_chat_id.as_deref().unwrap_or("root")
+        )
+    } else {
+        format!("subagent @{}", agent_handle_of(&target))
+    };
+    let title_str = if target.title.trim().is_empty() {
+        "(untitled)"
+    } else {
+        target.title.trim()
+    };
+
+    let mut out = format!(
+        "Chat transcript for id `{}` (full_id: `{}`, kind: {}, title: \"{}\", model: `{}`, status: `{}`, total_messages: {}):\n",
+        target.short_id(),
+        target.id,
+        kind,
+        title_str,
+        target.model,
+        live_status,
+        all_messages.len()
+    );
+
+    if slice.is_empty() {
+        out.push_str("(no messages in requested range)");
+        return Ok(out);
+    }
+
+    for msg in slice {
+        out.push_str(&format!("\n--- [seq {} | {}] ---\n", msg.seq, msg.role));
+        let tool_calls: Vec<String> = msg
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                TurnBlock::ToolCall {
+                    name,
+                    summary,
+                    result,
+                    is_error,
+                    ..
+                } => {
+                    let head = if summary.trim().is_empty() {
+                        format!("[tool: {name}{}]", if *is_error { " ERROR" } else { "" })
+                    } else {
+                        format!(
+                            "[tool: {name} ({summary}){}]",
+                            if *is_error { " ERROR" } else { "" }
+                        )
+                    };
+                    if include_tool_results {
+                        if let Some(res_text) = result {
+                            let preview: String = res_text.chars().take(600).collect();
+                            return Some(format!("{head}\n{preview}"));
+                        }
+                    }
+                    Some(head)
+                }
+                _ => None,
+            })
+            .collect();
+
+        if !tool_calls.is_empty() {
+            out.push_str(&tool_calls.join("\n"));
+            out.push('\n');
+        }
+        if !msg.content.trim().is_empty() {
+            out.push_str(msg.content.trim());
+            out.push('\n');
+        } else if msg.stopped {
+            out.push_str("[Stopped]\n");
+        }
+    }
+
+    Ok(out.trim_end().to_string())
+}
+
+/// Stops an active subagent or another chat (children/descendants cannot stop their parent/ancestors, and an agent cannot stop itself).
 pub async fn exec_stop_subagent(
     state: &AppState,
     caller_chat_id: &str,
@@ -750,7 +1015,7 @@ pub async fn exec_stop_subagent(
         .await
         .map_err(|e| format!("Failed to load caller chat: {e}"))?;
     if !caller.can_spawn {
-        return Err("This subagent cannot stop other subagents ('can_spawn: false')".to_string());
+        return Err("This subagent cannot stop other agents ('can_spawn: false')".to_string());
     }
 
     let target_raw = args
@@ -760,20 +1025,28 @@ pub async fn exec_stop_subagent(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing required 'target' argument (subagent name or id)".to_string())?;
+        .ok_or_else(|| "Missing required 'target' argument (agent @name or chat ID)".to_string())?;
 
     let cascade = args.get("cascade").and_then(Value::as_bool).unwrap_or(true);
     let root_chat_id = root_id_of(&caller).to_string();
 
-    let target = resolve_agent_in_swarm(&state.db, &root_chat_id, target_raw)
+    let target = resolve_agent_global(&state.db, &root_chat_id, target_raw)
         .await
         .map_err(|e| e.to_string())?;
 
-    if target.parent_chat_id.is_none() {
-        return Err("Cannot stop root agent '@main' via Stop_Subagent".to_string());
-    }
     if target.id == caller.id {
         return Err("Cannot call Stop_Subagent on yourself".to_string());
+    }
+    if caller.parent_chat_id.is_some() && target.id == root_chat_id {
+        return Err("A child subagent cannot stop its own root chat '@main'".to_string());
+    }
+    if is_strict_spawned_descendant(&state.db, &target.id, &caller.id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "A child/descendant subagent cannot stop its parent or ancestor agent".to_string(),
+        );
     }
 
     let ids_to_stop = if cascade {
@@ -792,19 +1065,283 @@ pub async fn exec_stop_subagent(
             state.cancel_title_generation(cid);
         }
         if let Ok(mut sub) = db::chats::get_chat(&state.db, cid).await {
-            sub.status = if state.is_generating(cid) {
-                "generating".to_string()
-            } else {
-                "idle".to_string()
-            };
-            state.broadcast_event(GlobalEvent::SubagentUpdated(sub));
+            if !sub.is_root_chat() {
+                sub.status = if state.is_generating(cid) {
+                    "generating".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                state.broadcast_event(GlobalEvent::SubagentUpdated(sub));
+            }
+        }
+    }
+
+    let label = if root_id_of(&target) == root_chat_id {
+        format!("@{}", agent_handle_of(&target))
+    } else {
+        format!("chat {}", target.short_id())
+    };
+    Ok(format!(
+        "Requested stop for '{label}' (checked {} agent(s), stopped {} active turn(s)).",
+        ids_to_stop.len(),
+        stopped_count
+    ))
+}
+
+/// Permanently deletes a subagent spawned by `caller_chat_id` (cannot delete main chats, side chats, or foreign subagents).
+pub async fn exec_delete_subagent(
+    state: &AppState,
+    caller_chat_id: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let caller = db::chats::get_chat(&state.db, caller_chat_id)
+        .await
+        .map_err(|e| format!("Failed to load caller chat: {e}"))?;
+    if !caller.can_spawn {
+        return Err("This subagent cannot delete subagents ('can_spawn: false')".to_string());
+    }
+
+    let target_raw = args
+        .get("target")
+        .or_else(|| args.get("name"))
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'target' argument (subagent @name or ID)".to_string())?;
+
+    let cascade = args.get("cascade").and_then(Value::as_bool).unwrap_or(true);
+    let root_chat_id = root_id_of(&caller).to_string();
+
+    let target = resolve_agent_global(&state.db, &root_chat_id, target_raw)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if target.id == caller.id {
+        return Err("Cannot delete yourself".to_string());
+    }
+    if target.is_root_chat() {
+        return Err(
+            "Cannot delete a main chat — only the user can delete chats".to_string(),
+        );
+    }
+    if target.is_side_chat {
+        return Err(
+            "Cannot delete a '/btw' side chat — only the user can delete side chats".to_string(),
+        );
+    }
+    let owns_target = is_strict_spawned_descendant(&state.db, &caller.id, &target.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !owns_target {
+        return Err(
+            "Permission denied: Delete_Subagent can only delete subagents that you spawned"
+                .to_string(),
+        );
+    }
+
+    if !cascade {
+        let subtree = list_subtree_chat_ids(&state.db, &target.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if subtree.len() > 1 {
+            return Err(format!(
+                "Subagent '@{}' has {} child subagent(s); pass cascade=true to delete its subtree",
+                agent_handle_of(&target),
+                subtree.len() - 1
+            ));
         }
     }
 
     let handle = agent_handle_of(&target);
+    let target_id = target.id.clone();
+    let removed = crate::api::chats::purge_chat_and_descendants(state, &target_id, true)
+        .await
+        .map_err(|e| format!("Failed deleting subagent '@{handle}': {e}"))?;
+
     Ok(format!(
-        "Requested stop for '@{handle}' (checked {} agent(s), stopped {} active turn(s)).",
-        ids_to_stop.len(),
-        stopped_count
+        "Deleted subagent '@{handle}' (id: {target_id}, removed {} record(s)).",
+        removed.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use serde_json::json;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    use super::*;
+    use crate::db::{
+        chats::{create_chat, insert_message_with_origin},
+        subagents::create_side_chat,
+    };
+    use crate::models::CreateSideChatRequest;
+
+    async fn setup_app_state() -> AppState {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let base = std::env::temp_dir().join(format!("h2k_subtools_{}", uuid::Uuid::new_v4()));
+        AppState::new(
+            pool,
+            base.join("snaps"),
+            base.join("atts"),
+            base.join("cfg"),
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_stop_read_and_list_enforce_cross_chat_and_ownership_rules() {
+        let state = setup_app_state().await;
+
+        let chat_a = create_chat(&state.db, None, "gpt-5".to_string(), ReasoningLevel::High, None)
+            .await
+            .unwrap();
+        let chat_b = create_chat(&state.db, None, "gpt-5".to_string(), ReasoningLevel::Low, None)
+            .await
+            .unwrap();
+        let old_chat = create_chat(&state.db, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .unwrap();
+
+        // Age old_chat to 3 hours ago so default 1h window excludes it while all=true includes it.
+        let three_hours_ago = (Utc::now() - Duration::hours(3)).to_rfc3339();
+        sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
+            .bind(&three_hours_ago)
+            .bind(&old_chat.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        insert_message_with_origin(
+            &state.db,
+            &chat_b.id,
+            "user",
+            "",
+            "Working on UI module",
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let btw_a = create_side_chat(&state.db, &chat_a.id, &CreateSideChatRequest::default())
+            .await
+            .unwrap();
+
+        let sub_a = create_subagent(
+            &state.db,
+            CreateSubagentParams {
+                root_chat_id: chat_a.id.clone(),
+                parent_chat_id: chat_a.id.clone(),
+                requested_name: Some("worker-a".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: None,
+                read_only: false,
+                can_spawn: true,
+                include_rules: false,
+                allowed_tools: None,
+                spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let sub_b = create_subagent(
+            &state.db,
+            CreateSubagentParams {
+                root_chat_id: chat_b.id.clone(),
+                parent_chat_id: chat_b.id.clone(),
+                requested_name: Some("worker-b".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: None,
+                read_only: false,
+                can_spawn: true,
+                include_rules: false,
+                allowed_tools: None,
+                spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. List_Agents default sees recent chat_b, hides 3h-old old_chat; all=true sees old_chat.
+        let list_default = exec_list_agents(&state, &chat_a.id, &json!({}))
+            .await
+            .unwrap();
+        assert!(list_default.contains(chat_b.short_id()));
+        assert!(!list_default.contains(old_chat.short_id()));
+
+        let list_all = exec_list_agents(&state, &chat_a.id, &json!({ "all": true }))
+            .await
+            .unwrap();
+        assert!(list_all.contains(old_chat.short_id()));
+
+        // 2. Read_Agent_Chat reads chat_b by 8-char short ID.
+        let transcript = exec_read_agent_chat(
+            &state,
+            &chat_a.id,
+            &json!({ "target": chat_b.short_id() }),
+        )
+        .await
+        .unwrap();
+        assert!(transcript.contains("Working on UI module"));
+
+        // 3. Stop_Subagent: child sub_a cannot stop parent chat_a, but chat_a CAN stop peer chat_b.
+        let stop_parent_err =
+            exec_stop_subagent(&state, &sub_a.id, &json!({ "target": "main" })).await;
+        assert!(stop_parent_err.is_err());
+
+        let stop_peer_ok =
+            exec_stop_subagent(&state, &chat_a.id, &json!({ "target": chat_b.short_id() })).await;
+        assert!(stop_peer_ok.is_ok());
+
+        // 4. Delete_Subagent: cannot delete main chats, side chats, or foreign subagents; CAN delete own subagent.
+        assert!(
+            exec_delete_subagent(&state, &chat_a.id, &json!({ "target": chat_b.short_id() }))
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_delete_subagent(&state, &chat_a.id, &json!({ "target": "@btw-1" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_delete_subagent(&state, &chat_a.id, &json!({ "target": sub_b.short_id() }))
+                .await
+                .is_err()
+        );
+        assert!(
+            exec_delete_subagent(&state, &btw_a.id, &json!({ "target": "@worker-a" }))
+                .await
+                .is_err()
+        );
+
+        let del_own = exec_delete_subagent(&state, &chat_a.id, &json!({ "target": "@worker-a" }))
+            .await
+            .expect("chat_a deletes its own worker-a");
+        assert!(del_own.contains("Deleted subagent '@worker-a'"));
+        assert!(db::chats::get_chat(&state.db, &sub_a.id).await.is_err());
+    }
 }

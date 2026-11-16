@@ -29,18 +29,20 @@ pub(crate) struct ChatRow {
     pub include_rules: i64,
     pub allowed_tools_json: Option<String>,
     pub spawned_on_root_seq: Option<i64>,
+    pub is_side_chat: i64,
+    pub auto_delete_on_finish: i64,
     pub created_at: String,
     pub updated_at: String,
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
     parent_chat_id: Option<String>,
-    root_chat_id: Option<String>,
     spawned_on_root_seq: Option<i64>,
+    is_side_chat: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -109,6 +111,8 @@ impl From<ChatRow> for ChatSummary {
             include_rules: row.include_rules != 0,
             allowed_tools,
             spawned_on_root_seq: row.spawned_on_root_seq,
+            is_side_chat: row.is_side_chat != 0,
+            auto_delete_on_finish: row.auto_delete_on_finish != 0,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -217,17 +221,40 @@ async fn ensure_project_exists(pool: &SqlitePool, project_id: &str) -> Result<()
     Ok(())
 }
 
-/// Lists all root chats ordered by most recent message activity first (excludes subagent chats).
+/// Lists all main root chats ordered by most recent message activity first (excludes subagents and side chats).
 pub async fn list_chats(pool: &SqlitePool) -> Result<Vec<ChatSummary>, AppError> {
     let query = format!(
         "SELECT {CHAT_SELECT_COLUMNS}
          FROM chats
-         WHERE parent_chat_id IS NULL
+         WHERE parent_chat_id IS NULL AND is_side_chat = 0
          ORDER BY updated_at DESC, created_at DESC"
     );
     let rows = sqlx::query_as::<_, ChatRow>(&query).fetch_all(pool).await?;
 
     Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
+/// Loads the frozen context snapshot messages stored on a `/btw` side chat (empty for regular chats).
+pub async fn get_chat_snapshot_messages(
+    pool: &SqlitePool,
+    chat_id: &str,
+) -> Result<Vec<MessageDto>, AppError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT snapshot_messages_json FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+
+    let Some(json_str) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+
+    serde_json::from_str::<Vec<MessageDto>>(json_str).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to deserialize snapshot_messages_json for chat '{chat_id}': {e}"
+        ))
+    })
 }
 
 /// Fetches a single chat summary (root or subagent) by ID.
@@ -295,6 +322,8 @@ pub async fn create_chat(
         include_rules: true,
         allowed_tools: None,
         spawned_on_root_seq: None,
+        is_side_chat: false,
+        auto_delete_on_finish: false,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -487,6 +516,246 @@ pub async fn insert_message_full(
     .await
 }
 
+#[derive(sqlx::FromRow)]
+struct CheckpointMetaRow {
+    seq: i64,
+    origin_root_seq: Option<i64>,
+    created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct InterruptedAssistantRow {
+    id: String,
+    blocks_json: Option<String>,
+}
+
+/// Inserts or updates an in-flight assistant message checkpoint and commits any newly produced tool attachments.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_assistant_checkpoint(
+    pool: &SqlitePool,
+    chat_id: &str,
+    existing_message_id: Option<&str>,
+    thinking: &str,
+    content: &str,
+    blocks: Option<&[TurnBlock]>,
+    new_attachments: &[PreparedImage],
+    timings: Option<&TurnTimings>,
+    stopped: bool,
+) -> Result<MessageDto, AppError> {
+    let Some(msg_id) = existing_message_id.filter(|s| !s.is_empty()) else {
+        return insert_assistant_message_with_attachments(
+            pool,
+            chat_id,
+            thinking,
+            content,
+            blocks,
+            new_attachments,
+            timings,
+            stopped,
+        )
+        .await;
+    };
+
+    let blocks_json = match blocks {
+        Some(slice) if !slice.is_empty() => Some(serde_json::to_string(slice).map_err(|e| {
+            AppError::Internal(format!("Failed to serialize turn blocks: {e}"))
+        })?),
+        _ => None,
+    };
+
+    let timings_json = match timings {
+        Some(value) => Some(serde_json::to_string(value).map_err(|e| {
+            AppError::Internal(format!("Failed to serialize turn timings: {e}"))
+        })?),
+        None => None,
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let stopped_int: i64 = if stopped { 1 } else { 0 };
+
+    let mut tx = pool.begin().await?;
+
+    let updated_chat = sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if updated_chat.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    }
+
+    let existing_meta = sqlx::query_as::<_, CheckpointMetaRow>(
+        "SELECT seq, origin_root_seq, created_at FROM messages WHERE id = ? AND chat_id = ?",
+    )
+    .bind(msg_id)
+    .bind(chat_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(meta) = existing_meta else {
+        tx.rollback().await?;
+        return insert_assistant_message_with_attachments(
+            pool,
+            chat_id,
+            thinking,
+            content,
+            blocks,
+            new_attachments,
+            timings,
+            stopped,
+        )
+        .await;
+    };
+
+    let max_seq: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE chat_id = ?")
+            .bind(chat_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let final_seq = if max_seq > meta.seq {
+        max_seq + 1
+    } else {
+        meta.seq
+    };
+
+    sqlx::query(
+        "UPDATE messages
+         SET seq = ?, thinking = ?, content = ?, blocks_json = ?, timings_json = ?, stopped = ?
+         WHERE id = ? AND chat_id = ?",
+    )
+    .bind(final_seq)
+    .bind(thinking)
+    .bind(content)
+    .bind(&blocks_json)
+    .bind(&timings_json)
+    .bind(stopped_int)
+    .bind(msg_id)
+    .bind(chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if final_seq != meta.seq {
+        sqlx::query("UPDATE message_attachments SET message_seq = ? WHERE message_id = ?")
+            .bind(final_seq)
+            .bind(msg_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    if !new_attachments.is_empty() {
+        let base_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM message_attachments WHERE message_id = ?",
+        )
+        .bind(msg_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        for (offset, item) in new_attachments.iter().enumerate() {
+            let sort_order = base_order + offset as i64;
+            let byte_size = item.bytes.len() as i64;
+            sqlx::query(
+                "INSERT INTO message_attachments
+                    (id, chat_id, message_id, message_seq, filename, mime_type, storage_rel_path, byte_size, sort_order, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&item.id)
+            .bind(chat_id)
+            .bind(msg_id)
+            .bind(final_seq)
+            .bind(&item.filename)
+            .bind(&item.mime_type)
+            .bind(&item.storage_rel_path)
+            .bind(byte_size)
+            .bind(sort_order)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+
+    Ok(MessageDto {
+        id: msg_id.to_string(),
+        chat_id: chat_id.to_string(),
+        seq: final_seq,
+        role: "assistant".to_string(),
+        thinking: thinking.to_string(),
+        content: content.to_string(),
+        segments: Vec::new(),
+        images: Vec::new(),
+        blocks: blocks.map(|b| b.to_vec()).unwrap_or_default(),
+        wakeup_source: None,
+        origin_root_seq: meta.origin_root_seq,
+        timings: timings.cloned(),
+        stopped,
+        created_at: meta.created_at,
+    })
+}
+
+/// Finalizes any in-flight assistant messages left unclosed by a previous unexpected process exit.
+pub async fn recover_interrupted_assistant_messages(pool: &SqlitePool) -> Result<usize, AppError> {
+    let rows = sqlx::query_as::<_, InterruptedAssistantRow>(
+        "SELECT id, blocks_json FROM messages WHERE role = 'assistant' AND timings_json IS NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let empty_timings_json = serde_json::to_string(&TurnTimings {
+        total_ms: 0,
+        stages: Vec::new(),
+    })
+    .map_err(|e| AppError::Internal(format!("Failed to serialize recovery timings: {e}")))?;
+
+    let mut tx = pool.begin().await?;
+    let count = rows.len();
+
+    for row in rows {
+        let updated_blocks_json = match row.blocks_json.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            Some(raw) => {
+                if let Ok(mut blocks) = serde_json::from_str::<Vec<TurnBlock>>(raw) {
+                    for block in &mut blocks {
+                        if let TurnBlock::ToolCall {
+                            result, is_error, ..
+                        } = block
+                        {
+                            if result.is_none() {
+                                *result = Some("[Interrupted by backend restart]".to_string());
+                                *is_error = true;
+                            }
+                        }
+                    }
+                    serde_json::to_string(&blocks).ok().or(row.blocks_json)
+                } else {
+                    row.blocks_json
+                }
+            }
+            None => None,
+        };
+
+        sqlx::query(
+            "UPDATE messages
+             SET blocks_json = ?, timings_json = ?, stopped = 1
+             WHERE id = ?",
+        )
+        .bind(&updated_blocks_json)
+        .bind(&empty_timings_json)
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(count)
+}
+
 /// Appends an assistant message together with persisted `View_Image` tool attachments inside one transaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_assistant_message_with_attachments(
@@ -609,13 +878,15 @@ async fn insert_message_inner(
             .await?;
 
     let origin_meta = sqlx::query_as::<_, ChatOriginMetaRow>(
-        "SELECT parent_chat_id, root_chat_id, spawned_on_root_seq FROM chats WHERE id = ?",
+        "SELECT parent_chat_id, spawned_on_root_seq, is_side_chat FROM chats WHERE id = ?",
     )
     .bind(chat_id)
     .fetch_one(&mut *tx)
     .await?;
 
-    let origin_root_seq: Option<i64> = if let Some(explicit) = explicit_origin_root_seq {
+    let origin_root_seq: Option<i64> = if origin_meta.is_side_chat != 0 {
+        None
+    } else if let Some(explicit) = explicit_origin_root_seq {
         Some(explicit)
     } else if origin_meta.parent_chat_id.is_none() {
         if role == "user" && wakeup_source.is_none() {
@@ -639,17 +910,8 @@ async fn insert_message_inner(
 
         if prev_sub_origin.is_some() {
             prev_sub_origin
-        } else if origin_meta.spawned_on_root_seq.is_some() {
-            origin_meta.spawned_on_root_seq
-        } else if let Some(ref root_id) = origin_meta.root_chat_id {
-            sqlx::query_scalar::<_, Option<i64>>(
-                "SELECT MAX(seq) FROM messages WHERE chat_id = ? AND role = 'user' AND wakeup_source IS NULL",
-            )
-            .bind(root_id)
-            .fetch_one(&mut *tx)
-            .await?
         } else {
-            None
+            origin_meta.spawned_on_root_seq
         }
     };
 
@@ -1304,5 +1566,103 @@ mod tests {
             .expect("rewind segmented message");
         assert_eq!(rewound.restored_segments, segments);
         assert!(rewound.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn assistant_checkpoint_upserts_and_recovers_interrupted_turns() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        // 1. First checkpoint (None) creates an assistant message with timings: None.
+        let initial_blocks = vec![TurnBlock::ToolCall {
+            id: "call_1".to_string(),
+            name: "Read_File".to_string(),
+            summary: "src/main.rs".to_string(),
+            arguments: "{\"path\":\"src/main.rs\"}".to_string(),
+            extra_content: None,
+            result: None,
+            is_error: false,
+            duration_ms: None,
+            image: None,
+        }];
+        let first = upsert_assistant_checkpoint(
+            &pool,
+            &chat.id,
+            None,
+            "thinking-1",
+            "partial-1",
+            Some(&initial_blocks),
+            &[],
+            None,
+            false,
+        )
+        .await
+        .expect("insert initial checkpoint");
+        assert_eq!(first.role, "assistant");
+        assert_eq!(first.seq, 1);
+        assert!(first.timings.is_none());
+        assert!(!first.stopped);
+
+        // Insert a user wakeup message in between.
+        let wakeup = insert_message(&pool, &chat.id, "user", "", "wakeup", None, false)
+            .await
+            .expect("insert wakeup message");
+        assert_eq!(wakeup.seq, 2);
+
+        // 2. Second checkpoint (Some(&first.id)) updates the same id without duplicating,
+        //    and moves seq to tail (MAX(seq) + 1 = 3).
+        let updated = upsert_assistant_checkpoint(
+            &pool,
+            &chat.id,
+            Some(&first.id),
+            "thinking-2",
+            "partial-2",
+            Some(&initial_blocks),
+            &[],
+            None,
+            false,
+        )
+        .await
+        .expect("update checkpoint");
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.seq, 3);
+        assert_eq!(updated.content, "partial-2");
+        assert!(updated.timings.is_none());
+
+        let listed = list_messages(&pool, &chat.id).await.expect("list messages");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, wakeup.id);
+        assert_eq!(listed[1].id, first.id);
+
+        // 3. recover_interrupted_assistant_messages finds timings_json IS NULL,
+        //    closes pending ToolCall, sets stopped = true, and fills timings.
+        let recovered_count = recover_interrupted_assistant_messages(&pool)
+            .await
+            .expect("recover interrupted messages");
+        assert_eq!(recovered_count, 1);
+
+        let after_recover = list_messages(&pool, &chat.id)
+            .await
+            .expect("list messages after recover");
+        let recovered_msg = after_recover
+            .iter()
+            .find(|m| m.id == first.id)
+            .expect("recovered message present");
+        assert!(recovered_msg.stopped);
+        assert!(recovered_msg.timings.is_some());
+        match recovered_msg.blocks.first() {
+            Some(TurnBlock::ToolCall {
+                result, is_error, ..
+            }) => {
+                assert_eq!(
+                    result.as_deref(),
+                    Some("[Interrupted by backend restart]")
+                );
+                assert!(*is_error);
+            }
+            other => panic!("expected ToolCall block, got {other:?}"),
+        }
     }
 }

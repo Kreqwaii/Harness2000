@@ -117,6 +117,7 @@ pub struct ActiveTurnState {
     pub chat_id: String,
     pub run_id: String,
     pub after_seq: Option<i64>,
+    pub checkpoint_message_id: Option<String>,
     pub last_seq: u64,
     pub turn_started_at: Instant,
     pub stage_started_at: Instant,
@@ -135,6 +136,7 @@ impl ActiveTurnState {
             run_id: self.run_id.clone(),
             last_seq: self.last_seq,
             after_seq: self.after_seq,
+            checkpoint_message_id: self.checkpoint_message_id.clone(),
             active_stage: self.active_stage,
             completed_stages: self.completed_stages.clone(),
             stage_elapsed_ms: now.duration_since(self.stage_started_at).as_millis() as u64,
@@ -305,6 +307,7 @@ impl AppState {
                 chat_id: chat_id.to_string(),
                 run_id: run_id.to_string(),
                 after_seq,
+                checkpoint_message_id: None,
                 last_seq: 0,
                 turn_started_at: now,
                 stage_started_at: now,
@@ -316,6 +319,22 @@ impl AppState {
                 blocks: Vec::new(),
             },
         );
+    }
+
+    /// Associates the live turn with its incrementally checkpointed SQLite `messages.id`.
+    pub fn set_live_turn_checkpoint_message_id(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) {
+        let mut guard = self
+            .active_turn_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(chat_id).filter(|e| e.run_id == run_id) {
+            entry.checkpoint_message_id = Some(message_id.to_string());
+        }
     }
 
     /// Atomically updates the active turn snapshot, assigns a monotonic sequence number, and broadcasts on `events_tx`.

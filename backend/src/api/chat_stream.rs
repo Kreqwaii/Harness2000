@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -30,7 +30,10 @@ use crate::{
     attachments::{AttachmentStore, PreparedImage},
     db::{
         self,
-        subagents::{agent_handle_of, insert_agent_message, list_swarm_subagents, root_id_of},
+        subagents::{
+            agent_handle_of, insert_agent_message, list_recent_or_generating_chats,
+            list_root_session_peers, root_id_of,
+        },
     },
     error::AppError,
     llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
@@ -54,6 +57,7 @@ const LLM_CHANNEL_CAPACITY: usize = 256;
 const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
 const INTERRUPTED_TOOL_RESULT: &str = "[Interrupted by incoming user message]";
 const ENDED_AFTER_TOOLS_FALLBACK: &str = "[Turn ended after tool execution]";
+const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(300);
 
 #[derive(Serialize)]
 struct StageEventPayload<'a> {
@@ -345,7 +349,7 @@ pub async fn send_message(
         state.attachments.delete_prepared_files(&prepared_images).await;
         return Err(err);
     }
-    if chat.parent_chat_id.is_some() {
+    if !chat.is_root_chat() {
         let mut live_sub = chat.clone();
         live_sub.status = "generating".to_string();
         state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
@@ -546,7 +550,7 @@ pub fn handle_wakeup_batch(
             tracing::warn!(chat_id = %chat_id, error = %err, "Failed to mark chat generating for wakeup");
             return;
         }
-        if chat.parent_chat_id.is_some() {
+        if !chat.is_root_chat() {
             let mut live_sub = chat.clone();
             live_sub.status = "generating".to_string();
             state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
@@ -623,7 +627,7 @@ pub fn handle_wakeup_batch(
                 }
                 Err(err) => {
                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
-                    if chat.parent_chat_id.is_some() {
+                    if !chat.is_root_chat() {
                         let mut idle_sub = chat.clone();
                         idle_sub.status = "idle".to_string();
                         state.broadcast_event(GlobalEvent::SubagentUpdated(idle_sub));
@@ -812,7 +816,7 @@ fn build_llm_messages_with_context(
                 if !has_tool_calls {
                     if !msg.content.is_empty() {
                         out.push(LlmMessage::assistant(msg.content));
-                    } else if msg.stopped && !msg.thinking.is_empty() {
+                    } else if (msg.stopped || msg.timings.is_none()) && !msg.thinking.is_empty() {
                         out.push(LlmMessage::assistant(STOPPED_TOOL_RESULT));
                     }
                     continue;
@@ -971,6 +975,67 @@ fn push_cancelled_tool_blocks(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn flush_assistant_checkpoint(
+    state: &AppState,
+    chat_id: &str,
+    run_id: &str,
+    checkpoint_msg_id: &mut Option<String>,
+    thinking_buf: &str,
+    content_buf: &str,
+    blocks: &mut [TurnBlock],
+    turn_tool_attachments: &[PreparedImage],
+    committed_attachment_count: &mut usize,
+    timings: Option<&TurnTimings>,
+    stopped: bool,
+    abort_reason: Option<&str>,
+) -> Result<Option<MessageDto>, AppError> {
+    if thinking_buf.is_empty() && content_buf.is_empty() && blocks.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(reason) = abort_reason {
+        let fallback = format!("[Interrupted: {reason}]");
+        for block in blocks.iter_mut() {
+            if let TurnBlock::ToolCall {
+                result, is_error, ..
+            } = block
+            {
+                if result.is_none() {
+                    *result = Some(fallback.clone());
+                    *is_error = true;
+                }
+            }
+        }
+    }
+
+    let pending_slice = &turn_tool_attachments[*committed_attachment_count..];
+    let saved = db::chats::upsert_assistant_checkpoint(
+        &state.db,
+        chat_id,
+        checkpoint_msg_id.as_deref(),
+        thinking_buf,
+        content_buf,
+        Some(blocks),
+        pending_slice,
+        timings,
+        stopped,
+    )
+    .await?;
+
+    if !pending_slice.is_empty() {
+        state.attachments.clear_pending_images(pending_slice);
+        *committed_attachment_count = turn_tool_attachments.len();
+    }
+
+    if checkpoint_msg_id.is_none() {
+        state.set_live_turn_checkpoint_message_id(chat_id, run_id, &saved.id);
+        *checkpoint_msg_id = Some(saved.id.clone());
+    }
+
+    Ok(Some(saved))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_turn_stream(
     state: AppState,
     permit: TurnPermit,
@@ -1015,6 +1080,93 @@ async fn run_turn_stream(
     }
 
     let handing_off_to_steer = !permit.is_hard_stopped() && permit.has_waiting_handoff();
+    let should_auto_delete = !handing_off_to_steer
+        && chat.auto_delete_on_finish
+        && chat.parent_chat_id.is_some()
+        && !chat.is_side_chat;
+
+    if should_auto_delete {
+        let comm = state.take_turn_comm(&chat_id);
+        let self_handle = agent_handle_of(&chat);
+        drop(permit);
+
+        let _ = crate::api::chats::purge_chat_and_descendants(&state, &chat_id, true).await;
+
+        match &outcome {
+            TurnRunResult::Completed { stopped, content } => {
+                for (waiter_id, senders) in comm.sync_waiters {
+                    let explicit = comm
+                        .explicit_replies_for_waiters
+                        .get(&waiter_id)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| v.join("\n\n"));
+                    let reply_text = explicit.unwrap_or_else(|| content.clone());
+                    for shared_tx in senders {
+                        if let Some(tx) = shared_tx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(AgentWaitOutcome {
+                                agent_id: chat_id.clone(),
+                                agent_name: self_handle.clone(),
+                                output: reply_text.clone(),
+                                stopped: *stopped,
+                                is_error: false,
+                            });
+                        }
+                    }
+                }
+
+                if !*stopped {
+                    let report_text = if content.trim().is_empty() {
+                        "(completed task with no additional text)".to_string()
+                    } else {
+                        content.clone()
+                    };
+                    for (target_id, _target_name, origin_seq) in comm.auto_notify_targets {
+                        if comm.sent_to.contains(&target_id) || target_id == chat_id {
+                            continue;
+                        }
+                        deliver_agent_wakeup(
+                            state.clone(),
+                            AgentInboxNotice {
+                                sender_chat_id: chat_id.clone(),
+                                sender_name: self_handle.clone(),
+                                recipient_chat_id: target_id,
+                                content: report_text.clone(),
+                                origin_root_seq: origin_seq,
+                                is_auto_finish: true,
+                                notify_sender_on_finish: false,
+                                reply_tx: None,
+                            },
+                        );
+                    }
+                }
+            }
+            TurnRunResult::Failed { error } => {
+                for senders in comm.sync_waiters.into_values() {
+                    for shared_tx in senders {
+                        if let Some(tx) = shared_tx
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            let _ = tx.send(AgentWaitOutcome {
+                                agent_id: chat_id.clone(),
+                                agent_name: self_handle.clone(),
+                                output: error.clone(),
+                                stopped: false,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if !handing_off_to_steer {
         let comm = state.take_turn_comm(&chat_id);
         let self_handle = agent_handle_of(&chat);
@@ -1109,7 +1261,7 @@ async fn run_turn_stream(
     }
 
     drop(permit);
-    if chat.parent_chat_id.is_some() {
+    if !chat.is_root_chat() {
         let mut updated_sub = db::chats::get_chat(&state.db, &chat_id)
             .await
             .unwrap_or_else(|_| chat.clone());
@@ -1149,7 +1301,7 @@ async fn run_turn_stream_inner(
     let mut tracker = StageTracker::new(StageName::BuildingPrompt);
     send_stage_event(sink, &tracker).await;
 
-    let history = match db::chats::list_messages(&state.db, &chat_id).await {
+    let own_history = match db::chats::list_messages(&state.db, &chat_id).await {
         Ok(msgs) => msgs,
         Err(err) => {
             let timings = tracker.finish();
@@ -1165,7 +1317,46 @@ async fn run_turn_stream_inner(
         }
     };
 
-    let image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
+    let root_id = root_id_of(chat);
+    let history = if chat.is_side_chat {
+        let mut combined = db::chats::get_chat_snapshot_messages(&state.db, &chat_id)
+            .await
+            .unwrap_or_default();
+        if combined.last().is_some_and(|m| m.role == "user") {
+            combined.push(MessageDto {
+                id: String::new(),
+                chat_id: chat_id.clone(),
+                seq: 0,
+                role: "assistant".to_string(),
+                thinking: String::new(),
+                content: "[Side chat branched while @main is still processing the message above. Handle only the side-chat messages below.]".to_string(),
+                segments: Vec::new(),
+                blocks: Vec::new(),
+                images: Vec::new(),
+                wakeup_source: None,
+                origin_root_seq: None,
+                timings: None,
+                stopped: false,
+                created_at: String::new(),
+            });
+        } else if let Some(last) = combined
+            .last_mut()
+            .filter(|m| m.role == "assistant" && m.timings.is_none())
+        {
+            let branch_note = "[Side chat branched while @main is still working above. Handle only the side-chat messages below.]";
+            if !last.content.is_empty() {
+                last.content.push_str("\n\n");
+            }
+            last.content.push_str(branch_note);
+            append_turn_text_block(&mut last.blocks, false, branch_note);
+        }
+        combined.extend(own_history);
+        combined
+    } else {
+        own_history
+    };
+
+    let mut image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
         Ok(map) => map,
         Err(err) => {
             let timings = tracker.finish();
@@ -1180,15 +1371,37 @@ async fn run_turn_stream_inner(
             return TurnRunResult::Failed { error: err_str };
         }
     };
+    if chat.is_side_chat {
+        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
+            for (k, v) in root_imgs {
+                image_data_urls.entry(k).or_insert(v);
+            }
+        }
+    }
 
     let configured_providers = db::providers::list_providers(&state.db)
         .await
         .unwrap_or_default();
-    let root_id = root_id_of(chat);
+    let since_1h = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let external_chats: Vec<ChatSummary> = list_recent_or_generating_chats(&state.db, &since_1h)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.id != root_id && c.root_chat_id.as_deref() != Some(root_id))
+        .map(|mut c| {
+            c.status = if state.is_generating(&c.id) {
+                "generating".to_string()
+            } else {
+                "idle".to_string()
+            };
+            c
+        })
+        .collect();
+
     let mut swarm_roster: Vec<ChatSummary> = Vec::new();
     let mut parent_handle_owned: Option<String> = None;
-    if let Ok(subs) = list_swarm_subagents(&state.db, root_id).await {
-        if !subs.is_empty() || chat.parent_chat_id.is_some() {
+    if let Ok(peers) = list_root_session_peers(&state.db, root_id).await {
+        if !peers.is_empty() || !chat.is_root_chat() || !external_chats.is_empty() {
             if let Ok(mut root_row) = db::chats::get_chat(&state.db, root_id).await {
                 root_row.status = if state.is_generating(&root_row.id) {
                     "generating".to_string()
@@ -1197,16 +1410,16 @@ async fn run_turn_stream_inner(
                 };
                 swarm_roster.push(root_row);
             }
-            for mut s in subs {
-                s.status = if state.is_generating(&s.id) {
+            for mut p in peers {
+                p.status = if state.is_generating(&p.id) {
                     "generating".to_string()
                 } else {
                     "idle".to_string()
                 };
-                if chat.parent_chat_id.as_deref() == Some(s.id.as_str()) {
-                    parent_handle_owned = Some(agent_handle_of(&s));
+                if chat.parent_chat_id.as_deref() == Some(p.id.as_str()) {
+                    parent_handle_owned = Some(agent_handle_of(&p));
                 }
-                swarm_roster.push(s);
+                swarm_roster.push(p);
             }
         }
     }
@@ -1219,6 +1432,7 @@ async fn run_turn_stream_inner(
         parent_handle: parent_handle_owned.as_deref(),
         providers: &configured_providers,
         teammates: &swarm_roster,
+        external_chats: &external_chats,
     };
 
     let mut llm_messages = build_llm_messages_with_context(
@@ -1240,6 +1454,10 @@ async fn run_turn_stream_inner(
 
     let mut blocks: Vec<TurnBlock> = Vec::new();
     let mut turn_tool_attachments: Vec<PreparedImage> = Vec::new();
+    let mut committed_attachment_count: usize = 0;
+    let mut checkpoint_msg_id: Option<String> = None;
+    let mut last_checkpoint_at = std::time::Instant::now();
+    let mut checkpoint_dirty = false;
     let mut thinking_buf = String::new();
     let mut content_buf = String::new();
     let mut needs_content_separator = false;
@@ -1289,17 +1507,38 @@ async fn run_turn_stream_inner(
 
             let Some(stream_event) = event else {
                 state.cancel_title_generation(&chat_id);
+                let timings = tracker.finish();
+                let msg_err = "Stream terminated unexpectedly".to_string();
+                let saved_message = flush_assistant_checkpoint(
+                    state,
+                    &chat_id,
+                    &sink.run_id,
+                    &mut checkpoint_msg_id,
+                    &thinking_buf,
+                    &content_buf,
+                    &mut blocks,
+                    &turn_tool_attachments,
+                    &mut committed_attachment_count,
+                    Some(&timings),
+                    true,
+                    Some(&msg_err),
+                )
+                .await
+                .ok()
+                .flatten();
                 state
                     .attachments
-                    .cleanup_pending_and_files(&turn_tool_attachments)
+                    .cleanup_pending_and_files(&turn_tool_attachments[committed_attachment_count..])
                     .await;
-                let timings = tracker.finish();
                 let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
                 tracing::error!(chat_id = %chat_id, "LLM stream channel closed unexpectedly");
-                let msg_err = "Stream terminated unexpectedly".to_string();
                 sink.finish_and_emit(
                     "error",
-                    &json!({ "message": msg_err, "timings": timings }),
+                    &json!({
+                        "message": msg_err,
+                        "timings": timings,
+                        "saved_message": saved_message,
+                    }),
                 )
                 .await;
                 abort_error = Some(msg_err);
@@ -1310,6 +1549,28 @@ async fn run_turn_stream_inner(
                 LlmStreamEvent::StageEntered(stage) => {
                     if tracker.advance(stage) {
                         send_stage_event(sink, &tracker).await;
+                    }
+                    if checkpoint_dirty
+                        && stage == StageName::RunningTool
+                        && flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        checkpoint_dirty = false;
+                        last_checkpoint_at = std::time::Instant::now();
                     }
                     if needs_title && stage == StageName::WaitingResponse {
                         needs_title = false;
@@ -1329,12 +1590,35 @@ async fn run_turn_stream_inner(
                     thinking_buf.push_str(&delta);
                     iter_thinking.push_str(&delta);
                     append_turn_text_block(&mut blocks, true, &delta);
+                    checkpoint_dirty = true;
                     sink.emit_event(
                         "thinking",
                         &json!({ "delta": delta }),
                         LiveTurnPatch::Thinking { delta: &delta },
                     )
                     .await;
+                    if (checkpoint_msg_id.is_none()
+                        || last_checkpoint_at.elapsed() >= STREAM_CHECKPOINT_INTERVAL)
+                        && flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        checkpoint_dirty = false;
+                        last_checkpoint_at = std::time::Instant::now();
+                    }
                 }
                 LlmStreamEvent::ContentDelta(delta) => {
                     if needs_content_separator && !content_buf.is_empty() && !delta.is_empty() {
@@ -1344,12 +1628,35 @@ async fn run_turn_stream_inner(
                     content_buf.push_str(&delta);
                     iter_content.push_str(&delta);
                     append_turn_text_block(&mut blocks, false, &delta);
+                    checkpoint_dirty = true;
                     sink.emit_event(
                         "content",
                         &json!({ "delta": delta }),
                         LiveTurnPatch::Content { delta: &delta },
                     )
                     .await;
+                    if (checkpoint_msg_id.is_none()
+                        || last_checkpoint_at.elapsed() >= STREAM_CHECKPOINT_INTERVAL)
+                        && flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        checkpoint_dirty = false;
+                        last_checkpoint_at = std::time::Instant::now();
+                    }
                 }
                 LlmStreamEvent::ToolCallsReady(calls) => {
                     pending_calls = Some(calls);
@@ -1359,11 +1666,28 @@ async fn run_turn_stream_inner(
                 }
                 LlmStreamEvent::Failed(err_msg) => {
                     state.cancel_title_generation(&chat_id);
+                    let timings = tracker.finish();
+                    let saved_message = flush_assistant_checkpoint(
+                        state,
+                        &chat_id,
+                        &sink.run_id,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &content_buf,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        Some(&timings),
+                        true,
+                        Some(&err_msg),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
                     state
                         .attachments
-                        .cleanup_pending_and_files(&turn_tool_attachments)
+                        .cleanup_pending_and_files(&turn_tool_attachments[committed_attachment_count..])
                         .await;
-                    let timings = tracker.finish();
                     if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await
                     {
                         tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
@@ -1377,7 +1701,11 @@ async fn run_turn_stream_inner(
                     );
                     sink.finish_and_emit(
                         "error",
-                        &json!({ "message": err_msg, "timings": timings }),
+                        &json!({
+                            "message": err_msg,
+                            "timings": timings,
+                            "saved_message": saved_message,
+                        }),
                     )
                     .await;
                     abort_error = Some(err_msg);
@@ -1454,6 +1782,27 @@ async fn run_turn_stream_inner(
                         .await;
                     }
 
+                    if flush_assistant_checkpoint(
+                        state,
+                        &chat_id,
+                        &sink.run_id,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &content_buf,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        None,
+                        false,
+                        None,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        checkpoint_dirty = false;
+                        last_checkpoint_at = std::time::Instant::now();
+                    }
+
                     let turn_seq_val = *current_turn_seq;
                     let mut pending_tools: futures::stream::FuturesUnordered<_> = calls
                         .iter()
@@ -1488,14 +1837,15 @@ async fn run_turn_stream_inner(
                         .collect();
 
                     let mut ordered_tool_outputs: Vec<Option<String>> = vec![None; calls.len()];
-                    let mut ordered_tool_images: Vec<Option<(MessageImageDto, String, PreparedImage)>> =
+                    let mut ordered_tool_images: Vec<Option<(MessageImageDto, String)>> =
                         (0..calls.len()).map(|_| None).collect();
 
                     while let Some((idx, outcome)) = futures::StreamExt::next(&mut pending_tools).await {
                         let call = &calls[idx];
                         let tool_image_dto = outcome.image.map(|att| {
                             let dto = att.dto.clone();
-                            ordered_tool_images[idx] = Some((att.dto, att.data_url, att.prepared));
+                            ordered_tool_images[idx] = Some((att.dto, att.data_url));
+                            turn_tool_attachments.push(att.prepared);
                             dto
                         });
 
@@ -1538,14 +1888,34 @@ async fn run_turn_stream_inner(
                         )
                         .await;
 
+                        if flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            checkpoint_dirty = false;
+                            last_checkpoint_at = std::time::Instant::now();
+                        }
+
                         ordered_tool_outputs[idx] = Some(outcome.output);
                     }
 
                     let mut step_images: Vec<(String, String)> = Vec::new();
                     for (idx, call) in calls.iter().enumerate() {
-                        if let Some((dto, data_url, prepared)) = ordered_tool_images[idx].take() {
+                        if let Some((dto, data_url)) = ordered_tool_images[idx].take() {
                             step_images.push((dto.filename, data_url));
-                            turn_tool_attachments.push(prepared);
                         }
                         let output = ordered_tool_outputs[idx].take().unwrap_or_default();
                         llm_messages.push(LlmMessage::tool(call.id.clone(), output));
@@ -1630,14 +2000,33 @@ async fn run_turn_stream_inner(
                                 }
                                 Err(err) => {
                                     state.cancel_title_generation(&chat_id);
+                                    let timings = tracker.finish();
+                                    let err_str = err.to_string();
+                                    let saved_message = flush_assistant_checkpoint(
+                                        state,
+                                        &chat_id,
+                                        &sink.run_id,
+                                        &mut checkpoint_msg_id,
+                                        &thinking_buf,
+                                        &content_buf,
+                                        &mut blocks,
+                                        &turn_tool_attachments,
+                                        &mut committed_attachment_count,
+                                        Some(&timings),
+                                        true,
+                                        Some(&err_str),
+                                    )
+                                    .await
+                                    .ok()
+                                    .flatten();
                                     state
                                         .attachments
-                                        .cleanup_pending_and_files(&turn_tool_attachments)
+                                        .cleanup_pending_and_files(
+                                            &turn_tool_attachments[committed_attachment_count..],
+                                        )
                                         .await;
-                                    let timings = tracker.finish();
                                     let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle")
                                         .await;
-                                    let err_str = err.to_string();
                                     tracing::error!(
                                         chat_id = %chat_id,
                                         error = %err_str,
@@ -1645,7 +2034,11 @@ async fn run_turn_stream_inner(
                                     );
                                     sink.finish_and_emit(
                                         "error",
-                                        &json!({ "message": err_str, "timings": timings }),
+                                        &json!({
+                                            "message": err_str,
+                                            "timings": timings,
+                                            "saved_message": saved_message,
+                                        }),
                                     )
                                     .await;
                                     return TurnRunResult::Failed { error: err_str };
@@ -1691,28 +2084,33 @@ async fn run_turn_stream_inner(
         let title_pending = !hard_stopped && !title_emitted && state.is_generating_title(&chat_id);
         let timings = tracker.finish();
 
+        let _ = checkpoint_dirty;
         let saved_message =
             if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
-                match db::chats::insert_assistant_message_with_attachments(
-                    &state.db,
+                match flush_assistant_checkpoint(
+                    state,
                     &chat_id,
+                    &sink.run_id,
+                    &mut checkpoint_msg_id,
                     &thinking_buf,
                     &content_buf,
-                    Some(&blocks),
+                    &mut blocks,
                     &turn_tool_attachments,
+                    &mut committed_attachment_count,
                     Some(&timings),
                     stopped,
+                    None,
                 )
                 .await
                 {
-                    Ok(msg) => {
-                        state.attachments.clear_pending_images(&turn_tool_attachments);
-                        Some(msg)
-                    }
+                    Ok(Some(msg)) => Some(msg),
+                    Ok(None) => None,
                     Err(err) => {
                         state
                             .attachments
-                            .cleanup_pending_and_files(&turn_tool_attachments)
+                            .cleanup_pending_and_files(
+                                &turn_tool_attachments[committed_attachment_count..],
+                            )
                             .await;
                         if !permit.has_waiting_handoff() {
                             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
@@ -1734,7 +2132,7 @@ async fn run_turn_stream_inner(
             } else {
                 state
                     .attachments
-                    .cleanup_pending_and_files(&turn_tool_attachments)
+                    .cleanup_pending_and_files(&turn_tool_attachments[committed_attachment_count..])
                     .await;
                 None
             };
@@ -2252,6 +2650,8 @@ mod tests {
             include_rules: false,
             allowed_tools: None,
             spawned_on_root_seq: Some(1),
+            is_side_chat: false,
+            auto_delete_on_finish: false,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         };
@@ -2261,6 +2661,7 @@ mod tests {
             parent_handle: None,
             providers: &[],
             teammates: &teammates,
+            external_chats: &[],
         };
 
         let mut second_user = msg("user", "second prompt", Vec::new());

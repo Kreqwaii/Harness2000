@@ -72,6 +72,53 @@ export function hasSendableDraftContent(segments: ReadonlyArray<ComposerSegment>
   );
 }
 
+const BTW_PREFIX_RE = /^\s*\/(?:btw|bytheway)(?:[ \t]+|\r?\n|$)/i;
+
+export function extractBtwCommandSegments(
+  segments: ReadonlyArray<ComposerSegment>,
+): { matched: boolean; remaining: ComposerSegment[] } {
+  const normalized = normalizeComposerSegments(segments);
+  if (normalized.length === 0) {
+    return { matched: false, remaining: [] };
+  }
+
+  // Match `/btw ...` either at segment 0 or on the first text segment immediately following leading quotes.
+  let targetIdx = -1;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const seg = normalized[i];
+    if (seg.type === 'quote') continue;
+    if (seg.text.trim().length === 0) continue;
+    if (BTW_PREFIX_RE.test(seg.text)) {
+      targetIdx = i;
+    }
+    break;
+  }
+
+  if (targetIdx === -1) {
+    return { matched: false, remaining: normalized };
+  }
+
+  const next: ComposerSegment[] = [];
+  for (let i = 0; i < normalized.length; i += 1) {
+    if (i === targetIdx) {
+      const seg = normalized[i];
+      if (seg.type === 'text') {
+        const stripped = seg.text.replace(BTW_PREFIX_RE, '');
+        if (stripped.length > 0) {
+          next.push({ type: 'text', text: stripped });
+        }
+      }
+      continue;
+    }
+    next.push(normalized[i]);
+  }
+
+  return {
+    matched: true,
+    remaining: normalizeComposerSegments(next),
+  };
+}
+
 export function getSegmentsLogicalLength(segments: ReadonlyArray<ComposerSegment>): number {
   let len = 0;
   for (const seg of segments) {

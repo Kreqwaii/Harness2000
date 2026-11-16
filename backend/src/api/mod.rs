@@ -82,6 +82,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/attachments/:id", get(attachments::get_attachment))
         .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
+        .route("/api/chats/:id/side-chats", post(chats::create_side_chat))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .route("/api/chats/:id/choice", post(chats::submit_choice))

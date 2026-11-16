@@ -478,6 +478,16 @@ export const api = {
     return request<SubagentSwarmResponse>(`/chats/${encodeURIComponent(id)}/subagents`);
   },
 
+  createSideChat(
+    id: string,
+    body?: { provider_id?: string | null; model?: string; reasoning?: string },
+  ): Promise<ChatSummary> {
+    return request<ChatSummary>(`/chats/${encodeURIComponent(id)}/side-chats`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    });
+  },
+
   updateChat(id: string, body: UpdateChatRequest): Promise<ChatSummary> {
     return request<ChatSummary>(`/chats/${encodeURIComponent(id)}`, {
       method: 'PATCH',

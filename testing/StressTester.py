@@ -319,6 +319,17 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": {"message": "Simulated upstream 500 failure"}})
             return
 
+        if "[CASE:RW_SCRIPT]" in last_user and (
+            "[CASE:SLOW_STOP]" not in last_user
+            or last_user.index("[CASE:RW_SCRIPT]") < last_user.index("[CASE:SLOW_STOP]")
+        ):
+            rw_params = _extract_case_json(last_user, "[CASE:RW_SCRIPT]")
+            fail_round = rw_params.get("fail_on_round")
+            cur_round = sum(1 for m in after_user_msgs if m.get("role") == "assistant")
+            if isinstance(fail_round, int) and cur_round == fail_round:
+                self._send_json(502, {"error": {"message": "Simulated upstream proxy drop mid-turn"}})
+                return
+
         if "[CASE:DELAYED_HEADERS]" in last_user:
             # Delay HTTP status/headers to simulate slow proxies like AGYtoAPI.
             time.sleep(0.25)
@@ -742,6 +753,10 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         if round_idx < len(steps):
             batch = steps[round_idx]
             time.sleep(0.015)
+            if round_idx == 0 and params.get("step_thinking"):
+                self._write_flush(_sse_chunk_bytes({"reasoning_content": str(params["step_thinking"])}))
+            if round_idx == 0 and params.get("step_content"):
+                self._write_flush(_sse_chunk_bytes({"content": str(params["step_content"])}))
             for tc_idx, call in enumerate(batch):
                 self._write_flush(
                     _sse_tool_call_bytes(
@@ -3094,7 +3109,9 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and img1_get_ok
                 and isinstance(img1_user_content, list)
                 and len(img1_user_content) == 3
-                and img1_user_content[0] == {"type": "text", "text": "Inspect both screenshots"}
+                and isinstance(img1_user_content[0], dict)
+                and img1_user_content[0].get("type") == "text"
+                and str(img1_user_content[0].get("text", "")).startswith("Inspect both screenshots")
                 and img1_user_content[1]
                 == {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}
                 and img1_user_content[2]
@@ -3151,8 +3168,14 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and len(saved_imgs_2) == 1
                 and user_msg_2.get("content") == ""
                 and len(img2_user_msgs) == 2
-                and img2_user_msgs[1].get("content")
-                == [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}]
+                and isinstance(img2_user_msgs[1].get("content"), list)
+                and {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64}"}}
+                in img2_user_msgs[1].get("content")
+                and all(
+                    p.get("type") == "image_url"
+                    or (p.get("type") == "text" and str(p.get("text", "")).startswith("<active_agents>"))
+                    for p in img2_user_msgs[1].get("content")
+                )
                 and len(detail_msgs) == 4
                 and len(detail_msgs[0].get("images", [])) == 2
                 and len(detail_msgs[2].get("images", [])) == 1,
@@ -4533,7 +4556,9 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 "Spawn_Subagent",
                 "Send_Agent_Message",
                 "List_Agents",
+                "Read_Agent_Chat",
                 "Stop_Subagent",
+                "Delete_Subagent",
             }
             sub_props = tools_map_d.get("Spawn_Subagent", {}).get("parameters", {}).get("properties", {})
             ps_props = tools_map_d.get("Powershell", {}).get("parameters", {}).get("properties", {})
@@ -4542,12 +4567,14 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             del_props = tools_map_d.get("Delete_File", {}).get("parameters", {}).get("properties", {})
             choice_props = tools_map_d.get("Ask_Choice", {}).get("parameters", {}).get("properties", {})
             logger.check(
-                "Root chat tool schemas expose all 16 tools and new parameters (include_rules, detached, edits, etc.)",
+                "Root chat tool schemas expose all 18 tools and new parameters (include_rules, delete, detached, edits, etc.)",
                 st_d == 200
                 and err_d is None
                 and expected_core_tools.issubset(set(tools_map_d.keys()))
                 and sub_props.get("include_rules", {}).get("type") == "boolean"
                 and sub_props.get("include_rules", {}).get("default") is False
+                and sub_props.get("delete", {}).get("type") == "boolean"
+                and sub_props.get("delete", {}).get("default") is False
                 and ps_props.get("detached", {}).get("type") == "boolean"
                 and ps_props.get("detached", {}).get("default") is False
                 and edit_props.get("edits", {}).get("type") == "array"
@@ -5183,6 +5210,517 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     mcp_http_server.shutdown()
                     mcp_http_server.server_close()
 
+            # =====================================================================
+            # Section H: Side Chat (/btw), Delete_Subagent, delete=true & Cross-Chat Network
+            # =====================================================================
+            logger.info("\n=== Section H: Side Chat (/btw), Delete_Subagent & Global Agent Network ===")
+            _, main_h = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "medium"},
+            )
+            main_h_id = main_h["id"]
+            _, peer_h = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            peer_h_id = peer_h["id"]
+
+            http_sse(
+                base_url,
+                f"/api/chats/{main_h_id}/send",
+                {"content": "Main turn before fork ALPHA_991"},
+            )
+            http_sse(
+                base_url,
+                f"/api/chats/{peer_h_id}/send",
+                {"content": "Peer architecture note DELTA_555"},
+            )
+
+            # 1. Create /btw Side Chat -> frozen snapshot + excluded from root sidebar list + included in side_chats
+            sc_code, btw_chat = http_json(
+                base_url, "POST", f"/api/chats/{main_h_id}/side-chats", {}
+            )
+            btw_id = btw_chat.get("id", "")
+            _, root_list_h = http_json(base_url, "GET", "/api/chats")
+            _, swarm_h0 = http_json(base_url, "GET", f"/api/chats/{main_h_id}/subagents")
+            logger.check(
+                "POST /api/chats/:id/side-chats creates @btw-1 side chat excluded from main sidebar and subagents list",
+                sc_code == 201
+                and btw_chat.get("is_side_chat") is True
+                and btw_chat.get("agent_name") == "btw-1"
+                and all(c["id"] != btw_id for c in root_list_h)
+                and all(s["id"] != btw_id for s in swarm_h0.get("subagents", []))
+                and any(s["id"] == btw_id for s in swarm_h0.get("side_chats", [])),
+                f"sc_code={sc_code} btw={btw_chat} swarm={swarm_h0}",
+            )
+
+            # Advance main_h AFTER fork -> btw_1 must NOT receive GAMMA_777 in its frozen snapshot
+            http_sse(
+                base_url,
+                f"/api/chats/{main_h_id}/send",
+                {"content": "Main turn after fork GAMMA_777"},
+            )
+
+            req_idx_btw = len(mock_state.snapshot_chats())
+            st_btw, ev_btw, err_btw = http_sse(
+                base_url,
+                f"/api/chats/{btw_id}/send",
+                {"content": "Side question inside /btw tab"},
+            )
+            btw_stream_reqs = [
+                r
+                for r in mock_state.snapshot_chats()[req_idx_btw:]
+                if r["body"].get("stream") is True
+            ]
+            btw_msgs_sent = btw_stream_reqs[0]["body"].get("messages", []) if btw_stream_reqs else []
+            btw_tools_sent = btw_stream_reqs[0]["body"].get("tools", []) if btw_stream_reqs else []
+            btw_joined_prompt = json.dumps(btw_msgs_sent, ensure_ascii=False)
+            _, btw_title_res = http_json(base_url, "GET", f"/api/chats/{btw_id}/title/wait")
+            _, btw_detail = http_json(base_url, "GET", f"/api/chats/{btw_id}")
+
+            logger.check(
+                "/btw side chat sees frozen @main snapshot (ALPHA_991 without GAMMA_777), clean UI messages, auto-title, and full 18 tools",
+                st_btw == 200
+                and err_btw is None
+                and "ALPHA_991" in btw_joined_prompt
+                and "GAMMA_777" not in btw_joined_prompt
+                and len(btw_tools_sent) >= 18
+                and len(btw_detail.get("messages", [])) == 2
+                and bool(str(btw_title_res.get("title", "")).strip()),
+                f"msgs_ui={len(btw_detail.get('messages', []))} title={btw_title_res} tools={len(btw_tools_sent)}",
+            )
+
+            # Rewind main_h back to seq 1 -> btw_1 and its messages must remain completely untouched
+            rw_h_code, _ = http_json(
+                base_url, "POST", f"/api/chats/{main_h_id}/rewind", {"message_seq": 1}
+            )
+            btw_after_rw_code, btw_after_rw = http_json(base_url, "GET", f"/api/chats/{btw_id}")
+            logger.check(
+                "Rewinding @main chat leaves /btw side chat and its history untouched",
+                rw_h_code == 200
+                and btw_after_rw_code == 200
+                and len(btw_after_rw.get("messages", [])) == 2,
+                f"rw={rw_h_code} btw_code={btw_after_rw_code} msgs={len(btw_after_rw.get('messages', []))}",
+            )
+
+            # 2. Spawn_Subagent(delete=True) auto-deletes one-shot workers in both sync (wait=True) and async (wait=False) modes
+            oneshot_inner = {"steps": [], "reply": "ONESHOT_REPORT_OK"}
+            oneshot_sync_spec = {
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "oneshot-sync",
+                                "task": "[CASE:RW_SCRIPT] " + json.dumps(oneshot_inner),
+                                "wait": True,
+                                "delete": True,
+                            },
+                        }
+                    ]
+                ],
+                "reply": "Sync oneshot verified.",
+            }
+            st_os1, ev_os1, _ = http_sse(
+                base_url,
+                f"/api/chats/{main_h_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(oneshot_sync_spec)},
+            )
+            os1_tool_results = [p for n, p in ev_os1 if n == "tool_call_result"]
+            _, swarm_after_os1 = http_json(base_url, "GET", f"/api/chats/{main_h_id}/subagents")
+            logger.check(
+                "Spawn_Subagent(wait=true, delete=true) delivers report to parent and auto-deletes worker from DB",
+                st_os1 == 200
+                and any("ONESHOT_REPORT_OK" in str(r.get("result", "")) for r in os1_tool_results)
+                and len(swarm_after_os1.get("subagents", [])) == 0,
+                f"results={os1_tool_results} remaining_subs={swarm_after_os1.get('subagents')}",
+            )
+
+            oneshot_async_inner = {"steps": [], "reply": "ASYNC_ONESHOT_REPORT_77"}
+            oneshot_async_spec = {
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "oneshot-async",
+                                "task": "[CASE:RW_SCRIPT] " + json.dumps(oneshot_async_inner),
+                                "wait": False,
+                                "delete": True,
+                            },
+                        }
+                    ]
+                ],
+                "reply": "Launched async oneshot.",
+            }
+            http_sse(
+                base_url,
+                f"/api/chats/{main_h_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(oneshot_async_spec)},
+            )
+            async_deleted_ok = False
+            async_wakeup_ok = False
+            deadline_os2 = time.time() + 8.0
+            while time.time() < deadline_os2:
+                _, sw_check = http_json(base_url, "GET", f"/api/chats/{main_h_id}/subagents")
+                _, mh_detail = http_json(base_url, "GET", f"/api/chats/{main_h_id}")
+                mh_texts = " ".join(m.get("content", "") for m in mh_detail.get("messages", []))
+                if (
+                    len(sw_check.get("subagents", [])) == 0
+                    and "ASYNC_ONESHOT_REPORT_77" in mh_texts
+                    and mh_detail.get("chat", {}).get("status") == "idle"
+                ):
+                    async_deleted_ok = True
+                    async_wakeup_ok = True
+                    break
+                time.sleep(0.08)
+            logger.check(
+                "Spawn_Subagent(wait=false, delete=true) wakes parent with report and auto-deletes worker from DB",
+                async_deleted_ok and async_wakeup_ok,
+                f"deleted={async_deleted_ok} wakeup={async_wakeup_ok}",
+            )
+
+            # 3. Delete_Subagent ownership enforcement & Cross-chat Read_Agent_Chat / List_Agents / Send_Agent_Message by short ID
+            peer_sub_spec = {
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "peer-worker",
+                                "task": "[CASE:RW_SCRIPT] " + json.dumps({"steps": [], "reply": "Peer worker ready."}),
+                                "wait": True,
+                            },
+                        }
+                    ]
+                ],
+                "reply": "Peer worker spawned.",
+            }
+            http_sse(
+                base_url,
+                f"/api/chats/{peer_h_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(peer_sub_spec)},
+            )
+            _, peer_swarm = http_json(base_url, "GET", f"/api/chats/{peer_h_id}/subagents")
+            peer_worker_id = peer_swarm["subagents"][0]["id"]
+
+            cross_and_del_spec = {
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "own-worker",
+                                "task": "[CASE:RW_SCRIPT] " + json.dumps({"steps": [], "reply": "Own worker done."}),
+                                "wait": True,
+                            },
+                        }
+                    ],
+                    [
+                        {"name": "List_Agents", "args": {}},
+                        {"name": "Read_Agent_Chat", "args": {"target": peer_h_id[:8]}},
+                        {
+                            "name": "Send_Agent_Message",
+                            "args": {
+                                "to": peer_h_id[:8],
+                                "message": "Cross-chat ping OMEGA_333",
+                                "wait": True,
+                            },
+                        },
+                        {"name": "Delete_Subagent", "args": {"target": peer_h_id[:8]}},
+                        {"name": "Delete_Subagent", "args": {"target": "@btw-1"}},
+                        {"name": "Delete_Subagent", "args": {"target": peer_worker_id[:8]}},
+                        {"name": "Delete_Subagent", "args": {"target": "@own-worker"}},
+                    ],
+                ],
+                "reply": "Cross-chat and delete checks finished.",
+            }
+            st_cd, ev_cd, err_cd = http_sse(
+                base_url,
+                f"/api/chats/{main_h_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(cross_and_del_spec)},
+            )
+            cd_results = [p for n, p in ev_cd if n == "tool_call_result"]
+            # Step 1 has 1 Spawn_Subagent result; Step 2 has 7 results in order (calls 0..6)
+            step2_res = cd_results[1:] if len(cd_results) >= 8 else []
+            by_idx = {str(r.get("id", "")): r for r in step2_res}
+            list_out = str(by_idx.get("call_rw_1_0", {}).get("result", ""))
+            read_out = str(by_idx.get("call_rw_1_1", {}).get("result", ""))
+            send_res = by_idx.get("call_rw_1_2", {})
+            del_main_res = by_idx.get("call_rw_1_3", {})
+            del_btw_res = by_idx.get("call_rw_1_4", {})
+            del_foreign_res = by_idx.get("call_rw_1_5", {})
+            del_own_res = by_idx.get("call_rw_1_6", {})
+
+            _, main_swarm_end = http_json(base_url, "GET", f"/api/chats/{main_h_id}/subagents")
+            peer_still_code, _ = http_json(base_url, "GET", f"/api/chats/{peer_h_id}")
+            btw_still_code, _ = http_json(base_url, "GET", f"/api/chats/{btw_id}")
+            peer_worker_still_code, _ = http_json(base_url, "GET", f"/api/chats/{peer_worker_id}")
+
+            logger.check(
+                "Cross-chat List_Agents, Read_Agent_Chat, and Send_Agent_Message work by 8-char short ID",
+                st_cd == 200
+                and err_cd is None
+                and peer_h_id[:8] in list_out
+                and "DELTA_555" in read_out
+                and send_res.get("is_error") is False
+                and "Reply from" in str(send_res.get("result", "")),
+                f"list_has_peer={peer_h_id[:8] in list_out} read_has_delta={'DELTA_555' in read_out} send={send_res}",
+            )
+            logger.check(
+                "Delete_Subagent deletes own spawned worker and blocks deleting main chats, /btw side chats, and foreign subagents",
+                del_main_res.get("is_error") is True
+                and del_btw_res.get("is_error") is True
+                and del_foreign_res.get("is_error") is True
+                and del_own_res.get("is_error") is False
+                and len(main_swarm_end.get("subagents", [])) == 0
+                and peer_still_code == 200
+                and btw_still_code == 200
+                and peer_worker_still_code == 200,
+                f"del_main={del_main_res} del_btw={del_btw_res} del_foreign={del_foreign_res} del_own={del_own_res}",
+            )
+
+            # 9z. Live SQLite checkpoint & Backend crash recovery mid-turn
+            logger.info("\n=== Live SQLite Checkpoint & Crash Recovery ===")
+
+            # Проверка 1: Live turn checkpoints assistant progress to SQLite without duplicating GET /api/chats/:id
+            _, chat_ckpt = http_json(base_url, "POST", "/api/chats", {})
+            chat_ckpt_id = chat_ckpt["id"]
+            ckpt_started = threading.Event()
+            ckpt_holder: dict = {}
+
+            def run_ckpt_stream() -> None:
+                ckpt_holder["result"] = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_ckpt_id}/send",
+                    {"content": "[CASE:SLOW_STOP] Live SQLite checkpoint"},
+                    timeout=15.0,
+                    on_event=lambda n, _p: ckpt_started.set() if n in ("thinking", "content") else None,
+                )
+
+            ckpt_thread = threading.Thread(target=run_ckpt_stream, daemon=True)
+            ckpt_thread.start()
+            ckpt_started_ok = ckpt_started.wait(timeout=10.0)
+
+            ckpt_rows: list[tuple] = []
+            ckpt_deadline = time.time() + 5.0
+            while time.time() < ckpt_deadline:
+                with contextlib.closing(sqlite3.connect(test_db)) as db_conn:
+                    ckpt_rows = db_conn.execute(
+                        "SELECT id, thinking, content, timings_json FROM messages WHERE chat_id = ? AND role = 'assistant'",
+                        (chat_ckpt_id,),
+                    ).fetchall()
+                if ckpt_rows and ((ckpt_rows[0][1] or "") != "" or (ckpt_rows[0][2] or "") != ""):
+                    break
+                time.sleep(0.05)
+
+            _, detail_live = http_json(base_url, "GET", f"/api/chats/{chat_ckpt_id}")
+            live_msgs = [m for m in detail_live.get("messages", []) if m.get("role") == "assistant"]
+
+            stop_ckpt_code, _ = http_json(base_url, "POST", f"/api/chats/{chat_ckpt_id}/stop", {})
+            ckpt_thread.join(timeout=10.0)
+            _, detail_after_stop = http_json(base_url, "GET", f"/api/chats/{chat_ckpt_id}")
+            after_stop_msgs = [m for m in detail_after_stop.get("messages", []) if m.get("role") == "assistant"]
+
+            logger.check(
+                "Live turn checkpoints assistant progress to SQLite without duplicating GET /api/chats/:id",
+                ckpt_started_ok
+                and len(ckpt_rows) == 1
+                and ckpt_rows[0][3] is None
+                and ((ckpt_rows[0][1] or "") != "" or (ckpt_rows[0][2] or "") != "")
+                and detail_live.get("live_turn") is not None
+                and len(live_msgs) == 0
+                and stop_ckpt_code in (200, 204)
+                and not ckpt_thread.is_alive()
+                and len(after_stop_msgs) == 1
+                and after_stop_msgs[0].get("timings") is not None
+                and after_stop_msgs[0].get("stopped") is True,
+                f"ckpt_started={ckpt_started_ok} ckpt_rows={len(ckpt_rows)} live_msgs={len(live_msgs)} after_stop={len(after_stop_msgs)}",
+            )
+
+            # Проверка 2: Backend hard crash mid-turn preserves assistant progress and recovers cleanly on restart
+            crash_port = pick_free_port()
+            crash_url = f"http://127.0.0.1:{crash_port}"
+            crash_db = os.path.join(tmpdir, "crash_harness.db")
+            crash_env = os.environ.copy()
+            crash_env["HARNESS_HOST"] = "127.0.0.1"
+            crash_env["HARNESS_PORT"] = str(crash_port)
+            crash_env["HARNESS_DB_PATH"] = crash_db
+            crash_env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(tmpdir, "crash_attachments")
+            crash_env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "crash_AppLogs.txt")
+            crash_env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "crash_config")
+
+            crash_out1_path = os.path.join(tmpdir, "crash_backend_1.log")
+            crash_out2_path = os.path.join(tmpdir, "crash_backend_2.log")
+            crash_proc1 = None
+            crash_proc2 = None
+            crash_recovered_ok = False
+            crash_diag = ""
+
+            try:
+                with open(crash_out1_path, "w", encoding="utf-8") as crash_out1:
+                    crash_proc1 = subprocess.Popen(
+                        cmd,
+                        cwd=BACKEND_DIR,
+                        env=crash_env,
+                        stdout=crash_out1,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                    if wait_for_health(crash_url, crash_proc1, timeout=15.0):
+                        _, cp_res = http_json(
+                            crash_url,
+                            "POST",
+                            "/api/providers",
+                            {
+                                "name": "CrashMockProvider",
+                                "base_url": f"{mock_base_url}/",
+                                "api_key": SECRET_API_KEY,
+                            },
+                        )
+                        cp_id = cp_res.get("id") if isinstance(cp_res, dict) else None
+                        if cp_id:
+                            http_json(
+                                crash_url,
+                                "PUT",
+                                f"/api/providers/{cp_id}/models",
+                                {"selected_models": ["mock-fast-v1"]},
+                            )
+                        _, cc_res = http_json(
+                            crash_url,
+                            "POST",
+                            "/api/chats",
+                            {"provider_id": cp_id, "model": "mock-fast-v1"},
+                        )
+                        crash_chat_id = cc_res["id"]
+
+                        crash_started = threading.Event()
+
+                        def run_crash_stream() -> None:
+                            try:
+                                http_sse(
+                                    crash_url,
+                                    f"/api/chats/{crash_chat_id}/send",
+                                    {"content": "[CASE:SLOW_STOP] Hard kill mid-turn"},
+                                    timeout=15.0,
+                                    on_event=lambda n, _p: crash_started.set() if n in ("thinking", "content") else None,
+                                )
+                            except Exception:
+                                pass
+
+                        crash_thread = threading.Thread(target=run_crash_stream, daemon=True)
+                        crash_thread.start()
+                        crash_started.wait(timeout=10.0)
+
+                        crash_rows: list[tuple] = []
+                        cr_deadline = time.time() + 5.0
+                        while time.time() < cr_deadline:
+                            with contextlib.closing(sqlite3.connect(crash_db)) as db_conn:
+                                crash_rows = db_conn.execute(
+                                    "SELECT id, timings_json FROM messages WHERE chat_id = ? AND role = 'assistant'",
+                                    (crash_chat_id,),
+                                ).fetchall()
+                            if crash_rows and crash_rows[0][1] is None:
+                                break
+                            time.sleep(0.05)
+
+                        crash_proc1.kill()
+                        crash_proc1.wait(timeout=5)
+                        crash_thread.join(timeout=5.0)
+
+                        with open(crash_out2_path, "w", encoding="utf-8") as crash_out2:
+                            crash_proc2 = subprocess.Popen(
+                                cmd,
+                                cwd=BACKEND_DIR,
+                                env=crash_env,
+                                stdout=crash_out2,
+                                stderr=subprocess.STDOUT,
+                                text=True,
+                            )
+                            if wait_for_health(crash_url, crash_proc2, timeout=15.0):
+                                g_code, g_detail = http_json(crash_url, "GET", f"/api/chats/{crash_chat_id}")
+                                rec_msgs = [m for m in g_detail.get("messages", []) if m.get("role") == "assistant"]
+                                rec_chat = g_detail.get("chat", {})
+                                crash_recovered_ok = (
+                                    len(crash_rows) == 1
+                                    and crash_rows[0][1] is None
+                                    and g_code == 200
+                                    and len(rec_msgs) == 1
+                                    and rec_msgs[0].get("stopped") is True
+                                    and rec_msgs[0].get("timings") is not None
+                                    and rec_chat.get("status") == "idle"
+                                )
+                                crash_diag = f"rows={len(crash_rows)} g_code={g_code} rec_msgs={len(rec_msgs)} status={rec_chat.get('status')}"
+                            else:
+                                crash_diag = "crash_proc2 failed health"
+                    else:
+                        crash_diag = "crash_proc1 failed health"
+            finally:
+                for p in (crash_proc1, crash_proc2):
+                    if p is not None and p.poll() is None:
+                        p.terminate()
+                        try:
+                            p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                            p.wait(timeout=5)
+
+            logger.check(
+                "Backend hard crash mid-turn preserves assistant progress and recovers cleanly on restart",
+                crash_recovered_ok,
+                crash_diag,
+            )
+
+            # Проверка 3: Upstream proxy drop mid-turn after tool execution emits saved_message in SSE error and preserves progress in SQLite
+            _, chat_drop = http_json(base_url, "POST", "/api/chats", {})
+            chat_drop_id = chat_drop["id"]
+            drop_spec = {
+                "step_thinking": "Analyzing before proxy drop.",
+                "step_content": "Running step 1 before proxy fails.",
+                "steps": [[{"name": "List_Agents", "args": {}}]],
+                "fail_on_round": 1,
+            }
+            drop_sse_code, drop_sse_events, drop_sse_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_drop_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(drop_spec)},
+                timeout=20.0,
+            )
+            drop_err_events = [p for n, p in drop_sse_events if n == "error"]
+            drop_err_saved = (
+                drop_err_events[-1].get("saved_message")
+                if drop_err_events and isinstance(drop_err_events[-1], dict)
+                else None
+            )
+            _, drop_detail = http_json(base_url, "GET", f"/api/chats/{chat_drop_id}")
+            drop_asst_msgs = [m for m in drop_detail.get("messages", []) if m.get("role") == "assistant"]
+            drop_blocks = drop_asst_msgs[0].get("blocks", []) if drop_asst_msgs else []
+            drop_has_completed_tool = any(
+                b.get("type") == "tool_call"
+                and b.get("name") == "List_Agents"
+                and bool(b.get("result"))
+                and b.get("is_error") is False
+                for b in drop_blocks
+            )
+            logger.check(
+                "Upstream proxy drop mid-turn emits saved_message in SSE error and preserves completed tool blocks in SQLite",
+                drop_sse_code == 200
+                and drop_sse_err is None
+                and isinstance(drop_err_saved, dict)
+                and drop_err_saved.get("stopped") is True
+                and len(drop_asst_msgs) == 1
+                and drop_asst_msgs[0].get("id") == drop_err_saved.get("id")
+                and "Analyzing before proxy drop." in (drop_asst_msgs[0].get("thinking") or "")
+                and "Running step 1 before proxy fails." in (drop_asst_msgs[0].get("content") or "")
+                and drop_has_completed_tool
+                and drop_detail.get("chat", {}).get("status") == "idle",
+                f"err_saved={bool(drop_err_saved)} asst_msgs={len(drop_asst_msgs)} tool_ok={drop_has_completed_tool}",
+            )
+
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")
             _, chat_del = http_json(base_url, "POST", "/api/chats", {})
@@ -5260,6 +5798,88 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 not has_cyrillic,
             )
 
+            run_frontend_hmr_check(logger)
+
+
+def run_frontend_hmr_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Store HMR Handoff ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { normalizeComposerSegments, segmentsHaveContent } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/import\\.meta\\.hot/g, 'globalThis.__currentHot');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "const signals = [];"
+        "const ctx = vm.createContext({"
+        "  console, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException,"
+        "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockSegments: { normalizeComposerSegments: (x) => x, segmentsHaveContent: () => false },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [{ id: 'pr1', name: 'Harness2000', path: 'C:/x' }],"
+        "      listChats: async () => [{ id: 'c1', title: 'Test', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "      listTerminals: async () => [],"
+        "      getChat: async () => ({ chat: { id: 'c1', title: 'Test', status: 'idle' }, messages: [] }),"
+        "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      subscribeGlobalEvents: (_handlers, signal) => { signals.push(signal); return new Promise(() => {}); },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "ctx.__currentHot = { data: {}, dispose() {} };"
+        "vm.runInContext(js, ctx);"
+        "await ctx.__lastActions.init();"
+        "const snapBefore = ctx.__lastUseStore();"
+        "ctx.__currentHot = { data: {}, dispose() {} };"
+        "vm.runInContext(js, ctx);"
+        "const snapAfter = ctx.__lastUseStore();"
+        "console.log(JSON.stringify({"
+        "  beforeProjects: snapBefore.projects.length,"
+        "  afterProjects: snapAfter.projects.length,"
+        "  afterProviders: snapAfter.providers.length,"
+        "  afterChats: snapAfter.chats.length,"
+        "  oldSseAborted: signals[0]?.aborted === true,"
+        "  newSseAlive: signals[1]?.aborted === false,"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = (
+        res.returncode == 0
+        and parsed.get("beforeProjects") == 1
+        and parsed.get("afterProjects") == 1
+        and parsed.get("afterProviders") == 1
+        and parsed.get("afterChats") == 1
+        and parsed.get("oldSseAborted") is True
+        and parsed.get("newSseAlive") is True
+    )
+    logger.check(
+        "store.ts preserves providers/projects/chats and aborts old SSE on Vite parent-boundary HMR",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:160]}",
+    )
+
 
 def run_live_smoke(base_url: str, logger: SuiteLogger) -> None:
     logger.info(f"Running live smoke check against {base_url}")
@@ -5283,6 +5903,8 @@ def run_live_smoke(base_url: str, logger: SuiteLogger) -> None:
         code == 200 and isinstance(chats, list),
         f"status={code} count={len(chats) if isinstance(chats, list) else 'n/a'}",
     )
+
+    run_frontend_hmr_check(logger)
 
 
 def main() -> None:

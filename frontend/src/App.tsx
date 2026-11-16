@@ -17,17 +17,23 @@ import type {
   Message,
   QueuedSteerMessage,
   ReasoningLevel,
+  RightPanelTab,
 } from './types';
 import {
   dataTransferHasFiles,
   extractImageFilesFromDataTransfer,
   readImageFilesToComposerImages,
 } from './utils/images';
-import { hasSendableDraftContent } from './utils/segments';
+import {
+  createQuoteId,
+  extractBtwCommandSegments,
+  hasSendableDraftContent,
+} from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_QUEUED_STEERS: QueuedSteerMessage[] = [];
 const EMPTY_SUBAGENTS: ChatSummary[] = [];
+const EMPTY_TABS: RightPanelTab[] = [];
 const EMPTY_AGENT_MESSAGES: AgentMessage[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
 const EMPTY_COMPOSER_SEGMENTS: ComposerSegment[] = [];
@@ -71,32 +77,43 @@ export function App() {
     ? (state.subagentsByRoot[state.activeChatId] ?? EMPTY_SUBAGENTS)
     : EMPTY_SUBAGENTS;
 
+  const activeSideChats = state.activeChatId
+    ? (state.sideChatsByRoot[state.activeChatId] ?? EMPTY_SUBAGENTS)
+    : EMPTY_SUBAGENTS;
+
+  const activeRightTabs = state.activeChatId
+    ? (state.rightPanelTabsByRoot[state.activeChatId] ?? EMPTY_TABS)
+    : EMPTY_TABS;
+
+  const activeRightTabId = state.activeChatId
+    ? (state.activeRightTabIdByRoot[state.activeChatId] ?? null)
+    : null;
+
   const activeAgentMessages = state.activeChatId
     ? (state.agentMessagesByRoot[state.activeChatId] ?? EMPTY_AGENT_MESSAGES)
     : EMPTY_AGENT_MESSAGES;
 
-  const activeSubagentId = state.activeChatId
-    ? (state.activeSubagentIdByRoot[state.activeChatId] ?? null)
-    : null;
+  const activeRightChatId =
+    activeRightTabId && activeRightTabId !== 'graph' ? activeRightTabId : null;
 
-  const subagentMessages = activeSubagentId
-    ? (state.messagesByChat[activeSubagentId] ?? EMPTY_MESSAGES)
+  const subagentMessages = activeRightChatId
+    ? (state.messagesByChat[activeRightChatId] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES;
 
-  const subagentQueuedMessages = activeSubagentId
-    ? (state.queuedSteersByChat[activeSubagentId] ?? EMPTY_QUEUED_STEERS)
+  const subagentQueuedMessages = activeRightChatId
+    ? (state.queuedSteersByChat[activeRightChatId] ?? EMPTY_QUEUED_STEERS)
     : EMPTY_QUEUED_STEERS;
 
-  const subagentLiveStream = activeSubagentId
-    ? (state.liveStreamsByChat[activeSubagentId] ?? null)
+  const subagentLiveStream = activeRightChatId
+    ? (state.liveStreamsByChat[activeRightChatId] ?? null)
     : null;
 
-  const subagentDraft = activeSubagentId
-    ? (state.composerDraftByChat[activeSubagentId] ?? EMPTY_COMPOSER_SEGMENTS)
+  const subagentDraft = activeRightChatId
+    ? (state.composerDraftByChat[activeRightChatId] ?? EMPTY_COMPOSER_SEGMENTS)
     : EMPTY_COMPOSER_SEGMENTS;
 
-  const subagentDraftImages = activeSubagentId
-    ? (state.composerImagesByChat[activeSubagentId] ?? EMPTY_COMPOSER_IMAGES)
+  const subagentDraftImages = activeRightChatId
+    ? (state.composerImagesByChat[activeRightChatId] ?? EMPTY_COMPOSER_IMAGES)
     : EMPTY_COMPOSER_IMAGES;
 
   const runningSubagentsCount = useMemo(
@@ -159,8 +176,13 @@ export function App() {
         ids.add(rootId);
       }
     }
+    for (const [rootId, sides] of Object.entries(state.sideChatsByRoot)) {
+      if (sides.some((s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating')) {
+        ids.add(rootId);
+      }
+    }
     return Array.from(ids).sort().join('\0');
-  }, [state.liveStreamsByChat, state.chats, state.subagentsByRoot]);
+  }, [state.liveStreamsByChat, state.chats, state.subagentsByRoot, state.sideChatsByRoot]);
 
   const liveChatIds = useMemo(
     () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : new Set<string>()),
@@ -173,8 +195,11 @@ export function App() {
     for (const s of activeSubagents) {
       validIds.add(s.id);
     }
+    for (const sc of activeSideChats) {
+      validIds.add(sc.id);
+    }
     return state.terminals.filter((t) => validIds.has(t.chat_id));
-  }, [state.terminals, state.activeChatId, activeSubagents]);
+  }, [state.terminals, state.activeChatId, activeSubagents, activeSideChats]);
 
   const draftKey = state.activeChatId ?? '';
   const draft = state.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS;
@@ -189,9 +214,42 @@ export function App() {
     composerRef.current?.insertQuote(text);
   }, []);
 
+  const handleAskBtwSelection = useCallback(
+    (text: string) => {
+      const initialDraft: ComposerSegment[] = [
+        { type: 'quote', id: createQuoteId(), text },
+        { type: 'text', text: ' ' },
+      ];
+      void harnessActions.createAndOpenSideChat({
+        sourceChatId: state.activeChatId,
+        initialDraft,
+        config: {
+          provider_id: selectedProviderId,
+          model: selectedModel,
+          reasoning: selectedReasoning,
+          project_id: state.activeProjectId,
+        },
+      });
+    },
+    [
+      state.activeChatId,
+      state.activeProjectId,
+      selectedProviderId,
+      selectedModel,
+      selectedReasoning,
+    ],
+  );
+
   const handleOpenMainAgentByHandle = useCallback(
     (handle: string) => {
       const clean = handle.replace(/^@/, '').trim().toLowerCase();
+      const matchedSide = activeSideChats.find(
+        (s) => (s.agent_name?.trim().toLowerCase() ?? '') === clean,
+      );
+      if (matchedSide) {
+        void harnessActions.openRightPanelChatTab(matchedSide.id, 'side_chat');
+        return;
+      }
       const matched = activeSubagents.find(
         (s) =>
           (s.agent_name?.trim().toLowerCase() ?? s.title.replace(/^@/, '').trim().toLowerCase()) ===
@@ -201,7 +259,7 @@ export function App() {
         void harnessActions.openSubagentSideChat(matched.id);
       }
     },
-    [activeSubagents],
+    [activeSideChats, activeSubagents],
   );
 
   const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
@@ -340,6 +398,24 @@ export function App() {
     const imagesToSend = draftImages;
     if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
 
+    const btw = extractBtwCommandSegments(contentSegments);
+    if (btw.matched) {
+      harnessActions.setComposerDraft(draftKey, EMPTY_COMPOSER_SEGMENTS);
+      harnessActions.setComposerImages(draftKey, []);
+      void harnessActions.createAndOpenSideChat({
+        sourceChatId: state.activeChatId,
+        sendSegments: btw.remaining,
+        sendImages: imagesToSend,
+        config: {
+          provider_id: selectedProviderId,
+          model: selectedModel,
+          reasoning: selectedReasoning,
+          project_id: state.activeProjectId,
+        },
+      });
+      return;
+    }
+
     if (state.activeChatId) {
       void harnessActions.sendMessage(state.activeChatId, contentSegments, imagesToSend);
       return;
@@ -371,6 +447,7 @@ export function App() {
   }, [
     draft,
     draftImages,
+    draftKey,
     state.activeChatId,
     state.activeProjectId,
     selectedProviderId,
@@ -643,6 +720,7 @@ export function App() {
           onCopy={handleCopy}
           onRewind={handleRewind}
           onQuoteText={handleQuoteText}
+          onAskBtw={handleAskBtwSelection}
           onPreviewImages={handlePreviewHistoryImages}
           onOpenAgentByHandle={handleOpenMainAgentByHandle}
           hasProviders={state.providers.length > 0}
@@ -683,14 +761,16 @@ export function App() {
       <RightPanel
         open={state.rightPanelOpen}
         expanded={state.rightPanelExpanded}
-        view={state.rightPanelView}
         rootChat={activeChat}
+        sideChats={activeSideChats}
         subagents={activeSubagents}
         agentMessages={activeAgentMessages}
-        activeSubagentId={activeSubagentId}
-        subagentMessages={subagentMessages}
-        subagentQueuedMessages={subagentQueuedMessages}
-        subagentLiveStream={subagentLiveStream}
+        tabs={activeRightTabs}
+        activeTabId={activeRightTabId}
+        focusSeq={state.sideChatFocusSeq}
+        activeTabMessages={subagentMessages}
+        activeTabQueuedMessages={subagentQueuedMessages}
+        activeTabLiveStream={subagentLiveStream}
         loadingSubagentMessages={state.loadingSubagentMessages}
         liveStreamsByChat={state.liveStreamsByChat}
         providers={state.providers}
@@ -698,18 +778,37 @@ export function App() {
         draftImages={subagentDraftImages}
         onClosePanel={() => harnessActions.setRightPanelOpen(false)}
         onToggleExpand={() => harnessActions.toggleRightPanelExpanded()}
-        onSetView={(v) => harnessActions.setRightPanelView(v)}
+        onOpenLauncher={() => harnessActions.openRightPanelLauncher()}
+        onSelectTab={(tabId) => harnessActions.selectRightPanelTab(tabId)}
+        onCloseTab={(tabId) => harnessActions.closeRightPanelTab(tabId)}
+        onCreateSideChat={(sendSegs, sendImgs) =>
+          void harnessActions.createAndOpenSideChat({
+            sourceChatId: state.activeChatId,
+            sendSegments: sendSegs,
+            sendImages: sendImgs,
+            config: {
+              provider_id: selectedProviderId,
+              model: selectedModel,
+              reasoning: selectedReasoning,
+              project_id: state.activeProjectId,
+            },
+          })
+        }
+        onOpenSideChat={(sideId) =>
+          void harnessActions.openRightPanelChatTab(sideId, 'side_chat')
+        }
+        onOpenSubagentGraph={() => harnessActions.openSubagentsGraph()}
         onOpenSubagent={(subId) => void harnessActions.openSubagentSideChat(subId)}
-        onBackToGraph={() => harnessActions.closeSubagentSideChat()}
+        onAskBtw={handleAskBtwSelection}
         onFocusMainChat={() => setFocusTrigger((n) => n + 1)}
         onDraftChange={(cid, segs) => harnessActions.setComposerDraft(cid, segs)}
         onAddDraftImages={(cid, imgs) => harnessActions.addComposerImages(cid, imgs)}
         onRemoveDraftImage={(cid, imgId) => harnessActions.removeComposerImage(cid, imgId)}
         onSendMessage={(cid, segs, imgs) => void harnessActions.sendMessage(cid, segs, imgs)}
         onStopChat={(cid) => void harnessActions.stopGeneration(cid)}
-        onDeleteSubagent={(sid) => void harnessActions.deleteChat(sid)}
-        onUpdateSubagentConfig={(sid, patch) =>
-          void harnessActions.updateChatConfig(sid, patch)
+        onDeleteItem={(cid) => void harnessActions.deleteChat(cid)}
+        onUpdateChatConfig={(cid, patch) =>
+          void harnessActions.updateChatConfig(cid, patch)
         }
         onCopy={handleCopy}
         onPreviewImages={handlePreviewHistoryImages}
