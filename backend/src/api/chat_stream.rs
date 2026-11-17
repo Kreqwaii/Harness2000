@@ -43,10 +43,11 @@ use crate::{
         has_quote_segments, normalize_message_segments, ChatSummary, CompactChatRequest,
         CompactionDto, GlobalEvent, MessageDto, MessageImageDto, MessageSegment, ProviderRecord,
         SendMessageRequest, SseCompactedPayload, SseContextUsagePayload, StageName, StageTiming,
-        TurnBlock, TurnTimings, UpdateChatRequest,
+        TurnBlock, TurnTimings, UpdateChatRequest, AUTO_COMPACT_HARD_LIMIT_TOKENS,
     },
     state::{
-        AgentInboxNotice, AgentWaitOutcome, AppState, LiveTurnPatch, TurnPermit, WakeupNotice,
+        AgentInboxNotice, AgentWaitOutcome, AppState, LiveTurnPatch, ScheduledWakeupNotice,
+        TurnPermit, WakeupNotice,
     },
     tools::{
         self, job_object::default_workspace_dir, terminal::TerminalExitNotice, AgentPromptContext,
@@ -425,7 +426,7 @@ pub async fn send_message(
             .iter()
             .filter_map(|item| match item {
                 WakeupNotice::Agent(a) => Some(a.clone()),
-                WakeupNotice::Terminal(_) => None,
+                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &agent_notices);
@@ -453,6 +454,11 @@ pub async fn send_message(
                     format_agent_wakeup_text(&notice),
                     format!("agent:{}", notice.sender_name),
                     notice.origin_root_seq,
+                ),
+                WakeupNotice::Timer(notice) => (
+                    format_timer_wakeup_text(&notice),
+                    notice.timer_id,
+                    None,
                 ),
             };
             if let Ok(wakeup_msg) = db::chats::insert_message_with_origin(
@@ -823,6 +829,16 @@ pub async fn handle_terminal_wakeup(state: AppState, notice: TerminalExitNotice)
     handle_wakeup_batch(state, chat_id, vec![WakeupNotice::Terminal(notice)]).await;
 }
 
+/// Runs an autonomous turn when a scheduled background timer (`Schedule_Wakeup`) fires.
+pub fn handle_timer_wakeup(state: AppState, notice: ScheduledWakeupNotice) {
+    let chat_id = notice.chat_id.clone();
+    tokio::spawn(handle_wakeup_batch(
+        state,
+        chat_id,
+        vec![WakeupNotice::Timer(notice)],
+    ));
+}
+
 /// Delivers an incoming inter-agent message (`Spawn_Subagent` task or `Send_Agent_Message`), waking the recipient if idle.
 pub fn deliver_agent_wakeup(state: AppState, notice: AgentInboxNotice) {
     let chat_id = notice.recipient_chat_id.clone();
@@ -871,7 +887,7 @@ pub fn handle_wakeup_batch(
             .iter()
             .filter_map(|item| match item {
                 WakeupNotice::Agent(a) => Some(a.clone()),
-                WakeupNotice::Terminal(_) => None,
+                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &initial_agent_notices);
@@ -945,6 +961,11 @@ pub fn handle_wakeup_batch(
                     format_agent_wakeup_text(&notice),
                     format!("agent:{}", notice.sender_name),
                     notice.origin_root_seq,
+                ),
+                WakeupNotice::Timer(notice) => (
+                    format_timer_wakeup_text(&notice),
+                    notice.timer_id,
+                    None,
                 ),
             };
 
@@ -1103,6 +1124,13 @@ fn format_agent_wakeup_text(notice: &AgentInboxNotice) -> String {
             notice.sender_name, notice.sender_chat_id, notice.content
         )
     }
+}
+
+fn format_timer_wakeup_text(notice: &ScheduledWakeupNotice) -> String {
+    format!(
+        "[Scheduled Wakeup]\nTimer ID: {}\nDelay: {}s\nReason: {}",
+        notice.timer_id, notice.delay_secs, notice.reason
+    )
 }
 
 #[cfg(test)]
@@ -1614,6 +1642,25 @@ async fn run_turn_stream(
                         }
                     }
                 }
+                let fail_body = format!("[Subagent Failed] {error}");
+                for (target_id, _target_name, origin_seq) in comm.auto_notify_targets {
+                    if comm.sent_to.contains(&target_id) || target_id == chat_id {
+                        continue;
+                    }
+                    deliver_agent_wakeup(
+                        state.clone(),
+                        AgentInboxNotice {
+                            sender_chat_id: chat_id.clone(),
+                            sender_name: self_handle.clone(),
+                            recipient_chat_id: target_id,
+                            content: fail_body.clone(),
+                            origin_root_seq: origin_seq,
+                            is_auto_finish: true,
+                            notify_sender_on_finish: false,
+                            reply_tx: None,
+                        },
+                    );
+                }
             }
         }
         return;
@@ -1714,6 +1761,40 @@ async fn run_turn_stream(
                         }
                     }
                 }
+                let root_chat_id = root_id_of(&chat).to_string();
+                let fail_body = format!("[Subagent Failed] {error}");
+                for (target_id, target_name, origin_seq) in comm.auto_notify_targets {
+                    if comm.sent_to.contains(&target_id) || target_id == chat_id {
+                        continue;
+                    }
+                    if let Ok(edge) = insert_agent_message(
+                        &state.db,
+                        &root_chat_id,
+                        &chat_id,
+                        &self_handle,
+                        &target_id,
+                        &target_name,
+                        &fail_body,
+                        origin_seq,
+                    )
+                    .await
+                    {
+                        state.broadcast_event(GlobalEvent::AgentMessageSent(edge));
+                    }
+                    deliver_agent_wakeup(
+                        state.clone(),
+                        AgentInboxNotice {
+                            sender_chat_id: chat_id.clone(),
+                            sender_name: self_handle.clone(),
+                            recipient_chat_id: target_id,
+                            content: fail_body.clone(),
+                            origin_root_seq: origin_seq,
+                            is_auto_finish: true,
+                            notify_sender_on_finish: false,
+                            reply_tx: None,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1731,7 +1812,10 @@ async fn run_turn_stream(
     }
 
     if !state.is_generating(&chat_id)
-        && matches!(outcome, TurnRunResult::Completed { stopped: false, .. })
+        && matches!(
+            outcome,
+            TurnRunResult::Completed { stopped: false, .. } | TurnRunResult::Failed { .. }
+        )
     {
         let queued = state.take_pending_wakeups(&chat_id);
         if !queued.is_empty() {
@@ -1984,6 +2068,7 @@ async fn run_turn_stream_inner(
     };
 
     let root_id = root_id_of(chat);
+    let last_own_seq = own_history.last().map_or(*current_turn_seq, |m| m.seq);
     let history =
         build_effective_chat_history(state, chat, own_history, latest_compaction.is_some()).await;
 
@@ -2022,7 +2107,7 @@ async fn run_turn_stream_inner(
     let tools_schema =
         tools::openai_tool_definitions_for_chat_with_mcp(Some(chat), Some(&state.mcp));
     let (mut llm_messages, mut current_context_tokens) = build_llm_messages_with_context(
-        history,
+        history.clone(),
         latest_compaction.as_ref(),
         Some(state.config_dir.as_path()),
         project_path,
@@ -2033,6 +2118,119 @@ async fn run_turn_stream_inner(
         true,
     );
     persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
+
+    let mut auto_compact_failed_in_turn = false;
+    if current_context_tokens >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
+        if tracker.advance(StageName::Compacting) {
+            send_stage_event(sink, &tracker).await;
+        }
+        let (active_for_compaction, _) = build_llm_messages_with_context(
+            history.clone(),
+            latest_compaction.as_ref(),
+            Some(state.config_dir.as_path()),
+            project_path,
+            active_cwd,
+            &image_data_urls,
+            &agent_prompt_ctx,
+            Some(tools_schema.as_slice()),
+            false,
+        );
+        if active_for_compaction.iter().any(|m| m.role != "system") {
+            let auto_focus = "Automatic emergency compaction triggered at 312,000 tokens. Preserve all active task context, file paths, findings, live resources, and immediate next steps.".to_string();
+            let comp_result = compaction::generate_compaction_handoff(
+                CompactionRunParams {
+                    http: state.http.clone(),
+                    base_url: provider.base_url.clone(),
+                    api_key: provider.api_key.clone(),
+                    model: model.to_string(),
+                    reasoning: chat.reasoning,
+                    session_id: Some(chat_id.clone()),
+                    active_messages: active_for_compaction,
+                    tools_for_token_estimate: Some(tools_schema.clone()),
+                    focus: auto_focus.clone(),
+                },
+                permit.subscribe_llm_cancel(),
+                |_| {},
+            )
+            .await;
+
+            match comp_result {
+                Ok(comp_out) if !comp_out.stopped => {
+                    if comp_out.tokens_after >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
+                        auto_compact_failed_in_turn = true;
+                    }
+                    let covering_up_to_seq = last_own_seq.max(*current_turn_seq);
+                    match db::chats::insert_compaction(
+                        &state.db,
+                        &chat_id,
+                        covering_up_to_seq,
+                        None,
+                        &auto_focus,
+                        &comp_out.summary,
+                        comp_out.tokens_before,
+                        comp_out.tokens_after,
+                    )
+                    .await
+                    {
+                        Ok(compaction_dto) => {
+                            let (rebuilt_msgs, rebuilt_tokens) = build_llm_messages_with_context(
+                                history,
+                                Some(&compaction_dto),
+                                Some(state.config_dir.as_path()),
+                                project_path,
+                                active_cwd,
+                                &image_data_urls,
+                                &agent_prompt_ctx,
+                                Some(tools_schema.as_slice()),
+                                true,
+                            );
+                            llm_messages = rebuilt_msgs;
+                            current_context_tokens = rebuilt_tokens;
+                            if current_context_tokens >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
+                                auto_compact_failed_in_turn = true;
+                            }
+                            sink.emit_event(
+                                "compacted",
+                                &SseCompactedPayload {
+                                    compaction: compaction_dto,
+                                    context_tokens: current_context_tokens,
+                                    context_window: chat.context_window(),
+                                },
+                                LiveTurnPatch::None,
+                            )
+                            .await;
+                            persist_and_emit_context_usage(
+                                state,
+                                sink,
+                                chat,
+                                current_context_tokens,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                chat_id = %chat_id,
+                                error = %err,
+                                "Failed to save start-of-turn emergency compaction checkpoint"
+                            );
+                            auto_compact_failed_in_turn = true;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    auto_compact_failed_in_turn = true;
+                }
+                Err(err_msg) => {
+                    tracing::warn!(
+                        chat_id = %chat_id,
+                        error = %err_msg,
+                        "Start-of-turn emergency auto-compaction failed; continuing turn without compaction"
+                    );
+                    auto_compact_failed_in_turn = true;
+                }
+            }
+        }
+    }
 
     let mut needs_title = chat.parent_chat_id.is_none()
         && chat.title.trim().is_empty()
@@ -2071,6 +2269,10 @@ async fn run_turn_stream_inner(
             llm_tx,
         ));
 
+        let step_base_thinking_len = thinking_buf.len();
+        let step_base_content_len = content_buf.len();
+        let step_base_blocks = blocks.clone();
+        let step_base_needs_sep = needs_content_separator;
         let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
@@ -2257,6 +2459,60 @@ async fn run_turn_stream_inner(
                     };
                     if total > 0 {
                         step_usage_total = Some(total);
+                    }
+                }
+                LlmStreamEvent::RetryReset {
+                    attempt,
+                    delay_ms,
+                    reason,
+                } => {
+                    thinking_buf.truncate(step_base_thinking_len);
+                    content_buf.truncate(step_base_content_len);
+                    blocks = step_base_blocks.clone();
+                    needs_content_separator = step_base_needs_sep;
+                    iter_thinking.clear();
+                    iter_content.clear();
+                    pending_calls = None;
+                    step_usage_total = None;
+
+                    sink.emit_event(
+                        "step_reset",
+                        &json!({
+                            "thinking": &thinking_buf,
+                            "content": &content_buf,
+                            "blocks": &blocks,
+                            "attempt": attempt,
+                            "delay_ms": delay_ms,
+                            "reason": reason,
+                        }),
+                        LiveTurnPatch::ResetStep {
+                            thinking: &thinking_buf,
+                            content: &content_buf,
+                            blocks: &blocks,
+                        },
+                    )
+                    .await;
+
+                    if checkpoint_msg_id.is_some()
+                        && flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        checkpoint_dirty = false;
+                        last_checkpoint_at = std::time::Instant::now();
                     }
                 }
                 LlmStreamEvent::Finished { stopped } => {
@@ -2711,7 +2967,7 @@ async fn run_turn_stream_inner(
                                         tools_for_token_estimate: Some(tools_schema.clone()),
                                         focus: focus.clone(),
                                     },
-                                    llm_cancel_rx,
+                                    llm_cancel_rx.clone(),
                                     |_| {},
                                 )
                                 .await;
@@ -2966,7 +3222,7 @@ async fn run_turn_stream_inner(
                             .iter()
                             .filter_map(|item| match item {
                                 WakeupNotice::Agent(a) => Some(a.clone()),
-                                WakeupNotice::Terminal(_) => None,
+                                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
                             })
                             .collect();
                         state.attach_agent_notices_to_turn(&chat_id, &mid_agent_notices);
@@ -3000,6 +3256,11 @@ async fn run_turn_stream_inner(
                                     format_agent_wakeup_text(&notice),
                                     format!("agent:{}", notice.sender_name),
                                     notice.origin_root_seq,
+                                ),
+                                WakeupNotice::Timer(notice) => (
+                                    format_timer_wakeup_text(&notice),
+                                    notice.timer_id,
+                                    None,
                                 ),
                             };
                             match db::chats::insert_message_with_origin(
@@ -3111,10 +3372,203 @@ async fn run_turn_stream_inner(
                             .await;
                     }
 
-                    if tracker.advance(StageName::BuildingPrompt) {
-                        send_stage_event(sink, &tracker).await;
+                    if !compacted_in_step
+                        && !auto_compact_failed_in_turn
+                        && current_context_tokens >= AUTO_COMPACT_HARD_LIMIT_TOKENS
+                    {
+                        if tracker.advance(StageName::Compacting) {
+                            send_stage_event(sink, &tracker).await;
+                        }
+
+                        let cp_before_auto = match flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(cp) => {
+                                checkpoint_dirty = false;
+                                last_checkpoint_at = std::time::Instant::now();
+                                Some(cp)
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    chat_id = %chat_id,
+                                    error = %err,
+                                    "Failed to flush assistant checkpoint before mid-turn emergency compaction"
+                                );
+                                auto_compact_failed_in_turn = true;
+                                None
+                            }
+                        };
+
+                        if let Some(cp_before_compact) = cp_before_auto {
+                            let assistant_seq = cp_before_compact
+                                .as_ref()
+                                .map_or(*current_turn_seq, |m| m.seq);
+                            let covering_up_to_seq = (*current_turn_seq).max(assistant_seq);
+                            let after_block_idx = if covering_up_to_seq == assistant_seq {
+                                Some(blocks.len())
+                            } else {
+                                None
+                            };
+                            let auto_focus = "Automatic emergency compaction triggered at 312,000 tokens. Preserve all active task context, file paths, findings, live resources, and immediate next steps.".to_string();
+                            let comp_result = compaction::generate_compaction_handoff(
+                                CompactionRunParams {
+                                    http: state.http.clone(),
+                                    base_url: provider.base_url.clone(),
+                                    api_key: provider.api_key.clone(),
+                                    model: model.to_string(),
+                                    reasoning: chat.reasoning,
+                                    session_id: Some(chat_id.clone()),
+                                    active_messages: llm_messages.clone(),
+                                    tools_for_token_estimate: Some(tools_schema.clone()),
+                                    focus: auto_focus.clone(),
+                                },
+                                llm_cancel_rx.clone(),
+                                |_| {},
+                            )
+                            .await;
+
+                            match comp_result {
+                                Ok(comp_out) if comp_out.stopped => {
+                                    stopped = true;
+                                }
+                                Err(err_msg) => {
+                                    tracing::warn!(
+                                        chat_id = %chat_id,
+                                        error = %err_msg,
+                                        "Mid-turn emergency auto-compaction failed; continuing turn without compaction"
+                                    );
+                                    auto_compact_failed_in_turn = true;
+                                }
+                                Ok(comp_out) => {
+                                    if comp_out.tokens_after >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
+                                        auto_compact_failed_in_turn = true;
+                                    }
+                                    match db::chats::insert_compaction(
+                                        &state.db,
+                                        &chat_id,
+                                        covering_up_to_seq,
+                                        after_block_idx,
+                                        &auto_focus,
+                                        &comp_out.summary,
+                                        comp_out.tokens_before,
+                                        comp_out.tokens_after,
+                                    )
+                                    .await
+                                    {
+                                        Ok(mut compaction_dto) => {
+                                            if after_block_idx.is_some() {
+                                                if let Ok(maybe_cp) = flush_assistant_checkpoint(
+                                                    state,
+                                                    &chat_id,
+                                                    &sink.run_id,
+                                                    &mut checkpoint_msg_id,
+                                                    &thinking_buf,
+                                                    &content_buf,
+                                                    &mut blocks,
+                                                    &turn_tool_attachments,
+                                                    &mut committed_attachment_count,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                )
+                                                .await
+                                                {
+                                                    checkpoint_dirty = false;
+                                                    last_checkpoint_at = std::time::Instant::now();
+                                                    if let Some(cp) = maybe_cp {
+                                                        compaction_dto.after_seq = cp.seq;
+                                                    }
+                                                }
+                                                mid_turn_compacted_seq =
+                                                    Some(compaction_dto.after_seq);
+                                            }
+
+                                            let system_prompt = llm_messages
+                                                .first()
+                                                .and_then(|m| m.text_content())
+                                                .map(str::to_string)
+                                                .unwrap_or_else(|| {
+                                                    tools::build_agent_system_prompt(
+                                                        Some(state.config_dir.as_path()),
+                                                        project_path,
+                                                        active_cwd,
+                                                        &agent_prompt_ctx,
+                                                    )
+                                                });
+
+                                            let mut tail_parts: Vec<String> = Vec::new();
+                                            if let Some(active_tail) =
+                                                tools::format_active_agents_tail(&agent_prompt_ctx)
+                                            {
+                                                tail_parts.push(active_tail);
+                                            }
+                                            tail_parts.push(tools::format_context_window_tail(
+                                                comp_out.tokens_after,
+                                            ));
+                                            let tail_context = tail_parts.join("\n\n");
+
+                                            llm_messages =
+                                                compaction::build_post_compaction_continuation_messages(
+                                                    system_prompt,
+                                                    &comp_out.summary,
+                                                    comp_out.tokens_before,
+                                                    comp_out.tokens_after,
+                                                    &tail_context,
+                                                );
+                                            current_context_tokens = comp_out.tokens_after;
+                                            needs_content_separator = true;
+
+                                            sink.emit_event(
+                                                "compacted",
+                                                &SseCompactedPayload {
+                                                    compaction: compaction_dto,
+                                                    context_tokens: current_context_tokens,
+                                                    context_window: chat.context_window(),
+                                                },
+                                                LiveTurnPatch::None,
+                                            )
+                                            .await;
+                                            persist_and_emit_context_usage(
+                                                state,
+                                                sink,
+                                                chat,
+                                                current_context_tokens,
+                                            )
+                                            .await;
+                                        }
+                                        Err(db_err) => {
+                                            tracing::warn!(
+                                                chat_id = %chat_id,
+                                                error = %db_err,
+                                                "Failed to save mid-turn emergency compaction checkpoint"
+                                            );
+                                            auto_compact_failed_in_turn = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    continue;
+
+                    if !stopped {
+                        if tracker.advance(StageName::BuildingPrompt) {
+                            send_stage_event(sink, &tracker).await;
+                        }
+                        continue;
+                    }
                 }
             } else {
                 current_context_tokens = if let Some(usage_total) = step_usage_total {
@@ -3652,6 +4106,22 @@ mod tests {
         assert!(text.contains("Working Directory: C:\\work"));
         assert!(text.contains("Exit Code: 0 (420ms)"));
         assert!(text.contains("test result: ok"));
+    }
+
+    #[test]
+    fn format_timer_wakeup_text_includes_required_fields() {
+        let notice = ScheduledWakeupNotice {
+            timer_id: "tmr-abcd1234".to_string(),
+            chat_id: "chat-1".to_string(),
+            turn_seq: 3,
+            delay_secs: 60,
+            reason: "Bump FunPay lots".to_string(),
+        };
+        let text = format_timer_wakeup_text(&notice);
+        assert_eq!(
+            text,
+            "[Scheduled Wakeup]\nTimer ID: tmr-abcd1234\nDelay: 60s\nReason: Bump FunPay lots"
+        );
     }
 
     #[test]

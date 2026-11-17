@@ -20,7 +20,7 @@ mod imp {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
@@ -47,8 +47,11 @@ mod imp {
             }
 
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-            // Only KILL_ON_JOB_CLOSE is set; BREAKAWAY_OK is omitted so child processes cannot escape.
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // KILL_ON_JOB_CLOSE ensures all regular child processes are automatically killed
+            // when the job is closed, while BREAKAWAY_OK (without SILENT_BREAKAWAY_OK) allows
+            // background daemons such as chrome-devtools to explicitly opt out via CREATE_BREAKAWAY_FROM_JOB.
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
             let ok = unsafe {
                 SetInformationJobObject(
@@ -503,6 +506,260 @@ mod tests {
         assert_eq!(
             quote_windows_arg(r#"a "b" c\"#),
             r#""a \"b\" c\\""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_kills_regular_children_and_allows_explicit_breakaway() {
+        use std::ffi::c_void;
+        use std::mem::{size_of, zeroed};
+        use std::process::Command;
+        use std::ptr::null;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessW, OpenProcess, TerminateProcess, WaitForSingleObject,
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW,
+        };
+
+        fn spawn_raw_process(
+            cmdline: &str,
+            cwd: Option<&Path>,
+            flags: u32,
+        ) -> Result<PROCESS_INFORMATION, u32> {
+            let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let cwd_wide: Option<Vec<u16>> = cwd.map(|p| {
+                strip_verbatim_prefix(p)
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect()
+            });
+            let cwd_ptr = cwd_wide.as_ref().map_or(null(), |v| v.as_ptr());
+
+            let mut si: STARTUPINFOW = unsafe { zeroed() };
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+
+            let ok = unsafe {
+                CreateProcessW(
+                    null(),
+                    cmd_wide.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    flags,
+                    null(),
+                    cwd_ptr,
+                    &si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(pi)
+            }
+        }
+
+        // Helper mode: executed inside the WindowsJobObject under test.
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.join("helper.mode").exists() {
+                let assigned_flag = cwd.join("assigned.ready");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !assigned_flag.exists() {
+                    if Instant::now() >= deadline {
+                        panic!("Timed out waiting for assigned.ready");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                // 1) Spawn a regular child process WITHOUT CREATE_BREAKAWAY_FROM_JOB.
+                let regular_pi =
+                    spawn_raw_process("ping.exe -n 60 127.0.0.1", Some(&cwd), CREATE_NO_WINDOW)
+                        .expect("spawn regular child inside job");
+
+                // 2) Spawn a breakaway child process WITH CREATE_BREAKAWAY_FROM_JOB.
+                let breakaway_pi = spawn_raw_process(
+                    "ping.exe -n 60 127.0.0.1",
+                    Some(&cwd),
+                    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+                )
+                .expect("spawn breakaway child with CREATE_BREAKAWAY_FROM_JOB");
+
+                let pids_tmp = cwd.join("pids.tmp");
+                let pids_txt = cwd.join("pids.txt");
+                std::fs::write(
+                    &pids_tmp,
+                    format!("{}\n{}", regular_pi.dwProcessId, breakaway_pi.dwProcessId),
+                )
+                .expect("write pids.tmp");
+                std::fs::rename(&pids_tmp, &pids_txt).expect("rename pids.txt");
+
+                unsafe {
+                    CloseHandle(regular_pi.hProcess);
+                    CloseHandle(regular_pi.hThread);
+                    CloseHandle(breakaway_pi.hProcess);
+                    CloseHandle(breakaway_pi.hThread);
+                }
+
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "harness-job-breakaway-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        std::fs::write(temp_dir.join("helper.mode"), b"1").expect("write helper.mode");
+
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let helper_cmdline = format!(
+            "{} --exact tools::job_object::tests::windows_job_object_kills_regular_children_and_allows_explicit_breakaway --nocapture",
+            quote_windows_arg(&strip_verbatim_prefix(&current_exe))
+        );
+
+        // Spawn helper outside any pre-existing parent job so `job` is its sole job object.
+        let helper_handle: HANDLE = match spawn_raw_process(
+            &helper_cmdline,
+            Some(&temp_dir),
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        ) {
+            Ok(pi) => {
+                unsafe {
+                    CloseHandle(pi.hThread);
+                }
+                pi.hProcess
+            }
+            Err(ERROR_ACCESS_DENIED) => {
+                // Test runner is inside an outer job that forbids breakaway; use WMI to start outside it.
+                let out = Command::new("powershell.exe")
+                    .args([
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:HELPER_CMD; CurrentDirectory = $env:HELPER_CWD }; if ($r.ReturnValue -ne 0) { exit 1 }; Write-Output $r.ProcessId",
+                    ])
+                    .env("HELPER_CMD", &helper_cmdline)
+                    .env("HELPER_CWD", strip_verbatim_prefix(&temp_dir))
+                    .output()
+                    .expect("spawn helper via WMI");
+                assert!(
+                    out.status.success(),
+                    "WMI helper launch failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let pid: u32 = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .parse()
+                    .expect("parse WMI helper pid");
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_SET_QUOTA
+                            | PROCESS_TERMINATE
+                            | PROCESS_SYNCHRONIZE
+                            | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                assert!(handle != 0, "OpenProcess failed for WMI helper pid {pid}");
+                handle
+            }
+            Err(code) => panic!("Failed to spawn helper process: Win32 error {code}"),
+        };
+
+        let job = WindowsJobObject::new().expect("create WindowsJobObject");
+        job.assign_process(helper_handle as *mut c_void)
+            .expect("assign helper process to job");
+
+        std::fs::write(temp_dir.join("assigned.ready"), b"1").expect("write assigned.ready");
+
+        let pids_file = temp_dir.join("pids.txt");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pids_file.exists() {
+            if Instant::now() >= deadline {
+                job.terminate();
+                unsafe {
+                    CloseHandle(helper_handle);
+                }
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                panic!("Timed out waiting for helper to spawn children and write pids.txt");
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let pids_content = std::fs::read_to_string(&pids_file).expect("read pids.txt");
+        let mut lines = pids_content.lines();
+        let regular_pid: u32 = lines
+            .next()
+            .expect("regular pid line")
+            .trim()
+            .parse()
+            .expect("parse regular pid");
+        let breakaway_pid: u32 = lines
+            .next()
+            .expect("breakaway pid line")
+            .trim()
+            .parse()
+            .expect("parse breakaway pid");
+
+        let access =
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let regular_handle = unsafe { OpenProcess(access, 0, regular_pid) };
+        let breakaway_handle = unsafe { OpenProcess(access, 0, breakaway_pid) };
+        assert!(regular_handle != 0, "OpenProcess regular child");
+        assert!(breakaway_handle != 0, "OpenProcess breakaway child");
+
+        // Confirm both children are alive before job termination.
+        assert_eq!(
+            unsafe { WaitForSingleObject(regular_handle, 0) },
+            WAIT_TIMEOUT,
+            "regular child should be running before job termination"
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(breakaway_handle, 0) },
+            WAIT_TIMEOUT,
+            "breakaway child should be running before job termination"
+        );
+
+        // Terminate and drop the job object.
+        job.terminate();
+        drop(job);
+
+        // 1) Regular child without CREATE_BREAKAWAY_FROM_JOB must be killed.
+        let regular_wait = unsafe { WaitForSingleObject(regular_handle, 5000) };
+        let _ = unsafe { WaitForSingleObject(helper_handle, 5000) };
+
+        // 2) Breakaway child with CREATE_BREAKAWAY_FROM_JOB must survive job termination & drop.
+        let breakaway_wait = unsafe { WaitForSingleObject(breakaway_handle, 250) };
+
+        // Always clean up the surviving breakaway process and all handles.
+        unsafe {
+            TerminateProcess(breakaway_handle, 1);
+            WaitForSingleObject(breakaway_handle, 5000);
+            CloseHandle(breakaway_handle);
+            CloseHandle(regular_handle);
+            CloseHandle(helper_handle);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert_eq!(
+            regular_wait, WAIT_OBJECT_0,
+            "regular child process without CREATE_BREAKAWAY_FROM_JOB must be killed when job terminates"
+        );
+        assert_eq!(
+            breakaway_wait, WAIT_TIMEOUT,
+            "process created with CREATE_BREAKAWAY_FROM_JOB must survive job.terminate() and drop(job)"
         );
     }
 }

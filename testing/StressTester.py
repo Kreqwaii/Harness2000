@@ -328,6 +328,36 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": {"message": "Simulated upstream 500 failure"}})
             return
 
+        if "[CASE:INSTANT_401_FAIL]" in last_user:
+            time.sleep(0.15)
+            self._send_json(401, {"error": {"message": "Simulated non-retryable 401 subagent failure"}})
+            return
+
+        if "[CASE:FAIL_AFTER_BG_WAKEUP]" in last_user and len(tool_msgs) >= 1:
+            time.sleep(0.35)
+            self._send_json(401, {"error": {"message": "Simulated auth fail"}})
+            return
+
+        autonomy_retry_attempt = 0
+        if "[CASE:AUTONOMY_RETRY_RECOVER]" in last_user:
+            autonomy_retry_attempt = self.server.state.next_mid_waiting_drop_attempt(
+                "AUTONOMY_RETRY_RECOVER"
+            )
+            if autonomy_retry_attempt == 1:
+                raw = json.dumps({"error": {"message": "Rate limit 429"}}).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                return
+            if autonomy_retry_attempt == 2:
+                self._send_json(503, {"error": {"message": "Service temporarily unavailable 503"}})
+                return
+
         if "[CASE:RW_SCRIPT]" in last_user and (
             "[CASE:SLOW_STOP]" not in last_user
             or last_user.index("[CASE:RW_SCRIPT]") < last_user.index("[CASE:SLOW_STOP]")
@@ -357,7 +387,25 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             if "REQUIRED SELF-HANDOFF STRUCTURE" in last_user:
                 self._stream_compaction_handoff(last_user)
             elif "<context_compacted>" in last_user and "Context compaction complete" in last_user:
-                self._stream_post_mid_turn_compact()
+                self._stream_post_mid_turn_compact(last_user)
+            elif "[CASE:AUTONOMY_RETRY_RECOVER]" in last_user:
+                self._stream_autonomy_retry_recover(autonomy_retry_attempt)
+            elif "[CASE:FAIL_AFTER_BG_WAKEUP]" in last_user:
+                self._stream_fail_after_bg_wakeup()
+            elif "[Background Terminal Finished]" in last_user and "WAKE_AFTER_FAIL_OK" in last_user:
+                self._stream_simple_text("RECOVERED_FROM_QUEUE_OK")
+            elif "[CASE:ASYNC_SUBAGENT_FAIL_NOTIFY]" in last_user:
+                self._stream_async_subagent_fail_notify(tool_msgs)
+            elif "[Subagent Failed]" in last_user:
+                self._stream_simple_text("PARENT_SAW_SUBAGENT_FAILURE_OK")
+            elif "[CASE:AUTO_COMPACT_312K]" in last_user:
+                self._stream_auto_compact_312k()
+            elif "[Scheduled Wakeup]" in last_user and "Bump FunPay lots" in last_user:
+                self._stream_simple_text("WOKE_BY_TIMER_OK")
+            elif "[CASE:SCHEDULE_WAKEUP_FIRE]" in last_user:
+                self._stream_schedule_wakeup_case(tool_msgs, 1, "Bump FunPay lots", "TIMER_SET_OK")
+            elif "[CASE:SCHEDULE_WAKEUP_STOP]" in last_user:
+                self._stream_schedule_wakeup_case(tool_msgs, 2, "Must cancel", "TIMER_TO_CANCEL_SET_OK")
             elif "[CASE:MID_TURN_COMPACT]" in last_user:
                 self._stream_mid_turn_compact()
             elif "[CASE:REASONING_SPLIT_UTF8]" in last_user:
@@ -568,11 +616,112 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         )
         self._write_flush(b"data: [DONE]\n\n")
 
-    def _stream_post_mid_turn_compact(self) -> None:
+    def _stream_post_mid_turn_compact(self, last_user: str = "") -> None:
+        time.sleep(0.02)
+        reply_text = (
+            "POST_312K_AUTO_COMPACT_OK"
+            if "Automatic emergency compaction triggered at 312,000 tokens" in last_user
+            else "POST_MID_TURN_COMPACT_OK"
+        )
+        self._write_flush(
+            _sse_chunk_bytes({"content": reply_text}, finish_reason="stop")
+        )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_simple_text(self, text: str) -> None:
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": text}, finish_reason="stop"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_autonomy_retry_recover(self, attempt: int) -> None:
+        time.sleep(0.02)
+        if attempt == 3:
+            self._write_flush(_sse_chunk_bytes({"content": "GHOST_TRUNCATED_PREFIX "}))
+            return
+        self._write_flush(
+            _sse_chunk_bytes({"content": "CLEAN_RECOVERED_FINAL"}, finish_reason="stop")
+        )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_fail_after_bg_wakeup(self) -> None:
         time.sleep(0.02)
         self._write_flush(
-            _sse_chunk_bytes({"content": "POST_MID_TURN_COMPACT_OK"}, finish_reason="stop")
+            _sse_tool_call_bytes(
+                0,
+                call_id="call_bg_fail_1",
+                name="Background_Terminal",
+                arguments=json.dumps(
+                    {"command": "Write-Output 'WAKE_AFTER_FAIL_OK'", "wake_on_exit": True}
+                ),
+                finish_reason="tool_calls",
+            )
         )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_async_subagent_fail_notify(self, tool_msgs: list[dict]) -> None:
+        time.sleep(0.02)
+        if len(tool_msgs) == 0:
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_spawn_fail_1",
+                    name="Spawn_Subagent",
+                    arguments=json.dumps(
+                        {
+                            "name": "doomed-worker",
+                            "task": "[CASE:INSTANT_401_FAIL]",
+                            "wait": False,
+                        }
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._write_flush(_sse_chunk_bytes({"content": "SPAWNED_ASYNC"}, finish_reason="stop"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_auto_compact_312k(self) -> None:
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_tool_call_bytes(
+                0,
+                call_id="call_312k_find_1",
+                name="Find_Files",
+                arguments=json.dumps({"pattern": "Cargo.toml"}),
+                finish_reason="tool_calls",
+            )
+        )
+        usage_payload = {
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 310000,
+                "completion_tokens": 5000,
+                "total_tokens": 315000,
+            },
+        }
+        self._write_flush(f"data: {json.dumps(usage_payload)}\n\n".encode("utf-8"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_schedule_wakeup_case(
+        self, tool_msgs: list[dict], delay_secs: int, reason: str, reply: str
+    ) -> None:
+        time.sleep(0.02)
+        if len(tool_msgs) == 0:
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_sched_wake_1",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"delay_secs": delay_secs, "reason": reason}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._write_flush(_sse_chunk_bytes({"content": reply}, finish_reason="stop"))
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_project_cwd_outside(self, last_user: str, tool_msgs: list[dict]) -> None:
@@ -1568,20 +1717,22 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 base_url,
                 f"/api/chats/{chat_nodone_id}/send",
                 {"content": "[CASE:NO_DONE] EOF without DONE"},
+                timeout=25.0,
             )
+            step_resets_nd = [p for name, p in events_nd if name == "step_reset" and isinstance(p, dict)]
+            err_events_nd = [p for name, p in events_nd if name == "error" and isinstance(p, dict)]
             done_nd = [p for name, p in events_nd if name == "done" and isinstance(p, dict)]
             code, detail_nd = http_json(base_url, "GET", f"/api/chats/{chat_nodone_id}")
-            msgs_nd = detail_nd.get("messages", []) if isinstance(detail_nd, dict) else []
             logger.check(
-                "stream without [DONE] flushes and saves full response",
+                "stream without [DONE] retries with step_reset, emits SSE error, and resets status to idle",
                 status == 200
                 and err_nd is None
-                and len(done_nd) == 1
-                and done_nd[0].get("stopped") is False
-                and len(msgs_nd) == 2
-                and msgs_nd[1].get("content") == "Part one part two complete."
+                and len(step_resets_nd) == 5
+                and len(err_events_nd) == 1
+                and "[DONE]" in str(err_events_nd[0].get("message", ""))
+                and len(done_nd) == 0
                 and detail_nd.get("chat", {}).get("status") == "idle",
-                f"content={msgs_nd[1].get('content') if len(msgs_nd) > 1 else None!r}",
+                f"step_resets={len(step_resets_nd)} err_events={err_events_nd} done={done_nd}",
             )
 
             # 7. Upstream 500 error recovery
@@ -6028,7 +6179,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     base_url,
                     f"/api/chats/{chat_emp_id}/send",
                     {"content": "[CASE:EMPTY_200_CLOSE] Close 200 stream with zero tokens"},
-                    timeout=10.0,
+                    timeout=25.0,
                 )
                 emp_done = [p for n, p in emp_events if n == "done"]
                 emp_errors = [p for n, p in emp_events if n == "error"]
@@ -6040,7 +6191,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     base_url,
                     f"/api/chats/{chat_emp_done_id}/send",
                     {"content": "[CASE:EMPTY_DONE] Send DONE with zero tokens"},
-                    timeout=10.0,
+                    timeout=20.0,
                 )
                 ed_done = [p for n, p in ed_events if n == "done"]
                 ed_errors = [p for n, p in ed_events if n == "error"]
@@ -6445,6 +6596,183 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and int(rw_compactions[0].get("after_seq", 999)) < turn2_seq
                 and rw_compactions[0].get("focus") == "preserve rocket config",
                 f"tools={mid_tool_starts} content={mid_content!r} compactions={len(persisted_compactions)} sc_tokens={sc_tokens} rw_compactions={rw_compactions}",
+            )
+
+            # === Autonomy 6-8h Hardening ===
+            logger.info("\n=== Autonomy 6-8h Hardening ===")
+
+            # Test A: autonomy_retry_429_503_and_midstream_truncation_reset
+            _, chat_auto_a = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_a_id = chat_auto_a["id"]
+            auto_a_code, auto_a_events, auto_a_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_a_id}/send",
+                {"content": "[CASE:AUTONOMY_RETRY_RECOVER] Test 429 + 503 + midstream truncation reset"},
+                timeout=25.0,
+            )
+            auto_a_resets = [p for n, p in auto_a_events if n == "step_reset" and isinstance(p, dict)]
+            auto_a_done = [p for n, p in auto_a_events if n == "done" and isinstance(p, dict)]
+            _, auto_a_detail = http_json(base_url, "GET", f"/api/chats/{chat_auto_a_id}")
+            auto_a_asst = [
+                m for m in auto_a_detail.get("messages", []) if m.get("role") == "assistant"
+            ]
+            auto_a_content = auto_a_asst[-1].get("content", "") if auto_a_asst else ""
+            logger.check(
+                "autonomy_retry_429_503_and_midstream_truncation_reset: retries 429/503, emits step_reset on truncated stream, and saves clean final message",
+                auto_a_code == 200
+                and auto_a_err is None
+                and len(auto_a_resets) >= 1
+                and len(auto_a_done) == 1
+                and auto_a_done[0].get("stopped") is False
+                and auto_a_content == "CLEAN_RECOVERED_FINAL"
+                and "GHOST_TRUNCATED_PREFIX" not in auto_a_content,
+                f"resets={len(auto_a_resets)} done={len(auto_a_done)} content={auto_a_content!r}",
+            )
+
+            # Test B: autonomy_failed_turn_drains_pending_wakeups_and_notifies_parent
+            _, chat_auto_b1 = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_b1_id = chat_auto_b1["id"]
+            http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_b1_id}/send",
+                {"content": "[CASE:FAIL_AFTER_BG_WAKEUP] Drain pending_wakeups after Failed"},
+                timeout=20.0,
+            )
+            b1_recovered = False
+            b1_status = ""
+            b1_deadline = time.perf_counter() + 6.0
+            while time.perf_counter() < b1_deadline:
+                _, b1_det = http_json(base_url, "GET", f"/api/chats/{chat_auto_b1_id}")
+                b1_status = str(b1_det.get("chat", {}).get("status", "")) if isinstance(b1_det, dict) else ""
+                b1_msgs = b1_det.get("messages", []) if isinstance(b1_det, dict) else []
+                if b1_status == "idle" and any(
+                    m.get("role") == "assistant" and "RECOVERED_FROM_QUEUE_OK" in str(m.get("content", ""))
+                    for m in b1_msgs
+                ):
+                    b1_recovered = True
+                    break
+                time.sleep(0.15)
+
+            _, chat_auto_b2 = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_b2_id = chat_auto_b2["id"]
+            http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_b2_id}/send",
+                {"content": "[CASE:ASYNC_SUBAGENT_FAIL_NOTIFY] Notify parent on async subagent Failed"},
+                timeout=20.0,
+            )
+            b2_notified = False
+            b2_status = ""
+            b2_deadline = time.perf_counter() + 6.0
+            while time.perf_counter() < b2_deadline:
+                _, b2_det = http_json(base_url, "GET", f"/api/chats/{chat_auto_b2_id}")
+                b2_status = str(b2_det.get("chat", {}).get("status", "")) if isinstance(b2_det, dict) else ""
+                b2_msgs = b2_det.get("messages", []) if isinstance(b2_det, dict) else []
+                if b2_status == "idle" and any(
+                    m.get("role") == "assistant" and "PARENT_SAW_SUBAGENT_FAILURE_OK" in str(m.get("content", ""))
+                    for m in b2_msgs
+                ):
+                    b2_notified = True
+                    break
+                time.sleep(0.15)
+
+            logger.check(
+                "autonomy_failed_turn_drains_pending_wakeups_and_notifies_parent: Failed turn drains queued bg wakeup and async subagent failure wakes parent",
+                b1_recovered and b2_notified,
+                f"b1_recovered={b1_recovered} (status={b1_status!r}) b2_notified={b2_notified} (status={b2_status!r})",
+            )
+
+            # Test C: autonomy_auto_compact_at_312k_keeps_256k_meter
+            _, chat_auto_c = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_c_id = chat_auto_c["id"]
+            auto_c_code, auto_c_events, auto_c_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_c_id}/send",
+                {"content": "[CASE:AUTO_COMPACT_312K] Emergency auto-compaction at 312k"},
+                timeout=25.0,
+            )
+            auto_c_compacted = [p for n, p in auto_c_events if n == "compacted" and isinstance(p, dict)]
+            auto_c_usage = [p for n, p in auto_c_events if n == "context_usage" and isinstance(p, dict)]
+            auto_c_tools = [
+                p.get("name") for n, p in auto_c_events if n == "tool_call_start" and isinstance(p, dict)
+            ]
+            auto_c_done = [p for n, p in auto_c_events if n == "done" and isinstance(p, dict)]
+            auto_c_msg = auto_c_done[-1].get("message", {}) if auto_c_done else {}
+            auto_c_content = str(auto_c_msg.get("content", "")) if isinstance(auto_c_msg, dict) else ""
+            auto_c_final_tokens = (
+                int(auto_c_usage[-1].get("context_tokens", 999999))
+                if auto_c_usage
+                else int(auto_c_compacted[-1].get("context_tokens", 999999))
+                if auto_c_compacted
+                else 999999
+            )
+            auto_c_windows_ok = bool(auto_c_compacted) and all(
+                int(p.get("context_window", 0)) == 256000 for p in (auto_c_compacted + auto_c_usage)
+            )
+            logger.check(
+                "autonomy_auto_compact_at_312k_keeps_256k_meter: auto-compacts at >=312k without Compact tool call and preserves 256k context_window meter",
+                auto_c_code == 200
+                and auto_c_err is None
+                and len(auto_c_compacted) == 1
+                and "Compact" not in auto_c_tools
+                and auto_c_windows_ok
+                and auto_c_final_tokens < 312000
+                and "POST_312K_AUTO_COMPACT_OK" in auto_c_content,
+                f"compacted={len(auto_c_compacted)} tools={auto_c_tools} windows_ok={auto_c_windows_ok} final_tokens={auto_c_final_tokens} content={auto_c_content!r}",
+            )
+
+            # Test D: autonomy_schedule_wakeup_fires_and_cancels_on_stop
+            _, chat_auto_d1 = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_d1_id = chat_auto_d1["id"]
+            d1_code, d1_events, d1_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_d1_id}/send",
+                {"content": "[CASE:SCHEDULE_WAKEUP_FIRE] Schedule 1s wakeup"},
+                timeout=20.0,
+            )
+            d1_woke = False
+            d1_deadline = time.perf_counter() + 4.5
+            while time.perf_counter() < d1_deadline:
+                _, d1_det = http_json(base_url, "GET", f"/api/chats/{chat_auto_d1_id}")
+                d1_status = str(d1_det.get("chat", {}).get("status", "")) if isinstance(d1_det, dict) else ""
+                d1_msgs = d1_det.get("messages", []) if isinstance(d1_det, dict) else []
+                if d1_status == "idle" and any(
+                    m.get("role") == "assistant" and "WOKE_BY_TIMER_OK" in str(m.get("content", ""))
+                    for m in d1_msgs
+                ):
+                    d1_woke = True
+                    break
+                time.sleep(0.15)
+
+            _, chat_auto_d2 = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_d2_id = chat_auto_d2["id"]
+            d2_code, _, d2_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_d2_id}/send",
+                {"content": "[CASE:SCHEDULE_WAKEUP_STOP] Schedule 2s wakeup then stop"},
+                timeout=20.0,
+            )
+            d2_stop_code, _ = http_json(base_url, "POST", f"/api/chats/{chat_auto_d2_id}/stop", {})
+            _, d2_before = http_json(base_url, "GET", f"/api/chats/{chat_auto_d2_id}")
+            d2_count_before = len(d2_before.get("messages", [])) if isinstance(d2_before, dict) else -1
+            time.sleep(2.5)
+            _, d2_after = http_json(base_url, "GET", f"/api/chats/{chat_auto_d2_id}")
+            d2_msgs_after = d2_after.get("messages", []) if isinstance(d2_after, dict) else []
+            d2_cancelled_ok = (
+                d2_stop_code == 200
+                and d2_count_before == 2
+                and len(d2_msgs_after) == 2
+                and not any("[Scheduled Wakeup]" in str(m.get("content", "")) for m in d2_msgs_after)
+            )
+            logger.check(
+                "autonomy_schedule_wakeup_fires_and_cancels_on_stop: Schedule_Wakeup fires after delay and cancels cleanly on POST /stop",
+                d1_code == 200
+                and d1_err is None
+                and d1_woke
+                and d2_code == 200
+                and d2_err is None
+                and d2_cancelled_ok,
+                f"d1_woke={d1_woke} d2_stop_code={d2_stop_code} d2_count_before={d2_count_before} d2_count_after={len(d2_msgs_after)}",
             )
 
             # Delete provider leaves chat intact with null provider_id

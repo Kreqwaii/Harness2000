@@ -439,6 +439,10 @@ pub async fn generate_compaction_handoff(
                 }
             }
             LlmStreamEvent::ToolCallsReady(_) => {}
+            LlmStreamEvent::RetryReset { .. } => {
+                raw_summary.clear();
+                thinking.clear();
+            }
             LlmStreamEvent::Finished {
                 stopped: was_stopped,
             } => {

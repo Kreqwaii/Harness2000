@@ -109,7 +109,7 @@ struct TerminalEntry {
     started_at: String,
     created_seq: u64,
     started_instant: Instant,
-    job: WindowsJobObject,
+    job: Mutex<Option<WindowsJobObject>>,
     status_state: Mutex<StatusState>,
     output_state: Mutex<OutputBuffer>,
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
@@ -159,6 +159,27 @@ impl TerminalEntry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.take();
+    }
+
+    fn close_job_handle(&self) {
+        let mut guard = self
+            .job
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard.take());
+    }
+
+    fn terminate_and_close_job(&self) {
+        let job = {
+            let mut guard = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(job) = job {
+            job.terminate();
+        }
     }
 
     fn send_stdin_bytes(&self, bytes: Vec<u8>) -> Result<(), String> {
@@ -337,7 +358,7 @@ impl TerminalManager {
             started_at: Utc::now().to_rfc3339(),
             created_seq,
             started_instant: Instant::now(),
-            job,
+            job: Mutex::new(Some(job)),
             status_state: Mutex::new(StatusState {
                 status: TerminalStatus::Running,
                 exit_code: None,
@@ -398,6 +419,7 @@ impl TerminalManager {
             let _ = tokio::time::timeout(Duration::from_millis(READER_DRAIN_TIMEOUT_MS), drain).await;
 
             waiter_entry.close_stdin();
+            waiter_entry.close_job_handle();
             let duration_ms = elapsed_ms(&waiter_entry.started_instant);
 
             let should_emit_exit = {
@@ -543,7 +565,7 @@ impl TerminalManager {
         match action {
             Action::Kill(entry) => {
                 entry.close_stdin();
-                entry.job.terminate();
+                entry.terminate_and_close_job();
                 let summary = entry.summary();
                 (self.on_event)(summary.clone());
                 Ok(Some(summary))
@@ -596,7 +618,7 @@ impl TerminalManager {
             }
             if should_kill {
                 entry.close_stdin();
-                entry.job.terminate();
+                entry.terminate_and_close_job();
                 wait_handles.push(entry.exit_done_rx.clone());
             }
         }
@@ -687,7 +709,7 @@ impl TerminalManager {
 
         if transitioned_to_killed {
             entry.close_stdin();
-            entry.job.terminate();
+            entry.terminate_and_close_job();
             let summary = entry.summary();
             (self.on_event)(summary.clone());
 
@@ -1208,5 +1230,66 @@ mod tests {
 
         let _ = manager.kill_and_remove_from_seq("chat-rewind-term", 1).await;
         assert!(manager.list_summaries(Some("chat-rewind-term")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn natural_exit_closes_job_handle_while_retaining_logs_and_summary() {
+        let (event_tx, _event_rx) = tokio_mpsc::unbounded_channel::<TerminalSummaryDto>();
+        let (wakeup_tx, mut wakeup_rx) = tokio_mpsc::unbounded_channel::<TerminalExitNotice>();
+
+        let manager = TerminalManager::new(
+            Arc::new(move |summary| {
+                let _ = event_tx.send(summary);
+            }),
+            Arc::new(move |notice| {
+                let _ = wakeup_tx.send(notice);
+            }),
+            Arc::new(|_, _| {}),
+        );
+
+        let cwd = std::env::temp_dir();
+        let (summary, _) = manager
+            .start_terminal(
+                "chat-job-release",
+                1,
+                &cwd,
+                &json!({
+                    "command": "Write-Output 'RETAINED_AFTER_JOB_CLOSE'",
+                    "wake_on_exit": true
+                }),
+            )
+            .expect("start_terminal succeeds");
+
+        let notice = tokio::time::timeout(Duration::from_secs(10), wakeup_rx.recv())
+            .await
+            .expect("wakeup arrives within timeout")
+            .expect("wakeup channel open");
+        assert_eq!(notice.id, summary.id);
+        assert_eq!(notice.exit_code, 0);
+
+        let entry = manager
+            .get_entry(&summary.id)
+            .expect("exited terminal entry remains in manager");
+        assert!(
+            entry
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "WindowsJobObject handle must be released after natural exit"
+        );
+
+        let summaries = manager.list_summaries(Some("chat-job-release"));
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, summary.id);
+        assert_eq!(summaries[0].status, TerminalStatus::Exited);
+        assert_eq!(summaries[0].exit_code, Some(0));
+        assert!(summaries[0].output_tail.contains("RETAINED_AFTER_JOB_CLOSE"));
+
+        let read_out = manager
+            .read_terminal(&summary.id)
+            .expect("read_terminal still works on exited terminal");
+        assert!(read_out.contains("Status: exited"));
+        assert!(read_out.contains("RETAINED_AFTER_JOB_CLOSE"));
     }
 }

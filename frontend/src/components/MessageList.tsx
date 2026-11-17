@@ -14,6 +14,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   ExternalLink,
   FilePen,
@@ -304,6 +305,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <Trash2 size={13} aria-hidden="true" />;
     case 'Compact':
       return <Minimize2 size={13} aria-hidden="true" />;
+    case 'Schedule_Wakeup':
+      return <Clock size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }

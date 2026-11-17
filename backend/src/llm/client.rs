@@ -17,37 +17,52 @@ const MODELS_TIMEOUT_SECS: u64 = 15;
 const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
 const TITLE_MAX_CHARS: usize = 60;
-const LOCAL_PROXY_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 2500];
+const STREAM_RETRY_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
 const EMPTY_STREAM_ERROR_MSG: &str = "Upstream closed stream without sending any response tokens";
+const PREMATURE_EOF_ERROR_MSG: &str = "Upstream SSE stream ended prematurely before [DONE]";
 const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
-fn is_local_proxy_url(url: &str) -> bool {
-    let after_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host_port = after_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS));
+    }
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            let ms = (secs * 1_000.0).ceil() as u64;
+            return Some(ms.min(MAX_RETRY_AFTER_MS));
+        }
+    }
+    None
 }
 
-fn is_retryable_local_proxy_send_error(err: &reqwest::Error) -> bool {
-    if err.is_connect() {
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 429 | 500 | 502 | 503 | 504 | 520..=524
+    )
+}
+
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    if err.is_connect() || err.is_timeout() {
         return true;
     }
     let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("channel closed")
+    msg.contains("10054")
+        || msg.contains("10053")
+        || msg.contains("10061")
+        || msg.contains("channel closed")
         || msg.contains("connection closed before message completed")
         || msg.contains("connection was forcibly closed")
-        || msg.contains("os error 10054")
-        || msg.contains("os error 10053")
-        || msg.contains("os error 10061")
         || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("unexpected eof")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -333,6 +348,11 @@ pub enum LlmStreamEvent {
     ContentDelta(String),
     ToolCallsReady(Vec<RawToolCall>),
     Usage(TokenUsage),
+    RetryReset {
+        attempt: usize,
+        delay_ms: u64,
+        reason: String,
+    },
     Finished { stopped: bool },
     Failed(String),
 }
@@ -662,11 +682,10 @@ pub async fn stream_chat_with_tools_and_session(
 
     let waiting_sent = Arc::new(AtomicBool::new(false));
     let body_len = payload_bytes.len();
-    let allow_local_retry = is_local_proxy_url(&url);
     let mut attempt: usize = 0;
 
     loop {
-        let attempt_payload = if allow_local_retry && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len() {
+        let attempt_payload = if attempt < STREAM_RETRY_DELAYS_MS.len() {
             payload_bytes.clone()
         } else {
             std::mem::take(&mut payload_bytes)
@@ -698,18 +717,15 @@ pub async fn stream_chat_with_tools_and_session(
         let response = match send_res {
             Ok(resp) => resp,
             Err(err) => {
-                if allow_local_retry
-                    && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len()
-                    && is_retryable_local_proxy_send_error(&err)
-                {
-                    let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                if attempt < STREAM_RETRY_DELAYS_MS.len() && is_retryable_send_error(&err) {
+                    let delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
                     attempt += 1;
                     tracing::warn!(
                         attempt = attempt,
                         delay_ms = delay_ms,
                         error = %err,
                         url = %url,
-                        "Local LLM proxy unreachable during request send; retrying"
+                        "LLM upstream unreachable or dropped during request send; retrying"
                     );
                     if !sleep_or_cancel(&mut cancel_rx, delay_ms).await {
                         let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
@@ -726,7 +742,30 @@ pub async fn stream_chat_with_tools_and_session(
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after_ms = parse_retry_after_ms(response.headers());
             let snippet = read_error_snippet(response, ERROR_BODY_LIMIT_BYTES).await;
+            if attempt < STREAM_RETRY_DELAYS_MS.len() && is_retryable_http_status(status) {
+                let base_delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
+                let delay_ms = match retry_after_ms {
+                    Some(parsed_ms) if parsed_ms > 0 => parsed_ms.max(base_delay_ms),
+                    _ => base_delay_ms,
+                };
+                attempt += 1;
+                tracing::warn!(
+                    status = status.as_u16(),
+                    attempt = attempt,
+                    delay_ms = delay_ms,
+                    snippet = %snippet,
+                    url = %url,
+                    "Transient upstream HTTP error on chat completion; retrying"
+                );
+                if !sleep_or_cancel(&mut cancel_rx, delay_ms).await {
+                    let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                    return;
+                }
+                continue;
+            }
+
             let msg = format!("Upstream HTTP {}: {}", status.as_u16(), snippet);
             tracing::error!(status = status.as_u16(), url = %url, "Upstream chat completion error");
             let _ = tx.send(LlmStreamEvent::Failed(msg)).await;
@@ -781,18 +820,28 @@ pub async fn stream_chat_with_tools_and_session(
                             }
                         }
                         Some(Err(err)) => {
-                            if allow_local_retry
-                                && !emitted_any_payload
-                                && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len()
-                            {
-                                let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                            if attempt < STREAM_RETRY_DELAYS_MS.len() {
+                                let delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
                                 attempt += 1;
+                                if emitted_any_payload
+                                    && tx
+                                        .send(LlmStreamEvent::RetryReset {
+                                            attempt,
+                                            delay_ms,
+                                            reason: format!("Stream read error: {err}"),
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
                                 tracing::warn!(
                                     attempt = attempt,
                                     delay_ms = delay_ms,
+                                    emitted_any_payload = emitted_any_payload,
                                     error = %err,
                                     url = %url,
-                                    "Local LLM proxy dropped SSE stream before first token; retrying"
+                                    "Upstream SSE stream read error; retrying"
                                 );
                                 break delay_ms;
                             }
@@ -821,25 +870,42 @@ pub async fn stream_chat_with_tools_and_session(
                                     }
                                 }
                             }
-                            if !saw_done_marker && !emitted_any_payload {
-                                if allow_local_retry && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len() {
-                                    let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                            if !saw_done_marker {
+                                if attempt < STREAM_RETRY_DELAYS_MS.len() {
+                                    let delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
                                     attempt += 1;
+                                    if emitted_any_payload
+                                        && tx
+                                            .send(LlmStreamEvent::RetryReset {
+                                                attempt,
+                                                delay_ms,
+                                                reason: "Stream ended before [DONE]".to_string(),
+                                            })
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
                                     tracing::warn!(
                                         attempt = attempt,
                                         delay_ms = delay_ms,
+                                        emitted_any_payload = emitted_any_payload,
                                         url = %url,
-                                        "Local LLM proxy closed stream without tokens or [DONE]; retrying"
+                                        "Upstream closed SSE stream before [DONE]; retrying"
                                     );
                                     break delay_ms;
                                 }
+                                let err_msg = if emitted_any_payload {
+                                    PREMATURE_EOF_ERROR_MSG.to_string()
+                                } else {
+                                    EMPTY_STREAM_ERROR_MSG.to_string()
+                                };
                                 tracing::error!(
                                     url = %url,
-                                    "Upstream closed SSE stream without sending any response tokens"
+                                    emitted_any_payload = emitted_any_payload,
+                                    "Upstream closed SSE stream before [DONE] and all retries were exhausted"
                                 );
-                                let _ = tx
-                                    .send(LlmStreamEvent::Failed(EMPTY_STREAM_ERROR_MSG.to_string()))
-                                    .await;
+                                let _ = tx.send(LlmStreamEvent::Failed(err_msg)).await;
                                 return;
                             }
                             finish_stream(tool_builders, &tx).await;
@@ -1855,5 +1921,310 @@ mod tests {
         assert_eq!(failed, None);
         assert!(finished_ok);
         assert_eq!(content, "RECOVERED_OK");
+    }
+
+    #[tokio::test]
+    async fn retries_429_with_retry_after_and_503_then_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: 429 Too Many Requests with Retry-After: 1
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let err_body = "rate limited";
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 429");
+                let _ = sock.shutdown().await;
+            }
+            // Attempt 2: 503 Service Unavailable
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let err_body = "backend overloaded";
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 503");
+                let _ = sock.shutdown().await;
+            }
+            // Attempt 3: 200 OK with [DONE]
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 3");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"AFTER_429_503\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 200");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "1".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(1_000));
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(0));
+        headers.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(parse_retry_after_ms(&headers), Some(MAX_RETRY_AFTER_MS));
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut content = String::new();
+        let mut failed = None;
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, None);
+        assert!(finished_ok);
+        assert_eq!(content, "AFTER_429_503");
+    }
+
+    #[tokio::test]
+    async fn non_retryable_401_fails_immediately_without_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept 1");
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let err_body = "invalid api key";
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write 401");
+            let _ = sock.shutdown().await;
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-bad".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let mut failed = None;
+        while let Some(ev) = rx.recv().await {
+            if let LlmStreamEvent::Failed(e) = ev {
+                failed = Some(e);
+            }
+        }
+        assert!(failed.as_deref().is_some_and(|e| e.contains("401")));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_truncation_without_done_emits_retry_reset_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: send partial tokens, then close socket WITHOUT data: [DONE]
+            {
+                let (mut sock1, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock1.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"PARTIAL_GARBAGE\"}}]}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock1.write_all(resp.as_bytes()).await.expect("write 1");
+                let _ = sock1.shutdown().await;
+            }
+            // Attempt 2: send full clean response with data: [DONE]
+            {
+                let (mut sock2, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock2.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"CLEAN_FINAL\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock2.write_all(resp.as_bytes()).await.expect("write 2");
+                let _ = sock2.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut current_content = String::new();
+        let mut resets = Vec::new();
+        let mut failed = None;
+        let mut finished_ok = false;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::ContentDelta(d) => current_content.push_str(&d),
+                LlmStreamEvent::RetryReset {
+                    attempt,
+                    delay_ms,
+                    reason,
+                } => {
+                    resets.push((attempt, delay_ms, reason));
+                    current_content.clear();
+                }
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                _ => {}
+            }
+        }
+
+        assert_eq!(failed, None);
+        assert!(finished_ok);
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].0, 1);
+        assert_eq!(resets[0].1, 250);
+        assert!(resets[0].2.contains("[DONE]"));
+        assert_eq!(current_content, "CLEAN_FINAL");
+    }
+
+    #[tokio::test]
+    async fn persistent_truncation_without_done_fails_after_exhausting_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let total_attempts = STREAM_RETRY_DELAYS_MS.len() + 1;
+        let server_task = tokio::spawn(async move {
+            for i in 0..total_attempts {
+                let (mut sock, _) = listener.accept().await.unwrap_or_else(|_| panic!("accept {i}"));
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"TRUNCATED\"}}]}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut reset_count = 0;
+        let mut failed = None;
+        let mut finished = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset { .. } => reset_count += 1,
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { .. } => finished = true,
+                _ => {}
+            }
+        }
+
+        assert!(!finished, "truncated stream must never emit Finished");
+        assert_eq!(reset_count, STREAM_RETRY_DELAYS_MS.len());
+        assert_eq!(failed.as_deref(), Some(PREMATURE_EOF_ERROR_MSG));
     }
 }

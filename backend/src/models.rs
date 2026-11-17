@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 /// Default context window limit in tokens for context usage and auto-compaction calculations.
 pub const CONTEXT_WINDOW_LIMIT_TOKENS: u64 = 256_000;
+/// Hard token ceiling where autonomous compaction is triggered automatically before overflowing.
+pub const AUTO_COMPACT_HARD_LIMIT_TOKENS: u64 = 312_000;
 
 /// Reasoning effort level persisted on chats and forwarded to OpenAI-compatible backends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

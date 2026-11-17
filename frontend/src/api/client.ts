@@ -31,6 +31,7 @@ import type {
   SttStopResponse,
   SubagentSwarmResponse,
   TerminalSummary,
+  TurnBlock,
   UpdateChatRequest,
   UpdateProviderRequest,
 } from '../types';
@@ -42,11 +43,23 @@ export interface SseEventMeta {
   seq?: number;
 }
 
+export interface SseStepResetPayload {
+  thinking: string;
+  content: string;
+  blocks: TurnBlock[];
+  attempt?: number;
+  delay_ms?: number;
+  reason?: string;
+}
+
+export type StreamEvent = SseEvent | { event: 'step_reset'; data: SseStepResetPayload };
+
 export interface ChatStreamHandlers {
   onUserSaved?: (message: Message, meta?: SseEventMeta) => void;
   onStage?: (payload: SseStagePayload, meta?: SseEventMeta) => void;
   onThinking?: (delta: string, meta?: SseEventMeta) => void;
   onContent?: (delta: string, meta?: SseEventMeta) => void;
+  onStepReset?: (payload: SseStepResetPayload, meta?: SseEventMeta) => void;
   onToolCallStart?: (payload: SseToolCallStartPayload, meta?: SseEventMeta) => void;
   onToolCallResult?: (payload: SseToolCallResultPayload, meta?: SseEventMeta) => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload, meta?: SseEventMeta) => void;
@@ -163,6 +176,19 @@ export function dispatchSseEvent(
     case 'content': {
       if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
       handlers.onContent?.(parsed.delta, meta);
+      return;
+    }
+    case 'step_reset': {
+      if (!isObjectRecord(parsed)) return;
+      const payload: SseStepResetPayload = {
+        thinking: typeof parsed.thinking === 'string' ? parsed.thinking : '',
+        content: typeof parsed.content === 'string' ? parsed.content : '',
+        blocks: Array.isArray(parsed.blocks) ? (parsed.blocks as TurnBlock[]) : [],
+        ...(typeof parsed.attempt === 'number' ? { attempt: parsed.attempt } : {}),
+        ...(typeof parsed.delay_ms === 'number' ? { delay_ms: parsed.delay_ms } : {}),
+        ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+      };
+      handlers.onStepReset?.(payload, meta);
       return;
     }
     case 'tool_call_start': {
@@ -641,7 +667,7 @@ export const api = {
   async compactChat(
     chatId: string,
     focus: string,
-    onEvent: (ev: SseEvent) => void,
+    onEvent: (ev: StreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
     const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/compact`, {
@@ -686,6 +712,19 @@ export const api = {
           case 'content': {
             if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
             onEvent({ event: 'content', data: { delta: parsed.delta } as SseDeltaPayload });
+            return;
+          }
+          case 'step_reset': {
+            if (!isObjectRecord(parsed)) return;
+            const payload: SseStepResetPayload = {
+              thinking: typeof parsed.thinking === 'string' ? parsed.thinking : '',
+              content: typeof parsed.content === 'string' ? parsed.content : '',
+              blocks: Array.isArray(parsed.blocks) ? (parsed.blocks as TurnBlock[]) : [],
+              ...(typeof parsed.attempt === 'number' ? { attempt: parsed.attempt } : {}),
+              ...(typeof parsed.delay_ms === 'number' ? { delay_ms: parsed.delay_ms } : {}),
+              ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+            };
+            onEvent({ event: 'step_reset', data: payload });
             return;
           }
           case 'tool_call_start': {

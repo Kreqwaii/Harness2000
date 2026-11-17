@@ -32,6 +32,7 @@ use crate::{
 };
 
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 const GLOBAL_EVENTS_CAPACITY: usize = 4096;
 
@@ -61,11 +62,32 @@ pub struct AgentInboxNotice {
     pub reply_tx: Option<SharedReplySender>,
 }
 
+/// Scheduled timer wakeup notice fired when a `Schedule_Wakeup` timer elapses.
+#[derive(Debug, Clone)]
+pub struct ScheduledWakeupNotice {
+    pub timer_id: String,
+    pub chat_id: String,
+    pub turn_seq: i64,
+    pub delay_secs: u64,
+    pub reason: String,
+}
+
 /// Unified wakeup item queued when a chat is busy or idle.
 #[derive(Debug, Clone)]
 pub enum WakeupNotice {
     Terminal(TerminalExitNotice),
     Agent(AgentInboxNotice),
+    Timer(ScheduledWakeupNotice),
+}
+
+/// Active background timer entry tracked while counting down.
+pub struct ScheduledTimerEntry {
+    pub id: String,
+    pub chat_id: String,
+    pub turn_seq: i64,
+    pub delay_secs: u64,
+    pub reason: String,
+    pub cancel_tx: watch::Sender<bool>,
 }
 
 /// Per-turn communication tracking for deduplicating sync/async replies and firing completion waiters.
@@ -176,6 +198,11 @@ pub enum LiveTurnPatch<'a> {
         duration_ms: u64,
         image: Option<&'a MessageImageDto>,
     },
+    ResetStep {
+        thinking: &'a str,
+        content: &'a str,
+        blocks: &'a [TurnBlock],
+    },
     None,
 }
 
@@ -191,6 +218,7 @@ pub struct AppState {
     pub terminals: TerminalManager,
     pub ps_pool: WarmPowershellPool,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<WakeupNotice>>>>,
+    pub scheduled_timers: Arc<Mutex<HashMap<String, ScheduledTimerEntry>>>,
     pub active_turn_comms: Arc<Mutex<HashMap<String, TurnCommState>>>,
     pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
     pub snapshots: SnapshotManager,
@@ -228,6 +256,7 @@ impl AppState {
     ) -> Self {
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(HTTP_TCP_KEEPALIVE_SECS))
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
             .pool_idle_timeout(Duration::from_secs(HTTP_POOL_IDLE_TIMEOUT_SECS))
             .build()
@@ -289,6 +318,7 @@ impl AppState {
             terminals,
             ps_pool,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
+            scheduled_timers: Arc::new(Mutex::new(HashMap::new())),
             active_turn_comms: Arc::new(Mutex::new(HashMap::new())),
             agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
@@ -439,6 +469,19 @@ impl AppState {
                         *img_slot = image.cloned().map(Box::new);
                     }
                 }
+                LiveTurnPatch::ResetStep {
+                    thinking,
+                    content,
+                    blocks,
+                } => {
+                    entry.thinking.clear();
+                    entry.thinking.push_str(thinking);
+                    entry.content.clear();
+                    entry.content.push_str(content);
+                    entry.blocks = blocks.to_vec();
+                    entry.needs_content_separator =
+                        matches!(entry.blocks.last(), Some(TurnBlock::ToolCall { .. }));
+                }
                 LiveTurnPatch::None => {}
             }
             entry.last_seq
@@ -555,37 +598,160 @@ impl AppState {
         guard.remove(chat_id).unwrap_or_default()
     }
 
-    /// Drops any queued wakeup items for `chat_id` (e.g. when stopped or deleted).
-    pub fn clear_pending_wakeups(&self, chat_id: &str) {
-        let mut guard = self
-            .pending_wakeups
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(chat_id);
+    /// Schedules a background wakeup timer for `chat_id` that automatically wakes the chat after `delay_secs`.
+    pub fn schedule_wakeup(
+        &self,
+        chat_id: &str,
+        turn_seq: i64,
+        delay_secs: u64,
+        reason: String,
+    ) -> String {
+        let timer_id = format!("tmr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        {
+            let mut guard = self
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(
+                timer_id.clone(),
+                ScheduledTimerEntry {
+                    id: timer_id.clone(),
+                    chat_id: chat_id.to_string(),
+                    turn_seq,
+                    delay_secs,
+                    reason,
+                    cancel_tx,
+                },
+            );
+        }
+
+        let state_clone = self.clone();
+        let tid = timer_id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => return,
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            }
+
+            let removed = {
+                let mut guard = state_clone
+                    .scheduled_timers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&tid)
+            };
+
+            if let Some(entry) = removed {
+                let notice = ScheduledWakeupNotice {
+                    timer_id: entry.id,
+                    chat_id: entry.chat_id,
+                    turn_seq: entry.turn_seq,
+                    delay_secs: entry.delay_secs,
+                    reason: entry.reason,
+                };
+                crate::api::chat_stream::handle_timer_wakeup(state_clone, notice);
+            }
+        });
+
+        timer_id
     }
 
-    /// Drops queued terminal exit notices spawned on `turn_seq >= min_turn_seq` and agent notices with `origin_root_seq >= min_origin_root_seq`.
+    /// Returns the number of currently active (counting down) scheduled timers for `chat_id`.
+    #[cfg(test)]
+    pub fn active_scheduled_timer_count(&self, chat_id: &str) -> usize {
+        let guard = self
+            .scheduled_timers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.values().filter(|e| e.chat_id == chat_id).count()
+    }
+
+    /// Drops any queued wakeup items and cancels active scheduled timers for `chat_id` (e.g. when stopped or deleted).
+    pub fn clear_pending_wakeups(&self, chat_id: &str) {
+        {
+            let mut guard = self
+                .pending_wakeups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(chat_id);
+        }
+
+        let cancelled = {
+            let mut timers = self
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ids: Vec<String> = timers
+                .iter()
+                .filter(|(_, entry)| entry.chat_id == chat_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(entry) = timers.remove(&id) {
+                    removed.push(entry);
+                }
+            }
+            removed
+        };
+
+        for entry in cancelled {
+            let _ = entry.cancel_tx.send(true);
+        }
+    }
+
+    /// Drops queued terminal exit and timer notices spawned on `turn_seq >= min_turn_seq`,
+    /// cancels active scheduled timers on `turn_seq >= min_turn_seq`, and drops agent notices with `origin_root_seq >= min_origin_root_seq`.
     pub fn clear_pending_wakeups_from_seq(
         &self,
         chat_id: &str,
         min_turn_seq: i64,
         min_origin_root_seq: Option<i64>,
     ) {
-        let mut guard = self
-            .pending_wakeups
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(list) = guard.get_mut(chat_id) {
-            list.retain(|item| match item {
-                WakeupNotice::Terminal(notice) => notice.turn_seq < min_turn_seq,
-                WakeupNotice::Agent(notice) => match (min_origin_root_seq, notice.origin_root_seq) {
-                    (Some(cutoff), Some(origin)) => origin < cutoff,
-                    _ => false,
-                },
-            });
-            if list.is_empty() {
-                guard.remove(chat_id);
+        {
+            let mut guard = self
+                .pending_wakeups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(list) = guard.get_mut(chat_id) {
+                list.retain(|item| match item {
+                    WakeupNotice::Terminal(notice) => notice.turn_seq < min_turn_seq,
+                    WakeupNotice::Timer(notice) => notice.turn_seq < min_turn_seq,
+                    WakeupNotice::Agent(notice) => match (min_origin_root_seq, notice.origin_root_seq) {
+                        (Some(cutoff), Some(origin)) => origin < cutoff,
+                        _ => false,
+                    },
+                });
+                if list.is_empty() {
+                    guard.remove(chat_id);
+                }
             }
+        }
+
+        let cancelled = {
+            let mut timers = self
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ids: Vec<String> = timers
+                .iter()
+                .filter(|(_, entry)| entry.chat_id == chat_id && entry.turn_seq >= min_turn_seq)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(entry) = timers.remove(&id) {
+                    removed.push(entry);
+                }
+            }
+            removed
+        };
+
+        for entry in cancelled {
+            let _ = entry.cancel_tx.send(true);
         }
     }
 
@@ -1063,6 +1229,18 @@ fn build_global_turn_event(
     }
 }
 
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 impl TurnPermit {
     /// Returns a watch receiver that flips to `true` when hard `stop_turn` is called.
     pub fn subscribe(&self) -> watch::Receiver<bool> {
@@ -1381,5 +1559,72 @@ mod tests {
         assert!(!comm.sync_waiters.contains_key("main-1"));
         assert_eq!(comm.auto_notify_targets.len(), 1);
         assert_eq!(comm.auto_notify_targets[0].0, "main-1");
+    }
+
+    #[tokio::test]
+    async fn clear_pending_wakeups_and_from_seq_cancel_scheduled_timers_and_filter_timer_notices() {
+        let state = test_state().await;
+
+        let t1 = state.schedule_wakeup("chat-1", 2, 3600, "early timer".to_string());
+        let t2 = state.schedule_wakeup("chat-1", 5, 3600, "later timer".to_string());
+        let t3 = state.schedule_wakeup("chat-2", 1, 3600, "other chat timer".to_string());
+        assert!(t1.starts_with("tmr-"));
+        assert!(t2.starts_with("tmr-"));
+        assert!(t3.starts_with("tmr-"));
+        assert_eq!(state.active_scheduled_timer_count("chat-1"), 2);
+        assert_eq!(state.active_scheduled_timer_count("chat-2"), 1);
+
+        state.enqueue_wakeup(
+            "chat-1",
+            WakeupNotice::Timer(ScheduledWakeupNotice {
+                timer_id: "tmr-queued-1".to_string(),
+                chat_id: "chat-1".to_string(),
+                turn_seq: 2,
+                delay_secs: 10,
+                reason: "kept".to_string(),
+            }),
+        );
+        state.enqueue_wakeup(
+            "chat-1",
+            WakeupNotice::Timer(ScheduledWakeupNotice {
+                timer_id: "tmr-queued-2".to_string(),
+                chat_id: "chat-1".to_string(),
+                turn_seq: 5,
+                delay_secs: 10,
+                reason: "dropped on rewind".to_string(),
+            }),
+        );
+
+        // Rewind from turn_seq = 4: keeps turn_seq 2 timer and notice, cancels turn_seq 5 timer and notice.
+        state.clear_pending_wakeups_from_seq("chat-1", 4, Some(4));
+        assert_eq!(state.active_scheduled_timer_count("chat-1"), 1);
+        assert_eq!(state.active_scheduled_timer_count("chat-2"), 1);
+
+        let remaining = state.take_pending_wakeups("chat-1");
+        assert_eq!(remaining.len(), 1);
+        assert!(matches!(
+            &remaining[0],
+            WakeupNotice::Timer(n) if n.timer_id == "tmr-queued-1" && n.turn_seq == 2
+        ));
+
+        // Re-enqueue a timer notice and verify full clear_pending_wakeups cancels remaining active timers.
+        state.enqueue_wakeup(
+            "chat-1",
+            WakeupNotice::Timer(ScheduledWakeupNotice {
+                timer_id: "tmr-queued-3".to_string(),
+                chat_id: "chat-1".to_string(),
+                turn_seq: 2,
+                delay_secs: 10,
+                reason: "dropped on stop".to_string(),
+            }),
+        );
+        state.clear_pending_wakeups("chat-1");
+        assert_eq!(state.active_scheduled_timer_count("chat-1"), 0);
+        assert!(state.take_pending_wakeups("chat-1").is_empty());
+
+        // chat-2 timer is untouched until cleared.
+        assert_eq!(state.active_scheduled_timer_count("chat-2"), 1);
+        state.clear_pending_wakeups("chat-2");
+        assert_eq!(state.active_scheduled_timer_count("chat-2"), 0);
     }
 }

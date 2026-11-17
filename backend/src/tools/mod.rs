@@ -591,6 +591,24 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 }
             }),
         ),
+        tool_schema(
+            "Schedule_Wakeup",
+            "Schedule a lightweight background timer that automatically wakes you after delay_secs seconds (even after your current turn finishes and you go idle). Available to any agent; automatically cancelled if the chat or subagent is stopped, rewound, or deleted. Prefer this over PowerShell Start-Sleep for periodic tasks, lot bumping, or delayed checks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "delay_secs": {
+                        "type": "integer",
+                        "description": "Delay in seconds before waking up (range: 1..=86400)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reminder note delivered back to you when the timer fires (e.g. 'Bump FunPay lots')."
+                    }
+                },
+                "required": ["delay_secs"]
+            }),
+        ),
     ]
 }
 
@@ -602,7 +620,7 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
 
     if matches!(
         tool_name,
-        "Send_Agent_Message" | "List_Agents" | "Read_Agent_Chat"
+        "Send_Agent_Message" | "List_Agents" | "Read_Agent_Chat" | "Schedule_Wakeup"
     ) {
         return true;
     }
@@ -760,6 +778,7 @@ pub fn build_agent_system_prompt(
          - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
+         - Timers & delayed wakeups: use `Schedule_Wakeup` (`delay_secs`, `reason`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
@@ -1126,6 +1145,20 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
             };
             truncate_chars(&focus, SUMMARY_MAX_CHARS)
         }
+        "Schedule_Wakeup" => {
+            let delay = args.get("delay_secs").and_then(Value::as_u64);
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            match (delay, reason) {
+                (Some(s), Some(r)) => truncate_chars(&format!("in {s}s · {r}"), SUMMARY_MAX_CHARS),
+                (Some(s), None) => format!("in {s}s"),
+                (None, Some(r)) => truncate_chars(&r, SUMMARY_MAX_CHARS),
+                (None, None) => "schedule wakeup".to_string(),
+            }
+        }
         "Spawn_Subagent" => {
             let handle = args
                 .get("name")
@@ -1450,6 +1483,63 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             ),
             None => ("Subagent runtime state is unavailable".to_string(), true),
         },
+        "Schedule_Wakeup" => {
+            let delay_secs = match args.get("delay_secs").and_then(Value::as_u64) {
+                Some(secs) if (1..=86_400).contains(&secs) => Ok(secs),
+                Some(_) => Err(
+                    "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
+                        .to_string(),
+                ),
+                None => match args.get("delay_secs").and_then(Value::as_i64) {
+                    Some(_) => Err(
+                        "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
+                            .to_string(),
+                    ),
+                    None => Err(
+                        "Missing required integer parameter 'delay_secs' for tool 'Schedule_Wakeup'"
+                            .to_string(),
+                    ),
+                },
+            };
+            let reason_res = match args.get("reason") {
+                None | Some(Value::Null) => Ok("Scheduled timer elapsed".to_string()),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        Ok("Scheduled timer elapsed".to_string())
+                    } else {
+                        Ok(trimmed.to_string())
+                    }
+                }
+                Some(_) => Err(
+                    "Optional parameter 'reason' for tool 'Schedule_Wakeup' must be a string"
+                        .to_string(),
+                ),
+            };
+            match (delay_secs, reason_res) {
+                (Err(err), _) | (_, Err(err)) => (err, true),
+                (Ok(delay_secs), Ok(reason)) => match ctx.state {
+                    Some(state) => {
+                        let timer_id = state.schedule_wakeup(
+                            ctx.chat_id,
+                            ctx.turn_seq,
+                            delay_secs,
+                            reason.clone(),
+                        );
+                        (
+                            format!(
+                                "Scheduled wakeup '{timer_id}' in {delay_secs}s (reason: {reason}). You can finish your turn now; you will be woken automatically when the timer elapses."
+                            ),
+                            false,
+                        )
+                    }
+                    None => (
+                        "AppState unavailable for Schedule_Wakeup".to_string(),
+                        true,
+                    ),
+                },
+            }
+        }
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
             Some(app_state) => {
                 let permitted = ctx.chat.is_none_or(|chat| {
@@ -1550,7 +1640,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 19);
+        assert_eq!(defs.len(), 20);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1578,6 +1668,7 @@ mod tests {
                 "Stop_Subagent",
                 "Delete_Subagent",
                 "Compact",
+                "Schedule_Wakeup",
             ]
         );
 
@@ -1646,6 +1737,18 @@ mod tests {
             defs[18]["function"]["parameters"]["properties"]["focus"]["type"],
             json!("string")
         );
+        assert_eq!(
+            defs[19]["function"]["parameters"]["required"],
+            json!(["delay_secs"])
+        );
+        assert_eq!(
+            defs[19]["function"]["parameters"]["properties"]["delay_secs"]["type"],
+            json!("integer")
+        );
+        assert_eq!(
+            defs[19]["function"]["parameters"]["properties"]["reason"]["type"],
+            json!("string")
+        );
     }
 
     #[test]
@@ -1691,9 +1794,14 @@ mod tests {
                 "Read_File",
                 "Send_Agent_Message",
                 "List_Agents",
-                "Read_Agent_Chat"
+                "Read_Agent_Chat",
+                "Schedule_Wakeup"
             ]
         );
+        assert!(is_tool_permitted_for_chat(
+            Some(&restricted),
+            "Schedule_Wakeup"
+        ));
         assert!(!is_tool_permitted_for_chat(
             Some(&restricted),
             "Delete_Subagent"
@@ -1876,6 +1984,7 @@ mod tests {
             "Send_Agent_Message",
             "List_Agents",
             "Compact",
+            "Schedule_Wakeup",
         ] {
             assert!(with_project.contains(name));
         }
@@ -1961,6 +2070,63 @@ mod tests {
 
         let empty_args = execute_tool(&ctx, "Read_File", "{}").await;
         assert!(empty_args.is_error);
+    }
+
+    #[tokio::test]
+    async fn execute_schedule_wakeup_validates_args_and_works_for_read_only_subagent() {
+        let cwd = test_cwd();
+        let terminals =
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
+        let (_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let mut ro_chat = make_test_chat("sub-ro", Some("root-1"), Some("ro-worker"), false, "idle");
+        ro_chat.read_only = true;
+        ro_chat.can_spawn = false;
+        ro_chat.allowed_tools = Some(vec!["Read_File".to_string()]);
+
+        assert!(is_tool_permitted_for_chat(Some(&ro_chat), "Schedule_Wakeup"));
+
+        let ctx = ToolContext {
+            chat_id: "sub-ro",
+            tool_call_id: "call-1",
+            turn_seq: 1,
+            project_id: None,
+            project_path: None,
+            default_cwd: &cwd,
+            terminals: &terminals,
+            snapshots: None,
+            attachments: None,
+            state: None,
+            chat: Some(&ro_chat),
+            cancel_rx,
+            steer_rx,
+        };
+
+        let missing_delay = execute_tool(&ctx, "Schedule_Wakeup", "{}").await;
+        assert!(missing_delay.is_error);
+        assert!(missing_delay.output.contains("delay_secs"));
+
+        let zero_delay = execute_tool(&ctx, "Schedule_Wakeup", r#"{"delay_secs": 0}"#).await;
+        assert!(zero_delay.is_error);
+        assert!(zero_delay.output.contains("1 and 86400"));
+
+        let huge_delay = execute_tool(&ctx, "Schedule_Wakeup", r#"{"delay_secs": 90000}"#).await;
+        assert!(huge_delay.is_error);
+        assert!(huge_delay.output.contains("1 and 86400"));
+
+        let bad_reason =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"delay_secs": 10, "reason": 123}"#).await;
+        assert!(bad_reason.is_error);
+        assert!(bad_reason.output.contains("reason"));
+
+        let no_state =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"delay_secs": 15, "reason": "Bump lots"}"#)
+                .await;
+        assert!(no_state.is_error);
+        assert!(no_state
+            .output
+            .contains("AppState unavailable for Schedule_Wakeup"));
     }
 
     fn make_test_chat(

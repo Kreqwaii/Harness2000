@@ -1756,6 +1756,33 @@ function applyChatStreamEvent(
       return;
     }
 
+    case 'step_reset': {
+      if (!isRecord(data)) return;
+      const nextThinking = typeof data.thinking === 'string' ? data.thinking : '';
+      const nextContent = typeof data.content === 'string' ? data.content : '';
+      const rawBlocks = Array.isArray(data.blocks) ? (data.blocks as TurnBlock[]) : [];
+      setState((prev) => {
+        const current = prev.liveStreamsByChat[chatId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          liveStreamsByChat: {
+            ...prev.liveStreamsByChat,
+            [chatId]: {
+              ...current,
+              targetThinking: nextThinking,
+              displayedThinking: nextThinking,
+              targetContent: nextContent,
+              displayedContent: nextContent,
+              blocks: convertSnapshotBlocks(rawBlocks),
+            },
+          },
+        };
+      });
+      ensureAnimationLoop();
+      return;
+    }
+
     case 'tool_call_start': {
       if (!isRecord(data)) return;
       const payload = data as unknown as SseToolCallStartPayload;
@@ -3269,6 +3296,9 @@ export const harnessActions = {
             case 'stage':
               applyChatStreamEvent(chatId, targetRunId, 'stage', ev.data);
               break;
+            case 'step_reset':
+              applyChatStreamEvent(chatId, targetRunId, 'step_reset', ev.data);
+              break;
             case 'compacted':
               compactedReceived = true;
               applyCompactedEvent(chatId, ev.data);
@@ -3552,6 +3582,7 @@ export const harnessActions = {
           onStage: (payload, meta) => applyDirectEvent('stage', payload, meta),
           onThinking: (delta, meta) => applyDirectEvent('thinking', delta, meta),
           onContent: (delta, meta) => applyDirectEvent('content', delta, meta),
+          onStepReset: (payload, meta) => applyDirectEvent('step_reset', payload, meta),
           onToolCallStart: (payload: SseToolCallStartPayload, meta) =>
             applyDirectEvent('tool_call_start', payload, meta),
           onToolCallResult: (payload: SseToolCallResultPayload, meta) =>
