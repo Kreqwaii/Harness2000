@@ -1,6 +1,7 @@
 node_modules/
 dist/
 target/
+target_*/
 Cargo.lock.orig
 *.log
 .env

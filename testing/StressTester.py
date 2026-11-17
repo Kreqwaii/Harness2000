@@ -93,6 +93,13 @@ class MockProviderState:
         self.chat_requests: list[dict] = []
         self.models_requests: int = 0
         self.active_single_slot_streams: int = 0
+        self.mid_waiting_drop_counts: dict[str, int] = {}
+
+    def next_mid_waiting_drop_attempt(self, key: str) -> int:
+        with self.lock:
+            nxt = self.mid_waiting_drop_counts.get(key, 0) + 1
+            self.mid_waiting_drop_counts[key] = nxt
+            return nxt
 
     def record_chat(self, headers: dict, body: dict) -> None:
         with self.lock:
@@ -357,6 +364,12 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_reasoning_split_utf8()
             elif "[CASE:NO_DONE]" in last_user:
                 self._stream_no_done()
+            elif "[CASE:MID_WAITING_DROP_ONCE]" in last_user:
+                self._stream_mid_waiting_drop_once(last_user)
+            elif "[CASE:EMPTY_200_CLOSE]" in last_user:
+                self._stream_empty_200_close()
+            elif "[CASE:EMPTY_DONE]" in last_user:
+                self._stream_empty_done()
             elif "[CASE:RW_SCRIPT]" in last_user and (
                 "[CASE:SLOW_STOP]" not in last_user
                 or last_user.index("[CASE:RW_SCRIPT]") < last_user.index("[CASE:SLOW_STOP]")
@@ -432,6 +445,34 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         time.sleep(0.03)
         self._write_flush(_sse_chunk_bytes({"content": "part two complete."}))
         # Intentionally close without sending [DONE].
+
+    def _stream_mid_waiting_drop_once(self, key: str) -> None:
+        attempt_num = self.server.state.next_mid_waiting_drop_attempt(key)
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
+        if attempt_num == 1:
+            time.sleep(0.12)
+            with contextlib.suppress(OSError):
+                self.connection.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0)
+                )
+                self.connection.close()
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "RECOVERED_AFTER_200_DROP_OK"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_empty_200_close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
+        time.sleep(0.02)
+        # Close HTTP 200 SSE stream with zero response tokens and no [DONE].
+
+    def _stream_empty_done(self) -> None:
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
+        time.sleep(0.02)
+        self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_slow_stop(self) -> None:
         time.sleep(0.03)
@@ -1221,6 +1262,8 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_ATTACHMENTS_DIR"] = test_attachments_dir
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
+        env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
 
         proc_out_file = open(proc_out_path, "w", encoding="utf-8")
         proc = subprocess.Popen(
@@ -1624,6 +1667,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             )
 
             stop_code, stop_resp = http_json(base_url, "POST", f"/api/chats/{chat_stop_id}/stop", {})
+            _, immediate_stop_detail = http_json(base_url, "GET", f"/api/chats/{chat_stop_id}")
             slow_thread.join(timeout=10.0)
             s_status, s_events, s_err = stop_holder.get("result", (0, [], "not finished"))
             s_done = [p for name, p in s_events if name == "done" and isinstance(p, dict)]
@@ -1634,6 +1678,9 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 stop_code == 200
                 and isinstance(stop_resp, dict)
                 and stop_resp.get("stopped") is True
+                and isinstance(immediate_stop_detail, dict)
+                and immediate_stop_detail.get("chat", {}).get("status") == "idle"
+                and immediate_stop_detail.get("live_turn") is None
                 and s_status == 200
                 and s_err is None
                 and len(s_done) == 1
@@ -1642,7 +1689,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and len(stop_msgs) == 2
                 and stop_msgs[1].get("stopped") is True
                 and "Partial output start" in stop_msgs[1].get("content", ""),
-                f"stop_resp={stop_resp} saved_content={stop_msgs[1].get('content') if len(stop_msgs) > 1 else None!r}",
+                f"stop_resp={stop_resp} immediate_status={immediate_stop_detail.get('chat', {}).get('status') if isinstance(immediate_stop_detail, dict) else None} saved_content={stop_msgs[1].get('content') if len(stop_msgs) > 1 else None!r}",
             )
 
             # 8b. Smart Steer Interrupt (mid-stream abort, clean active-tool finish, non-destructive subagent wait break)
@@ -5919,6 +5966,106 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         restart_srv_2.shutdown()
                         restart_srv_2.server_close()
 
+            # Check 4b: local_proxy_mid_waiting_10054_retry (200 OK SSE headers sent, then TCP RST 10054 after 120ms before any tokens -> retries cleanly)
+            _, chat_mw = http_json(base_url, "POST", "/api/chats", {})
+            chat_mw_id = chat_mw["id"]
+            mw_code, mw_events, mw_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_mw_id}/send",
+                {"content": "[CASE:MID_WAITING_DROP_ONCE] Simulate AGYtoAPI restart during WaitingResponse"},
+                timeout=15.0,
+            )
+            mw_done = [p for n, p in mw_events if n == "done" and isinstance(p, dict)]
+            mw_errors = [p for n, p in mw_events if n == "error"]
+            _, mw_detail = http_json(base_url, "GET", f"/api/chats/{chat_mw_id}")
+            mw_asst = [m for m in mw_detail.get("messages", []) if m.get("role") == "assistant"]
+            logger.check(
+                "local_proxy_mid_waiting_10054_retry recovers after 200 OK mid-waiting TCP RST without Stream read error",
+                mw_code == 200
+                and mw_err is None
+                and len(mw_errors) == 0
+                and len(mw_done) == 1
+                and len(mw_asst) == 1
+                and mw_asst[0].get("content") == "RECOVERED_AFTER_200_DROP_OK"
+                and mw_detail.get("chat", {}).get("status") == "idle",
+                f"done={len(mw_done)} errors={mw_errors} content={mw_asst[0].get('content') if mw_asst else None!r}",
+            )
+
+            # Check 4c: empty_truncated_stream_errors_not_silent ([CASE:EMPTY_200_CLOSE] and [CASE:EMPTY_DONE] emit SSE error instead of silent done with null message)
+            empty_remote_port = pick_free_port()
+            empty_remote_state = MockProviderState(SECRET_API_KEY)
+            empty_remote_srv = ThreadingMockHTTPServer(
+                ("127.0.0.2", empty_remote_port), MockOpenAIHandler, empty_remote_state
+            )
+            empty_remote_thr = threading.Thread(target=empty_remote_srv.serve_forever, daemon=True)
+            empty_remote_thr.start()
+            try:
+                _, emp_prov = http_json(
+                    base_url,
+                    "POST",
+                    "/api/providers",
+                    {
+                        "name": "EmptyRemoteUpstream",
+                        "base_url": f"http://127.0.0.2:{empty_remote_port}/",
+                        "api_key": SECRET_API_KEY,
+                    },
+                )
+                emp_prov_id = emp_prov["id"]
+                http_json(
+                    base_url,
+                    "PUT",
+                    f"/api/providers/{emp_prov_id}/models",
+                    {"selected_models": ["mock-fast-v1"]},
+                )
+                _, chat_emp = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": emp_prov_id, "model": "mock-fast-v1"},
+                )
+                chat_emp_id = chat_emp["id"]
+                emp_code, emp_events, emp_err = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_emp_id}/send",
+                    {"content": "[CASE:EMPTY_200_CLOSE] Close 200 stream with zero tokens"},
+                    timeout=10.0,
+                )
+                emp_done = [p for n, p in emp_events if n == "done"]
+                emp_errors = [p for n, p in emp_events if n == "error"]
+                _, emp_detail = http_json(base_url, "GET", f"/api/chats/{chat_emp_id}")
+
+                _, chat_emp_done = http_json(base_url, "POST", "/api/chats", {})
+                chat_emp_done_id = chat_emp_done["id"]
+                ed_code, ed_events, ed_err = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_emp_done_id}/send",
+                    {"content": "[CASE:EMPTY_DONE] Send DONE with zero tokens"},
+                    timeout=10.0,
+                )
+                ed_done = [p for n, p in ed_events if n == "done"]
+                ed_errors = [p for n, p in ed_events if n == "error"]
+                _, ed_detail = http_json(base_url, "GET", f"/api/chats/{chat_emp_done_id}")
+
+                logger.check(
+                    "empty_truncated_stream_errors_not_silent emits SSE error on 0-token 200 EOF and 0-token [DONE]",
+                    emp_code == 200
+                    and emp_err is None
+                    and len(emp_errors) == 1
+                    and len(emp_done) == 0
+                    and emp_detail.get("chat", {}).get("status") == "idle"
+                    and ed_code == 200
+                    and ed_err is None
+                    and len(ed_errors) == 1
+                    and len(ed_done) == 0
+                    and ed_detail.get("chat", {}).get("status") == "idle",
+                    f"emp_done={emp_done} emp_errors={emp_errors} ed_done={ed_done} ed_errors={ed_errors}",
+                )
+                http_json(base_url, "DELETE", f"/api/providers/{emp_prov_id}")
+            finally:
+                with contextlib.suppress(Exception):
+                    empty_remote_srv.shutdown()
+                    empty_remote_srv.server_close()
+
             # 9b. Native Whisper STT & WASAPI Microphone Routes
             logger.info("\n=== Native Whisper STT & Microphone Routes ===")
             stt_status_code, stt_status_body = http_json(base_url, "GET", "/api/stt/status", timeout=10.0)
@@ -6352,6 +6499,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             run_frontend_draft_persistence_check(logger)
             run_frontend_send_failure_restore_check(logger)
             run_frontend_compact_check(logger)
+            run_frontend_stop_steer_and_side_rewind_check(logger)
 
 
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
@@ -6461,6 +6609,7 @@ def run_live_smoke(base_url: str, logger: SuiteLogger) -> None:
     run_frontend_draft_persistence_check(logger)
     run_frontend_send_failure_restore_check(logger)
     run_frontend_compact_check(logger)
+    run_frontend_stop_steer_and_side_rewind_check(logger)
 
 
 def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
@@ -6943,6 +7092,179 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
     )
     logger.check(
         "store.ts intercepts /compact in sendMessage, updates compactionsByChat & contextTokensByChat, and restores draft on error",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
+
+
+def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Single-Click Stop, Steer LiveStream Handoff & /btw Rewind ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    right_panel_path = os.path.join(ROOT, "frontend", "src", "components", "RightPanel.tsx")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        f"const rightPanelRaw = fs.readFileSync({json.dumps(right_panel_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "let activeSignalAborted = false;"
+        "let steerSignalAborted = false;"
+        "let streamCallIdx = 0;"
+        "let finishRun2 = null;"
+        "let finishSteer2 = null;"
+        "let getChatAfterStopCount = 0;"
+        "let stopTriggered = false;"
+        "const ctx = vm.createContext({"
+        "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockSegments: {"
+        "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "    extractCompactCommandSegments: () => ({ matched: false, focus: '' }),"
+        "    hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "    segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "    toWireSegments: (x) => x,"
+        "    fromWireSegments: (_segs, text) => text ? [{ type: 'text', text }] : [],"
+        "  },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [],"
+        "      listChats: async () => [{ id: 'c1', title: 'Existing', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "      listTerminals: async () => [],"
+        "      getChat: async (id) => {"
+        "        if (stopTriggered && id === 'c1' && getChatAfterStopCount === 0) {"
+        "          getChatAfterStopCount += 1;"
+        "          return { chat: { id: 'c1', title: 'Existing', status: 'generating', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [] };"
+        "        }"
+        "        return { chat: { id, title: id, status: 'idle', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [] };"
+        "      },"
+        "      getChatSubagents: async () => ({"
+        "        root_chat_id: 'c1',"
+        "        subagents: [],"
+        "        side_chats: [{ id: 'sc1', root_chat_id: 'c1', is_side_chat: true, title: 'Side 1', status: 'idle', model: 'm1', reasoning: 'medium', updated_at: '2026-01-01T00:00:00Z' }],"
+        "        messages: [],"
+        "      }),"
+        "      subscribeGlobalEvents: () => new Promise(() => {}),"
+        "      stopChat: async () => { stopTriggered = true; return { stopped: true, stopped_count: 1 }; },"
+        "      rewindChat: async (chatId, seq) => ({"
+        "        chat_id: chatId,"
+        "        rewound_from_seq: seq,"
+        "        restored_text: 'side rewound prompt',"
+        "        restored_images: [],"
+        "        messages: [],"
+        "        compactions: [],"
+        "        context_tokens: 0,"
+        "      }),"
+        "      sendChatStream: async (_chatId, _req, handlers, signal) => {"
+        "        streamCallIdx += 1;"
+        "        const idx = streamCallIdx;"
+        "        if (idx === 1) {"
+        "          handlers.onUserSaved({ id: 'u1', chat_id: 'c1', seq: 1, role: 'user', content: 'turn 1', thinking: '', created_at: '2026-01-01T00:00:00Z' }, { runId: 'srv-1', seq: 1 });"
+        "          handlers.onStage({ stage: 'waiting_response', completed: [], elapsed_total_ms: 10 }, { runId: 'srv-1', seq: 2 });"
+        "          await new Promise((_res, rej) => {"
+        "            if (signal?.aborted) { activeSignalAborted = true; rej(new DOMException('Aborted', 'AbortError')); return; }"
+        "            signal?.addEventListener('abort', () => { activeSignalAborted = true; rej(new DOMException('Aborted', 'AbortError')); }, { once: true });"
+        "          });"
+        "          return;"
+        "        }"
+        "        if (idx === 2) {"
+        "          await new Promise((_res, rej) => {"
+        "            if (signal?.aborted) { steerSignalAborted = true; rej(new DOMException('Aborted', 'AbortError')); return; }"
+        "            signal?.addEventListener('abort', () => { steerSignalAborted = true; rej(new DOMException('Aborted', 'AbortError')); }, { once: true });"
+        "          });"
+        "          return;"
+        "        }"
+        "        if (idx === 3) {"
+        "          handlers.onUserSaved({ id: 'u3', chat_id: 'c1', seq: 3, role: 'user', content: 'turn 3', thinking: '', created_at: '2026-01-01T00:00:02Z' }, { runId: 'srv-3', seq: 1 });"
+        "          handlers.onStage({ stage: 'streaming', completed: [], elapsed_total_ms: 20 }, { runId: 'srv-3', seq: 2 });"
+        "          await new Promise((r) => { finishRun2 = r; });"
+        "          handlers.onDone({ message: { id: 'a3', chat_id: 'c1', seq: 4, role: 'assistant', content: 'partial', thinking: '', stopped: true, created_at: '2026-01-01T00:00:03Z' }, stopped: true }, { runId: 'srv-3', seq: 3 });"
+        "          return;"
+        "        }"
+        "        if (idx === 4) {"
+        "          await new Promise((r) => { finishSteer2 = r; });"
+        "          handlers.onUserSaved({ id: 'u4', chat_id: 'c1', seq: 5, role: 'user', content: 'steer 4', thinking: '', created_at: '2026-01-01T00:00:04Z' }, { runId: 'srv-4', seq: 1 });"
+        "          handlers.onDone({ message: { id: 'a4', chat_id: 'c1', seq: 6, role: 'assistant', content: 'steered reply', thinking: '', stopped: false, created_at: '2026-01-01T00:00:05Z' }, stopped: false }, { runId: 'srv-4', seq: 2 });"
+        "        }"
+        "      },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "vm.runInContext(js, ctx);"
+        "await ctx.__lastActions.init();"
+        "const p1 = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'turn 1' }], []);"
+        "await new Promise((r) => setTimeout(r, 15));"
+        "const p2 = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'pending steer' }], []);"
+        "await new Promise((r) => setTimeout(r, 15));"
+        "await ctx.__lastActions.stopGeneration('c1');"
+        "const afterStop = ctx.__lastUseStore();"
+        "const chatIdleAfterSingleStop = afterStop.chats.find((c) => c.id === 'c1')?.status === 'idle';"
+        "const liveClearedAfterSingleStop = afterStop.liveStreamsByChat['c1'] === undefined;"
+        "const steerClearedAfterSingleStop = (afterStop.queuedSteersByChat['c1']?.length ?? 0) === 0;"
+        "const noAbortErrorBanner = afterStop.error === null;"
+        "if (activeSignalAborted && steerSignalAborted) { await Promise.all([p1, p2]); }"
+        "stopTriggered = false;"
+        "const p3 = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'turn 3' }], []);"
+        "await new Promise((r) => setTimeout(r, 15));"
+        "const p4 = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'steer 4' }], []);"
+        "await new Promise((r) => setTimeout(r, 15));"
+        "finishRun2?.();"
+        "await p3;"
+        "const midSteerState = ctx.__lastUseStore();"
+        "const steerKeepsLiveStream = Boolean(midSteerState.liveStreamsByChat['c1']) && midSteerState.chats.find((c) => c.id === 'c1')?.status === 'generating';"
+        "finishSteer2?.();"
+        "await p4;"
+        "const sideRewindOk = await ctx.__lastActions.rewindToMessage('sc1', 1);"
+        "const afterSideRewind = ctx.__lastUseStore();"
+        "const sideDraftRestored = afterSideRewind.composerDraftByChat['sc1']?.[0]?.text === 'side rewound prompt';"
+        "const rightPanelWiresSideRewind = rightPanelRaw.includes('!activeChatItem.is_side_chat') && rightPanelRaw.includes('onRewindChat') && rightPanelRaw.includes('sideComposerRef.current?.focus()');"
+        "console.log(JSON.stringify({"
+        "  activeSignalAborted, steerSignalAborted, chatIdleAfterSingleStop, liveClearedAfterSingleStop,"
+        "  steerClearedAfterSingleStop, noAbortErrorBanner, steerKeepsLiveStream,"
+        "  sideRewindOk, sideDraftRestored, rightPanelWiresSideRewind"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = res.returncode == 0 and all(
+        parsed.get(k) is True
+        for k in (
+            "activeSignalAborted",
+            "steerSignalAborted",
+            "chatIdleAfterSingleStop",
+            "liveClearedAfterSingleStop",
+            "steerClearedAfterSingleStop",
+            "noAbortErrorBanner",
+            "steerKeepsLiveStream",
+            "sideRewindOk",
+            "sideDraftRestored",
+            "rightPanelWiresSideRewind",
+        )
+    )
+    logger.check(
+        "store.ts & RightPanel: single-click stop aborts stream+steer to idle, steer handoff keeps liveStream stage timer, and /btw side chat rewind returns true & focuses composer",
         ok,
         f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
     )

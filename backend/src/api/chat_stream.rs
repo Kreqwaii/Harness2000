@@ -3137,6 +3137,35 @@ async fn run_turn_stream_inner(
             persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
         }
 
+        if !stopped && thinking_buf.is_empty() && content_buf.is_empty() && blocks.is_empty() {
+            state.cancel_title_generation(&chat_id);
+            let timings = tracker.finish();
+            state
+                .attachments
+                .cleanup_pending_and_files(&turn_tool_attachments[committed_attachment_count..])
+                .await;
+            if !permit.has_waiting_handoff() {
+                if let Err(err) = db::chats::set_chat_status(&state.db, &chat_id, "idle").await {
+                    tracing::error!(chat_id = %chat_id, error = %err, "Failed to reset chat status");
+                }
+            }
+            let err_msg = "Model returned an empty response".to_string();
+            tracing::error!(
+                chat_id = %chat_id,
+                model = %model,
+                total_ms = timings.total_ms,
+                "Model returned an empty response"
+            );
+            return TurnRunResult::Failed {
+                terminal_payload: json!({
+                    "message": err_msg,
+                    "timings": timings,
+                    "saved_message": serde_json::Value::Null,
+                }),
+                error: err_msg,
+            };
+        }
+
         let hard_stopped = permit.is_hard_stopped();
         if hard_stopped {
             state.cancel_title_generation(&chat_id);

@@ -445,12 +445,14 @@ function abortStreamControllers(chatId: string): void {
     compactControllers.delete(chatId);
   }
   const set = streamControllers.get(chatId);
-  if (!set) return;
-  for (const ctrl of set) {
-    ctrl.abort();
+  if (set) {
+    for (const ctrl of set) {
+      ctrl.abort();
+    }
+    streamControllers.delete(chatId);
   }
-  streamControllers.delete(chatId);
   pendingIdleDirectRunIds.delete(chatId);
+  pendingDoneByChat.delete(chatId);
 }
 
 function markRunSuperseded(runId: string): void {
@@ -999,8 +1001,14 @@ function applyCompletedStream(
   chatId: string,
   message: Message | null,
 ): HarnessState {
+  const hasQueuedNextTurn =
+    hasStreamControllers(chatId) && (prev.queuedSteersByChat[chatId]?.length ?? 0) > 0;
   const nextLive = { ...prev.liveStreamsByChat };
-  delete nextLive[chatId];
+  if (hasQueuedNextTurn) {
+    nextLive[chatId] = createInitialLiveStream(performance.now());
+  } else {
+    delete nextLive[chatId];
+  }
 
   const canAppendMessage =
     prev.messagesByChat[chatId] !== undefined ||
@@ -1014,8 +1022,6 @@ function applyCompletedStream(
         }
       : prev.messagesByChat;
 
-  const hasQueuedNextTurn =
-    hasStreamControllers(chatId) && (prev.queuedSteersByChat[chatId]?.length ?? 0) > 0;
   const nextStatus: 'idle' | 'generating' = hasQueuedNextTurn ? 'generating' : 'idle';
 
   const currentChat = prev.chats.find((c) => c.id === chatId);
@@ -1606,13 +1612,14 @@ async function awaitPendingTitle(chatId: string): Promise<void> {
   }
 }
 
-async function refreshChatQuietly(chatId: string): Promise<void> {
-  if (deletedChatIds.has(chatId)) return;
+async function refreshChatQuietly(chatId: string): Promise<boolean> {
+  if (deletedChatIds.has(chatId)) return false;
   try {
     const detail = await api.getChat(chatId);
-    applyFetchedChatDetail(chatId, detail, { requireExistingChat: true });
+    return applyFetchedChatDetail(chatId, detail, { requireExistingChat: true });
   } catch {
     // Ignore background refresh failures after an error is already surfaced
+    return false;
   }
 }
 
@@ -3486,6 +3493,7 @@ export const harnessActions = {
     const isCurrentRun = (): boolean =>
       activeLocalRunId !== null && streamRunIds.get(resolvedChatId) === activeLocalRunId;
     let userSavedReceived = false;
+    let terminalEventReceived = false;
     let directServerRunId: string | undefined;
 
     const applyDirectEvent = (event: string, data: unknown, meta?: SseEventMeta): void => {
@@ -3554,13 +3562,24 @@ export const harnessActions = {
             applyDirectEvent('context_usage', payload, meta),
           onCompacted: (payload: SseCompactedPayload, meta) =>
             applyDirectEvent('compacted', payload, meta),
-          onDone: (payload: SseDonePayload, meta) => applyDirectEvent('done', payload, meta),
-          onError: (payload: SseErrorPayload, meta) => applyDirectEvent('error', payload, meta),
+          onDone: (payload: SseDonePayload, meta) => {
+            terminalEventReceived = true;
+            applyDirectEvent('done', payload, meta);
+          },
+          onError: (payload: SseErrorPayload, meta) => {
+            terminalEventReceived = true;
+            applyDirectEvent('error', payload, meta);
+          },
         },
         controller.signal,
       );
 
+      const hasQueuedSteer =
+        hasStreamControllers(resolvedChatId) &&
+        (state.queuedSteersByChat[resolvedChatId]?.length ?? 0) > 0;
       if (
+        !terminalEventReceived &&
+        !hasQueuedSteer &&
         isCurrentRun() &&
         state.liveStreamsByChat[resolvedChatId] &&
         !pendingDoneByChat.has(resolvedChatId)
@@ -3667,11 +3686,7 @@ export const harnessActions = {
   },
 
   async stopGeneration(chatId: string): Promise<void> {
-    const compactCtrl = compactControllers.get(chatId);
-    if (compactCtrl) {
-      compactCtrl.abort();
-      compactControllers.delete(chatId);
-    }
+    abortStreamControllers(chatId);
     setState((prev) => {
       if (!prev.queuedSteersByChat[chatId]) return prev;
       const nextQueued = { ...prev.queuedSteersByChat };
@@ -3680,7 +3695,29 @@ export const harnessActions = {
     });
     try {
       await api.stopChat(chatId);
-      await refreshChatQuietly(chatId);
+      const liveActive = await refreshChatQuietly(chatId);
+      if (!liveActive && !hasStreamControllers(chatId) && !deletedChatIds.has(chatId)) {
+        const prevServerRunId = serverRunIds.get(chatId);
+        if (prevServerRunId) {
+          markRunCompleted(prevServerRunId);
+        }
+        clearServerRunTracking(chatId);
+        pendingDoneByChat.delete(chatId);
+        setState((prev) => {
+          const nextLive = { ...prev.liveStreamsByChat };
+          delete nextLive[chatId];
+          const nextQueued = { ...prev.queuedSteersByChat };
+          delete nextQueued[chatId];
+          return {
+            ...prev,
+            liveStreamsByChat: nextLive,
+            queuedSteersByChat: nextQueued,
+            chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' } : c)),
+            subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
+            sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle'),
+          };
+        });
+      }
       const target = findChatOrSubagent(state, chatId);
       const rootId = target?.root_chat_id ?? chatId;
       void harnessActions.loadChatSubagents(rootId);
@@ -3762,8 +3799,10 @@ export const harnessActions = {
         };
       });
 
-      void harnessActions.loadChatSubagents(chatId);
-      return state.activeChatId === chatId;
+      const target = findChatOrSubagent(state, chatId);
+      const rootId = target?.root_chat_id ?? chatId;
+      void harnessActions.loadChatSubagents(rootId);
+      return !deletedChatIds.has(chatId);
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
       return false;

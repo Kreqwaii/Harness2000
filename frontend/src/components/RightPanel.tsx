@@ -83,6 +83,7 @@ export interface RightPanelProps {
     images: ComposerImage[],
   ) => void;
   onStopChat: (chatId: string) => void;
+  onRewindChat: (chatId: string, seq: number) => Promise<boolean>;
   onDeleteItem: (chatId: string) => void;
   onUpdateChatConfig: (
     chatId: string,
@@ -160,6 +161,7 @@ export const RightPanel = memo(function RightPanel({
   onRestoreDraftIfEmpty,
   onSendMessage,
   onStopChat,
+  onRewindChat,
   onDeleteItem,
   onUpdateChatConfig,
   onCopy,
@@ -358,6 +360,19 @@ export const RightPanel = memo(function RightPanel({
     onRestoreDraftIfEmpty,
     onSendMessage,
   ]);
+
+  const handleSideRewind = useCallback(
+    (seq: number) => {
+      if (!activeChatItem || !activeChatItem.is_side_chat) return;
+      void onRewindChat(activeChatItem.id, seq).then((ok) => {
+        if (ok) {
+          setFocusTrigger((n) => n + 1);
+          sideComposerRef.current?.focus();
+        }
+      });
+    },
+    [activeChatItem, onRewindChat],
+  );
 
   const effectiveWidth = expanded
     ? Math.max(customWidth, EXPANDED_PANEL_WIDTH)
@@ -715,8 +730,9 @@ export const RightPanel = memo(function RightPanel({
             queuedMessages={activeTabQueuedMessages}
             liveStream={activeTabLiveStream}
             isGenerating={isSideGenerating}
+            disableRewind={isSideGenerating}
             loading={loadingSubagentMessages}
-            hideRewind
+            hideRewind={!activeChatItem.is_side_chat}
             emptyTitle={
               activeChatItem.is_side_chat
                 ? getSideChatDisplayTitle(activeChatItem)
@@ -728,7 +744,7 @@ export const RightPanel = memo(function RightPanel({
                 : 'Write directly to this subagent or watch its autonomous work.'
             }
             onCopy={onCopy}
-            onRewind={() => {}}
+            onRewind={handleSideRewind}
             onQuoteText={handleQuoteInSideChat}
             onAskBtw={onAskBtw}
             onPreviewImages={onPreviewImages}

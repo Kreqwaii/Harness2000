@@ -269,23 +269,34 @@ pub async fn stop_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
+    const STOP_SETTLE_TIMEOUT_MS: u64 = 1500;
+    const STOP_SETTLE_POLL_MS: u64 = 10;
+
     let subtree_ids = match db::subagents::list_subtree_chat_ids(&state.db, &id).await {
         Ok(ids) => ids,
         Err(AppError::NotFound(_)) => vec![id.clone()],
         Err(err) => return Err(err),
     };
 
-    let mut stopped_count = 0_usize;
+    let mut stopped_ids = Vec::new();
     for cid in &subtree_ids {
         state.clear_pending_wakeups(cid);
         if state.stop_turn(cid) {
-            stopped_count += 1;
+            stopped_ids.push(cid.clone());
             state.cancel_title_generation(cid);
         }
     }
 
+    let stopped_count = stopped_ids.len();
     let stopped = stopped_count > 0;
     if stopped {
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(STOP_SETTLE_TIMEOUT_MS);
+        while stopped_ids.iter().any(|cid| state.is_generating(cid))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(STOP_SETTLE_POLL_MS)).await;
+        }
         tracing::info!(
             chat_id = %id,
             stopped_count,

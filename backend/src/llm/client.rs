@@ -18,6 +18,7 @@ const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
 const TITLE_MAX_CHARS: usize = 60;
 const LOCAL_PROXY_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 2500];
+const EMPTY_STREAM_ERROR_MSG: &str = "Upstream closed stream without sending any response tokens";
 const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
@@ -339,6 +340,7 @@ pub enum LlmStreamEvent {
 enum FrameOutcome {
     Continue,
     Done,
+    ReceiverClosed,
     Failed(String),
 }
 
@@ -663,8 +665,8 @@ pub async fn stream_chat_with_tools_and_session(
     let allow_local_retry = is_local_proxy_url(&url);
     let mut attempt: usize = 0;
 
-    let response = loop {
-        let attempt_payload = if allow_local_retry {
+    loop {
+        let attempt_payload = if allow_local_retry && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len() {
             payload_bytes.clone()
         } else {
             std::mem::take(&mut payload_bytes)
@@ -693,8 +695,8 @@ pub async fn stream_chat_with_tools_and_session(
             res = req_builder.body(body).send() => res,
         };
 
-        match send_res {
-            Ok(resp) => break resp,
+        let response = match send_res {
+            Ok(resp) => resp,
             Err(err) => {
                 if allow_local_retry
                     && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len()
@@ -709,16 +711,9 @@ pub async fn stream_chat_with_tools_and_session(
                         url = %url,
                         "Local LLM proxy unreachable during request send; retrying"
                     );
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_cancel(&mut cancel_rx) => {
-                            let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
-                            return;
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                    }
-                    if !allow_local_retry {
-                        unreachable!();
+                    if !sleep_or_cancel(&mut cancel_rx, delay_ms).await {
+                        let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                        return;
                     }
                     continue;
                 }
@@ -727,80 +722,137 @@ pub async fn stream_chat_with_tools_and_session(
                 let _ = tx.send(LlmStreamEvent::Failed(format!("Request failed: {err}"))).await;
                 return;
             }
+        };
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let snippet = read_error_snippet(response, ERROR_BODY_LIMIT_BYTES).await;
+            let msg = format!("Upstream HTTP {}: {}", status.as_u16(), snippet);
+            tracing::error!(status = status.as_u16(), url = %url, "Upstream chat completion error");
+            let _ = tx.send(LlmStreamEvent::Failed(msg)).await;
+            return;
         }
-    };
 
-    if !response.status().is_success() {
-        let status = response.status();
-        let snippet = read_error_snippet(response, ERROR_BODY_LIMIT_BYTES).await;
-        let msg = format!("Upstream HTTP {}: {}", status.as_u16(), snippet);
-        tracing::error!(status = status.as_u16(), url = %url, "Upstream chat completion error");
-        let _ = tx.send(LlmStreamEvent::Failed(msg)).await;
-        return;
-    }
+        if !waiting_sent.swap(true, Ordering::AcqRel)
+            && tx
+                .send(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
+                .await
+                .is_err()
+        {
+            return;
+        }
 
-    if !waiting_sent.swap(true, Ordering::AcqRel)
-        && tx
-            .send(LlmStreamEvent::StageEntered(StageName::WaitingResponse))
-            .await
-            .is_err()
-    {
-        return;
-    }
+        let mut stream = response.bytes_stream();
+        let mut framer = SseFramer::new();
+        let mut active_stage: Option<StageName> = None;
+        let mut tool_builders: BTreeMap<usize, RawToolCallBuilder> = BTreeMap::new();
+        let mut saw_done_marker = false;
+        let mut emitted_any_payload = false;
 
-    let mut stream = response.bytes_stream();
-    let mut framer = SseFramer::new();
-    let mut active_stage: Option<StageName> = None;
-    let mut tool_builders: BTreeMap<usize, RawToolCallBuilder> = BTreeMap::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            _ = wait_for_cancel(&mut cancel_rx) => {
-                let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
-                return;
-            }
-            next_chunk = stream.next() => {
-                match next_chunk {
-                    Some(Ok(bytes)) => {
-                        for frame in framer.push(&bytes) {
-                            match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
-                                FrameOutcome::Continue => {}
-                                FrameOutcome::Done => {
-                                    finish_stream(tool_builders, &tx).await;
-                                    return;
-                                }
-                                FrameOutcome::Failed(err) => {
-                                    let _ = tx.send(LlmStreamEvent::Failed(err)).await;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        tracing::error!(error = %err, "Upstream SSE stream read error");
-                        let _ = tx.send(LlmStreamEvent::Failed(format!("Stream read error: {err}"))).await;
-                        return;
-                    }
-                    None => {
-                        for frame in framer.flush() {
-                            match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
-                                FrameOutcome::Continue => {}
-                                FrameOutcome::Done => {
-                                    finish_stream(tool_builders, &tx).await;
-                                    return;
-                                }
-                                FrameOutcome::Failed(err) => {
-                                    let _ = tx.send(LlmStreamEvent::Failed(err)).await;
-                                    return;
+        let retry_delay_ms = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+                    return;
+                }
+                next_chunk = stream.next() => {
+                    match next_chunk {
+                        Some(Ok(bytes)) => {
+                            for frame in framer.push(&bytes) {
+                                match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
+                                    FrameOutcome::Continue => {
+                                        emitted_any_payload |= active_stage.is_some() || !tool_builders.is_empty();
+                                    }
+                                    FrameOutcome::Done => {
+                                        saw_done_marker = true;
+                                        let _ = saw_done_marker;
+                                        finish_stream(tool_builders, &tx).await;
+                                        return;
+                                    }
+                                    FrameOutcome::ReceiverClosed => {
+                                        return;
+                                    }
+                                    FrameOutcome::Failed(err) => {
+                                        let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+                                        return;
+                                    }
                                 }
                             }
                         }
-                        finish_stream(tool_builders, &tx).await;
-                        return;
+                        Some(Err(err)) => {
+                            if allow_local_retry
+                                && !emitted_any_payload
+                                && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len()
+                            {
+                                let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                                attempt += 1;
+                                tracing::warn!(
+                                    attempt = attempt,
+                                    delay_ms = delay_ms,
+                                    error = %err,
+                                    url = %url,
+                                    "Local LLM proxy dropped SSE stream before first token; retrying"
+                                );
+                                break delay_ms;
+                            }
+                            tracing::error!(error = %err, "Upstream SSE stream read error");
+                            let _ = tx.send(LlmStreamEvent::Failed(format!("Stream read error: {err}"))).await;
+                            return;
+                        }
+                        None => {
+                            for frame in framer.flush() {
+                                match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
+                                    FrameOutcome::Continue => {
+                                        emitted_any_payload |= active_stage.is_some() || !tool_builders.is_empty();
+                                    }
+                                    FrameOutcome::Done => {
+                                        saw_done_marker = true;
+                                        let _ = saw_done_marker;
+                                        finish_stream(tool_builders, &tx).await;
+                                        return;
+                                    }
+                                    FrameOutcome::ReceiverClosed => {
+                                        return;
+                                    }
+                                    FrameOutcome::Failed(err) => {
+                                        let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+                                        return;
+                                    }
+                                }
+                            }
+                            if !saw_done_marker && !emitted_any_payload {
+                                if allow_local_retry && attempt < LOCAL_PROXY_RETRY_DELAYS_MS.len() {
+                                    let delay_ms = LOCAL_PROXY_RETRY_DELAYS_MS[attempt];
+                                    attempt += 1;
+                                    tracing::warn!(
+                                        attempt = attempt,
+                                        delay_ms = delay_ms,
+                                        url = %url,
+                                        "Local LLM proxy closed stream without tokens or [DONE]; retrying"
+                                    );
+                                    break delay_ms;
+                                }
+                                tracing::error!(
+                                    url = %url,
+                                    "Upstream closed SSE stream without sending any response tokens"
+                                );
+                                let _ = tx
+                                    .send(LlmStreamEvent::Failed(EMPTY_STREAM_ERROR_MSG.to_string()))
+                                    .await;
+                                return;
+                            }
+                            finish_stream(tool_builders, &tx).await;
+                            return;
+                        }
                     }
                 }
             }
+        };
+
+        if !sleep_or_cancel(&mut cancel_rx, retry_delay_ms).await {
+            let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
+            return;
         }
     }
 }
@@ -993,7 +1045,7 @@ async fn process_frame(
                 .await
                 .is_err()
             {
-                return FrameOutcome::Done;
+                return FrameOutcome::ReceiverClosed;
             }
         }
         if tx
@@ -1001,7 +1053,7 @@ async fn process_frame(
             .await
             .is_err()
         {
-            return FrameOutcome::Done;
+            return FrameOutcome::ReceiverClosed;
         }
     }
 
@@ -1013,7 +1065,7 @@ async fn process_frame(
                 .await
                 .is_err()
             {
-                return FrameOutcome::Done;
+                return FrameOutcome::ReceiverClosed;
             }
         }
         if tx
@@ -1021,7 +1073,7 @@ async fn process_frame(
             .await
             .is_err()
         {
-            return FrameOutcome::Done;
+            return FrameOutcome::ReceiverClosed;
         }
     }
 
@@ -1033,7 +1085,7 @@ async fn process_frame(
                 .await
                 .is_err()
             {
-                return FrameOutcome::Done;
+                return FrameOutcome::ReceiverClosed;
             }
         }
         for tc_delta in delta.tool_calls {
@@ -1046,11 +1098,19 @@ async fn process_frame(
 
     if let Some(usage) = delta.usage {
         if tx.send(LlmStreamEvent::Usage(usage)).await.is_err() {
-            return FrameOutcome::Done;
+            return FrameOutcome::ReceiverClosed;
         }
     }
 
     FrameOutcome::Continue
+}
+
+async fn sleep_or_cancel(cancel_rx: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel_rx) => false,
+        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => true,
+    }
 }
 
 async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
@@ -1722,5 +1782,78 @@ mod tests {
         ];
         let estimated = estimate_llm_context_tokens(&msgs, None);
         assert!(estimated > 1_000);
+    }
+
+    #[tokio::test]
+    async fn local_proxy_retries_after_200_ok_empty_drop_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: send 200 OK SSE headers, then drop connection with 0 SSE frames.
+            {
+                let (mut sock1, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock1.read(&mut buf).await;
+                sock1
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("write headers 1");
+                let _ = sock1.flush().await;
+            }
+
+            // Attempt 2: send normal SSE response + [DONE].
+            let (mut sock2, _) = listener.accept().await.expect("accept 2");
+            let mut buf = [0_u8; 4096];
+            let _ = sock2.read(&mut buf).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"RECOVERED_OK\"}}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock2.write_all(resp.as_bytes()).await.expect("write 2");
+            let _ = sock2.shutdown().await;
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut content = String::new();
+        let mut failed = None;
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, None);
+        assert!(finished_ok);
+        assert_eq!(content, "RECOVERED_OK");
     }
 }

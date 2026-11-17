@@ -850,6 +850,7 @@ export function App() {
         }
         onSendMessage={(cid, segs, imgs) => void harnessActions.sendMessage(cid, segs, imgs)}
         onStopChat={(cid) => void harnessActions.stopGeneration(cid)}
+        onRewindChat={(cid, seq) => harnessActions.rewindToMessage(cid, seq)}
         onDeleteItem={(cid) => void harnessActions.deleteChat(cid)}
         onUpdateChatConfig={(cid, patch) =>
           void harnessActions.updateChatConfig(cid, patch)
