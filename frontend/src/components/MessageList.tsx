@@ -302,6 +302,7 @@ function renderToolIcon(name: string, isRunning: boolean) {
     case 'Stop_Subagent':
       return <OctagonX size={13} aria-hidden="true" />;
     case 'Delete_Subagent':
+    case 'Delete_Terminal':
       return <Trash2 size={13} aria-hidden="true" />;
     case 'Compact':
       return <Minimize2 size={13} aria-hidden="true" />;

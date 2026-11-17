@@ -738,6 +738,65 @@ impl TerminalManager {
         ))
     }
 
+    /// Permanently kills (if still running) and removes a background terminal from memory, returning `(terminal_id, message)`.
+    pub fn delete_terminal_from_tool(&self, args: &Value) -> Result<(String, String), String> {
+        let id = args
+            .get("terminal_id")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Missing 'terminal_id' argument for Delete_Terminal".to_string())?;
+
+        let entry = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            entries
+                .remove(id)
+                .ok_or_else(|| format!("Terminal '{id}' not found"))?
+        };
+
+        entry.suppressed_wakeup.store(true, Ordering::SeqCst);
+
+        let (prev_status, was_running) = {
+            let mut state = entry
+                .status_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = state.status;
+            if prev == TerminalStatus::Running {
+                state.status = TerminalStatus::Killed;
+                state.duration_ms = Some(elapsed_ms(&entry.started_instant));
+                (prev, true)
+            } else {
+                (prev, false)
+            }
+        };
+
+        entry.close_stdin();
+        if was_running {
+            entry.terminate_and_close_job();
+        } else {
+            entry.close_job_handle();
+        }
+
+        let pid = entry.pid;
+        let term_id = entry.id.clone();
+        drop(entry);
+
+        Ok((
+            term_id.clone(),
+            format!(
+                "Deleted terminal {} (PID: {}, previous status: {}); process terminated and memory freed.",
+                term_id,
+                pid,
+                status_label(prev_status)
+            ),
+        ))
+    }
+
     fn send_stdin_from_tool(&self, id: &str, input: &str) -> Result<String, String> {
         let entry = self.get_entry(id)?;
         if !entry.is_running() {
@@ -1291,5 +1350,69 @@ mod tests {
             .expect("read_terminal still works on exited terminal");
         assert!(read_out.contains("Status: exited"));
         assert!(read_out.contains("RETAINED_AFTER_JOB_CLOSE"));
+    }
+
+    #[tokio::test]
+    async fn delete_terminal_from_tool_kills_running_and_purges_exited_entries() {
+        let wakeup_fired = Arc::new(AtomicBool::new(false));
+        let wakeup_flag = Arc::clone(&wakeup_fired);
+        let manager = TerminalManager::new(
+            Arc::new(|_| {}),
+            Arc::new(move |_| {
+                wakeup_flag.store(true, Ordering::SeqCst);
+            }),
+            Arc::new(|_, _| {}),
+        );
+
+        let cwd = std::env::temp_dir();
+        let (running_summary, _) = manager
+            .start_terminal(
+                "chat-del-term",
+                1,
+                &cwd,
+                &serde_json::json!({
+                    "command": "Start-Sleep -Seconds 30",
+                    "wake_on_exit": true
+                }),
+            )
+            .expect("start running terminal");
+
+        let (del_id, del_msg) = manager
+            .delete_terminal_from_tool(&serde_json::json!({ "terminal_id": running_summary.id }))
+            .expect("delete running terminal");
+        assert_eq!(del_id, running_summary.id);
+        assert!(del_msg.contains("previous status: running"));
+        assert!(manager.list_summaries(Some("chat-del-term")).is_empty());
+        assert!(manager.read_terminal(&running_summary.id).is_err());
+
+        let (exited_summary, _) = manager
+            .start_terminal(
+                "chat-del-term",
+                2,
+                &cwd,
+                &serde_json::json!({
+                    "command": "Write-Output 'DONE_NOW'",
+                    "wake_on_exit": false
+                }),
+            )
+            .expect("start fast terminal");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = manager.list_summaries(Some("chat-del-term"));
+            if list.first().is_some_and(|s| s.status == TerminalStatus::Exited) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fast terminal did not exit in time");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (_, del_exited_msg) = manager
+            .delete_terminal_from_tool(&serde_json::json!({ "terminal_id": exited_summary.id }))
+            .expect("delete exited terminal");
+        assert!(del_exited_msg.contains("previous status: exited"));
+        assert!(manager.list_summaries(Some("chat-del-term")).is_empty());
+        assert!(manager.read_terminal(&exited_summary.id).is_err());
+        assert!(!wakeup_fired.load(Ordering::SeqCst));
     }
 }

@@ -703,6 +703,18 @@ impl AppState {
         }
     }
 
+    /// Removes any queued `WakeupNotice::Terminal` matching `terminal_id` across all chats.
+    pub fn remove_pending_terminal_wakeup(&self, terminal_id: &str) {
+        let mut guard = self
+            .pending_wakeups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, queue| {
+            queue.retain(|item| !matches!(item, WakeupNotice::Terminal(n) if n.id == terminal_id));
+            !queue.is_empty()
+        });
+    }
+
     /// Drops queued terminal exit and timer notices spawned on `turn_seq >= min_turn_seq`,
     /// cancels active scheduled timers on `turn_seq >= min_turn_seq`, and drops agent notices with `origin_root_seq >= min_origin_root_seq`.
     pub fn clear_pending_wakeups_from_seq(

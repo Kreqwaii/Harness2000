@@ -406,6 +406,8 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_schedule_wakeup_case(tool_msgs, 1, "Bump FunPay lots", "TIMER_SET_OK")
             elif "[CASE:SCHEDULE_WAKEUP_STOP]" in last_user:
                 self._stream_schedule_wakeup_case(tool_msgs, 2, "Must cancel", "TIMER_TO_CANCEL_SET_OK")
+            elif "[CASE:DELETE_TERMINAL_PURGE]" in last_user:
+                self._stream_delete_terminal_purge(tool_msgs)
             elif "[CASE:MID_TURN_COMPACT]" in last_user:
                 self._stream_mid_turn_compact()
             elif "[CASE:REASONING_SPLIT_UTF8]" in last_user:
@@ -722,6 +724,40 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._write_flush(b"data: [DONE]\n\n")
             return
         self._write_flush(_sse_chunk_bytes({"content": reply}, finish_reason="stop"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_delete_terminal_purge(self, tool_msgs: list[dict]) -> None:
+        time.sleep(0.02)
+        if len(tool_msgs) == 0:
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_del_term_start_1",
+                    name="Background_Terminal",
+                    arguments=json.dumps({"command": "Start-Sleep -Seconds 45", "wake_on_exit": True}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if len(tool_msgs) == 1:
+            raw_start = str(tool_msgs[0].get("content", ""))
+            m_tid = re.search(r"(term-[0-9a-fA-F-]+)", raw_start)
+            term_id = m_tid.group(1) if m_tid else "missing"
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_del_term_purge_2",
+                    name="Delete_Terminal",
+                    arguments=json.dumps({"terminal_id": term_id}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._write_flush(
+            _sse_chunk_bytes({"content": f"TERMINAL_PURGED_OK::{tool_msgs[1].get('content', '')}"}, finish_reason="stop")
+        )
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_project_cwd_outside(self, last_user: str, tool_msgs: list[dict]) -> None:
@@ -6773,6 +6809,30 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and d2_err is None
                 and d2_cancelled_ok,
                 f"d1_woke={d1_woke} d2_stop_code={d2_stop_code} d2_count_before={d2_count_before} d2_count_after={len(d2_msgs_after)}",
+            )
+
+            # Test E: Delete_Terminal kills running terminal and purges entry from RAM & /api/terminals
+            _, chat_del_term = http_json(base_url, "POST", "/api/chats", {})
+            chat_del_term_id = chat_del_term["id"]
+            dt_code, _, dt_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_del_term_id}/send",
+                {"content": "[CASE:DELETE_TERMINAL_PURGE] Start and permanently delete terminal"},
+                timeout=20.0,
+            )
+            _, dt_list = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_del_term_id}")
+            _, dt_det = http_json(base_url, "GET", f"/api/chats/{chat_del_term_id}")
+            dt_msgs = dt_det.get("messages", []) if isinstance(dt_det, dict) else []
+            dt_last_content = str(dt_msgs[-1].get("content", "")) if dt_msgs else ""
+            logger.check(
+                "autonomy_delete_terminal_purges_entry_and_memory: Delete_Terminal terminates running terminal and removes it from RAM & /api/terminals",
+                dt_code == 200
+                and dt_err is None
+                and isinstance(dt_list, list)
+                and len(dt_list) == 0
+                and "TERMINAL_PURGED_OK::" in dt_last_content
+                and "memory freed" in dt_last_content,
+                f"dt_code={dt_code} dt_err={dt_err} dt_list={dt_list} last={dt_last_content[:180]}",
             )
 
             # Delete provider leaves chat intact with null provider_id

@@ -609,6 +609,20 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 "required": ["delay_secs"]
             }),
         ),
+        tool_schema(
+            "Delete_Terminal",
+            "Permanently kill (if still running) and delete a background terminal by terminal_id, freeing its memory/output buffer and removing it from the UI and terminal list.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "terminal_id": {
+                        "type": "string",
+                        "description": "Target terminal ID to kill and permanently remove."
+                    }
+                },
+                "required": ["terminal_id"]
+            }),
+        ),
     ]
 }
 
@@ -648,6 +662,7 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
                 | "Powershell"
                 | "Background_Terminal"
                 | "Manage_Terminal"
+                | "Delete_Terminal"
         )
     {
         return false;
@@ -777,7 +792,7 @@ pub fn build_agent_system_prompt(
          - Search: use `Grep` for fast text/regex search and `Find_Files` to locate files by glob or filename (both respect `.gitignore` by default and skip binary files).\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
-         - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals.\n\
+         - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals; use `Delete_Terminal` (`terminal_id`) to permanently kill and purge unneeded terminals from memory and UI.\n\
          - Timers & delayed wakeups: use `Schedule_Wakeup` (`delay_secs`, `reason`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
@@ -1159,6 +1174,13 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 (None, None) => "schedule wakeup".to_string(),
             }
         }
+        "Delete_Terminal" => args
+            .get("terminal_id")
+            .or_else(|| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
         "Spawn_Subagent" => {
             let handle = args
                 .get("name")
@@ -1392,6 +1414,18 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
             result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args))
         }
+        "Delete_Terminal" => match ctx.terminals.delete_terminal_from_tool(&args) {
+            Ok((term_id, msg)) => {
+                if let Some(state) = ctx.state {
+                    state.remove_pending_terminal_wakeup(&term_id);
+                    state.broadcast_event(crate::models::GlobalEvent::TerminalRemoved {
+                        id: term_id,
+                    });
+                }
+                (msg, false)
+            }
+            Err(err) => (err, true),
+        },
         "Ask_Choice" => match ctx.state {
             Some(app_state) => match choice::exec_ask_choice(
                 &app_state.choices,
@@ -1640,7 +1674,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 20);
+        assert_eq!(defs.len(), 21);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1669,6 +1703,7 @@ mod tests {
                 "Delete_Subagent",
                 "Compact",
                 "Schedule_Wakeup",
+                "Delete_Terminal",
             ]
         );
 
@@ -1749,6 +1784,10 @@ mod tests {
             defs[19]["function"]["parameters"]["properties"]["reason"]["type"],
             json!("string")
         );
+        assert_eq!(
+            defs[20]["function"]["parameters"]["required"],
+            json!(["terminal_id"])
+        );
     }
 
     #[test]
@@ -1805,6 +1844,10 @@ mod tests {
         assert!(!is_tool_permitted_for_chat(
             Some(&restricted),
             "Delete_Subagent"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&restricted),
+            "Delete_Terminal"
         ));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Move_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Delete_File"));
