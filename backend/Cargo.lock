@@ -685,6 +685,7 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "futures",
  "harness2000_logging",

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     attachments::{AttachmentStore, PreparedImage},
+    compaction::{self, CompactionRunParams},
     db::{
         self,
         subagents::{
@@ -39,9 +40,10 @@ use crate::{
     llm::client::{self, LlmMessage, LlmStreamEvent, RawToolCall},
     models::{
         append_turn_text_block, format_segments_for_llm, format_segments_for_title,
-        has_quote_segments, normalize_message_segments, ChatSummary, GlobalEvent, MessageDto,
-        MessageImageDto, MessageSegment, ProviderRecord, SendMessageRequest, StageName,
-        StageTiming, TurnBlock, TurnTimings, UpdateChatRequest,
+        has_quote_segments, normalize_message_segments, ChatSummary, CompactChatRequest,
+        CompactionDto, GlobalEvent, MessageDto, MessageImageDto, MessageSegment, ProviderRecord,
+        SendMessageRequest, SseCompactedPayload, SseContextUsagePayload, StageName, StageTiming,
+        TurnBlock, TurnTimings, UpdateChatRequest,
     },
     state::{
         AgentInboxNotice, AgentWaitOutcome, AppState, LiveTurnPatch, TurnPermit, WakeupNotice,
@@ -75,6 +77,57 @@ struct LiveTurnGuard {
 impl Drop for LiveTurnGuard {
     fn drop(&mut self) {
         self.state.clear_live_turn_if_run(&self.chat_id, &self.run_id);
+    }
+}
+
+struct IdleStatusGuard {
+    state: AppState,
+    chat: ChatSummary,
+    armed: bool,
+}
+
+impl IdleStatusGuard {
+    fn new(state: AppState, chat: ChatSummary) -> Self {
+        Self {
+            state,
+            chat,
+            armed: true,
+        }
+    }
+
+    async fn reset_now(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let _ = db::chats::set_chat_status(&self.state.db, &self.chat.id, "idle").await;
+        if !self.chat.is_root_chat() {
+            let mut idle_sub = self.chat.clone();
+            idle_sub.status = "idle".to_string();
+            self.state
+                .broadcast_event(GlobalEvent::SubagentUpdated(idle_sub));
+        }
+    }
+}
+
+impl Drop for IdleStatusGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let state = self.state.clone();
+        let chat = self.chat.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = db::chats::set_chat_status(&state.db, &chat.id, "idle").await;
+                if !chat.is_root_chat() {
+                    let mut idle_sub = chat;
+                    idle_sub.status = "idle".to_string();
+                    state.broadcast_event(GlobalEvent::SubagentUpdated(idle_sub));
+                }
+            });
+        }
     }
 }
 
@@ -478,6 +531,292 @@ pub async fn send_message(
     Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
 }
 
+/// Manually compacts a chat's active context into a Self-Handoff checkpoint and streams SSE progress.
+pub async fn compact_chat(
+    State(state): State<AppState>,
+    AxumPath(chat_id): AxumPath<String>,
+    req: Option<Json<CompactChatRequest>>,
+) -> Result<impl IntoResponse, AppError> {
+    let focus = req.map(|Json(r)| r.focus).unwrap_or_default();
+    let chat = db::chats::get_chat(&state.db, &chat_id).await?;
+    let (provider, model) = resolve_provider_and_model(&state.db, &chat).await?;
+
+    let permit = state.try_begin_turn(&chat_id)?;
+    let own_history = db::chats::list_messages(&state.db, &chat_id).await?;
+    let latest_compaction = db::chats::get_latest_compaction(&state.db, &chat_id).await?;
+    let history =
+        build_effective_chat_history(&state, &chat, own_history.clone(), latest_compaction.is_some())
+            .await;
+
+    if history.is_empty() && latest_compaction.is_none() {
+        return Err(AppError::BadRequest(
+            "Cannot compact an empty chat".to_string(),
+        ));
+    }
+
+    let last_seq = own_history.last().map_or(0, |m| m.seq);
+    db::chats::set_chat_status(&state.db, &chat_id, "generating").await?;
+    if !chat.is_root_chat() {
+        let mut live_sub = chat.clone();
+        live_sub.status = "generating".to_string();
+        state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
+    }
+
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
+    let run_id = Uuid::new_v4().to_string();
+    state.begin_live_turn(&chat_id, &run_id, (last_seq > 0).then_some(last_seq));
+    let sink = SseSink {
+        state: state.clone(),
+        chat_id: chat_id.clone(),
+        run_id,
+        is_wakeup: false,
+        direct_tx: Some(sse_tx),
+    };
+
+    tokio::spawn(run_manual_compaction_stream(
+        state,
+        permit,
+        chat,
+        provider,
+        model,
+        focus,
+        last_seq,
+        history,
+        latest_compaction,
+        sink,
+    ));
+
+    Ok(Sse::new(ReceiverStream::new(sse_rx)).keep_alive(KeepAlive::default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_manual_compaction_stream(
+    state: AppState,
+    permit: TurnPermit,
+    chat: ChatSummary,
+    provider: ProviderRecord,
+    model: String,
+    focus: String,
+    last_seq: i64,
+    history: Vec<MessageDto>,
+    latest_compaction: Option<CompactionDto>,
+    sink: SseSink,
+) {
+    let chat_id = chat.id.clone();
+    let _live_guard = LiveTurnGuard {
+        state: state.clone(),
+        chat_id: chat_id.clone(),
+        run_id: sink.run_id.clone(),
+    };
+    let mut idle_guard = IdleStatusGuard::new(state.clone(), chat.clone());
+
+    let mut tracker = StageTracker::new(StageName::Compacting);
+    send_stage_event(&sink, &tracker).await;
+
+    let (project_path, active_cwd) =
+        resolve_chat_workspace(&state.db, chat.project_id.as_deref()).await;
+    let root_id = root_id_of(&chat);
+    let mut image_data_urls = state
+        .attachments
+        .load_chat_image_data_urls(&chat_id)
+        .await
+        .unwrap_or_default();
+    if chat.is_side_chat {
+        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
+            for (k, v) in root_imgs {
+                image_data_urls.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let (configured_providers, swarm_roster, external_chats, parent_handle_owned) =
+        load_swarm_prompt_inputs(&state, &chat, root_id).await;
+    let agent_prompt_ctx = AgentPromptContext {
+        self_chat: Some(&chat),
+        parent_handle: parent_handle_owned.as_deref(),
+        providers: &configured_providers,
+        teammates: &swarm_roster,
+        external_chats: &external_chats,
+    };
+
+    let tools_schema =
+        tools::openai_tool_definitions_for_chat_with_mcp(Some(&chat), Some(&state.mcp));
+    let (active_messages, _) = build_llm_messages_with_context(
+        history,
+        latest_compaction.as_ref(),
+        Some(state.config_dir.as_path()),
+        project_path.as_deref(),
+        &active_cwd,
+        &image_data_urls,
+        &agent_prompt_ctx,
+        Some(tools_schema.as_slice()),
+        false,
+    );
+
+    if !active_messages.iter().any(|m| m.role != "system") {
+        let timings = tracker.finish();
+        idle_guard.reset_now().await;
+        drop(permit);
+        sink.finish_and_emit(
+            "error",
+            &json!({ "message": "Cannot compact an empty chat", "timings": timings }),
+        )
+        .await;
+        return;
+    }
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut permit_cancel_rx = permit.subscribe_llm_cancel();
+    let direct_tx_for_close = sink.direct_tx.clone();
+    let cancel_forward_handle = tokio::spawn(async move {
+        if *permit_cancel_rx.borrow() {
+            let _ = cancel_tx.send(true);
+            return;
+        }
+        tokio::select! {
+            _ = permit_cancel_rx.changed() => {
+                let _ = cancel_tx.send(true);
+            }
+            _ = async {
+                match direct_tx_for_close {
+                    Some(tx) => tx.closed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let _ = cancel_tx.send(true);
+            }
+        }
+    });
+
+    let comp_result = compaction::generate_compaction_handoff(
+        CompactionRunParams {
+            http: state.http.clone(),
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            model,
+            reasoning: chat.reasoning,
+            session_id: Some(chat_id.clone()),
+            active_messages,
+            tools_for_token_estimate: Some(tools_schema),
+            focus: focus.clone(),
+        },
+        cancel_rx,
+        |_| {},
+    )
+    .await;
+    cancel_forward_handle.abort();
+
+    let comp_out = match comp_result {
+        Ok(out) => out,
+        Err(err_msg) => {
+            let timings = tracker.finish();
+            idle_guard.reset_now().await;
+            drop(permit);
+            sink.finish_and_emit("error", &json!({ "message": err_msg, "timings": timings }))
+                .await;
+            return;
+        }
+    };
+
+    if comp_out.stopped {
+        let timings = tracker.finish();
+        idle_guard.reset_now().await;
+        drop(permit);
+        sink.finish_and_emit(
+            "done",
+            &json!({
+                "message": null,
+                "timings": timings,
+                "stopped": true,
+                "title_pending": false,
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let compaction_dto = match db::chats::insert_compaction(
+        &state.db,
+        &chat_id,
+        last_seq,
+        None,
+        &focus,
+        &comp_out.summary,
+        comp_out.tokens_before,
+        comp_out.tokens_after,
+    )
+    .await
+    {
+        Ok(dto) => dto,
+        Err(err) => {
+            let timings = tracker.finish();
+            let err_str = err.to_string();
+            idle_guard.reset_now().await;
+            drop(permit);
+            sink.finish_and_emit("error", &json!({ "message": err_str, "timings": timings }))
+                .await;
+            return;
+        }
+    };
+
+    let timings = tracker.finish();
+    let final_stage = StageEventPayload {
+        stage: StageName::Compacting,
+        completed: &timings.stages,
+        elapsed_total_ms: timings.total_ms,
+    };
+    sink.emit_event(
+        "stage",
+        &final_stage,
+        LiveTurnPatch::Stage {
+            stage: StageName::Compacting,
+            completed: &timings.stages,
+        },
+    )
+    .await;
+
+    let context_window = chat.context_window();
+    sink.emit_event(
+        "compacted",
+        &SseCompactedPayload {
+            compaction: compaction_dto,
+            context_tokens: comp_out.tokens_after,
+            context_window,
+        },
+        LiveTurnPatch::None,
+    )
+    .await;
+    sink.emit_event(
+        "context_usage",
+        &SseContextUsagePayload {
+            context_tokens: comp_out.tokens_after,
+            context_window,
+        },
+        LiveTurnPatch::None,
+    )
+    .await;
+
+    idle_guard.reset_now().await;
+    drop(permit);
+    sink.finish_and_emit(
+        "done",
+        &json!({
+            "message": null,
+            "timings": timings,
+            "stopped": false,
+            "title_pending": false,
+        }),
+    )
+    .await;
+
+    if !state.is_generating(&chat_id) {
+        let remaining_wakeups = state.take_pending_wakeups(&chat_id);
+        if !remaining_wakeups.is_empty() {
+            tokio::spawn(handle_wakeup_batch(state, chat_id, remaining_wakeups));
+        }
+    }
+}
+
 /// Runs an autonomous turn when a background terminal finishes with `wake_on_exit = true`.
 pub async fn handle_terminal_wakeup(state: AppState, notice: TerminalExitNotice) {
     let chat_id = notice.chat_id.clone();
@@ -776,22 +1115,165 @@ fn build_llm_messages(
 ) -> Vec<LlmMessage> {
     build_llm_messages_with_context(
         history,
+        None,
         config_dir,
         project_path,
         active_cwd,
         image_data_urls,
         &AgentPromptContext::default(),
+        None,
+        false,
     )
+    .0
 }
 
+fn filter_history_after_compaction(
+    history: Vec<MessageDto>,
+    comp: &CompactionDto,
+) -> Vec<MessageDto> {
+    let mut filtered = Vec::with_capacity(history.len());
+    for msg in history {
+        if msg.seq == 0
+            || (!comp.chat_id.is_empty()
+                && !msg.chat_id.is_empty()
+                && msg.chat_id != comp.chat_id)
+        {
+            continue;
+        }
+        if msg.seq < comp.after_seq {
+            continue;
+        }
+        if msg.seq == comp.after_seq {
+            if let Some(block_idx) = comp.after_block_idx {
+                if let Some(sliced) = compaction::slice_message_blocks_from(msg, block_idx) {
+                    filtered.push(sliced);
+                }
+            }
+            continue;
+        }
+        filtered.push(msg);
+    }
+    filtered
+}
+
+fn build_assistant_turn_llm_messages(
+    msg: MessageDto,
+    image_data_urls: &HashMap<String, String>,
+) -> Vec<LlmMessage> {
+    let has_tool_calls = msg
+        .blocks
+        .iter()
+        .any(|block| matches!(block, TurnBlock::ToolCall { .. }));
+
+    if !has_tool_calls {
+        if !msg.content.is_empty() {
+            return vec![LlmMessage::assistant(msg.content)];
+        }
+        if (msg.stopped || msg.timings.is_none()) && !msg.thinking.is_empty() {
+            return vec![LlmMessage::assistant(STOPPED_TOOL_RESULT)];
+        }
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut pending_text = String::new();
+    let mut pending_calls: Vec<(RawToolCall, String, Option<Box<MessageImageDto>>)> = Vec::new();
+
+    for block in msg.blocks {
+        match block {
+            TurnBlock::Thinking { .. } => {
+                if !pending_calls.is_empty() {
+                    flush_tool_run(
+                        &mut out,
+                        &mut pending_text,
+                        &mut pending_calls,
+                        image_data_urls,
+                    );
+                }
+            }
+            TurnBlock::Content { content } => {
+                if !pending_calls.is_empty() {
+                    flush_tool_run(
+                        &mut out,
+                        &mut pending_text,
+                        &mut pending_calls,
+                        image_data_urls,
+                    );
+                }
+                if !content.is_empty() {
+                    if !pending_text.is_empty() {
+                        pending_text.push_str("\n\n");
+                    }
+                    pending_text.push_str(&content);
+                }
+            }
+            TurnBlock::ToolCall {
+                id,
+                name,
+                arguments,
+                extra_content,
+                result,
+                image,
+                ..
+            } => {
+                pending_calls.push((
+                    RawToolCall {
+                        id,
+                        name,
+                        arguments,
+                        extra_content,
+                    },
+                    result.unwrap_or_else(|| STOPPED_TOOL_RESULT.to_string()),
+                    image,
+                ));
+            }
+        }
+    }
+
+    if !pending_calls.is_empty() {
+        flush_tool_run(
+            &mut out,
+            &mut pending_text,
+            &mut pending_calls,
+            image_data_urls,
+        );
+    }
+    if !pending_text.is_empty() {
+        out.push(LlmMessage::assistant(pending_text));
+    } else {
+        let fallback = if msg.stopped {
+            STOPPED_TOOL_RESULT
+        } else {
+            ENDED_AFTER_TOOLS_FALLBACK
+        };
+        out.push(LlmMessage::assistant(fallback));
+    }
+    out
+}
+
+fn append_or_push_user_tail(out: &mut Vec<LlmMessage>, tail: &str) {
+    if tail.is_empty() {
+        return;
+    }
+    if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == "user") {
+        last_user.append_text_suffix(tail);
+    } else {
+        out.push(LlmMessage::user(tail.to_string()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_llm_messages_with_context(
     history: Vec<MessageDto>,
+    latest_compaction: Option<&CompactionDto>,
     config_dir: Option<&Path>,
     project_path: Option<&Path>,
     active_cwd: &Path,
     image_data_urls: &HashMap<String, String>,
     agent_ctx: &AgentPromptContext<'_>,
-) -> Vec<LlmMessage> {
+    tools_schema: Option<&[serde_json::Value]>,
+    append_context_window: bool,
+) -> (Vec<LlmMessage>, u64) {
     let mut out = vec![LlmMessage::system(tools::build_agent_system_prompt(
         config_dir,
         project_path,
@@ -799,7 +1281,16 @@ fn build_llm_messages_with_context(
         agent_ctx,
     ))];
 
-    for msg in history {
+    let filtered_history = if let Some(comp) = latest_compaction {
+        out.push(LlmMessage::user(
+            compaction::format_compacted_handoff_user_message(&comp.summary),
+        ));
+        filter_history_after_compaction(history, comp)
+    } else {
+        history
+    };
+
+    for msg in filtered_history {
         match msg.role.as_str() {
             "user" => {
                 let msg_images: Vec<String> = msg
@@ -812,99 +1303,34 @@ fn build_llm_messages_with_context(
                 } else {
                     msg.content
                 };
+                if msg_images.is_empty() && user_text.trim().is_empty() {
+                    continue;
+                }
+                if latest_compaction.is_some()
+                    && out.last().is_some_and(|last| last.role == "user")
+                {
+                    out.push(LlmMessage::assistant(
+                        compaction::COMPACT_HANDOFF_ACK.to_string(),
+                    ));
+                }
                 if !msg_images.is_empty() {
                     out.push(LlmMessage::user_with_images(&user_text, &msg_images));
-                } else if !user_text.trim().is_empty() {
+                } else {
                     out.push(LlmMessage::user(user_text));
                 }
             }
             "assistant" => {
-                let has_tool_calls = msg
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, TurnBlock::ToolCall { .. }));
-
-                if !has_tool_calls {
-                    if !msg.content.is_empty() {
-                        out.push(LlmMessage::assistant(msg.content));
-                    } else if (msg.stopped || msg.timings.is_none()) && !msg.thinking.is_empty() {
-                        out.push(LlmMessage::assistant(STOPPED_TOOL_RESULT));
+                let prev_is_synthetic_ack = out.last().is_some_and(|last| {
+                    last.role == "assistant"
+                        && last.tool_calls.is_none()
+                        && last.text_content() == Some(compaction::COMPACT_HANDOFF_ACK)
+                });
+                let assistant_msgs = build_assistant_turn_llm_messages(msg, image_data_urls);
+                if !assistant_msgs.is_empty() {
+                    if prev_is_synthetic_ack {
+                        out.pop();
                     }
-                    continue;
-                }
-
-                let mut pending_text = String::new();
-                let mut pending_calls: Vec<(RawToolCall, String, Option<Box<MessageImageDto>>)> =
-                    Vec::new();
-
-                for block in msg.blocks {
-                    match block {
-                        TurnBlock::Thinking { .. } => {
-                            if !pending_calls.is_empty() {
-                                flush_tool_run(
-                                    &mut out,
-                                    &mut pending_text,
-                                    &mut pending_calls,
-                                    image_data_urls,
-                                );
-                            }
-                        }
-                        TurnBlock::Content { content } => {
-                            if !pending_calls.is_empty() {
-                                flush_tool_run(
-                                    &mut out,
-                                    &mut pending_text,
-                                    &mut pending_calls,
-                                    image_data_urls,
-                                );
-                            }
-                            if !content.is_empty() {
-                                if !pending_text.is_empty() {
-                                    pending_text.push_str("\n\n");
-                                }
-                                pending_text.push_str(&content);
-                            }
-                        }
-                        TurnBlock::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                            extra_content,
-                            result,
-                            image,
-                            ..
-                        } => {
-                            pending_calls.push((
-                                RawToolCall {
-                                    id,
-                                    name,
-                                    arguments,
-                                    extra_content,
-                                },
-                                result.unwrap_or_else(|| STOPPED_TOOL_RESULT.to_string()),
-                                image,
-                            ));
-                        }
-                    }
-                }
-
-                if !pending_calls.is_empty() {
-                    flush_tool_run(
-                        &mut out,
-                        &mut pending_text,
-                        &mut pending_calls,
-                        image_data_urls,
-                    );
-                }
-                if !pending_text.is_empty() {
-                    out.push(LlmMessage::assistant(pending_text));
-                } else {
-                    let fallback = if msg.stopped {
-                        STOPPED_TOOL_RESULT
-                    } else {
-                        ENDED_AFTER_TOOLS_FALLBACK
-                    };
-                    out.push(LlmMessage::assistant(fallback));
+                    out.extend(assistant_msgs);
                 }
             }
             _ => {}
@@ -912,14 +1338,16 @@ fn build_llm_messages_with_context(
     }
 
     if let Some(active_tail) = tools::format_active_agents_tail(agent_ctx) {
-        if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == "user") {
-            last_user.append_text_suffix(&active_tail);
-        } else {
-            out.push(LlmMessage::user(active_tail));
-        }
+        append_or_push_user_tail(&mut out, &active_tail);
     }
 
-    out
+    let estimated_tokens = client::estimate_llm_context_tokens(&out, tools_schema);
+    if append_context_window {
+        let context_tail = tools::format_context_window_tail(estimated_tokens);
+        append_or_push_user_tail(&mut out, &context_tail);
+    }
+
+    (out, estimated_tokens)
 }
 
 fn push_tool_images_message(out: &mut Vec<LlmMessage>, images: &[(String, String)]) {
@@ -1312,98 +1740,61 @@ async fn run_turn_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_turn_stream_inner(
+async fn build_effective_chat_history(
     state: &AppState,
-    permit: &TurnPermit,
     chat: &ChatSummary,
-    provider: &ProviderRecord,
-    model: &str,
-    user_prompt: &str,
-    title_image_urls: &[String],
-    sink: &SseSink,
-    project_path: Option<&Path>,
-    active_cwd: &Path,
-    current_turn_seq: &mut i64,
-) -> TurnRunResult {
-    let chat_id = chat.id.clone();
-    let mut tracker = StageTracker::new(StageName::BuildingPrompt);
-    send_stage_event(sink, &tracker).await;
-
-    let own_history = match db::chats::list_messages(&state.db, &chat_id).await {
-        Ok(msgs) => msgs,
-        Err(err) => {
-            let timings = tracker.finish();
-            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
-            tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
-            let err_str = err.to_string();
-            return TurnRunResult::Failed {
-                terminal_payload: json!({ "message": err_str, "timings": timings }),
-                error: err_str,
-            };
-        }
-    };
-
-    let root_id = root_id_of(chat);
-    let history = if chat.is_side_chat {
-        let mut combined = db::chats::get_chat_snapshot_messages(&state.db, &chat_id)
-            .await
-            .unwrap_or_default();
-        if combined.last().is_some_and(|m| m.role == "user") {
-            combined.push(MessageDto {
-                id: String::new(),
-                chat_id: chat_id.clone(),
-                seq: 0,
-                role: "assistant".to_string(),
-                thinking: String::new(),
-                content: "[Side chat branched while @main is still processing the message above. Handle only the side-chat messages below.]".to_string(),
-                segments: Vec::new(),
-                blocks: Vec::new(),
-                images: Vec::new(),
-                wakeup_source: None,
-                origin_root_seq: None,
-                timings: None,
-                stopped: false,
-                created_at: String::new(),
-            });
-        } else if let Some(last) = combined
-            .last_mut()
-            .filter(|m| m.role == "assistant" && m.timings.is_none())
-        {
-            let branch_note = "[Side chat branched while @main is still working above. Handle only the side-chat messages below.]";
-            if !last.content.is_empty() {
-                last.content.push_str("\n\n");
-            }
-            last.content.push_str(branch_note);
-            append_turn_text_block(&mut last.blocks, false, branch_note);
-        }
-        combined.extend(own_history);
-        combined
-    } else {
-        own_history
-    };
-
-    let mut image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
-        Ok(map) => map,
-        Err(err) => {
-            let timings = tracker.finish();
-            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
-            tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
-            let err_str = err.to_string();
-            return TurnRunResult::Failed {
-                terminal_payload: json!({ "message": err_str, "timings": timings }),
-                error: err_str,
-            };
-        }
-    };
-    if chat.is_side_chat {
-        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
-            for (k, v) in root_imgs {
-                image_data_urls.entry(k).or_insert(v);
-            }
-        }
+    own_history: Vec<MessageDto>,
+    has_own_compaction: bool,
+) -> Vec<MessageDto> {
+    if !chat.is_side_chat || has_own_compaction {
+        return own_history;
     }
 
+    let mut combined = db::chats::get_chat_snapshot_messages(&state.db, &chat.id)
+        .await
+        .unwrap_or_default();
+    if combined.last().is_some_and(|m| m.role == "user") {
+        combined.push(MessageDto {
+            id: String::new(),
+            chat_id: chat.id.clone(),
+            seq: 0,
+            role: "assistant".to_string(),
+            thinking: String::new(),
+            content: "[Side chat branched while @main is still processing the message above. Handle only the side-chat messages below.]".to_string(),
+            segments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            wakeup_source: None,
+            origin_root_seq: None,
+            timings: None,
+            stopped: false,
+            created_at: String::new(),
+        });
+    } else if let Some(last) = combined
+        .last_mut()
+        .filter(|m| m.role == "assistant" && m.timings.is_none())
+    {
+        let branch_note = "[Side chat branched while @main is still working above. Handle only the side-chat messages below.]";
+        if !last.content.is_empty() {
+            last.content.push_str("\n\n");
+        }
+        last.content.push_str(branch_note);
+        append_turn_text_block(&mut last.blocks, false, branch_note);
+    }
+    combined.extend(own_history);
+    combined
+}
+
+async fn load_swarm_prompt_inputs(
+    state: &AppState,
+    chat: &ChatSummary,
+    root_id: &str,
+) -> (
+    Vec<crate::models::ProviderDto>,
+    Vec<ChatSummary>,
+    Vec<ChatSummary>,
+    Option<String>,
+) {
     let configured_providers = db::providers::list_providers(&state.db)
         .await
         .unwrap_or_default();
@@ -1452,6 +1843,174 @@ async fn run_turn_stream_inner(
         parent_handle_owned = Some("main".to_string());
     }
 
+    (
+        configured_providers,
+        swarm_roster,
+        external_chats,
+        parent_handle_owned,
+    )
+}
+
+async fn persist_and_emit_context_usage(
+    state: &AppState,
+    sink: &SseSink,
+    chat: &ChatSummary,
+    context_tokens: u64,
+) {
+    if let Err(err) = db::chats::update_chat_context_tokens(&state.db, &chat.id, context_tokens).await
+    {
+        tracing::warn!(chat_id = %chat.id, error = %err, "Failed to update chat context_tokens");
+    }
+    let payload = SseContextUsagePayload {
+        context_tokens,
+        context_window: chat.context_window(),
+    };
+    sink.emit_event("context_usage", &payload, LiveTurnPatch::None)
+        .await;
+}
+
+fn extract_compact_focus(raw_arguments: &str) -> Result<String, String> {
+    let trimmed = raw_arguments.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid JSON arguments for Compact: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Arguments for Compact must be a JSON object".to_string());
+    };
+    match obj.get("focus") {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(s)) => Ok(s.trim().to_string()),
+        Some(_) => Err("Optional parameter 'focus' for tool 'Compact' must be a string".to_string()),
+    }
+}
+
+fn record_tool_result_in_blocks(
+    blocks: &mut [TurnBlock],
+    call_id: &str,
+    output: String,
+    is_error: bool,
+    duration_ms: u64,
+    tool_image_dto: Option<MessageImageDto>,
+) {
+    if let Some(TurnBlock::ToolCall {
+        result,
+        is_error: err_slot,
+        duration_ms: dur_slot,
+        image,
+        ..
+    }) = blocks
+        .iter_mut()
+        .rev()
+        .find(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == call_id))
+    {
+        *result = Some(output);
+        *err_slot = is_error;
+        *dur_slot = Some(duration_ms);
+        *image = tool_image_dto.map(Box::new);
+    }
+}
+
+async fn emit_tool_call_result_sse(
+    sink: &SseSink,
+    call_id: &str,
+    output: &str,
+    is_error: bool,
+    duration_ms: u64,
+    tool_image_dto: Option<&MessageImageDto>,
+) {
+    let mut result_payload = json!({
+        "id": call_id,
+        "result": output,
+        "is_error": is_error,
+        "duration_ms": duration_ms,
+    });
+    if let Some(dto) = tool_image_dto {
+        result_payload["image"] = json!(dto);
+    }
+    sink.emit_event(
+        "tool_call_result",
+        &result_payload,
+        LiveTurnPatch::ToolCallResult {
+            id: call_id,
+            result: output,
+            is_error,
+            duration_ms,
+            image: tool_image_dto,
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn_stream_inner(
+    state: &AppState,
+    permit: &TurnPermit,
+    chat: &ChatSummary,
+    provider: &ProviderRecord,
+    model: &str,
+    user_prompt: &str,
+    title_image_urls: &[String],
+    sink: &SseSink,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+    current_turn_seq: &mut i64,
+) -> TurnRunResult {
+    let chat_id = chat.id.clone();
+    let mut tracker = StageTracker::new(StageName::BuildingPrompt);
+    send_stage_event(sink, &tracker).await;
+
+    let own_history = match db::chats::list_messages(&state.db, &chat_id).await {
+        Ok(msgs) => msgs,
+        Err(err) => {
+            let timings = tracker.finish();
+            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+            tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat history");
+            let err_str = err.to_string();
+            return TurnRunResult::Failed {
+                terminal_payload: json!({ "message": err_str, "timings": timings }),
+                error: err_str,
+            };
+        }
+    };
+
+    let latest_compaction = match db::chats::get_latest_compaction(&state.db, &chat_id).await {
+        Ok(comp) => comp,
+        Err(err) => {
+            tracing::warn!(chat_id = %chat_id, error = %err, "Failed to load latest compaction");
+            None
+        }
+    };
+
+    let root_id = root_id_of(chat);
+    let history =
+        build_effective_chat_history(state, chat, own_history, latest_compaction.is_some()).await;
+
+    let mut image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
+        Ok(map) => map,
+        Err(err) => {
+            let timings = tracker.finish();
+            let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
+            tracing::error!(chat_id = %chat_id, error = %err, "Failed to load chat image attachments");
+            let err_str = err.to_string();
+            return TurnRunResult::Failed {
+                terminal_payload: json!({ "message": err_str, "timings": timings }),
+                error: err_str,
+            };
+        }
+    };
+    if chat.is_side_chat {
+        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
+            for (k, v) in root_imgs {
+                image_data_urls.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let (configured_providers, swarm_roster, external_chats, parent_handle_owned) =
+        load_swarm_prompt_inputs(state, chat, root_id).await;
+
     let agent_prompt_ctx = AgentPromptContext {
         self_chat: Some(chat),
         parent_handle: parent_handle_owned.as_deref(),
@@ -1460,15 +2019,20 @@ async fn run_turn_stream_inner(
         external_chats: &external_chats,
     };
 
-    let mut llm_messages = build_llm_messages_with_context(
+    let tools_schema =
+        tools::openai_tool_definitions_for_chat_with_mcp(Some(chat), Some(&state.mcp));
+    let (mut llm_messages, mut current_context_tokens) = build_llm_messages_with_context(
         history,
+        latest_compaction.as_ref(),
         Some(state.config_dir.as_path()),
         project_path,
         active_cwd,
         &image_data_urls,
         &agent_prompt_ctx,
+        Some(tools_schema.as_slice()),
+        true,
     );
-    let tools_schema = tools::openai_tool_definitions_for_chat_with_mcp(Some(chat), Some(&state.mcp));
+    persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
 
     let mut needs_title = chat.parent_chat_id.is_none()
         && chat.title.trim().is_empty()
@@ -1481,6 +2045,7 @@ async fn run_turn_stream_inner(
     let mut turn_tool_attachments: Vec<PreparedImage> = Vec::new();
     let mut committed_attachment_count: usize = 0;
     let mut checkpoint_msg_id: Option<String> = None;
+    let mut mid_turn_compacted_seq: Option<i64> = None;
     let mut last_checkpoint_at = std::time::Instant::now();
     let mut checkpoint_dirty = false;
     let mut thinking_buf = String::new();
@@ -1502,13 +2067,14 @@ async fn run_turn_stream_inner(
             llm_messages.clone(),
             Some(tools_schema.clone()),
             Some(chat_id.clone()),
-            llm_cancel_rx,
+            llm_cancel_rx.clone(),
             llm_tx,
         ));
 
         let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
+        let mut step_usage_total: Option<u64> = None;
 
         let step_outcome = loop {
             let event = tokio::select! {
@@ -1683,6 +2249,16 @@ async fn run_turn_stream_inner(
                 LlmStreamEvent::ToolCallsReady(calls) => {
                     pending_calls = Some(calls);
                 }
+                LlmStreamEvent::Usage(usage) => {
+                    let total = if usage.total_tokens > 0 {
+                        usage.total_tokens
+                    } else {
+                        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                    };
+                    if total > 0 {
+                        step_usage_total = Some(total);
+                    }
+                }
                 LlmStreamEvent::Finished { stopped } => {
                     break StepOutcome::Finished { stopped };
                 }
@@ -1746,8 +2322,9 @@ async fn run_turn_stream_inner(
 
         if !stopped {
             if let Some(calls) = pending_calls.take().filter(|c| !c.is_empty()) {
-                if tracker.advance(StageName::RunningTool) {
-                    send_stage_event(sink, &tracker).await;
+                if let Some(usage_total) = step_usage_total {
+                    current_context_tokens = usage_total;
+                    persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
                 }
 
                 let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content.clone());
@@ -1758,6 +2335,19 @@ async fn run_turn_stream_inner(
                     LlmMessage::assistant_with_tools(iter_content_opt, &calls)
                         .with_reasoning(iter_thinking_opt),
                 );
+                let tool_outputs_msg_start = llm_messages.len();
+
+                let mut normal_calls: Vec<RawToolCall> = Vec::new();
+                let mut compact_calls: Vec<RawToolCall> = Vec::new();
+                for call in &calls {
+                    if call.name == tools::COMPACT_TOOL_NAME {
+                        compact_calls.push(call.clone());
+                    } else {
+                        normal_calls.push(call.clone());
+                    }
+                }
+
+                let mut compacted_in_step = false;
 
                 if *cancel_rx.borrow() {
                     stopped = true;
@@ -1766,148 +2356,49 @@ async fn run_turn_stream_inner(
                     stopped = true;
                     push_interrupted_tool_blocks(&mut blocks, &calls, active_cwd);
                 } else {
-                    for call in &calls {
-                        let summary = tools::summarize_tool_call_with_mcp(
-                            &call.name,
-                            &call.arguments,
-                            active_cwd,
-                            Some(&state.mcp),
-                        );
-                        blocks.push(TurnBlock::ToolCall {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            summary: summary.clone(),
-                            arguments: call.arguments.clone(),
-                            extra_content: call.extra_content.clone(),
-                            result: None,
-                            is_error: false,
-                            duration_ms: None,
-                            image: None,
-                        });
+                    let mut step_images: Vec<(String, String)> = Vec::new();
 
-                        sink.emit_event(
-                            "tool_call_start",
-                            &json!({
-                                "id": call.id,
-                                "name": call.name,
-                                "summary": summary,
-                                "arguments": call.arguments,
-                            }),
-                            LiveTurnPatch::ToolCallStart {
-                                id: &call.id,
-                                name: &call.name,
-                                summary: &summary,
-                                arguments: &call.arguments,
-                            },
-                        )
-                        .await;
-                    }
-
-                    if flush_assistant_checkpoint(
-                        state,
-                        &chat_id,
-                        &sink.run_id,
-                        &mut checkpoint_msg_id,
-                        &thinking_buf,
-                        &content_buf,
-                        &mut blocks,
-                        &turn_tool_attachments,
-                        &mut committed_attachment_count,
-                        None,
-                        false,
-                        None,
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        checkpoint_dirty = false;
-                        last_checkpoint_at = std::time::Instant::now();
-                    }
-
-                    let turn_seq_val = *current_turn_seq;
-                    let mut pending_tools: futures::stream::FuturesUnordered<_> = calls
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, call)| {
-                            let cancel_rx = cancel_rx.clone();
-                            let steer_rx = steer_rx.clone();
-                            let chat_id_ref = chat_id.as_str();
-                            let project_id_ref = chat.project_id.as_deref();
-                            let terminals_ref = &state.terminals;
-                            let snapshots_ref = &state.snapshots;
-                            let attachments_ref = &state.attachments;
-                            async move {
-                                let tool_ctx = ToolContext {
-                                    chat_id: chat_id_ref,
-                                    tool_call_id: call.id.as_str(),
-                                    turn_seq: turn_seq_val,
-                                    project_id: project_id_ref,
-                                    project_path,
-                                    default_cwd: active_cwd,
-                                    terminals: terminals_ref,
-                                    snapshots: Some(snapshots_ref),
-                                    attachments: Some(attachments_ref),
-                                    state: Some(state),
-                                    chat: Some(chat),
-                                    cancel_rx,
-                                    steer_rx,
-                                };
-                                (idx, tools::execute_tool(&tool_ctx, &call.name, &call.arguments).await)
-                            }
-                        })
-                        .collect();
-
-                    let mut ordered_tool_outputs: Vec<Option<String>> = vec![None; calls.len()];
-                    let mut ordered_tool_images: Vec<Option<(MessageImageDto, String)>> =
-                        (0..calls.len()).map(|_| None).collect();
-
-                    while let Some((idx, outcome)) = futures::StreamExt::next(&mut pending_tools).await {
-                        let call = &calls[idx];
-                        let tool_image_dto = outcome.image.map(|att| {
-                            let dto = att.dto.clone();
-                            ordered_tool_images[idx] = Some((att.dto, att.data_url));
-                            turn_tool_attachments.push(att.prepared);
-                            dto
-                        });
-
-                        if let Some(TurnBlock::ToolCall {
-                            result,
-                            is_error,
-                            duration_ms,
-                            image,
-                            ..
-                        }) = blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == &call.id))
-                        {
-                            *result = Some(outcome.output.clone());
-                            *is_error = outcome.is_error;
-                            *duration_ms = Some(outcome.duration_ms);
-                            *image = tool_image_dto.clone().map(Box::new);
+                    if !normal_calls.is_empty() {
+                        if tracker.advance(StageName::RunningTool) {
+                            send_stage_event(sink, &tracker).await;
                         }
 
-                        let mut result_payload = json!({
-                            "id": call.id,
-                            "result": outcome.output,
-                            "is_error": outcome.is_error,
-                            "duration_ms": outcome.duration_ms,
-                        });
-                        if let Some(ref dto) = tool_image_dto {
-                            result_payload["image"] = json!(dto);
+                        for call in &normal_calls {
+                            let summary = tools::summarize_tool_call_with_mcp(
+                                &call.name,
+                                &call.arguments,
+                                active_cwd,
+                                Some(&state.mcp),
+                            );
+                            blocks.push(TurnBlock::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                summary: summary.clone(),
+                                arguments: call.arguments.clone(),
+                                extra_content: call.extra_content.clone(),
+                                result: None,
+                                is_error: false,
+                                duration_ms: None,
+                                image: None,
+                            });
+
+                            sink.emit_event(
+                                "tool_call_start",
+                                &json!({
+                                    "id": call.id,
+                                    "name": call.name,
+                                    "summary": summary,
+                                    "arguments": call.arguments,
+                                }),
+                                LiveTurnPatch::ToolCallStart {
+                                    id: &call.id,
+                                    name: &call.name,
+                                    summary: &summary,
+                                    arguments: &call.arguments,
+                                },
+                            )
+                            .await;
                         }
-                        sink.emit_event(
-                            "tool_call_result",
-                            &result_payload,
-                            LiveTurnPatch::ToolCallResult {
-                                id: &call.id,
-                                result: &outcome.output,
-                                is_error: outcome.is_error,
-                                duration_ms: outcome.duration_ms,
-                                image: tool_image_dto.as_ref(),
-                            },
-                        )
-                        .await;
 
                         if flush_assistant_checkpoint(
                             state,
@@ -1930,18 +2421,535 @@ async fn run_turn_stream_inner(
                             last_checkpoint_at = std::time::Instant::now();
                         }
 
-                        ordered_tool_outputs[idx] = Some(outcome.output);
+                        let turn_seq_val = *current_turn_seq;
+                        let project_path_owned = project_path.map(Path::to_path_buf);
+                        let active_cwd_owned = active_cwd.to_path_buf();
+
+                        let mut join_set = tokio::task::JoinSet::new();
+                        let mut task_indices: HashMap<tokio::task::Id, usize> =
+                            HashMap::with_capacity(normal_calls.len());
+                        for (idx, call) in normal_calls.iter().enumerate() {
+                            let cancel_rx = cancel_rx.clone();
+                            let steer_rx = steer_rx.clone();
+                            let state_owned = state.clone();
+                            let chat_owned = chat.clone();
+                            let chat_id_owned = chat_id.clone();
+                            let call_owned = call.clone();
+                            let project_path_task = project_path_owned.clone();
+                            let active_cwd_task = active_cwd_owned.clone();
+                            let handle = join_set.spawn(async move {
+                                let tool_ctx = ToolContext {
+                                    chat_id: chat_id_owned.as_str(),
+                                    tool_call_id: call_owned.id.as_str(),
+                                    turn_seq: turn_seq_val,
+                                    project_id: chat_owned.project_id.as_deref(),
+                                    project_path: project_path_task.as_deref(),
+                                    default_cwd: active_cwd_task.as_path(),
+                                    terminals: &state_owned.terminals,
+                                    snapshots: Some(&state_owned.snapshots),
+                                    attachments: Some(&state_owned.attachments),
+                                    state: Some(&state_owned),
+                                    chat: Some(&chat_owned),
+                                    cancel_rx,
+                                    steer_rx,
+                                };
+                                (
+                                    idx,
+                                    tools::execute_tool(
+                                        &tool_ctx,
+                                        &call_owned.name,
+                                        &call_owned.arguments,
+                                    )
+                                    .await,
+                                )
+                            });
+                            task_indices.insert(handle.id(), idx);
+                        }
+
+                        let mut ordered_tool_outputs: Vec<Option<String>> =
+                            vec![None; normal_calls.len()];
+                        let mut ordered_tool_images: Vec<Option<(MessageImageDto, String)>> =
+                            (0..normal_calls.len()).map(|_| None).collect();
+
+                        while let Some(joined) = join_set.join_next_with_id().await {
+                            let (idx, outcome) = match joined {
+                                Ok((task_id, (idx, outcome))) => {
+                                    task_indices.remove(&task_id);
+                                    (idx, outcome)
+                                }
+                                Err(err) => {
+                                    let Some(idx) = task_indices.remove(&err.id()) else {
+                                        tracing::error!(error = %err, "Unmapped tool task failure");
+                                        continue;
+                                    };
+                                    tracing::error!(
+                                        chat_id = %chat_id,
+                                        tool_name = %normal_calls[idx].name,
+                                        error = %err,
+                                        "Tool execution task failed"
+                                    );
+                                    (
+                                        idx,
+                                        tools::ToolOutcome {
+                                            output: format!("Tool task failed: {err}"),
+                                            is_error: true,
+                                            duration_ms: 0,
+                                            image: None,
+                                        },
+                                    )
+                                }
+                            };
+                            let call = &normal_calls[idx];
+                            let tool_image_dto = outcome.image.map(|att| {
+                                let dto = att.dto.clone();
+                                ordered_tool_images[idx] = Some((att.dto, att.data_url));
+                                turn_tool_attachments.push(att.prepared);
+                                dto
+                            });
+
+                            record_tool_result_in_blocks(
+                                &mut blocks,
+                                &call.id,
+                                outcome.output.clone(),
+                                outcome.is_error,
+                                outcome.duration_ms,
+                                tool_image_dto.clone(),
+                            );
+                            emit_tool_call_result_sse(
+                                sink,
+                                &call.id,
+                                &outcome.output,
+                                outcome.is_error,
+                                outcome.duration_ms,
+                                tool_image_dto.as_ref(),
+                            )
+                            .await;
+
+                            if flush_assistant_checkpoint(
+                                state,
+                                &chat_id,
+                                &sink.run_id,
+                                &mut checkpoint_msg_id,
+                                &thinking_buf,
+                                &content_buf,
+                                &mut blocks,
+                                &turn_tool_attachments,
+                                &mut committed_attachment_count,
+                                None,
+                                false,
+                                None,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                checkpoint_dirty = false;
+                                last_checkpoint_at = std::time::Instant::now();
+                            }
+
+                            ordered_tool_outputs[idx] = Some(outcome.output);
+                        }
+
+                        for (idx, call) in normal_calls.iter().enumerate() {
+                            if let Some((dto, data_url)) = ordered_tool_images[idx].take() {
+                                step_images.push((dto.filename, data_url));
+                            }
+                            let output = ordered_tool_outputs[idx].take().unwrap_or_default();
+                            llm_messages.push(LlmMessage::tool(call.id.clone(), output));
+                        }
+                        if compact_calls.is_empty() {
+                            push_tool_images_message(&mut llm_messages, &step_images);
+                        }
                     }
 
-                    let mut step_images: Vec<(String, String)> = Vec::new();
-                    for (idx, call) in calls.iter().enumerate() {
-                        if let Some((dto, data_url)) = ordered_tool_images[idx].take() {
-                            step_images.push((dto.filename, data_url));
+                    if *cancel_rx.borrow() {
+                        stopped = true;
+                        push_stopped_tool_blocks(&mut blocks, &compact_calls, active_cwd);
+                    } else if *steer_rx.borrow() {
+                        stopped = true;
+                        push_interrupted_tool_blocks(&mut blocks, &compact_calls, active_cwd);
+                    } else if !compact_calls.is_empty() {
+                        if tracker.advance(StageName::Compacting) {
+                            send_stage_event(sink, &tracker).await;
                         }
-                        let output = ordered_tool_outputs[idx].take().unwrap_or_default();
-                        llm_messages.push(LlmMessage::tool(call.id.clone(), output));
+
+                        for call in &compact_calls {
+                            let summary = tools::summarize_tool_call_with_mcp(
+                                &call.name,
+                                &call.arguments,
+                                active_cwd,
+                                Some(&state.mcp),
+                            );
+                            blocks.push(TurnBlock::ToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                summary: summary.clone(),
+                                arguments: call.arguments.clone(),
+                                extra_content: call.extra_content.clone(),
+                                result: None,
+                                is_error: false,
+                                duration_ms: None,
+                                image: None,
+                            });
+                            sink.emit_event(
+                                "tool_call_start",
+                                &json!({
+                                    "id": call.id,
+                                    "name": call.name,
+                                    "summary": summary,
+                                    "arguments": call.arguments,
+                                }),
+                                LiveTurnPatch::ToolCallStart {
+                                    id: &call.id,
+                                    name: &call.name,
+                                    summary: &summary,
+                                    arguments: &call.arguments,
+                                },
+                            )
+                            .await;
+                        }
+
+                        let cp_before_compact = match flush_assistant_checkpoint(
+                            state,
+                            &chat_id,
+                            &sink.run_id,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &content_buf,
+                            &mut blocks,
+                            &turn_tool_attachments,
+                            &mut committed_attachment_count,
+                            None,
+                            false,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(cp) => {
+                                checkpoint_dirty = false;
+                                last_checkpoint_at = std::time::Instant::now();
+                                cp
+                            }
+                            Err(err) => {
+                                state.cancel_title_generation(&chat_id);
+                                let timings = tracker.finish();
+                                let err_str = err.to_string();
+                                state
+                                    .attachments
+                                    .cleanup_pending_and_files(
+                                        &turn_tool_attachments[committed_attachment_count..],
+                                    )
+                                    .await;
+                                let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle")
+                                    .await;
+                                return TurnRunResult::Failed {
+                                    terminal_payload: json!({
+                                        "message": err_str,
+                                        "timings": timings,
+                                    }),
+                                    error: err_str,
+                                };
+                            }
+                        };
+                        let assistant_seq = cp_before_compact
+                            .as_ref()
+                            .map_or(*current_turn_seq, |m| m.seq);
+
+                        let primary_compact = &compact_calls[0];
+                        match extract_compact_focus(&primary_compact.arguments) {
+                            Err(arg_err) => {
+                                for c in &compact_calls {
+                                    record_tool_result_in_blocks(
+                                        &mut blocks,
+                                        &c.id,
+                                        arg_err.clone(),
+                                        true,
+                                        0,
+                                        None,
+                                    );
+                                    emit_tool_call_result_sse(sink, &c.id, &arg_err, true, 0, None)
+                                        .await;
+                                    llm_messages.push(LlmMessage::tool(c.id.clone(), arg_err.clone()));
+                                }
+                                push_tool_images_message(&mut llm_messages, &step_images);
+                                let _ = flush_assistant_checkpoint(
+                                    state,
+                                    &chat_id,
+                                    &sink.run_id,
+                                    &mut checkpoint_msg_id,
+                                    &thinking_buf,
+                                    &content_buf,
+                                    &mut blocks,
+                                    &turn_tool_attachments,
+                                    &mut committed_attachment_count,
+                                    None,
+                                    false,
+                                    None,
+                                )
+                                .await;
+                            }
+                            Ok(focus) => {
+                                let mut active_for_compaction = llm_messages.clone();
+                                for c in &compact_calls {
+                                    active_for_compaction.push(LlmMessage::tool(
+                                        c.id.clone(),
+                                        "Compacting active session context into a self-handoff..."
+                                            .to_string(),
+                                    ));
+                                }
+                                push_tool_images_message(&mut active_for_compaction, &step_images);
+
+                                let compact_started = Instant::now();
+                                let comp_result = compaction::generate_compaction_handoff(
+                                    CompactionRunParams {
+                                        http: state.http.clone(),
+                                        base_url: provider.base_url.clone(),
+                                        api_key: provider.api_key.clone(),
+                                        model: model.to_string(),
+                                        reasoning: chat.reasoning,
+                                        session_id: Some(chat_id.clone()),
+                                        active_messages: active_for_compaction,
+                                        tools_for_token_estimate: Some(tools_schema.clone()),
+                                        focus: focus.clone(),
+                                    },
+                                    llm_cancel_rx,
+                                    |_| {},
+                                )
+                                .await;
+                                let compact_dur_ms = compact_started.elapsed().as_millis() as u64;
+
+                                match comp_result {
+                                    Ok(comp_out) if comp_out.stopped => {
+                                        stopped = true;
+                                        let reason = if *cancel_rx.borrow() {
+                                            STOPPED_TOOL_RESULT
+                                        } else {
+                                            INTERRUPTED_TOOL_RESULT
+                                        };
+                                        for c in &compact_calls {
+                                            record_tool_result_in_blocks(
+                                                &mut blocks,
+                                                &c.id,
+                                                reason.to_string(),
+                                                true,
+                                                compact_dur_ms,
+                                                None,
+                                            );
+                                            emit_tool_call_result_sse(
+                                                sink,
+                                                &c.id,
+                                                reason,
+                                                true,
+                                                compact_dur_ms,
+                                                None,
+                                            )
+                                            .await;
+                                            llm_messages.push(LlmMessage::tool(
+                                                c.id.clone(),
+                                                reason.to_string(),
+                                            ));
+                                        }
+                                        push_tool_images_message(&mut llm_messages, &step_images);
+                                    }
+                                    Err(err_msg) => {
+                                        let fail_text =
+                                            format!("Context compaction failed: {err_msg}");
+                                        for c in &compact_calls {
+                                            record_tool_result_in_blocks(
+                                                &mut blocks,
+                                                &c.id,
+                                                fail_text.clone(),
+                                                true,
+                                                compact_dur_ms,
+                                                None,
+                                            );
+                                            emit_tool_call_result_sse(
+                                                sink,
+                                                &c.id,
+                                                &fail_text,
+                                                true,
+                                                compact_dur_ms,
+                                                None,
+                                            )
+                                            .await;
+                                            llm_messages.push(LlmMessage::tool(
+                                                c.id.clone(),
+                                                fail_text.clone(),
+                                            ));
+                                        }
+                                        push_tool_images_message(&mut llm_messages, &step_images);
+                                        let _ = flush_assistant_checkpoint(
+                                            state,
+                                            &chat_id,
+                                            &sink.run_id,
+                                            &mut checkpoint_msg_id,
+                                            &thinking_buf,
+                                            &content_buf,
+                                            &mut blocks,
+                                            &turn_tool_attachments,
+                                            &mut committed_attachment_count,
+                                            None,
+                                            false,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                    Ok(comp_out) => {
+                                        let ok_text = format!(
+                                            "Context compacted ({} -> {} tokens).",
+                                            comp_out.tokens_before, comp_out.tokens_after
+                                        );
+                                        for c in &compact_calls {
+                                            record_tool_result_in_blocks(
+                                                &mut blocks,
+                                                &c.id,
+                                                ok_text.clone(),
+                                                false,
+                                                compact_dur_ms,
+                                                None,
+                                            );
+                                            emit_tool_call_result_sse(
+                                                sink,
+                                                &c.id,
+                                                &ok_text,
+                                                false,
+                                                compact_dur_ms,
+                                                None,
+                                            )
+                                            .await;
+                                        }
+                                        let after_block_idx = Some(blocks.len());
+
+                                        match db::chats::insert_compaction(
+                                            &state.db,
+                                            &chat_id,
+                                            assistant_seq,
+                                            after_block_idx,
+                                            &focus,
+                                            &comp_out.summary,
+                                            comp_out.tokens_before,
+                                            comp_out.tokens_after,
+                                        )
+                                        .await
+                                        {
+                                            Ok(mut compaction_dto) => {
+                                                if let Ok(maybe_cp) = flush_assistant_checkpoint(
+                                                    state,
+                                                    &chat_id,
+                                                    &sink.run_id,
+                                                    &mut checkpoint_msg_id,
+                                                    &thinking_buf,
+                                                    &content_buf,
+                                                    &mut blocks,
+                                                    &turn_tool_attachments,
+                                                    &mut committed_attachment_count,
+                                                    None,
+                                                    false,
+                                                    None,
+                                                )
+                                                .await
+                                                {
+                                                    checkpoint_dirty = false;
+                                                    last_checkpoint_at = std::time::Instant::now();
+                                                    if let Some(cp) = maybe_cp {
+                                                        compaction_dto.after_seq = cp.seq;
+                                                    }
+                                                }
+                                                mid_turn_compacted_seq =
+                                                    Some(compaction_dto.after_seq);
+
+                                                let system_prompt = llm_messages
+                                                    .first()
+                                                    .and_then(|m| m.text_content())
+                                                    .map(str::to_string)
+                                                    .unwrap_or_else(|| {
+                                                        tools::build_agent_system_prompt(
+                                                            Some(state.config_dir.as_path()),
+                                                            project_path,
+                                                            active_cwd,
+                                                            &agent_prompt_ctx,
+                                                        )
+                                                    });
+
+                                                let mut tail_parts: Vec<String> = Vec::new();
+                                                if let Some(active_tail) =
+                                                    tools::format_active_agents_tail(
+                                                        &agent_prompt_ctx,
+                                                    )
+                                                {
+                                                    tail_parts.push(active_tail);
+                                                }
+                                                tail_parts.push(tools::format_context_window_tail(
+                                                    comp_out.tokens_after,
+                                                ));
+                                                let tail_context = tail_parts.join("\n\n");
+
+                                                llm_messages =
+                                                    compaction::build_post_compaction_continuation_messages(
+                                                        system_prompt,
+                                                        &comp_out.summary,
+                                                        comp_out.tokens_before,
+                                                        comp_out.tokens_after,
+                                                        &tail_context,
+                                                    );
+                                                current_context_tokens = comp_out.tokens_after;
+                                                compacted_in_step = true;
+
+                                                sink.emit_event(
+                                                    "compacted",
+                                                    &SseCompactedPayload {
+                                                        compaction: compaction_dto,
+                                                        context_tokens: current_context_tokens,
+                                                        context_window: chat.context_window(),
+                                                    },
+                                                    LiveTurnPatch::None,
+                                                )
+                                                .await;
+                                                persist_and_emit_context_usage(
+                                                    state,
+                                                    sink,
+                                                    chat,
+                                                    current_context_tokens,
+                                                )
+                                                .await;
+                                            }
+                                            Err(db_err) => {
+                                                let db_fail = format!(
+                                                    "Failed to save compaction checkpoint: {db_err}"
+                                                );
+                                                for c in &compact_calls {
+                                                    record_tool_result_in_blocks(
+                                                        &mut blocks,
+                                                        &c.id,
+                                                        db_fail.clone(),
+                                                        true,
+                                                        compact_dur_ms,
+                                                        None,
+                                                    );
+                                                    emit_tool_call_result_sse(
+                                                        sink,
+                                                        &c.id,
+                                                        &db_fail,
+                                                        true,
+                                                        compact_dur_ms,
+                                                        None,
+                                                    )
+                                                    .await;
+                                                    llm_messages.push(LlmMessage::tool(
+                                                        c.id.clone(),
+                                                        db_fail.clone(),
+                                                    ));
+                                                }
+                                                push_tool_images_message(
+                                                    &mut llm_messages,
+                                                    &step_images,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    push_tool_images_message(&mut llm_messages, &step_images);
 
                     if *cancel_rx.borrow() || *steer_rx.borrow() {
                         stopped = true;
@@ -1952,7 +2960,8 @@ async fn run_turn_stream_inner(
 
                 if !stopped {
                     let queued = state.take_pending_wakeups(&chat_id);
-                    if !queued.is_empty() {
+                    let had_wakeups = !queued.is_empty();
+                    if had_wakeups {
                         let mid_agent_notices: Vec<AgentInboxNotice> = queued
                             .iter()
                             .filter_map(|item| match item {
@@ -2017,6 +3026,11 @@ async fn run_turn_stream_inner(
                                         },
                                     )
                                     .await;
+                                    if llm_messages.last().is_some_and(|m| m.role == "user") {
+                                        llm_messages.push(LlmMessage::assistant(
+                                            compaction::COMPACT_HANDOFF_ACK.to_string(),
+                                        ));
+                                    }
                                     llm_messages.push(LlmMessage::user(wakeup_text));
                                 }
                                 Err(err) => {
@@ -2071,12 +3085,56 @@ async fn run_turn_stream_inner(
                         }
                     }
 
+                    if !compacted_in_step {
+                        current_context_tokens = if let Some(usage_total) = step_usage_total {
+                            let added = client::estimate_llm_context_tokens(
+                                &llm_messages[tool_outputs_msg_start..],
+                                None,
+                            );
+                            usage_total.saturating_add(added)
+                        } else {
+                            client::estimate_llm_context_tokens(&llm_messages, Some(&tools_schema))
+                        };
+
+                        let inline_meter = tools::format_inline_context_meter(current_context_tokens);
+                        if let Some(last_tool_msg) =
+                            llm_messages.iter_mut().rev().find(|m| m.role == "tool")
+                        {
+                            last_tool_msg.append_text_suffix(&inline_meter);
+                        }
+                        persist_and_emit_context_usage(state, sink, chat, current_context_tokens)
+                            .await;
+                    } else if had_wakeups {
+                        current_context_tokens =
+                            client::estimate_llm_context_tokens(&llm_messages, Some(&tools_schema));
+                        persist_and_emit_context_usage(state, sink, chat, current_context_tokens)
+                            .await;
+                    }
+
                     if tracker.advance(StageName::BuildingPrompt) {
                         send_stage_event(sink, &tracker).await;
                     }
                     continue;
                 }
+            } else {
+                current_context_tokens = if let Some(usage_total) = step_usage_total {
+                    usage_total
+                } else {
+                    client::estimate_llm_context_tokens(&llm_messages, Some(&tools_schema))
+                        .saturating_add(client::estimate_text_tokens(&iter_thinking))
+                        .saturating_add(client::estimate_text_tokens(&iter_content))
+                };
+                persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
             }
+        } else {
+            current_context_tokens = if let Some(usage_total) = step_usage_total {
+                usage_total
+            } else {
+                client::estimate_llm_context_tokens(&llm_messages, Some(&tools_schema))
+                    .saturating_add(client::estimate_text_tokens(&iter_thinking))
+                    .saturating_add(client::estimate_text_tokens(&iter_content))
+            };
+            persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
         }
 
         let hard_stopped = permit.is_hard_stopped();
@@ -2123,7 +3181,30 @@ async fn run_turn_stream_inner(
                 )
                 .await
                 {
-                    Ok(Some(msg)) => Some(msg),
+                    Ok(Some(msg)) => {
+                        if mid_turn_compacted_seq.is_some_and(|prev_seq| msg.seq != prev_seq) {
+                            if let Ok(compactions) =
+                                db::chats::list_compactions(&state.db, &chat_id).await
+                            {
+                                for comp in compactions
+                                    .into_iter()
+                                    .filter(|c| c.after_seq == msg.seq && c.after_block_idx.is_some())
+                                {
+                                    sink.emit_event(
+                                        "compacted",
+                                        &SseCompactedPayload {
+                                            compaction: comp,
+                                            context_tokens: current_context_tokens,
+                                            context_window: chat.context_window(),
+                                        },
+                                        LiveTurnPatch::None,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        Some(msg)
+                    }
                     Ok(None) => None,
                     Err(err) => {
                         state
@@ -2665,6 +3746,7 @@ mod tests {
             spawned_on_root_seq: Some(1),
             is_side_chat: false,
             auto_delete_on_finish: false,
+            context_tokens: 0,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         };
@@ -2682,25 +3764,33 @@ mod tests {
         let mut assistant_reply = msg("assistant", "working on it", Vec::new());
         assistant_reply.seq = 2;
 
-        let out = build_llm_messages_with_context(
+        let (out, estimated_tokens) = build_llm_messages_with_context(
             vec![
                 msg("user", "first prompt", Vec::new()),
                 assistant_reply,
                 second_user,
             ],
             None,
+            None,
             Some(cwd),
             cwd,
             &HashMap::new(),
             &agent_ctx,
+            None,
+            true,
         );
 
+        assert!(estimated_tokens > 0);
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].role, "system");
         assert!(!out[0]
             .text_content()
             .unwrap_or_default()
             .contains("<active_agents>"));
+        assert!(!out[0]
+            .text_content()
+            .unwrap_or_default()
+            .contains("Current context window:"));
 
         assert_eq!(out[1].role, "user");
         assert_eq!(out[1].text_content(), Some("first prompt"));
@@ -2717,5 +3807,187 @@ mod tests {
         assert!(tail_text.starts_with("second prompt"));
         assert!(tail_text.contains("<active_agents>"));
         assert!(tail_text.contains("@scout"));
+        assert!(tail_text.contains("<context_window>"));
+    }
+
+    #[test]
+    fn build_llm_messages_with_compaction_after_full_message_truncates_and_preserves_role_alternation() {
+        let cwd = Path::new("C:\\work\\proj");
+        let mut snap_user = msg("user", "ancient side-chat snapshot", Vec::new());
+        snap_user.seq = 0;
+        let mut m1 = msg("user", "turn 1 user", Vec::new());
+        m1.seq = 1;
+        let mut m2 = msg("assistant", "turn 1 assistant", Vec::new());
+        m2.seq = 2;
+        let mut m3 = msg("user", "turn 2 user after compact", Vec::new());
+        m3.seq = 3;
+
+        let comp = CompactionDto {
+            id: "comp-1".to_string(),
+            chat_id: String::new(),
+            after_seq: 2,
+            after_block_idx: None,
+            focus: "keep architecture".to_string(),
+            summary: "## 1. Mission, Persona & Explicit User Rules\nShip clean code.".to_string(),
+            tokens_before: 120_000,
+            tokens_after: 5_000,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let (out, estimated_tokens) = build_llm_messages_with_context(
+            vec![snap_user, m1, m2, m3],
+            Some(&comp),
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+            &AgentPromptContext::default(),
+            None,
+            true,
+        );
+
+        assert!(estimated_tokens > 0);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].role, "system");
+
+        assert_eq!(out[1].role, "user");
+        let handoff_text = out[1].text_content().unwrap_or_default();
+        assert!(handoff_text.starts_with("<context_compacted>"));
+        assert!(handoff_text.contains("Ship clean code."));
+        assert!(!handoff_text.contains("turn 1 user"));
+        assert!(!handoff_text.contains("ancient side-chat snapshot"));
+        assert!(!handoff_text.contains("<context_window>"));
+
+        assert_eq!(out[2].role, "assistant");
+        assert_eq!(out[2].text_content(), Some(compaction::COMPACT_HANDOFF_ACK));
+
+        assert_eq!(out[3].role, "user");
+        let latest_user_text = out[3].text_content().unwrap_or_default();
+        assert!(latest_user_text.starts_with("turn 2 user after compact"));
+        assert!(latest_user_text.contains("<context_window>"));
+    }
+
+    #[test]
+    fn build_llm_messages_with_compaction_after_block_idx_slices_mid_turn_blocks_and_handles_boundary() {
+        let cwd = Path::new("C:\\work\\proj");
+        let mut m1 = msg("user", "initial heavy task", Vec::new());
+        m1.seq = 1;
+
+        let mut m2 = msg(
+            "assistant",
+            "Before compact\n\nAfter compact done",
+            vec![
+                TurnBlock::Content {
+                    content: "Before compact".to_string(),
+                },
+                TurnBlock::ToolCall {
+                    id: "call_read".to_string(),
+                    name: "Read_File".to_string(),
+                    summary: "big.log".to_string(),
+                    arguments: "{\"path\":\"big.log\"}".to_string(),
+                    extra_content: None,
+                    result: Some("huge log".to_string()),
+                    is_error: false,
+                    duration_ms: Some(10),
+                    image: None,
+                },
+                TurnBlock::ToolCall {
+                    id: "call_compact".to_string(),
+                    name: "Compact".to_string(),
+                    summary: "Compact".to_string(),
+                    arguments: "{}".to_string(),
+                    extra_content: None,
+                    result: Some("Context compacted".to_string()),
+                    is_error: false,
+                    duration_ms: Some(100),
+                    image: None,
+                },
+                TurnBlock::ToolCall {
+                    id: "call_after".to_string(),
+                    name: "Powershell".to_string(),
+                    summary: "cargo test".to_string(),
+                    arguments: "{\"command\":\"cargo test\"}".to_string(),
+                    extra_content: None,
+                    result: Some("ok".to_string()),
+                    is_error: false,
+                    duration_ms: Some(50),
+                    image: None,
+                },
+                TurnBlock::Content {
+                    content: "After compact done".to_string(),
+                },
+            ],
+        );
+        m2.seq = 2;
+
+        let mut m3 = msg("user", "next user question", Vec::new());
+        m3.seq = 3;
+
+        let comp_mid = CompactionDto {
+            id: "comp-mid".to_string(),
+            chat_id: String::new(),
+            after_seq: 2,
+            after_block_idx: Some(3),
+            focus: String::new(),
+            summary: "Mid-turn handoff state".to_string(),
+            tokens_before: 180_000,
+            tokens_after: 7_000,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        let (out_mid, _) = build_llm_messages_with_context(
+            vec![m1.clone(), m2.clone(), m3.clone()],
+            Some(&comp_mid),
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+            &AgentPromptContext::default(),
+            None,
+            false,
+        );
+
+        assert_eq!(out_mid.len(), 6);
+        assert_eq!(out_mid[0].role, "system");
+        assert_eq!(out_mid[1].role, "user");
+        assert!(out_mid[1]
+            .text_content()
+            .unwrap_or_default()
+            .contains("Mid-turn handoff state"));
+        assert_eq!(out_mid[2].role, "assistant");
+        assert_eq!(out_mid[2].text_content(), None);
+        let kept_calls = out_mid[2].tool_calls.as_ref().expect("kept tool calls");
+        assert_eq!(kept_calls.len(), 1);
+        assert_eq!(kept_calls[0]["id"], "call_after");
+        assert_eq!(out_mid[3].role, "tool");
+        assert_eq!(out_mid[3].tool_call_id.as_deref(), Some("call_after"));
+        assert_eq!(out_mid[3].text_content(), Some("ok"));
+        assert_eq!(out_mid[4].role, "assistant");
+        assert_eq!(out_mid[4].text_content(), Some("After compact done"));
+        assert_eq!(out_mid[5].role, "user");
+        assert_eq!(out_mid[5].text_content(), Some("next user question"));
+
+        let comp_end = CompactionDto {
+            after_block_idx: Some(5),
+            ..comp_mid
+        };
+        let (out_end, _) = build_llm_messages_with_context(
+            vec![m1, m2, m3],
+            Some(&comp_end),
+            None,
+            Some(cwd),
+            cwd,
+            &HashMap::new(),
+            &AgentPromptContext::default(),
+            None,
+            false,
+        );
+        assert_eq!(out_end.len(), 4);
+        assert_eq!(out_end[0].role, "system");
+        assert_eq!(out_end[1].role, "user");
+        assert_eq!(out_end[2].role, "assistant");
+        assert_eq!(out_end[2].text_content(), Some(compaction::COMPACT_HANDOFF_ACK));
+        assert_eq!(out_end[3].role, "user");
+        assert_eq!(out_end[3].text_content(), Some("next user question"));
     }
 }

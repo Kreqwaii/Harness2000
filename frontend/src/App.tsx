@@ -11,6 +11,7 @@ import { harnessActions, useHarnessStore } from './state/store';
 import type {
   AgentMessage,
   ChatSummary,
+  Compaction,
   ComposerImage,
   ComposerSegment,
   LightboxImage,
@@ -27,10 +28,12 @@ import {
 import {
   createQuoteId,
   extractBtwCommandSegments,
+  extractCompactCommandSegments,
   hasSendableDraftContent,
 } from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_COMPACTIONS: Compaction[] = [];
 const EMPTY_QUEUED_STEERS: QueuedSteerMessage[] = [];
 const EMPTY_SUBAGENTS: ChatSummary[] = [];
 const EMPTY_TABS: RightPanelTab[] = [];
@@ -100,6 +103,14 @@ export function App() {
     ? (state.messagesByChat[activeRightChatId] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES;
 
+  const subagentCompactions = activeRightChatId
+    ? (state.compactionsByChat[activeRightChatId] ?? EMPTY_COMPACTIONS)
+    : EMPTY_COMPACTIONS;
+
+  const subagentContextTokens = activeRightChatId
+    ? (state.contextTokensByChat[activeRightChatId] ?? 0)
+    : 0;
+
   const subagentQueuedMessages = activeRightChatId
     ? (state.queuedSteersByChat[activeRightChatId] ?? EMPTY_QUEUED_STEERS)
     : EMPTY_QUEUED_STEERS;
@@ -156,6 +167,12 @@ export function App() {
   const messages = state.activeChatId
     ? (state.messagesByChat[state.activeChatId] ?? EMPTY_MESSAGES)
     : EMPTY_MESSAGES;
+  const compactions = state.activeChatId
+    ? (state.compactionsByChat[state.activeChatId] ?? EMPTY_COMPACTIONS)
+    : EMPTY_COMPACTIONS;
+  const activeContextTokens = state.activeChatId
+    ? (state.contextTokensByChat[state.activeChatId] ?? activeChat?.context_tokens ?? 0)
+    : 0;
   const queuedMessages = state.activeChatId
     ? (state.queuedSteersByChat[state.activeChatId] ?? EMPTY_QUEUED_STEERS)
     : EMPTY_QUEUED_STEERS;
@@ -393,26 +410,46 @@ export function App() {
     [activeChat],
   );
 
-  const handleSend = useCallback(() => {
-    const contentSegments = draft;
-    const imagesToSend = draftImages;
+  const handleSend = useCallback(
+    (overrideSegments?: ComposerSegment[]) => {
+      const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : draft;
+      const imagesToSend = draftImages;
     if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
 
     const btw = extractBtwCommandSegments(contentSegments);
     if (btw.matched) {
       harnessActions.setComposerDraft(draftKey, EMPTY_COMPOSER_SEGMENTS);
       harnessActions.setComposerImages(draftKey, []);
-      void harnessActions.createAndOpenSideChat({
-        sourceChatId: state.activeChatId,
-        sendSegments: btw.remaining,
-        sendImages: imagesToSend,
-        config: {
-          provider_id: selectedProviderId,
-          model: selectedModel,
-          reasoning: selectedReasoning,
-          project_id: state.activeProjectId,
-        },
-      });
+      void harnessActions
+        .createAndOpenSideChat({
+          sourceChatId: state.activeChatId,
+          sendSegments: btw.remaining,
+          sendImages: imagesToSend,
+          config: {
+            provider_id: selectedProviderId,
+            model: selectedModel,
+            reasoning: selectedReasoning,
+            project_id: state.activeProjectId,
+          },
+        })
+        .then((created) => {
+          if (!created) {
+            harnessActions.restoreComposerDraftIfEmpty(
+              draftKey,
+              contentSegments,
+              imagesToSend,
+            );
+          }
+        });
+      return;
+    }
+
+    if (extractCompactCommandSegments(contentSegments).matched) {
+      if (!state.activeChatId) {
+        harnessActions.setError('Cannot compact an empty chat. Start a conversation first.');
+        return;
+      }
+      void harnessActions.sendMessage(state.activeChatId, contentSegments, imagesToSend);
       return;
     }
 
@@ -435,8 +472,7 @@ export function App() {
           project_id: state.activeProjectId,
         });
         if (!created) {
-          harnessActions.setComposerDraft('', contentSegments);
-          harnessActions.setComposerImages('', imagesToSend);
+          harnessActions.restoreComposerDraftIfEmpty('', contentSegments, imagesToSend);
           return;
         }
         await harnessActions.sendMessage(created.id, contentSegments, imagesToSend);
@@ -712,6 +748,7 @@ export function App() {
         <MessageList
           chatId={state.activeChatId}
           messages={messages}
+          compactions={compactions}
           queuedMessages={queuedMessages}
           liveStream={liveStream}
           isGenerating={Boolean(liveStream) || activeChat?.status === 'generating'}
@@ -755,6 +792,7 @@ export function App() {
           onSelectReasoning={handleSelectReasoning}
           onOpenSettings={handleOpenSettings}
           focusTrigger={focusTrigger}
+          contextTokens={activeContextTokens}
         />
       </main>
 
@@ -769,6 +807,8 @@ export function App() {
         activeTabId={activeRightTabId}
         focusSeq={state.sideChatFocusSeq}
         activeTabMessages={subagentMessages}
+        activeTabCompactions={subagentCompactions}
+        activeTabContextTokens={subagentContextTokens}
         activeTabQueuedMessages={subagentQueuedMessages}
         activeTabLiveStream={subagentLiveStream}
         loadingSubagentMessages={state.loadingSubagentMessages}
@@ -781,8 +821,8 @@ export function App() {
         onOpenLauncher={() => harnessActions.openRightPanelLauncher()}
         onSelectTab={(tabId) => harnessActions.selectRightPanelTab(tabId)}
         onCloseTab={(tabId) => harnessActions.closeRightPanelTab(tabId)}
-        onCreateSideChat={(sendSegs, sendImgs) =>
-          void harnessActions.createAndOpenSideChat({
+        onCreateSideChat={async (sendSegs, sendImgs) => {
+          const created = await harnessActions.createAndOpenSideChat({
             sourceChatId: state.activeChatId,
             sendSegments: sendSegs,
             sendImages: sendImgs,
@@ -792,8 +832,9 @@ export function App() {
               reasoning: selectedReasoning,
               project_id: state.activeProjectId,
             },
-          })
-        }
+          });
+          return created !== null;
+        }}
         onOpenSideChat={(sideId) =>
           void harnessActions.openRightPanelChatTab(sideId, 'side_chat')
         }
@@ -804,6 +845,9 @@ export function App() {
         onDraftChange={(cid, segs) => harnessActions.setComposerDraft(cid, segs)}
         onAddDraftImages={(cid, imgs) => harnessActions.addComposerImages(cid, imgs)}
         onRemoveDraftImage={(cid, imgId) => harnessActions.removeComposerImage(cid, imgId)}
+        onRestoreDraftIfEmpty={(cid, segs, imgs) =>
+          harnessActions.restoreComposerDraftIfEmpty(cid, segs, imgs)
+        }
         onSendMessage={(cid, segs, imgs) => void harnessActions.sendMessage(cid, segs, imgs)}
         onStopChat={(cid) => void harnessActions.stopGeneration(cid)}
         onDeleteItem={(cid) => void harnessActions.deleteChat(cid)}

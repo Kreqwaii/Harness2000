@@ -18,6 +18,7 @@ import {
 import type {
   AgentMessage,
   ChatSummary,
+  Compaction,
   ComposerImage,
   ComposerSegment,
   LightboxImage,
@@ -45,6 +46,8 @@ export interface RightPanelProps {
   activeTabId: string | null;
   focusSeq: number;
   activeTabMessages: Message[];
+  activeTabCompactions?: Compaction[];
+  activeTabContextTokens?: number;
   activeTabQueuedMessages?: QueuedSteerMessage[];
   activeTabLiveStream: LiveStreamState | null;
   loadingSubagentMessages: boolean;
@@ -57,7 +60,10 @@ export interface RightPanelProps {
   onOpenLauncher: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
-  onCreateSideChat: (sendSegments?: ComposerSegment[], sendImages?: ComposerImage[]) => void;
+  onCreateSideChat: (
+    sendSegments?: ComposerSegment[],
+    sendImages?: ComposerImage[],
+  ) => Promise<boolean>;
   onOpenSideChat: (sideChatId: string) => void;
   onOpenSubagentGraph: () => void;
   onOpenSubagent: (subagentId: string) => void;
@@ -66,6 +72,11 @@ export interface RightPanelProps {
   onDraftChange: (chatId: string, segments: ComposerSegment[]) => void;
   onAddDraftImages: (chatId: string, images: ComposerImage[]) => void;
   onRemoveDraftImage: (chatId: string, imageId: string) => void;
+  onRestoreDraftIfEmpty: (
+    chatId: string,
+    segments: ComposerSegment[],
+    images: ComposerImage[],
+  ) => void;
   onSendMessage: (
     chatId: string,
     segments: ComposerSegment[],
@@ -88,6 +99,7 @@ const MAX_PANEL_WIDTH = 860;
 const DEFAULT_PANEL_WIDTH = 430;
 const EXPANDED_PANEL_WIDTH = 640;
 const WIDTH_STORAGE_KEY = 'harness2000.rightPanelWidth';
+const EMPTY_COMPACTIONS: Compaction[] = [];
 
 function readSavedWidth(): number {
   try {
@@ -122,6 +134,8 @@ export const RightPanel = memo(function RightPanel({
   activeTabId,
   focusSeq,
   activeTabMessages,
+  activeTabCompactions = EMPTY_COMPACTIONS,
+  activeTabContextTokens,
   activeTabQueuedMessages,
   activeTabLiveStream,
   loadingSubagentMessages,
@@ -143,6 +157,7 @@ export const RightPanel = memo(function RightPanel({
   onDraftChange,
   onAddDraftImages,
   onRemoveDraftImage,
+  onRestoreDraftIfEmpty,
   onSendMessage,
   onStopChat,
   onDeleteItem,
@@ -309,28 +324,38 @@ export const RightPanel = memo(function RightPanel({
     [activeChatItem, onAddDraftImages, onError],
   );
 
-  const handleSideSend = useCallback(() => {
-    if (!activeChatItem) return;
-    if (!hasSendableDraftContent(draft) && draftImages.length === 0) return;
+  const handleSideSend = useCallback(
+    (overrideSegments?: ComposerSegment[]) => {
+      if (!activeChatItem) return;
+      const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : draft;
+      if (!hasSendableDraftContent(contentSegments) && draftImages.length === 0) return;
 
-    const btw = extractBtwCommandSegments(draft);
-    if (btw.matched) {
-      onDraftChange(activeChatItem.id, []);
-      for (const img of draftImages) {
-        onRemoveDraftImage(activeChatItem.id, img.id);
+      const btw = extractBtwCommandSegments(contentSegments);
+      if (btw.matched) {
+        const chatKey = activeChatItem.id;
+        const imagesToSend = draftImages;
+        onDraftChange(chatKey, []);
+        for (const img of imagesToSend) {
+          onRemoveDraftImage(chatKey, img.id);
+        }
+        void onCreateSideChat(btw.remaining, imagesToSend).then((created) => {
+          if (!created) {
+            onRestoreDraftIfEmpty(chatKey, contentSegments, imagesToSend);
+          }
+        });
+        return;
       }
-      onCreateSideChat(btw.remaining, draftImages);
-      return;
-    }
 
-    onSendMessage(activeChatItem.id, draft, draftImages);
-  }, [
+      onSendMessage(activeChatItem.id, contentSegments, draftImages);
+    },
+    [
     activeChatItem,
     draft,
     draftImages,
     onCreateSideChat,
     onDraftChange,
     onRemoveDraftImage,
+    onRestoreDraftIfEmpty,
     onSendMessage,
   ]);
 
@@ -496,7 +521,7 @@ export const RightPanel = memo(function RightPanel({
               <button
                 type="button"
                 className="right-panel-menu-item"
-                onClick={() => onCreateSideChat()}
+                onClick={() => void onCreateSideChat()}
               >
                 <MessageSquarePlus size={15} className="right-panel-menu-icon" />
                 <span className="right-panel-menu-label">Side Chat</span>
@@ -686,6 +711,7 @@ export const RightPanel = memo(function RightPanel({
           <MessageList
             chatId={activeChatItem.id}
             messages={activeTabMessages}
+            compactions={activeTabCompactions}
             queuedMessages={activeTabQueuedMessages}
             liveStream={activeTabLiveStream}
             isGenerating={isSideGenerating}
@@ -750,6 +776,7 @@ export const RightPanel = memo(function RightPanel({
               }
               onOpenSettings={onOpenSettings}
               focusTrigger={focusTrigger}
+              contextTokens={activeTabContextTokens ?? activeChatItem.context_tokens ?? 0}
             />
           </div>
         </div>

@@ -28,7 +28,9 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_LOG_PATH = os.path.join(ROOT, "TestLogs.txt")
-DEFAULT_BACKEND_EXE = os.path.join(ROOT, "backend", "target", "debug", "harness2000.exe")
+DEFAULT_BACKEND_EXE = os.environ.get("HARNESS_BIN") or os.path.join(
+    ROOT, "backend", "target", "debug", "harness2000.exe"
+)
 BACKEND_DIR = os.path.join(ROOT, "backend")
 
 SECRET_API_KEY = "sk-harness-secret-key-9876543210"
@@ -345,7 +347,13 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            if "[CASE:REASONING_SPLIT_UTF8]" in last_user:
+            if "REQUIRED SELF-HANDOFF STRUCTURE" in last_user:
+                self._stream_compaction_handoff(last_user)
+            elif "<context_compacted>" in last_user and "Context compaction complete" in last_user:
+                self._stream_post_mid_turn_compact()
+            elif "[CASE:MID_TURN_COMPACT]" in last_user:
+                self._stream_mid_turn_compact()
+            elif "[CASE:REASONING_SPLIT_UTF8]" in last_user:
                 self._stream_reasoning_split_utf8()
             elif "[CASE:NO_DONE]" in last_user:
                 self._stream_no_done()
@@ -453,6 +461,77 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     def _stream_simple_reply(self, prompt: str) -> None:
         time.sleep(0.02)
         self._write_flush(_sse_chunk_bytes({"content": f"Echo: {prompt[:40]}"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_compaction_handoff(self, last_user: str) -> None:
+        focus_echo = "none"
+        if "<compaction_focus>" in last_user and "</compaction_focus>" in last_user:
+            focus_echo = (
+                last_user.split("<compaction_focus>", 1)[1]
+                .split("</compaction_focus>", 1)[0]
+                .strip()
+            )
+        handoff_text = (
+            "## 1. User Intent, Goal & Explicit Rules\n"
+            f"- Primary goal: verify context compaction pipeline (HANDOFF_ANCHOR_OK, focus={focus_echo}).\n\n"
+            "## 2. Current Task State & Active Plan\n"
+            "- [x] Initial context turn completed.\n"
+            "- [ ] Continue post-compaction verification.\n\n"
+            "## 3. Codebase Map & Technical Findings\n"
+            "- `backend/src/compaction.rs`: implements 256,000-token self-handoff compaction.\n\n"
+            "## 4. Files Modified & Uncommitted Changes\n"
+            "- None modified inside temporary test workspace.\n\n"
+            "## 5. Dead Ends, Failed Attempts & Verified Traps\n"
+            "- None encountered.\n\n"
+            "## 6. Active Runtime State (Terminals, Subagents, Servers)\n"
+            "- Isolated test backend active.\n\n"
+            "## 7. Full Intentions, Mental Model & Next Steps Roadmap\n"
+            "- Proceed directly with the next requested verification step."
+        )
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_chunk_bytes({"reasoning_content": "Synthesizing 7-section self-handoff document."})
+        )
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": handoff_text}, finish_reason="stop"))
+        usage_payload = {
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {"prompt_tokens": 4200, "completion_tokens": 350, "total_tokens": 4550},
+        }
+        self._write_flush(f"data: {json.dumps(usage_payload)}\n\n".encode("utf-8"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_mid_turn_compact(self) -> None:
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_chunk_bytes({"reasoning_content": "Running Grep and mid-turn Compact together."})
+        )
+        self._write_flush(
+            _sse_tool_call_bytes(
+                0,
+                call_id="call_mid_grep_1",
+                name="Grep",
+                arguments=json.dumps({"pattern": "harness2000", "path": "Cargo.toml"}),
+            )
+        )
+        self._write_flush(
+            _sse_tool_call_bytes(
+                1,
+                call_id="call_mid_compact_2",
+                name="Compact",
+                arguments=json.dumps({"focus": "keep grep anchor"}),
+                finish_reason="tool_calls",
+            )
+        )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_post_mid_turn_compact(self) -> None:
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_chunk_bytes({"content": "POST_MID_TURN_COMPACT_OK"}, finish_reason="stop")
+        )
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_project_cwd_outside(self, last_user: str, tool_msgs: list[dict]) -> None:
@@ -5553,6 +5632,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             crash_env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(tmpdir, "crash_attachments")
             crash_env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "crash_AppLogs.txt")
             crash_env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "crash_config")
+            crash_env["HARNESS_STT_PRELOAD"] = "0"
 
             crash_out1_path = os.path.join(tmpdir, "crash_backend_1.log")
             crash_out2_path = os.path.join(tmpdir, "crash_backend_2.log")
@@ -5839,6 +5919,96 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         restart_srv_2.shutdown()
                         restart_srv_2.server_close()
 
+            # 9b. Native Whisper STT & WASAPI Microphone Routes
+            logger.info("\n=== Native Whisper STT & Microphone Routes ===")
+            stt_status_code, stt_status_body = http_json(base_url, "GET", "/api/stt/status", timeout=10.0)
+            stt_available = isinstance(stt_status_body, dict) and stt_status_body.get("available") is True
+            logger.check(
+                "GET /api/stt/status reports standalone STT runtime available",
+                stt_status_code == 200 and stt_available,
+                f"status={stt_status_code} body={stt_status_body}",
+            )
+
+            sil_code, sil_body = http_json(
+                base_url,
+                "POST",
+                "/api/stt/transcribe",
+                {"samples_16k_f32": [0.0] * 8000},
+                timeout=30.0,
+            )
+            logger.check(
+                "POST /api/stt/transcribe filters silence below RMS threshold cleanly",
+                sil_code == 200
+                and isinstance(sil_body, dict)
+                and sil_body.get("text") == ""
+                and float(sil_body.get("rms", 1.0)) < 0.0045,
+                f"status={sil_code} body={sil_body}",
+            )
+
+            sapi_wav_path = os.path.join(tmpdir, "stt_sapi_test.wav")
+            sapi_ps = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, "
+                "[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, "
+                "[System.Speech.AudioFormat.AudioChannel]::Mono); "
+                f"$s.SetOutputToWaveFile({json.dumps(sapi_wav_path)}, $fmt); "
+                "$s.Speak('Testing system memory check one two three'); "
+                "$s.Dispose()"
+            )
+            sapi_res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", sapi_ps],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            wav_b64 = ""
+            if sapi_res.returncode == 0 and os.path.isfile(sapi_wav_path):
+                with open(sapi_wav_path, "rb") as wf:
+                    wav_b64 = base64.b64encode(wf.read()).decode("ascii")
+
+            tr_code, tr_body = http_json(
+                base_url,
+                "POST",
+                "/api/stt/transcribe",
+                {"wav_base64": wav_b64},
+                timeout=45.0,
+            )
+            tr_text = (tr_body.get("text") or "").lower() if isinstance(tr_body, dict) else ""
+            logger.check(
+                "POST /api/stt/transcribe decodes WAV and runs Whisper GPU inference",
+                bool(wav_b64)
+                and tr_code == 200
+                and isinstance(tr_body, dict)
+                and len(tr_text) >= 5
+                and any(w in tr_text for w in ("test", "system", "memory", "one", "two", "three")),
+                f"status={tr_code} body={tr_body}",
+            )
+
+            rec_start_code, rec_start_body = http_json(base_url, "POST", "/api/stt/start", {}, timeout=15.0)
+            if rec_start_code == 200:
+                time.sleep(0.08)
+                _, mid_rec_status = http_json(base_url, "GET", "/api/stt/status", timeout=5.0)
+                rec_cancel_code, rec_cancel_body = http_json(base_url, "POST", "/api/stt/cancel", {}, timeout=10.0)
+                _, after_cancel_status = http_json(base_url, "GET", "/api/stt/status", timeout=5.0)
+                logger.check(
+                    "WASAPI /api/stt/start and /api/stt/cancel toggle recording cleanly",
+                    isinstance(mid_rec_status, dict)
+                    and mid_rec_status.get("recording") is True
+                    and rec_cancel_code == 200
+                    and isinstance(rec_cancel_body, dict)
+                    and rec_cancel_body.get("cancelled") is True
+                    and isinstance(after_cancel_status, dict)
+                    and after_cancel_status.get("recording") is False,
+                    f"mid={mid_rec_status} cancel={rec_cancel_body} after={after_cancel_status}",
+                )
+            else:
+                logger.check(
+                    "WASAPI /api/stt/start returns structured error when no capture device present",
+                    isinstance(rec_start_body, dict) and "error" in rec_start_body,
+                    f"status={rec_start_code} body={rec_start_body}",
+                )
+
             # 10. Delete active chat stops generation and cascades messages
             logger.info("\n=== Delete Active Chat & Provider ===")
             _, chat_del = http_json(base_url, "POST", "/api/chats", {})
@@ -5866,6 +6036,268 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 "delete active chat stops generation and removes chat",
                 del_code in (200, 204) and get_deleted_code == 404 and not del_thread.is_alive(),
                 f"delete_status={del_code} get_after={get_deleted_code}",
+            )
+
+            run_concurrent_db_http_stress(base_url, logger)
+
+            # 10c. Context Compaction & Self-Handoff Suite
+            logger.info("\n=== Context Compaction & Self-Handoff Suite ===")
+            _, empty_compact_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {
+                    "title": "compact-empty-check",
+                    "provider_id": provider_id,
+                    "model": "mock-reasoner-v1",
+                },
+            )
+            empty_compact_chat_id = empty_compact_chat["id"]
+            empty_cmp_code, _, empty_cmp_err = http_sse(
+                base_url,
+                f"/api/chats/{empty_compact_chat_id}/compact",
+                {"focus": "should fail on empty chat"},
+                timeout=10.0,
+            )
+            logger.check(
+                "compact_empty_400: POST /api/chats/{id}/compact on empty chat returns 400",
+                empty_cmp_code == 400,
+                f"status={empty_cmp_code} err={empty_cmp_err}",
+            )
+
+            _, compact_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {
+                    "title": "compact-main-flow",
+                    "provider_id": provider_id,
+                    "model": "mock-reasoner-v1",
+                },
+            )
+            compact_chat_id = compact_chat["id"]
+            snap_before_c_turn1 = len(mock_server.state.snapshot_chats())
+            c_turn1_code, c_turn1_events, c_turn1_err = http_sse(
+                base_url,
+                f"/api/chats/{compact_chat_id}/send",
+                {"content": "Initial message with PRE_COMPACT_RAW_MARKER_991 for compaction"},
+                timeout=15.0,
+            )
+            c_turn1_usage = [
+                p for n, p in c_turn1_events if n == "context_usage" and isinstance(p, dict)
+            ]
+            _, c_detail_after_turn1 = http_json(
+                base_url, "GET", f"/api/chats/{compact_chat_id}"
+            )
+            c_turn1_reqs = [
+                r["body"]
+                for r in mock_server.state.snapshot_chats()[snap_before_c_turn1:]
+                if r["body"].get("stream") is True
+            ]
+            c_turn1_last_msg = (
+                str((c_turn1_reqs[-1].get("messages") or [{}])[-1].get("content", ""))
+                if c_turn1_reqs
+                else ""
+            )
+            logger.check(
+                "compact_context_usage_and_tail: SSE context_usage, persisted context_tokens, and <context_window> tail",
+                c_turn1_code == 200
+                and c_turn1_err is None
+                and len(c_turn1_usage) >= 1
+                and int(c_turn1_usage[-1].get("context_tokens", 0)) > 0
+                and int(c_turn1_usage[-1].get("context_window", 0)) == 256000
+                and int(c_detail_after_turn1.get("chat", {}).get("context_tokens", 0)) > 0
+                and "<context_window>" in c_turn1_last_msg,
+                f"usage={c_turn1_usage} chat_tokens={c_detail_after_turn1.get('chat', {}).get('context_tokens')}",
+            )
+
+            snap_before_manual_cmp1 = len(mock_server.state.snapshot_chats())
+            cmp1_code, cmp1_events, cmp1_err = http_sse(
+                base_url,
+                f"/api/chats/{compact_chat_id}/compact",
+                {"focus": "preserve rocket config"},
+                timeout=15.0,
+            )
+            cmp1_stages = [
+                p.get("stage")
+                for n, p in cmp1_events
+                if n == "stage" and isinstance(p, dict)
+            ]
+            cmp1_compacted = [
+                p for n, p in cmp1_events if n == "compacted" and isinstance(p, dict)
+            ]
+            cmp1_usage = [
+                p for n, p in cmp1_events if n == "context_usage" and isinstance(p, dict)
+            ]
+            cmp1_reqs = mock_server.state.snapshot_chats()[snap_before_manual_cmp1:]
+            cmp1_llm_body = cmp1_reqs[-1]["body"] if cmp1_reqs else {}
+            cmp1_llm_msgs = cmp1_llm_body.get("messages") or []
+            cmp1_prompt_text = str(cmp1_llm_msgs[-1].get("content", "")) if cmp1_llm_msgs else ""
+            cmp1_prior_msgs_dump = json.dumps(
+                [m for m in cmp1_llm_msgs[:-1] if m.get("role") != "system"]
+            )
+
+            snap_before_c_turn2 = len(mock_server.state.snapshot_chats())
+            c_turn2_code, _, c_turn2_err = http_sse(
+                base_url,
+                f"/api/chats/{compact_chat_id}/send",
+                {"content": "Follow-up question after manual compaction"},
+                timeout=15.0,
+            )
+            c_turn2_reqs = [
+                r["body"]
+                for r in mock_server.state.snapshot_chats()[snap_before_c_turn2:]
+                if r["body"].get("stream") is True
+            ]
+            c_turn2_msgs = c_turn2_reqs[-1].get("messages", []) if c_turn2_reqs else []
+            c_turn2_dump = json.dumps(c_turn2_msgs)
+            logger.check(
+                "compact_manual_endpoint_and_replace: manual compact SSE, clean LLM request, and history replacement",
+                cmp1_code == 200
+                and cmp1_err is None
+                and "compacting" in cmp1_stages
+                and len(cmp1_compacted) == 1
+                and cmp1_compacted[0].get("compaction", {}).get("focus") == "preserve rocket config"
+                and "HANDOFF_ANCHOR_OK" in str(cmp1_compacted[0].get("compaction", {}).get("summary", ""))
+                and int(cmp1_compacted[0].get("compaction", {}).get("tokens_before", 0)) == 4200
+                and int(cmp1_compacted[0].get("compaction", {}).get("tokens_after", 0)) > 0
+                and len(cmp1_usage) >= 1
+                and "tools" not in cmp1_llm_body
+                and "<context_window>" not in cmp1_prior_msgs_dump
+                and "<compaction_focus>" in cmp1_prompt_text
+                and "preserve rocket config" in cmp1_prompt_text
+                and c_turn2_code == 200
+                and c_turn2_err is None
+                and "PRE_COMPACT_RAW_MARKER_991" not in c_turn2_dump
+                and len(c_turn2_msgs) == 4
+                and c_turn2_msgs[0].get("role") == "system"
+                and c_turn2_msgs[1].get("role") == "user"
+                and "<context_compacted>" in str(c_turn2_msgs[1].get("content", ""))
+                and "<self_handoff>" in str(c_turn2_msgs[1].get("content", ""))
+                and c_turn2_msgs[2].get("role") == "assistant"
+                and c_turn2_msgs[2].get("content") == "Self-handoff loaded into active working memory."
+                and c_turn2_msgs[3].get("role") == "user"
+                and "Follow-up question after manual compaction" in str(c_turn2_msgs[3].get("content", "")),
+                f"stages={cmp1_stages} turn2_roles={[m.get('role') for m in c_turn2_msgs]}",
+            )
+
+            snap_before_manual_cmp2 = len(mock_server.state.snapshot_chats())
+            cmp2_code, cmp2_events, cmp2_err = http_sse(
+                base_url,
+                f"/api/chats/{compact_chat_id}/compact",
+                {"focus": "second compaction merge check"},
+                timeout=15.0,
+            )
+            cmp2_reqs = mock_server.state.snapshot_chats()[snap_before_manual_cmp2:]
+            cmp2_llm_msgs = cmp2_reqs[-1]["body"].get("messages", []) if cmp2_reqs else []
+            cmp2_prompt_text = str(cmp2_llm_msgs[-1].get("content", "")) if cmp2_llm_msgs else ""
+            logger.check(
+                "compact_multi_merge_prompt: second compaction includes PRIOR HANDOFF MERGE PROTOCOL",
+                cmp2_code == 200
+                and cmp2_err is None
+                and "PRIOR HANDOFF MERGE PROTOCOL" in cmp2_prompt_text,
+                f"status={cmp2_code} has_merge={'PRIOR HANDOFF MERGE PROTOCOL' in cmp2_prompt_text}",
+            )
+
+            snap_before_mid_cmp = len(mock_server.state.snapshot_chats())
+            mid_code, mid_events, mid_err = http_sse(
+                base_url,
+                f"/api/chats/{compact_chat_id}/send",
+                {"content": "[CASE:MID_TURN_COMPACT] Run grep and mid-turn Compact"},
+                timeout=20.0,
+            )
+            mid_tool_starts = [
+                p.get("name")
+                for n, p in mid_events
+                if n == "tool_call_start" and isinstance(p, dict)
+            ]
+            mid_compacted_ev = [
+                p for n, p in mid_events if n == "compacted" and isinstance(p, dict)
+            ]
+            mid_content = "".join(
+                p.get("delta", "")
+                for n, p in mid_events
+                if n == "content" and isinstance(p, dict)
+            )
+            _, c_detail_after_mid = http_json(
+                base_url, "GET", f"/api/chats/{compact_chat_id}"
+            )
+            persisted_compactions = c_detail_after_mid.get("compactions") or []
+            mid_reqs = [
+                r["body"]
+                for r in mock_server.state.snapshot_chats()[snap_before_mid_cmp:]
+                if r["body"].get("stream") is True
+            ]
+            post_mid_msgs = mid_reqs[-1].get("messages", []) if mid_reqs else []
+            post_mid_dump = json.dumps(post_mid_msgs)
+
+            sc_code, sc_body = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{compact_chat_id}/side-chats",
+                {},
+            )
+            sc_id = sc_body.get("id", "") if isinstance(sc_body, dict) else ""
+            sc_tokens = int(sc_body.get("context_tokens", 0)) if isinstance(sc_body, dict) else 0
+            snap_before_sc_send = len(mock_server.state.snapshot_chats())
+            if sc_id:
+                http_sse(
+                    base_url,
+                    f"/api/chats/{sc_id}/send",
+                    {"content": "Side chat check after compaction"},
+                    timeout=15.0,
+                )
+            sc_reqs = [
+                r["body"]
+                for r in mock_server.state.snapshot_chats()[snap_before_sc_send:]
+                if r["body"].get("stream") is True
+            ]
+            sc_msgs_dump = json.dumps(sc_reqs[-1].get("messages", [])) if sc_reqs else ""
+
+            c_messages = c_detail_after_mid.get("messages") or []
+            turn2_user_msg = next(
+                (
+                    m
+                    for m in c_messages
+                    if m.get("role") == "user"
+                    and "Follow-up question after manual compaction" in str(m.get("content", ""))
+                ),
+                None,
+            )
+            turn2_seq = int(turn2_user_msg.get("seq", 0)) if isinstance(turn2_user_msg, dict) else 0
+            rw_code, rw_res = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{compact_chat_id}/rewind",
+                {"message_seq": turn2_seq},
+            )
+            rw_compactions = rw_res.get("compactions", []) if isinstance(rw_res, dict) else []
+
+            logger.check(
+                "compact_mid_turn_tool_and_btw_and_rewind: mid-turn Compact tool, /btw inheritance, and rewind pruning",
+                mid_code == 200
+                and mid_err is None
+                and "Grep" in mid_tool_starts
+                and "Compact" in mid_tool_starts
+                and len(mid_compacted_ev) == 1
+                and "POST_MID_TURN_COMPACT_OK" in mid_content
+                and len(persisted_compactions) == 3
+                and isinstance(persisted_compactions[-1].get("after_block_idx"), int)
+                and len(post_mid_msgs) == 2
+                and post_mid_msgs[0].get("role") == "system"
+                and post_mid_msgs[1].get("role") == "user"
+                and "<context_compacted>" in str(post_mid_msgs[1].get("content", ""))
+                and "Context compaction complete" in str(post_mid_msgs[1].get("content", ""))
+                and "[CASE:MID_TURN_COMPACT]" not in post_mid_dump
+                and sc_code in (200, 201)
+                and sc_tokens > 0
+                and "PRE_COMPACT_RAW_MARKER_991" not in sc_msgs_dump
+                and "<context_compacted>" in sc_msgs_dump
+                and rw_code == 200
+                and len(rw_compactions) == 1
+                and int(rw_compactions[0].get("after_seq", 999)) < turn2_seq
+                and rw_compactions[0].get("focus") == "preserve rocket config",
+                f"tools={mid_tool_starts} content={mid_content!r} compactions={len(persisted_compactions)} sc_tokens={sc_tokens} rw_compactions={rw_compactions}",
             )
 
             # Delete provider leaves chat intact with null provider_id
@@ -5917,6 +6349,9 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             )
 
             run_frontend_hmr_check(logger)
+            run_frontend_draft_persistence_check(logger)
+            run_frontend_send_failure_restore_check(logger)
+            run_frontend_compact_check(logger)
 
 
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
@@ -5930,7 +6365,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "const body = stripTypeScriptTypes(raw)"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { normalizeComposerSegments, segmentsHaveContent } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/import\\.meta\\.hot/g, 'globalThis.__currentHot');"
@@ -5940,7 +6375,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  console, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException,"
         "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
         "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
-        "  __mockSegments: { normalizeComposerSegments: (x) => x, segmentsHaveContent: () => false },"
+        "  __mockSegments: { normalizeComposerSegments: (x) => x, hasSendableDraftContent: () => false, extractCompactCommandSegments: () => ({ matched: false, focus: '' }), areComposerSegmentsEqual: () => false, segmentsToPlainText: () => '', toWireSegments: (x) => x, fromWireSegments: (x) => x },"
         "  __mockClient: {"
         "    api: {"
         "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
@@ -6023,6 +6458,494 @@ def run_live_smoke(base_url: str, logger: SuiteLogger) -> None:
     )
 
     run_frontend_hmr_check(logger)
+    run_frontend_draft_persistence_check(logger)
+    run_frontend_send_failure_restore_check(logger)
+    run_frontend_compact_check(logger)
+
+
+def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Composer Draft & Reload Persistence ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "function makeStorage() {"
+        "  const m = new Map();"
+        "  return {"
+        "    get length() { return m.size; },"
+        "    key(i) { return Array.from(m.keys())[i] ?? null; },"
+        "    getItem(k) { return m.has(k) ? m.get(k) : null; },"
+        "    setItem(k, v) { m.set(String(k), String(v)); },"
+        "    removeItem(k) { m.delete(String(k)); },"
+        "    clear() { m.clear(); },"
+        "  };"
+        "}"
+        "const localStorage = makeStorage();"
+        "const sessionStorage = makeStorage();"
+        "function makeWindow() {"
+        "  const listeners = new Map();"
+        "  return {"
+        "    localStorage, sessionStorage,"
+        "    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },"
+        "    removeEventListener(ev, fn) { listeners.get(ev)?.delete(fn); },"
+        "    dispatch(ev) { for (const fn of (listeners.get(ev) ?? [])) fn(); },"
+        "  };"
+        "}"
+        "function makeCtx(win) {"
+        "  const c = vm.createContext({"
+        "    console, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "    window: win, localStorage, sessionStorage,"
+        "    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "    __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "    __mockSegments: {"
+        "      normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "      areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "      extractCompactCommandSegments: () => ({ matched: false, focus: '' }),"
+        "      hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "      segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "      toWireSegments: (x) => x,"
+        "      fromWireSegments: (x) => x,"
+        "    },"
+        "    __mockClient: {"
+        "      api: {"
+        "        listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "        listProjects: async () => [],"
+        "        listChats: async () => [{ id: 'c1', title: 'Existing', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "        listTerminals: async () => [],"
+        "        getChat: async (id) => ({ chat: { id, title: id, status: 'idle', is_side_chat: id === 'sc1', root_chat_id: id === 'sc1' ? 'c1' : null }, messages: [] }),"
+        "        getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [{ id: 'sc1', title: 'Btw', status: 'idle', root_chat_id: 'c1', is_side_chat: true }], messages: [] }),"
+        "        subscribeGlobalEvents: () => new Promise(() => {}),"
+        "      }"
+        "    }"
+        "  });"
+        "  c.globalThis = c;"
+        "  return c;"
+        "}"
+        "const bigText = Array.from({ length: 1200 }, (_, i) => `Line ${i + 1}: persistent prompt payload`).join('\\n');"
+        "const richDraft = [{ type: 'quote', id: 'q1', text: 'quoted snippet' }, { type: 'text', text: bigText }];"
+        "const win1 = makeWindow();"
+        "const ctx1 = makeCtx(win1);"
+        "vm.runInContext(js, ctx1);"
+        "await ctx1.__lastActions.init();"
+        "await ctx1.__lastActions.openRightPanelChatTab('sc1', 'side_chat');"
+        "ctx1.__lastActions.setComposerDraft('c1', richDraft);"
+        "ctx1.__lastActions.setComposerDraft('sc1', [{ type: 'text', text: 'side chat draft' }]);"
+        "ctx1.__lastActions.newChat();"
+        "ctx1.__lastActions.setComposerDraft('', [{ type: 'text', text: bigText }]);"
+        "win1.dispatch('beforeunload');"
+        "const win2 = makeWindow();"
+        "const ctx2 = makeCtx(win2);"
+        "vm.runInContext(js, ctx2);"
+        "const syncSnap = ctx2.__lastUseStore();"
+        "const syncHydratedLines = (syncSnap.composerDraftByChat['']?.[0]?.text ?? '').split('\\n').length;"
+        "const syncC1Quote = syncSnap.composerDraftByChat['c1']?.[0]?.id === 'q1';"
+        "await ctx2.__lastActions.init();"
+        "const afterInit = ctx2.__lastUseStore();"
+        "const stayedOnNewChat = afterInit.activeChatId === null;"
+        "const rightTabSurvived = afterInit.activeRightTabIdByRoot['c1'] === 'sc1';"
+        "const sideDraftSurvived = afterInit.composerDraftByChat['sc1']?.[0]?.text === 'side chat draft';"
+        "ctx2.__lastActions.setComposerDraft('c1', []);"
+        "const clearedImmediately = localStorage.getItem('harness2000.composerDraft:c1') === null;"
+        "console.log(JSON.stringify({"
+        "  syncHydratedLines, syncC1Quote, stayedOnNewChat, rightTabSurvived, sideDraftSurvived, clearedImmediately"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = (
+        res.returncode == 0
+        and parsed.get("syncHydratedLines") == 1200
+        and parsed.get("syncC1Quote") is True
+        and parsed.get("stayedOnNewChat") is True
+        and parsed.get("rightTabSurvived") is True
+        and parsed.get("sideDraftSurvived") is True
+        and parsed.get("clearedImmediately") is True
+    )
+    logger.check(
+        "store.ts persists 1200-line rich drafts, + New Chat landing, and /btw tabs across F5 reload",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
+
+
+def run_concurrent_db_http_stress(base_url: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Concurrent DB Pool HTTP Write/Delete/Read Stress ===")
+    delete_chat_ids: list[str] = []
+    update_chat_ids: list[str] = []
+    for idx in range(17):
+        code, body = http_json(base_url, "POST", "/api/chats", {"title": f"pool-del-{idx}"})
+        if code == 201 and isinstance(body, dict) and body.get("id"):
+            delete_chat_ids.append(body["id"])
+    for idx in range(5):
+        code, body = http_json(base_url, "POST", "/api/chats", {"title": f"pool-upd-{idx}"})
+        if code == 201 and isinstance(body, dict) and body.get("id"):
+            update_chat_ids.append(body["id"])
+
+    setup_ok = len(delete_chat_ids) == 17 and len(update_chat_ids) == 5
+    logger.check(
+        "created 22 chats for concurrent DB pool stress test",
+        setup_ok,
+        f"del={len(delete_chat_ids)} upd={len(update_chat_ids)}",
+    )
+    if not setup_ok:
+        return
+
+    worker_count = 17 + 5 + 6
+    barrier = threading.Barrier(worker_count)
+    errors: list[str] = []
+    err_lock = threading.Lock()
+
+    def record_error(msg: str) -> None:
+        with err_lock:
+            errors.append(msg)
+
+    def delete_worker(cid: str) -> None:
+        try:
+            barrier.wait(timeout=15.0)
+            code, body = http_json(base_url, "DELETE", f"/api/chats/{cid}", timeout=25.0)
+            if code not in (200, 204):
+                record_error(f"DELETE {cid}: status={code} body={body}")
+        except Exception as exc:
+            record_error(f"DELETE {cid}: exc={exc}")
+
+    def write_worker(idx: int, cid: str) -> None:
+        try:
+            barrier.wait(timeout=15.0)
+            for step in range(4):
+                code, body = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{cid}",
+                    {"title": f"pool-upd-{idx}-{step}"},
+                    timeout=25.0,
+                )
+                if code >= 500:
+                    record_error(f"PATCH {cid}: status={code} body={body}")
+            sc_code, sc_body = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{cid}/side-chats",
+                {},
+                timeout=25.0,
+            )
+            if sc_code >= 500:
+                record_error(f"POST side-chat {cid}: status={sc_code} body={sc_body}")
+        except Exception as exc:
+            record_error(f"WRITE {cid}: exc={exc}")
+
+    def read_worker(cid: str) -> None:
+        try:
+            barrier.wait(timeout=15.0)
+            for _ in range(10):
+                code_list, body_list = http_json(base_url, "GET", "/api/chats", timeout=25.0)
+                if code_list >= 500:
+                    record_error(f"GET /api/chats: status={code_list} body={body_list}")
+                code_one, body_one = http_json(base_url, "GET", f"/api/chats/{cid}", timeout=25.0)
+                if code_one >= 500:
+                    record_error(f"GET /api/chats/{cid}: status={code_one} body={body_one}")
+        except Exception as exc:
+            record_error(f"READ {cid}: exc={exc}")
+
+    threads: list[threading.Thread] = []
+    for cid in delete_chat_ids:
+        threads.append(threading.Thread(target=delete_worker, args=(cid,), daemon=True))
+    for idx, cid in enumerate(update_chat_ids):
+        threads.append(threading.Thread(target=write_worker, args=(idx, cid), daemon=True))
+    for idx in range(6):
+        threads.append(threading.Thread(target=read_worker, args=(update_chat_ids[idx % len(update_chat_ids)],), daemon=True))
+
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=40.0)
+
+    alive_threads = sum(1 for t in threads if t.is_alive())
+    for cid in update_chat_ids:
+        http_json(base_url, "DELETE", f"/api/chats/{cid}", timeout=10.0)
+
+    logger.check(
+        "28 concurrent HTTP delete/write/read workers finish with zero 500s or pool timeouts",
+        len(errors) == 0 and alive_threads == 0,
+        f"errors={errors[:5]} alive={alive_threads}",
+    )
+
+
+def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Send Failure & /btw Draft Restore ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "let streamMode = 'fail500';"
+        "let releaseActiveStream = null;"
+        "const ctx = vm.createContext({"
+        "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockSegments: {"
+        "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "    extractCompactCommandSegments: () => ({ matched: false, focus: '' }),"
+        "    hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "    segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "    toWireSegments: (x) => x,"
+        "    fromWireSegments: (x) => x,"
+        "  },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [],"
+        "      listChats: async () => [{ id: 'c1', title: 'Existing', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "      listTerminals: async () => [],"
+        "      getChat: async (id) => ({ chat: { id, title: id, status: 'idle' }, messages: [] }),"
+        "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      subscribeGlobalEvents: () => new Promise(() => {}),"
+        "      sendChatStream: async (_chatId, _req, handlers) => {"
+        "        if (streamMode === 'holdActive') {"
+        "          handlers.onUserSaved({ id: 'm1', chat_id: 'c1', seq: 1, role: 'user', content: 'running', thinking: '', created_at: '2026-01-01T00:00:00Z' }, { runId: 'run-active-1', seq: 1 });"
+        "          await new Promise((resolve) => { releaseActiveStream = resolve; });"
+        "          handlers.onDone({ message: { id: 'm2', chat_id: 'c1', seq: 2, role: 'assistant', content: 'ok', thinking: '', created_at: '2026-01-01T00:00:01Z' } }, { runId: 'run-active-1', seq: 2 });"
+        "          return;"
+        "        }"
+        "        throw new Error('Database error: pool timed out while waiting for an open connection');"
+        "      },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "vm.runInContext(js, ctx);"
+        "await ctx.__lastActions.init();"
+        "const img1 = { id: 'img-1', filename: 'a.png', mimeType: 'image/png', dataBase64: 'AA==', previewUrl: 'data:image/png;base64,AA==' };"
+        "const idleSegs = [{ type: 'text', text: 'idle failed prompt' }];"
+        "ctx.__lastActions.setComposerDraft('c1', idleSegs);"
+        "ctx.__lastActions.addComposerImages('c1', [img1]);"
+        "await ctx.__lastActions.sendMessage('c1', idleSegs, [img1]);"
+        "const afterIdleFail = ctx.__lastUseStore();"
+        "const idleDraftRestored = afterIdleFail.composerDraftByChat['c1']?.[0]?.text === 'idle failed prompt';"
+        "const idleImgRestored = afterIdleFail.composerImagesByChat['c1']?.[0]?.id === 'img-1';"
+        "const idleErrorShown = String(afterIdleFail.error || '').includes('pool timed out');"
+        "const idleStreamCleared = !afterIdleFail.liveStreamsByChat['c1'];"
+        "ctx.__lastActions.setComposerDraft('c1', []);"
+        "ctx.__lastActions.removeComposerImage('c1', 'img-1');"
+        "streamMode = 'holdActive';"
+        "const activeRunPromise = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'base turn' }], []);"
+        "await new Promise((r) => setTimeout(r, 20));"
+        "streamMode = 'fail500';"
+        "const img2 = { id: 'img-2', filename: 'b.png', mimeType: 'image/png', dataBase64: 'BB==', previewUrl: 'data:image/png;base64,BB==' };"
+        "const steerSegs = [{ type: 'text', text: 'steer failed prompt' }];"
+        "await ctx.__lastActions.sendMessage('c1', steerSegs, [img2]);"
+        "const afterSteerFail = ctx.__lastUseStore();"
+        "const steerCleared = (afterSteerFail.queuedSteersByChat['c1']?.length ?? 0) === 0;"
+        "const steerDraftRestored = afterSteerFail.composerDraftByChat['c1']?.[0]?.text === 'steer failed prompt';"
+        "const steerImgRestored = afterSteerFail.composerImagesByChat['c1']?.[0]?.id === 'img-2';"
+        "const steerErrorShown = String(afterSteerFail.error || '').includes('pool timed out');"
+        "const activeStreamKept = Boolean(afterSteerFail.liveStreamsByChat['c1']);"
+        "releaseActiveStream?.();"
+        "await activeRunPromise;"
+        "ctx.__lastActions.setComposerDraft('c1', [{ type: 'text', text: 'already typed' }]);"
+        "ctx.__lastActions.restoreComposerDraftIfEmpty('c1', [{ type: 'text', text: 'should not overwrite' }], [img2]);"
+        "const noOverwrite = ctx.__lastUseStore().composerDraftByChat['c1']?.[0]?.text === 'already typed';"
+        "ctx.__lastActions.setComposerDraft('c1', []);"
+        "ctx.__lastActions.removeComposerImage('c1', 'img-2');"
+        "ctx.__lastActions.restoreComposerDraftIfEmpty('c1', [{ type: 'text', text: '/btw preserved' }], [img2]);"
+        "const afterBtwRestore = ctx.__lastUseStore();"
+        "const btwRestored = afterBtwRestore.composerDraftByChat['c1']?.[0]?.text === '/btw preserved' && afterBtwRestore.composerImagesByChat['c1']?.[0]?.id === 'img-2';"
+        "console.log(JSON.stringify({"
+        "  idleDraftRestored, idleImgRestored, idleErrorShown, idleStreamCleared,"
+        "  steerCleared, steerDraftRestored, steerImgRestored, steerErrorShown, activeStreamKept,"
+        "  noOverwrite, btwRestored"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = res.returncode == 0 and all(
+        parsed.get(k) is True
+        for k in (
+            "idleDraftRestored",
+            "idleImgRestored",
+            "idleErrorShown",
+            "idleStreamCleared",
+            "steerCleared",
+            "steerDraftRestored",
+            "steerImgRestored",
+            "steerErrorShown",
+            "activeStreamKept",
+            "noOverwrite",
+            "btwRestored",
+        )
+    )
+    logger.check(
+        "store.ts restores draft, images, and error banner on HTTP 500 when idle or generating",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
+
+
+def run_frontend_compact_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend /compact Command & Draft Restore ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "let compactMode = 'ok';"
+        "let compactCalls = [];"
+        "let sendStreamCalled = false;"
+        "const ctx = vm.createContext({"
+        "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockSegments: {"
+        "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "    extractCompactCommandSegments: (segs) => {"
+        "      const re = /^\\s*\\/compact(?:[ \\t]+|\\r?\\n|$)/i;"
+        "      const idx = (segs || []).findIndex((s) => s && s.text && s.text.trim().length > 0);"
+        "      if (idx === -1 || segs[idx].type !== 'text' || !re.test(segs[idx].text)) return { matched: false, focus: '' };"
+        "      const parts = [segs[idx].text.replace(re, '')];"
+        "      for (let i = idx + 1; i < segs.length; i += 1) parts.push(segs[i].text);"
+        "      return { matched: true, focus: parts.join(' ').trim() };"
+        "    },"
+        "    hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "    segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "    toWireSegments: (x) => x,"
+        "    fromWireSegments: (x) => x,"
+        "  },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [],"
+        "      listChats: async () => [{ id: 'c1', title: 'Existing', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "      listTerminals: async () => [],"
+        "      getChat: async (id) => ({ chat: { id, title: id, status: 'idle' }, messages: [], compactions: [] }),"
+        "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      subscribeGlobalEvents: () => new Promise(() => {}),"
+        "      sendChatStream: async () => { sendStreamCalled = true; },"
+        "      compactChat: async (chatId, focus, onEvent) => {"
+        "        compactCalls.push({ chatId, focus });"
+        "        if (compactMode === 'failBeforeCompacted') {"
+        "          throw new Error('Cannot compact an empty chat');"
+        "        }"
+        "        onEvent({ event: 'stage', data: { stage: 'compacting', completed: [], elapsed_total_ms: 12 } });"
+        "        onEvent({ event: 'compacted', data: {"
+        "          compaction: {"
+        "            id: 'cmp-1', chat_id: chatId, after_seq: 4, focus,"
+        "            summary: '## 1. User Intent\\n- HANDOFF_OK', tokens_before: 4200, tokens_after: 512,"
+        "            created_at: '2026-01-01T00:00:00Z'"
+        "          },"
+        "          context_tokens: 512, context_window: 256000"
+        "        } });"
+        "        onEvent({ event: 'context_usage', data: { context_tokens: 512, context_window: 256000 } });"
+        "        onEvent({ event: 'done', data: { message: null, stopped: false, title_pending: false } });"
+        "      },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "vm.runInContext(js, ctx);"
+        "await ctx.__lastActions.init();"
+        "const okSegs = [{ type: 'text', text: '/compact keep auth details' }];"
+        "ctx.__lastActions.setComposerDraft('c1', okSegs);"
+        "await ctx.__lastActions.sendMessage('c1', okSegs, []);"
+        "const afterOk = ctx.__lastUseStore();"
+        "const interceptedOk = !sendStreamCalled && compactCalls.length === 1 && compactCalls[0].chatId === 'c1' && compactCalls[0].focus === 'keep auth details';"
+        "const compactionStored = afterOk.compactionsByChat['c1']?.length === 1 && afterOk.compactionsByChat['c1'][0].id === 'cmp-1' && afterOk.compactionsByChat['c1'][0].focus === 'keep auth details';"
+        "const tokensUpdated = afterOk.contextTokensByChat['c1'] === 512;"
+        "const draftClearedOnOk = (afterOk.composerDraftByChat['c1']?.length ?? 0) === 0;"
+        "compactMode = 'failBeforeCompacted';"
+        "const failSegs = [{ type: 'text', text: '/compact precious focus text' }];"
+        "ctx.__lastActions.setComposerDraft('c1', failSegs);"
+        "await ctx.__lastActions.sendMessage('c1', failSegs, []);"
+        "const afterFail = ctx.__lastUseStore();"
+        "const failDraftRestored = afterFail.composerDraftByChat['c1']?.[0]?.text === '/compact precious focus text';"
+        "const failErrorShown = String(afterFail.error || '').includes('Cannot compact an empty chat');"
+        "const failStreamCleared = !afterFail.liveStreamsByChat['c1'];"
+        "console.log(JSON.stringify({"
+        "  interceptedOk, compactionStored, tokensUpdated, draftClearedOnOk,"
+        "  failDraftRestored, failErrorShown, failStreamCleared"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = res.returncode == 0 and all(
+        parsed.get(k) is True
+        for k in (
+            "interceptedOk",
+            "compactionStored",
+            "tokensUpdated",
+            "draftClearedOnOk",
+            "failDraftRestored",
+            "failErrorShown",
+            "failStreamCleared",
+        )
+    )
+    logger.check(
+        "store.ts intercepts /compact in sendMessage, updates compactionsByChat & contextTokensByChat, and restores draft on error",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
 
 
 def main() -> None:

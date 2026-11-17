@@ -119,6 +119,39 @@ export function extractBtwCommandSegments(
   };
 }
 
+export const COMPACT_PREFIX_RE = /^\s*\/compact(?:[ \t]+|\r?\n|$)/i;
+
+export function extractCompactCommandSegments(
+  segments: ReadonlyArray<MessageSegment | ComposerSegment>,
+): { matched: true; focus: string } | { matched: false } {
+  let firstNonEmptyIdx = -1;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.text.trim().length === 0) continue;
+    firstNonEmptyIdx = i;
+    break;
+  }
+
+  if (firstNonEmptyIdx === -1) {
+    return { matched: false };
+  }
+
+  const firstSeg = segments[firstNonEmptyIdx];
+  if (firstSeg.type !== 'text' || !COMPACT_PREFIX_RE.test(firstSeg.text)) {
+    return { matched: false };
+  }
+
+  const parts: string[] = [firstSeg.text.replace(COMPACT_PREFIX_RE, '')];
+  for (let i = firstNonEmptyIdx + 1; i < segments.length; i += 1) {
+    parts.push(segments[i].text);
+  }
+
+  return {
+    matched: true,
+    focus: parts.join(' ').trim(),
+  };
+}
+
 export function getSegmentsLogicalLength(segments: ReadonlyArray<ComposerSegment>): number {
   let len = 0;
   for (const seg of segments) {

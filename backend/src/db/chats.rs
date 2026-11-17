@@ -6,9 +6,10 @@ use uuid::Uuid;
 
 use crate::attachments::{AttachmentStore, PreparedImage};
 use crate::error::AppError;
+use crate::llm::client::estimate_text_tokens;
 use crate::models::{
-    ChatSummary, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel, RewindResponse,
-    TurnBlock, TurnTimings, UpdateChatRequest,
+    ChatSummary, CompactionDto, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel,
+    RewindResponse, TurnBlock, TurnTimings, UpdateChatRequest,
 };
 
 #[derive(sqlx::FromRow)]
@@ -31,12 +32,13 @@ pub(crate) struct ChatRow {
     pub spawned_on_root_seq: Option<i64>,
     pub is_side_chat: i64,
     pub auto_delete_on_finish: i64,
+    pub context_tokens: i64,
     pub created_at: String,
     pub updated_at: String,
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -85,6 +87,37 @@ struct RewindTargetRow {
     segments_json: Option<String>,
 }
 
+#[derive(sqlx::FromRow)]
+struct CompactionRow {
+    id: String,
+    chat_id: String,
+    after_seq: i64,
+    after_block_idx: Option<i64>,
+    focus: String,
+    summary: String,
+    tokens_before: i64,
+    tokens_after: i64,
+    created_at: String,
+}
+
+impl From<CompactionRow> for CompactionDto {
+    fn from(row: CompactionRow) -> Self {
+        Self {
+            id: row.id,
+            chat_id: row.chat_id,
+            after_seq: row.after_seq,
+            after_block_idx: row
+                .after_block_idx
+                .and_then(|idx| usize::try_from(idx).ok()),
+            focus: row.focus,
+            summary: row.summary,
+            tokens_before: row.tokens_before.max(0) as u64,
+            tokens_after: row.tokens_after.max(0) as u64,
+            created_at: row.created_at,
+        }
+    }
+}
+
 impl From<ChatRow> for ChatSummary {
     fn from(row: ChatRow) -> Self {
         let allowed_tools = row
@@ -113,6 +146,7 @@ impl From<ChatRow> for ChatSummary {
             spawned_on_root_seq: row.spawned_on_root_seq,
             is_side_chat: row.is_side_chat != 0,
             auto_delete_on_finish: row.auto_delete_on_finish != 0,
+            context_tokens: row.context_tokens.max(0) as u64,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -291,6 +325,7 @@ pub async fn create_chat(
         ensure_project_exists(pool, pid).await?;
     }
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
         "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, created_at, updated_at)
          VALUES (?, '', ?, ?, ?, ?, 'idle', ?, ?)",
@@ -324,6 +359,7 @@ pub async fn create_chat(
         spawned_on_root_seq: None,
         is_side_chat: false,
         auto_delete_on_finish: false,
+        context_tokens: 0,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -335,6 +371,7 @@ pub async fn update_chat(
     id: &str,
     req: &UpdateChatRequest,
 ) -> Result<ChatSummary, AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut chat = get_chat(pool, id).await?;
 
     if let Some(ref title) = req.title {
@@ -381,6 +418,7 @@ pub async fn update_chat(
 
 /// Sets a chat's generation status (`'idle'` or `'generating'`).
 pub async fn set_chat_status(pool: &SqlitePool, id: &str, status: &str) -> Result<(), AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let result = sqlx::query("UPDATE chats SET status = ? WHERE id = ?")
         .bind(status)
         .bind(id)
@@ -405,6 +443,7 @@ pub async fn set_chat_title_if_empty(
         return Ok(false);
     }
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     let result = sqlx::query("UPDATE chats SET title = ? WHERE id = ? AND TRIM(title) = ''")
         .bind(trimmed)
         .bind(id)
@@ -416,6 +455,7 @@ pub async fn set_chat_title_if_empty(
 
 /// Deletes a chat and its cascaded messages by ID.
 pub async fn delete_chat(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let result = sqlx::query("DELETE FROM chats WHERE id = ?")
         .bind(id)
         .execute(pool)
@@ -426,6 +466,285 @@ pub async fn delete_chat(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
     }
 
     Ok(())
+}
+
+/// Updates the persisted context token estimate on a chat without altering `updated_at`.
+pub async fn update_chat_context_tokens(
+    pool: &SqlitePool,
+    chat_id: &str,
+    context_tokens: u64,
+) -> Result<(), AppError> {
+    let clamped = context_tokens.min(i64::MAX as u64) as i64;
+    let _write_guard = crate::db::acquire_write_guard().await;
+    sqlx::query("UPDATE chats SET context_tokens = ? WHERE id = ?")
+        .bind(clamped)
+        .bind(chat_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Inserts a context compaction checkpoint in a transaction and updates `chats.context_tokens` and `chats.updated_at`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_compaction(
+    pool: &SqlitePool,
+    chat_id: &str,
+    after_seq: i64,
+    after_block_idx: Option<usize>,
+    focus: &str,
+    summary: &str,
+    tokens_before: u64,
+    tokens_after: u64,
+) -> Result<CompactionDto, AppError> {
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let focus_trimmed = focus.trim().to_string();
+    let summary_trimmed = summary.trim().to_string();
+    let block_idx_db = after_block_idx.map(|idx| idx.min(i64::MAX as usize) as i64);
+    let before_db = tokens_before.min(i64::MAX as u64) as i64;
+    let after_db = tokens_after.min(i64::MAX as u64) as i64;
+
+    let _write_guard = crate::db::acquire_write_guard().await;
+    let mut tx = pool.begin().await?;
+
+    let updated = sqlx::query(
+        "UPDATE chats SET context_tokens = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(after_db)
+    .bind(&now)
+    .bind(chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    }
+
+    sqlx::query(
+        "INSERT INTO chat_compactions
+            (id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(chat_id)
+    .bind(after_seq)
+    .bind(block_idx_db)
+    .bind(&focus_trimmed)
+    .bind(&summary_trimmed)
+    .bind(before_db)
+    .bind(after_db)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(CompactionDto {
+        id,
+        chat_id: chat_id.to_string(),
+        after_seq,
+        after_block_idx,
+        focus: focus_trimmed,
+        summary: summary_trimmed,
+        tokens_before,
+        tokens_after,
+        created_at: now,
+    })
+}
+
+/// Lists all compactions for `chat_id` in chronological application order (mid-message block compactions precede full-message compactions at the same `after_seq`).
+pub async fn list_compactions(
+    pool: &SqlitePool,
+    chat_id: &str,
+) -> Result<Vec<CompactionDto>, AppError> {
+    let rows = sqlx::query_as::<_, CompactionRow>(
+        "SELECT id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at
+         FROM chat_compactions
+         WHERE chat_id = ?
+         ORDER BY after_seq ASC, COALESCE(after_block_idx, 2147483647) ASC, created_at ASC, rowid ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows.into_iter().map(CompactionDto::from).collect())
+}
+
+/// Returns the most recent compaction checkpoint for `chat_id`, if any.
+pub async fn get_latest_compaction(
+    pool: &SqlitePool,
+    chat_id: &str,
+) -> Result<Option<CompactionDto>, AppError> {
+    let row = sqlx::query_as::<_, CompactionRow>(
+        "SELECT id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at
+         FROM chat_compactions
+         WHERE chat_id = ?
+         ORDER BY after_seq DESC, COALESCE(after_block_idx, 2147483647) DESC, created_at DESC, rowid DESC
+         LIMIT 1",
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(CompactionDto::from))
+}
+
+fn estimate_turn_block_tokens(block: &TurnBlock) -> u64 {
+    match block {
+        TurnBlock::Thinking { content } | TurnBlock::Content { content } => {
+            estimate_text_tokens(content)
+        }
+        TurnBlock::ToolCall {
+            name,
+            arguments,
+            result,
+            ..
+        } => {
+            let mut sum = estimate_text_tokens(name).saturating_add(estimate_text_tokens(arguments));
+            if let Some(res) = result {
+                sum = sum.saturating_add(estimate_text_tokens(res));
+            }
+            sum.saturating_add(8)
+        }
+    }
+}
+
+fn estimate_message_dto_tokens(msg: &MessageDto) -> u64 {
+    let mut sum = 4_u64;
+    if !msg.blocks.is_empty() {
+        for block in &msg.blocks {
+            sum = sum.saturating_add(estimate_turn_block_tokens(block));
+        }
+    } else {
+        sum = sum
+            .saturating_add(estimate_text_tokens(&msg.thinking))
+            .saturating_add(estimate_text_tokens(&msg.content));
+    }
+    sum = sum.saturating_add((msg.images.len() as u64) * 1_000);
+    sum
+}
+
+const BASE_SYSTEM_AND_TOOLS_TOKENS: u64 = 3_200;
+
+pub(crate) fn estimate_persisted_chat_tokens(
+    messages: &[MessageDto],
+    compactions: &[CompactionDto],
+) -> u64 {
+    estimate_persisted_chat_tokens_with_snapshot(&[], messages, compactions)
+}
+
+pub(crate) fn estimate_persisted_chat_tokens_with_snapshot(
+    snapshot_messages: &[MessageDto],
+    messages: &[MessageDto],
+    compactions: &[CompactionDto],
+) -> u64 {
+    if snapshot_messages.is_empty() && messages.is_empty() && compactions.is_empty() {
+        return 0;
+    }
+
+    if let Some(latest) = compactions.last() {
+        let mut total = if latest.tokens_after > 0 {
+            latest.tokens_after
+        } else {
+            BASE_SYSTEM_AND_TOOLS_TOKENS.saturating_add(estimate_text_tokens(&latest.summary))
+        };
+
+        for msg in messages {
+            if msg.seq < latest.after_seq {
+                continue;
+            }
+            if msg.seq == latest.after_seq {
+                if let Some(after_idx) = latest.after_block_idx {
+                    for block in msg.blocks.iter().skip(after_idx) {
+                        total = total.saturating_add(estimate_turn_block_tokens(block));
+                    }
+                }
+                continue;
+            }
+            total = total.saturating_add(estimate_message_dto_tokens(msg));
+        }
+        return total;
+    }
+
+    let snapshot_tokens = snapshot_messages
+        .iter()
+        .fold(0_u64, |acc, msg| acc.saturating_add(estimate_message_dto_tokens(msg)));
+    let msg_tokens = messages
+        .iter()
+        .fold(0_u64, |acc, msg| acc.saturating_add(estimate_message_dto_tokens(msg)));
+    BASE_SYSTEM_AND_TOOLS_TOKENS
+        .saturating_add(snapshot_tokens)
+        .saturating_add(msg_tokens)
+}
+
+/// Backfills `chats.context_tokens` for any existing non-empty chats (including `/btw` side chats)
+/// whose `context_tokens` is still `0` (e.g. after the `010_context_compact.sql` migration).
+pub async fn backfill_missing_context_tokens(pool: &SqlitePool) -> Result<usize, AppError> {
+    let candidate_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT c.id
+         FROM chats c
+         WHERE c.context_tokens <= 0
+           AND (
+               EXISTS (SELECT 1 FROM messages m WHERE m.chat_id = c.id)
+               OR EXISTS (SELECT 1 FROM chat_compactions cc WHERE cc.chat_id = c.id)
+               OR (
+                   c.snapshot_messages_json IS NOT NULL
+                   AND TRIM(c.snapshot_messages_json) != ''
+                   AND TRIM(c.snapshot_messages_json) != '[]'
+               )
+           )",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    if candidate_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updates: Vec<(String, u64)> = Vec::with_capacity(candidate_ids.len());
+    for chat_id in candidate_ids {
+        let snapshot_messages = get_chat_snapshot_messages(pool, &chat_id)
+            .await
+            .unwrap_or_default();
+        let messages = list_messages(pool, &chat_id).await?;
+        let compactions = list_compactions(pool, &chat_id).await?;
+        let tokens =
+            estimate_persisted_chat_tokens_with_snapshot(&snapshot_messages, &messages, &compactions);
+        if tokens > 0 {
+            updates.push((chat_id, tokens));
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
+    }
+
+    let _write_guard = crate::db::acquire_write_guard().await;
+    let mut tx = pool.begin().await?;
+    let mut updated_count = 0_usize;
+    for (chat_id, tokens) in updates {
+        let clamped = tokens.min(i64::MAX as u64) as i64;
+        let res = sqlx::query(
+            "UPDATE chats SET context_tokens = ? WHERE id = ? AND context_tokens <= 0",
+        )
+        .bind(clamped)
+        .bind(&chat_id)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0 {
+            updated_count += 1;
+        }
+    }
+    tx.commit().await?;
+
+    if updated_count > 0 {
+        tracing::info!(
+            updated_chats = updated_count,
+            "Backfilled missing context_tokens for existing chats"
+        );
+    }
+
+    Ok(updated_count)
 }
 
 /// Lists all messages for a chat ordered by ascending sequence number.
@@ -573,6 +892,7 @@ pub async fn upsert_assistant_checkpoint(
     let now = Utc::now().to_rfc3339();
     let stopped_int: i64 = if stopped { 1 } else { 0 };
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     let updated_chat = sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
@@ -595,6 +915,7 @@ pub async fn upsert_assistant_checkpoint(
 
     let Some(meta) = existing_meta else {
         tx.rollback().await?;
+        drop(_write_guard);
         return insert_assistant_message_with_attachments(
             pool,
             chat_id,
@@ -642,6 +963,15 @@ pub async fn upsert_assistant_checkpoint(
             .bind(msg_id)
             .execute(&mut *tx)
             .await?;
+
+        sqlx::query(
+            "UPDATE chat_compactions SET after_seq = ? WHERE chat_id = ? AND after_seq = ? AND after_block_idx IS NOT NULL",
+        )
+        .bind(final_seq)
+        .bind(chat_id)
+        .bind(meta.seq)
+        .execute(&mut *tx)
+        .await?;
     }
 
     if !new_attachments.is_empty() {
@@ -713,6 +1043,7 @@ pub async fn recover_interrupted_assistant_messages(pool: &SqlitePool) -> Result
     })
     .map_err(|e| AppError::Internal(format!("Failed to serialize recovery timings: {e}")))?;
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
     let count = rows.len();
 
@@ -858,7 +1189,8 @@ async fn insert_message_inner(
     let created_at = Utc::now().to_rfc3339();
     let stopped_int: i64 = if stopped { 1 } else { 0 };
 
-    // Write first so SQLite acquires the WAL write lock via busy_timeout before pinning a snapshot.
+    // Serialize async writers in Tokio before acquiring the SQLite WAL write lock.
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     let updated = sqlx::query("UPDATE chats SET updated_at = ? WHERE id = ?")
@@ -1084,6 +1416,7 @@ pub async fn rewind_messages(
     chat_id: &str,
     message_seq: i64,
 ) -> Result<RewindResponse, AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     let updated = sqlx::query("UPDATE chats SET updated_at = updated_at WHERE id = ?")
@@ -1149,6 +1482,27 @@ pub async fn rewind_messages(
         .execute(&mut *tx)
         .await?;
 
+    sqlx::query("DELETE FROM chat_compactions WHERE chat_id = ? AND after_seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+    let remaining_compaction_rows = sqlx::query_as::<_, CompactionRow>(
+        "SELECT id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at
+         FROM chat_compactions
+         WHERE chat_id = ?
+         ORDER BY after_seq ASC, COALESCE(after_block_idx, 2147483647) ASC, created_at ASC, rowid ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let compactions: Vec<CompactionDto> = remaining_compaction_rows
+        .into_iter()
+        .map(CompactionDto::from)
+        .collect();
+
     let remaining_rows = sqlx::query_as::<_, MessageRow>(
         "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, origin_root_seq, timings_json, stopped, created_at
          FROM messages
@@ -1172,8 +1526,6 @@ pub async fn rewind_messages(
             .await?;
     }
 
-    tx.commit().await?;
-
     let messages = remaining_rows
         .into_iter()
         .map(|row| {
@@ -1182,11 +1534,37 @@ pub async fn rewind_messages(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let raw_snapshot: Option<String> =
+        sqlx::query_scalar("SELECT snapshot_messages_json FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let snapshot_messages = raw_snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Vec<MessageDto>>(s).ok())
+        .unwrap_or_default();
+
+    let context_tokens =
+        estimate_persisted_chat_tokens_with_snapshot(&snapshot_messages, &messages, &compactions);
+    let context_tokens_db = context_tokens.min(i64::MAX as u64) as i64;
+    sqlx::query("UPDATE chats SET context_tokens = ? WHERE id = ?")
+        .bind(context_tokens_db)
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
     Ok(RewindResponse {
         restored_text: target.content,
         restored_segments,
         restored_images: Vec::new(),
         messages,
+        compactions,
+        context_tokens,
     })
 }
 
@@ -1664,5 +2042,259 @@ mod tests {
             }
             other => panic!("expected ToolCall block, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn compactions_order_block_before_full_seq_and_prune_on_rewind() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("create chat");
+
+        let m1 = insert_message(&pool, &chat.id, "user", "", "first prompt", None, false)
+            .await
+            .expect("insert m1");
+        let m2 = insert_message(&pool, &chat.id, "assistant", "", "first answer", None, false)
+            .await
+            .expect("insert m2");
+        let m3 = insert_message(&pool, &chat.id, "user", "", "second prompt", None, false)
+            .await
+            .expect("insert m3");
+        let m4 = insert_message(&pool, &chat.id, "assistant", "", "second answer", None, false)
+            .await
+            .expect("insert m4");
+
+        // Insert post-message compaction at seq 2 first, then a mid-turn block compaction at seq 2 block 1:
+        // list_compactions must order (seq=2, block=Some(1)) BEFORE (seq=2, block=None).
+        let c_full = insert_compaction(
+            &pool,
+            &chat.id,
+            m2.seq,
+            None,
+            "keep architecture",
+            "Summary after full seq 2",
+            50_000,
+            6_000,
+        )
+        .await
+        .expect("insert full seq compaction");
+
+        let c_block = insert_compaction(
+            &pool,
+            &chat.id,
+            m2.seq,
+            Some(1),
+            "",
+            "Summary after block 1 of seq 2",
+            40_000,
+            5_000,
+        )
+        .await
+        .expect("insert block compaction");
+
+        let c_later = insert_compaction(
+            &pool,
+            &chat.id,
+            m4.seq,
+            None,
+            "focus later",
+            "Summary after seq 4",
+            90_000,
+            9_500,
+        )
+        .await
+        .expect("insert later compaction");
+
+        let listed = list_compactions(&pool, &chat.id)
+            .await
+            .expect("list compactions");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, c_block.id);
+        assert_eq!(listed[0].after_block_idx, Some(1));
+        assert_eq!(listed[1].id, c_full.id);
+        assert_eq!(listed[1].after_block_idx, None);
+        assert_eq!(listed[2].id, c_later.id);
+
+        let latest = get_latest_compaction(&pool, &chat.id)
+            .await
+            .expect("get latest compaction")
+            .expect("latest exists");
+        assert_eq!(latest.id, c_later.id);
+
+        let updated_chat = get_chat(&pool, &chat.id).await.expect("get chat");
+        assert_eq!(updated_chat.context_tokens, 9_500);
+
+        // Rewind to m3 (seq 3): m3 & m4 are deleted, c_later (after_seq = 4 >= 3) is deleted,
+        // while c_block and c_full (after_seq = 2 < 3) are preserved!
+        let rewound = rewind_messages(&pool, &chat.id, m3.seq)
+            .await
+            .expect("rewind to m3");
+        assert_eq!(rewound.messages.len(), 2);
+        assert_eq!(rewound.messages[0].id, m1.id);
+        assert_eq!(rewound.messages[1].id, m2.id);
+        assert_eq!(rewound.compactions.len(), 2);
+        assert_eq!(rewound.compactions[0].id, c_block.id);
+        assert_eq!(rewound.compactions[1].id, c_full.id);
+        assert_eq!(rewound.context_tokens, 6_000);
+
+        let chat_after_rewind = get_chat(&pool, &chat.id).await.expect("get chat after rewind");
+        assert_eq!(chat_after_rewind.context_tokens, 6_000);
+    }
+
+    #[tokio::test]
+    async fn assistant_checkpoint_steer_seq_shift_updates_mid_turn_compaction_after_seq() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("create chat");
+
+        let user_msg = insert_message(&pool, &chat.id, "user", "", "start task", None, false)
+            .await
+            .expect("insert user msg");
+        assert_eq!(user_msg.seq, 1);
+
+        let initial_blocks = vec![TurnBlock::ToolCall {
+            id: "call_compact".to_string(),
+            name: "Compact".to_string(),
+            summary: "Compact".to_string(),
+            arguments: "{}".to_string(),
+            extra_content: None,
+            result: Some("Context compacted".to_string()),
+            is_error: false,
+            duration_ms: Some(120),
+            image: None,
+        }];
+        let cp1 = upsert_assistant_checkpoint(
+            &pool,
+            &chat.id,
+            None,
+            "thinking step 1",
+            "",
+            Some(&initial_blocks),
+            &[],
+            None,
+            false,
+        )
+        .await
+        .expect("initial checkpoint");
+        assert_eq!(cp1.seq, 2);
+
+        let mid_comp = insert_compaction(
+            &pool,
+            &chat.id,
+            cp1.seq,
+            Some(1),
+            "focus mid-turn",
+            "Mid-turn handoff summary",
+            45_000,
+            5_200,
+        )
+        .await
+        .expect("insert mid-turn compaction");
+        assert_eq!(mid_comp.after_seq, 2);
+        assert_eq!(mid_comp.after_block_idx, Some(1));
+
+        // Simulate a user steer message arriving before the assistant turn finishes.
+        let steer_msg = insert_message(&pool, &chat.id, "user", "", "steer instruction", None, false)
+            .await
+            .expect("insert steer message");
+        assert_eq!(steer_msg.seq, 3);
+
+        let mut final_blocks = initial_blocks.clone();
+        final_blocks.push(TurnBlock::Content {
+            content: "post-compact answer".to_string(),
+        });
+        let timings = TurnTimings {
+            stages: Vec::new(),
+            total_ms: 500,
+        };
+        let cp_final = upsert_assistant_checkpoint(
+            &pool,
+            &chat.id,
+            Some(&cp1.id),
+            "thinking step 1",
+            "post-compact answer",
+            Some(&final_blocks),
+            &[],
+            Some(&timings),
+            false,
+        )
+        .await
+        .expect("final checkpoint");
+        assert_eq!(cp_final.seq, 4);
+
+        let compactions = list_compactions(&pool, &chat.id)
+            .await
+            .expect("list compactions after shift");
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(compactions[0].id, mid_comp.id);
+        assert_eq!(compactions[0].after_seq, 4);
+        assert_eq!(compactions[0].after_block_idx, Some(1));
+    }
+
+    #[tokio::test]
+    async fn backfill_missing_context_tokens_populates_non_empty_and_side_chats_only() {
+        let pool = setup_test_pool().await;
+
+        let empty_chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create empty chat");
+        let active_chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("create active chat");
+
+        insert_message(&pool, &active_chat.id, "user", "", "hello world", None, false)
+            .await
+            .expect("insert user msg");
+        insert_message(
+            &pool,
+            &active_chat.id,
+            "assistant",
+            "some reasoning",
+            "detailed response text",
+            None,
+            false,
+        )
+        .await
+        .expect("insert assistant msg");
+
+        let side_chat = crate::db::subagents::create_side_chat(
+            &pool,
+            &active_chat.id,
+            &crate::models::CreateSideChatRequest {
+                provider_id: None,
+                model: None,
+                reasoning: None,
+            },
+        )
+        .await
+        .expect("create side chat");
+        assert!(side_chat.context_tokens > BASE_SYSTEM_AND_TOOLS_TOKENS);
+
+        // Simulate legacy rows with context_tokens = 0 after migration.
+        sqlx::query("UPDATE chats SET context_tokens = 0")
+            .execute(&pool)
+            .await
+            .expect("reset context_tokens to 0");
+
+        let updated = backfill_missing_context_tokens(&pool)
+            .await
+            .expect("backfill context_tokens");
+        assert_eq!(updated, 2);
+
+        let empty_after = get_chat(&pool, &empty_chat.id).await.expect("get empty chat");
+        assert_eq!(empty_after.context_tokens, 0);
+
+        let active_after = get_chat(&pool, &active_chat.id).await.expect("get active chat");
+        assert!(active_after.context_tokens > BASE_SYSTEM_AND_TOOLS_TOKENS);
+
+        let side_after = get_chat(&pool, &side_chat.id).await.expect("get side chat");
+        assert_eq!(side_after.context_tokens, active_after.context_tokens);
+
+        // Second run must be a no-op.
+        let updated_again = backfill_missing_context_tokens(&pool)
+            .await
+            .expect("second backfill");
+        assert_eq!(updated_again, 0);
     }
 }

@@ -7,6 +7,9 @@ const DEFAULT_LOG_FILENAME: &str = "AppLogs.txt";
 const DEFAULT_SNAPSHOTS_SUFFIX: &str = "_snapshots";
 const DEFAULT_ATTACHMENTS_SUFFIX: &str = "_attachments";
 const DEFAULT_CONFIG_DIRNAME: &str = "config";
+const DEFAULT_STT_DIRNAME: &str = "stt";
+const DEFAULT_STT_MODELS_DIRNAME: &str = "models";
+const DEFAULT_WHISPER_MODEL_FILENAME: &str = "ggml-large-v3-turbo-q8_0.bin";
 
 const ENV_HOST: &str = "HARNESS_HOST";
 const ENV_PORT: &str = "HARNESS_PORT";
@@ -15,6 +18,10 @@ const ENV_LOG_PATH: &str = "HARNESS_LOG_PATH";
 const ENV_SNAPSHOTS_DIR: &str = "HARNESS_SNAPSHOTS_DIR";
 const ENV_ATTACHMENTS_DIR: &str = "HARNESS_ATTACHMENTS_DIR";
 const ENV_CONFIG_DIR: &str = "HARNESS_CONFIG_DIR";
+const ENV_WHISPER_BIN_DIR: &str = "HARNESS_WHISPER_BIN_DIR";
+const ENV_STT_DIR: &str = "HARNESS_STT_DIR";
+const ENV_WHISPER_MODEL_PATH: &str = "HARNESS_WHISPER_MODEL_PATH";
+const ENV_STT_PRELOAD: &str = "HARNESS_STT_PRELOAD";
 
 /// Runtime configuration loaded from environment variables with workspace defaults.
 #[derive(Debug, Clone)]
@@ -26,6 +33,9 @@ pub struct Config {
     pub snapshots_dir: PathBuf,
     pub attachments_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub whisper_bin_dir: PathBuf,
+    pub whisper_model_path: PathBuf,
+    pub stt_preload: bool,
 }
 
 impl Config {
@@ -58,6 +68,20 @@ impl Config {
         let config_dir = non_empty_env(&lookup, ENV_CONFIG_DIR)
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(DEFAULT_CONFIG_DIRNAME));
+        let whisper_bin_dir = non_empty_env(&lookup, ENV_WHISPER_BIN_DIR)
+            .or_else(|| non_empty_env(&lookup, ENV_STT_DIR))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(DEFAULT_STT_DIRNAME));
+        let whisper_model_path = non_empty_env(&lookup, ENV_WHISPER_MODEL_PATH)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                whisper_bin_dir
+                    .join(DEFAULT_STT_MODELS_DIRNAME)
+                    .join(DEFAULT_WHISPER_MODEL_FILENAME)
+            });
+        let stt_preload = non_empty_env(&lookup, ENV_STT_PRELOAD)
+            .map(|raw| !matches!(raw.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
 
         Self {
             host,
@@ -67,6 +91,9 @@ impl Config {
             snapshots_dir,
             attachments_dir,
             config_dir,
+            whisper_bin_dir,
+            whisper_model_path,
+            stt_preload,
         }
     }
 
@@ -129,6 +156,14 @@ mod tests {
         assert_eq!(cfg.snapshots_dir, root.join("harness2000_snapshots"));
         assert_eq!(cfg.attachments_dir, root.join("harness2000_attachments"));
         assert_eq!(cfg.config_dir, root.join(DEFAULT_CONFIG_DIRNAME));
+        assert_eq!(cfg.whisper_bin_dir, root.join("stt"));
+        assert_eq!(
+            cfg.whisper_model_path,
+            root.join("stt")
+                .join("models")
+                .join("ggml-large-v3-turbo-q8_0.bin")
+        );
+        assert!(cfg.stt_preload);
     }
 
     #[test]
@@ -141,6 +176,9 @@ mod tests {
             (ENV_SNAPSHOTS_DIR, "/tmp/custom_snaps"),
             (ENV_ATTACHMENTS_DIR, "/tmp/custom_attachments"),
             (ENV_CONFIG_DIR, "/tmp/custom_config"),
+            (ENV_WHISPER_BIN_DIR, "/tmp/custom_stt"),
+            (ENV_WHISPER_MODEL_PATH, "/tmp/custom_stt/custom.bin"),
+            (ENV_STT_PRELOAD, "0"),
         ]);
         let cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             env.get(k).map(|v| (*v).to_string())
@@ -153,6 +191,12 @@ mod tests {
         assert_eq!(cfg.snapshots_dir, PathBuf::from("/tmp/custom_snaps"));
         assert_eq!(cfg.attachments_dir, PathBuf::from("/tmp/custom_attachments"));
         assert_eq!(cfg.config_dir, PathBuf::from("/tmp/custom_config"));
+        assert_eq!(cfg.whisper_bin_dir, PathBuf::from("/tmp/custom_stt"));
+        assert_eq!(
+            cfg.whisper_model_path,
+            PathBuf::from("/tmp/custom_stt/custom.bin")
+        );
+        assert!(!cfg.stt_preload);
 
         let bad_port_cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             if k == ENV_PORT {

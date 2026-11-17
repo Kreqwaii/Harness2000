@@ -120,9 +120,33 @@ pub async fn get_chat(
         chat = overlay_status(&state, chat);
     }
 
+    let compactions = db::chats::list_compactions(&state.db, &id).await?;
+
+    if chat.context_tokens == 0
+        && (!messages.is_empty() || !compactions.is_empty() || chat.is_side_chat)
+    {
+        let snapshot_messages = if chat.is_side_chat && compactions.is_empty() {
+            db::chats::get_chat_snapshot_messages(&state.db, &id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let estimated = db::chats::estimate_persisted_chat_tokens_with_snapshot(
+            &snapshot_messages,
+            &messages,
+            &compactions,
+        );
+        if estimated > 0 {
+            chat.context_tokens = estimated;
+            let _ = db::chats::update_chat_context_tokens(&state.db, &id, estimated).await;
+        }
+    }
+
     Ok(Json(ChatDetailResponse {
         chat,
         messages,
+        compactions,
         live_turn,
     }))
 }

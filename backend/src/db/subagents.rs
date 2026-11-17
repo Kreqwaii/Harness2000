@@ -4,9 +4,14 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::db::chats::{get_chat_snapshot_messages, list_messages, ChatRow, CHAT_SELECT_COLUMNS};
+use crate::compaction;
+use crate::db::chats::{
+    get_chat_snapshot_messages, get_latest_compaction, list_messages, ChatRow, CHAT_SELECT_COLUMNS,
+};
 use crate::error::AppError;
-use crate::models::{AgentMessageDto, ChatSummary, CreateSideChatRequest, ReasoningLevel};
+use crate::models::{
+    AgentMessageDto, ChatSummary, CreateSideChatRequest, MessageDto, ReasoningLevel, TurnTimings,
+};
 
 const MAX_AGENT_NAME_CHARS: usize = 36;
 
@@ -150,6 +155,7 @@ pub async fn create_subagent(
     pool: &SqlitePool,
     params: CreateSubagentParams,
 ) -> Result<ChatSummary, AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     // Acquire WAL write lock first against the root chat to serialize concurrent handle allocation.
@@ -275,6 +281,7 @@ pub async fn create_subagent(
         spawned_on_root_seq: params.spawned_on_root_seq,
         is_side_chat: false,
         auto_delete_on_finish: params.auto_delete_on_finish,
+        context_tokens: 0,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -289,12 +296,73 @@ pub async fn create_side_chat(
     let source = crate::db::chats::get_chat(pool, source_chat_id).await?;
     let root_chat_id = root_id_of(&source).to_string();
 
-    let mut full_snapshot = get_chat_snapshot_messages(pool, &source.id).await?;
+    let latest_compaction = get_latest_compaction(pool, &source.id).await?;
     let source_messages = list_messages(pool, &source.id).await?;
-    full_snapshot.extend(source_messages);
+    let full_snapshot = if let Some(comp) = latest_compaction {
+        let mut snap = Vec::with_capacity(2 + source_messages.len());
+        snap.push(MessageDto {
+            id: String::new(),
+            chat_id: source.id.clone(),
+            seq: 0,
+            role: "user".to_string(),
+            thinking: String::new(),
+            content: compaction::format_compacted_handoff_user_message(&comp.summary),
+            segments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            wakeup_source: None,
+            origin_root_seq: None,
+            timings: None,
+            stopped: false,
+            created_at: comp.created_at.clone(),
+        });
+        snap.push(MessageDto {
+            id: String::new(),
+            chat_id: source.id.clone(),
+            seq: 0,
+            role: "assistant".to_string(),
+            thinking: String::new(),
+            content: compaction::COMPACT_HANDOFF_ACK.to_string(),
+            segments: Vec::new(),
+            blocks: Vec::new(),
+            images: Vec::new(),
+            wakeup_source: None,
+            origin_root_seq: None,
+            timings: Some(TurnTimings {
+                stages: Vec::new(),
+                total_ms: 0,
+            }),
+            stopped: false,
+            created_at: comp.created_at.clone(),
+        });
+
+        for msg in source_messages {
+            if msg.seq < comp.after_seq {
+                continue;
+            }
+            if msg.seq == comp.after_seq {
+                if let Some(block_idx) = comp.after_block_idx {
+                    if let Some(sliced) = compaction::slice_message_blocks_from(msg, block_idx) {
+                        snap.push(sliced);
+                    }
+                }
+                continue;
+            }
+            snap.push(msg);
+        }
+        snap
+    } else {
+        let mut snap = get_chat_snapshot_messages(pool, &source.id).await?;
+        snap.extend(source_messages);
+        snap
+    };
     let snapshot_json = serde_json::to_string(&full_snapshot)
         .map_err(|e| AppError::Internal(format!("Failed to serialize side chat snapshot: {e}")))?;
+    let initial_context_tokens =
+        crate::db::chats::estimate_persisted_chat_tokens(&full_snapshot, &[]);
+    let initial_context_tokens_db = initial_context_tokens.min(i64::MAX as u64) as i64;
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     let root_exists = sqlx::query(
@@ -352,8 +420,8 @@ pub async fn create_side_chat(
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, created_at, updated_at)
-         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, NULL, NULL, 1, 0, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, context_tokens, created_at, updated_at)
+         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, NULL, NULL, 1, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&provider_id)
@@ -363,6 +431,7 @@ pub async fn create_side_chat(
     .bind(&root_chat_id)
     .bind(&agent_name)
     .bind(&snapshot_json)
+    .bind(initial_context_tokens_db)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -389,6 +458,7 @@ pub async fn create_side_chat(
         spawned_on_root_seq: None,
         is_side_chat: true,
         auto_delete_on_finish: false,
+        context_tokens: initial_context_tokens,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -773,6 +843,7 @@ pub async fn insert_agent_message(
     let id = Uuid::new_v4().to_string();
     let created_at = Utc::now().to_rfc3339();
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
         "INSERT INTO agent_messages
             (id, root_chat_id, sender_chat_id, sender_name, recipient_chat_id, recipient_name, content, origin_root_seq, created_at)
@@ -917,6 +988,7 @@ pub async fn apply_swarm_rewind_records(
     target_root_seq: i64,
     plan: &SwarmRewindPlan,
 ) -> Result<(), AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     sqlx::query("DELETE FROM agent_messages WHERE root_chat_id = ? AND origin_root_seq >= ?")
@@ -1284,5 +1356,334 @@ mod tests {
             .await
             .expect("resolve other root by short id");
         assert_eq!(resolved_other.id, other_root.id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_subagent_deletes_checkpoints_spawns_and_reads_never_time_out() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        use crate::db::chats::{delete_chat, get_chat, upsert_assistant_checkpoint};
+
+        let root_dir = std::env::temp_dir().join(format!("h2k_pool_stress_{}", Uuid::new_v4()));
+        let db_path = root_dir.join("pool_stress.db");
+        let pool = crate::db::init_pool(&db_path)
+            .await
+            .expect("init file-backed wal pool");
+
+        let root_chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create root chat");
+
+        // Seed 17 subagents with messages and agent_messages edges to exercise ON DELETE CASCADE + indexes.
+        let mut sub_ids_to_delete = Vec::with_capacity(17);
+        for idx in 0..17 {
+            let sub = create_subagent(
+                &pool,
+                CreateSubagentParams {
+                    root_chat_id: root_chat.id.clone(),
+                    parent_chat_id: root_chat.id.clone(),
+                    requested_name: Some(format!("worker-{idx}")),
+                    agent_role: "stress worker".to_string(),
+                    provider_id: None,
+                    model: "gpt-5".to_string(),
+                    reasoning: ReasoningLevel::Off,
+                    project_id: None,
+                    read_only: false,
+                    can_spawn: false,
+                    include_rules: false,
+                    allowed_tools: None,
+                    spawned_on_root_seq: Some(1),
+                    auto_delete_on_finish: false,
+                },
+            )
+            .await
+            .expect("seed subagent to delete");
+
+            insert_message_with_origin(
+                &pool,
+                &sub.id,
+                "user",
+                "",
+                "task",
+                None,
+                Some("agent:main"),
+                Some(1),
+                None,
+                false,
+            )
+            .await
+            .expect("seed subagent message");
+
+            insert_agent_message(
+                &pool,
+                &root_chat.id,
+                &root_chat.id,
+                "main",
+                &sub.id,
+                sub.agent_name.as_deref().unwrap_or("worker"),
+                "ping",
+                Some(1),
+            )
+            .await
+            .expect("seed incoming agent_message");
+
+            insert_agent_message(
+                &pool,
+                &root_chat.id,
+                &sub.id,
+                sub.agent_name.as_deref().unwrap_or("worker"),
+                &root_chat.id,
+                "main",
+                "pong",
+                Some(1),
+            )
+            .await
+            .expect("seed outgoing agent_message");
+
+            sub_ids_to_delete.push(sub.id);
+        }
+
+        // Seed 4 chats for concurrent upsert_assistant_checkpoint loops (including missing-ID fallback).
+        let mut checkpoint_chat_ids = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let c = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+                .await
+                .expect("seed checkpoint chat");
+            checkpoint_chat_ids.push(c.id);
+        }
+
+        // 17 delete_chat + 4 checkpoint writers + 4 create_subagent + 6 concurrent readers = 31 tasks.
+        let total_tasks = sub_ids_to_delete.len() + checkpoint_chat_ids.len() + 4 + 6;
+        let barrier = Arc::new(Barrier::new(total_tasks));
+        let mut handles = Vec::with_capacity(total_tasks);
+
+        for sub_id in sub_ids_to_delete {
+            let pool_c = pool.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier_c.wait().await;
+                delete_chat(&pool_c, &sub_id)
+                    .await
+                    .expect("concurrent delete_chat must succeed without pool timeout or SQLITE_BUSY");
+            }));
+        }
+
+        for (writer_idx, chat_id) in checkpoint_chat_ids.into_iter().enumerate() {
+            let pool_c = pool.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier_c.wait().await;
+                // First call passes a non-existent ID to verify drop(_write_guard) avoids self-deadlock.
+                let mut msg = upsert_assistant_checkpoint(
+                    &pool_c,
+                    &chat_id,
+                    Some("missing-checkpoint-id"),
+                    "think-0",
+                    "content-0",
+                    None,
+                    &[],
+                    None,
+                    false,
+                )
+                .await
+                .expect("fallback insert checkpoint must not deadlock or time out");
+
+                for step in 1..=8 {
+                    msg = upsert_assistant_checkpoint(
+                        &pool_c,
+                        &chat_id,
+                        Some(&msg.id),
+                        "think",
+                        &format!("writer-{writer_idx}-step-{step}"),
+                        None,
+                        &[],
+                        None,
+                        step == 8,
+                    )
+                    .await
+                    .expect("concurrent upsert_assistant_checkpoint must succeed");
+                }
+            }));
+        }
+
+        for spawner_idx in 0..4 {
+            let pool_c = pool.clone();
+            let root_id = root_chat.id.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier_c.wait().await;
+                for iter in 0..4 {
+                    let sub = create_subagent(
+                        &pool_c,
+                        CreateSubagentParams {
+                            root_chat_id: root_id.clone(),
+                            parent_chat_id: root_id.clone(),
+                            requested_name: Some(format!("spawner-{spawner_idx}-{iter}")),
+                            agent_role: "dynamic".to_string(),
+                            provider_id: None,
+                            model: "gpt-5".to_string(),
+                            reasoning: ReasoningLevel::Off,
+                            project_id: None,
+                            read_only: true,
+                            can_spawn: false,
+                            include_rules: false,
+                            allowed_tools: None,
+                            spawned_on_root_seq: Some(1),
+                            auto_delete_on_finish: false,
+                        },
+                    )
+                    .await
+                    .expect("concurrent create_subagent must succeed");
+
+                    insert_agent_message(
+                        &pool_c,
+                        &root_id,
+                        &root_id,
+                        "main",
+                        &sub.id,
+                        sub.agent_name.as_deref().unwrap_or("dynamic"),
+                        "spawned",
+                        Some(1),
+                    )
+                    .await
+                    .expect("concurrent insert_agent_message must succeed");
+                }
+            }));
+        }
+
+        for _ in 0..6 {
+            let pool_c = pool.clone();
+            let root_id = root_chat.id.clone();
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier_c.wait().await;
+                for _ in 0..15 {
+                    let chat = get_chat(&pool_c, &root_id)
+                        .await
+                        .expect("concurrent get_chat must succeed");
+                    assert_eq!(chat.id, root_id);
+                    let _msgs = list_messages(&pool_c, &root_id)
+                        .await
+                        .expect("concurrent list_messages must succeed");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("concurrent db task panicked");
+        }
+
+        let remaining = list_swarm_subagents(&pool, &root_chat.id)
+            .await
+            .expect("list remaining subagents");
+        assert_eq!(remaining.len(), 16);
+
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn create_side_chat_uses_latest_compaction_instead_of_pre_compaction_history() {
+        use crate::db::chats::{insert_compaction, upsert_assistant_checkpoint};
+        use crate::models::TurnBlock;
+
+        let pool = setup_test_pool().await;
+        let root = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("root");
+
+        insert_message_with_origin(
+            &pool,
+            &root.id,
+            "user",
+            "",
+            "Old bloat turn 1",
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let blocks = vec![
+            TurnBlock::Content {
+                content: "Pre-compact output".to_string(),
+            },
+            TurnBlock::ToolCall {
+                id: "call-compact".to_string(),
+                name: "Compact".to_string(),
+                summary: "Compact".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+                result: Some("Compacted".to_string()),
+                is_error: false,
+                duration_ms: Some(10),
+                image: None,
+            },
+            TurnBlock::Content {
+                content: "Post-compact output".to_string(),
+            },
+        ];
+        let m2 = upsert_assistant_checkpoint(
+            &pool,
+            &root.id,
+            None,
+            "",
+            "Pre-compact output\n\nPost-compact output",
+            Some(&blocks),
+            &[],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        insert_compaction(
+            &pool,
+            &root.id,
+            m2.seq,
+            Some(2),
+            "",
+            "## 1. Mission, Persona & Explicit User Rules\nKeep clean state.",
+            80_000,
+            6_000,
+        )
+        .await
+        .unwrap();
+
+        insert_message_with_origin(
+            &pool,
+            &root.id,
+            "user",
+            "",
+            "Follow-up after compact",
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let btw = create_side_chat(&pool, &root.id, &CreateSideChatRequest::default())
+            .await
+            .expect("create btw from compacted chat");
+
+        let snap = get_chat_snapshot_messages(&pool, &btw.id).await.unwrap();
+        assert_eq!(snap.len(), 4);
+        assert_eq!(snap[0].role, "user");
+        assert!(snap[0].content.contains("<context_compacted>"));
+        assert!(snap[0].content.contains("Keep clean state."));
+        assert_eq!(snap[1].role, "assistant");
+        assert_eq!(snap[1].content, compaction::COMPACT_HANDOFF_ACK);
+        assert_eq!(snap[2].role, "assistant");
+        assert_eq!(snap[2].content, "Post-compact output");
+        assert_eq!(snap[2].blocks.len(), 1);
+        assert_eq!(snap[3].role, "user");
+        assert_eq!(snap[3].content, "Follow-up after compact");
     }
 }

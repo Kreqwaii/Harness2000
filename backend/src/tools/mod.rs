@@ -16,13 +16,16 @@ use tokio::sync::watch;
 use crate::{
     attachments::AttachmentStore,
     db::subagents::agent_handle_of,
-    models::{ChatSummary, ProviderDto},
+    models::{ChatSummary, ProviderDto, CONTEXT_WINDOW_LIMIT_TOKENS},
     snapshots::SnapshotManager,
     state::AppState,
 };
 use images::ToolImageAttachment;
 use job_object::{resolve_tool_path, strip_verbatim_prefix};
 use terminal::TerminalManager;
+
+pub const COMPACT_TOOL_NAME: &str = "Compact";
+pub const COMPACT_SOFT_WARNING_TOKENS: u64 = 200_000;
 
 const SUMMARY_MAX_CHARS: usize = 90;
 
@@ -575,6 +578,19 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 "required": ["target"]
             }),
         ),
+        tool_schema(
+            COMPACT_TOOL_NAME,
+            "Compact the current session history into a dense Self-Handoff document and reset the active context window (256,000-token limit). Call this tool: (1) right after completing a major task or milestone to start the next phase with a clean window, OR (2) when <context_window> approaches 256,000 tokens — choosing a clean logical pause between subtasks or after digesting large files/logs rather than mid-edit on a single file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "description": "Optional high-priority instructions on what specific details, files, findings, or next-step plans must receive extra focus in the self-handoff."
+                    }
+                }
+            }),
+        ),
     ]
 }
 
@@ -747,6 +763,7 @@ pub fn build_agent_system_prompt(
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
+         - Context window (256,000 tokens): live token usage is shown in `<context_window>` (and inline `[context_window: ...]` meters during multi-step tool loops). Proactively call `Compact` after completing a major task/milestone or whenever `<context_window>` approaches `256,000` tokens, picking a natural logical pause between subtasks rather than mid-edit.\n\
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
@@ -907,6 +924,52 @@ pub fn format_active_agents_tail(ctx: &AgentPromptContext<'_>) -> Option<String>
     Some(out)
 }
 
+fn format_tokens_grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats a transient `<context_window>` tail block reporting current token usage against the 256,000-token limit.
+pub fn format_context_window_tail(context_tokens: u64) -> String {
+    let pct = (context_tokens as f64 / CONTEXT_WINDOW_LIMIT_TOKENS as f64) * 100.0;
+    let used = format_tokens_grouped(context_tokens);
+    let limit = format_tokens_grouped(CONTEXT_WINDOW_LIMIT_TOKENS);
+
+    if context_tokens >= COMPACT_SOFT_WARNING_TOKENS {
+        format!(
+            "<context_window>\nCurrent context window: {used} / {limit} tokens ({pct:.1}%). Context usage is approaching the {limit}-token limit — choose a convenient logical boundary soon and call `{COMPACT_TOOL_NAME}` to reset your window via self-handoff.\n</context_window>"
+        )
+    } else {
+        format!(
+            "<context_window>\nCurrent context window: {used} / {limit} tokens ({pct:.1}%).\n</context_window>"
+        )
+    }
+}
+
+/// Formats a compact single-line `[context_window: ...]` meter for appending to the latest tool result
+/// inside a multi-step agent turn without mutating earlier messages or invalidating prefix caches.
+pub fn format_inline_context_meter(context_tokens: u64) -> String {
+    let pct = (context_tokens as f64 / CONTEXT_WINDOW_LIMIT_TOKENS as f64) * 100.0;
+    let used = format_tokens_grouped(context_tokens);
+    let limit = format_tokens_grouped(CONTEXT_WINDOW_LIMIT_TOKENS);
+
+    if context_tokens >= COMPACT_SOFT_WARNING_TOKENS {
+        format!(
+            "[context_window: {used} / {limit} tokens ({pct:.1}%) — high usage, call {COMPACT_TOOL_NAME} at next clean pause]"
+        )
+    } else {
+        format!("[context_window: {used} / {limit} tokens ({pct:.1}%)]")
+    }
+}
+
 fn format_display_path(cwd: &Path, raw_path: &str) -> String {
     let resolved = resolve_tool_path(cwd, raw_path);
     let clean_resolved = strip_verbatim_prefix(&resolved);
@@ -1051,6 +1114,17 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 return String::new();
             };
             truncate_chars(question, SUMMARY_MAX_CHARS)
+        }
+        COMPACT_TOOL_NAME => {
+            let Some(focus) = args
+                .get("focus")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+            else {
+                return "compact context".to_string();
+            };
+            truncate_chars(&focus, SUMMARY_MAX_CHARS)
         }
         "Spawn_Subagent" => {
             let handle = args
@@ -1301,6 +1375,27 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             },
             None => ("Choice registry state is unavailable".to_string(), true),
         },
+        COMPACT_TOOL_NAME => {
+            if let Some(raw_focus) = args.get("focus") {
+                if !raw_focus.is_null() && !raw_focus.is_string() {
+                    (
+                        "Optional parameter 'focus' for tool 'Compact' must be a string"
+                            .to_string(),
+                        true,
+                    )
+                } else {
+                    (
+                        "Context compaction is handled directly by the active chat stream loop and cannot run standalone".to_string(),
+                        true,
+                    )
+                }
+            } else {
+                (
+                    "Context compaction is handled directly by the active chat stream loop and cannot run standalone".to_string(),
+                    true,
+                )
+            }
+        }
         "Spawn_Subagent" => match ctx.state {
             Some(app_state) => match subagents::exec_spawn_subagent(
                 app_state,
@@ -1455,7 +1550,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 19);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1482,6 +1577,7 @@ mod tests {
                 "Read_Agent_Chat",
                 "Stop_Subagent",
                 "Delete_Subagent",
+                "Compact",
             ]
         );
 
@@ -1545,6 +1641,11 @@ mod tests {
         assert_eq!(defs[15]["function"]["parameters"]["required"], json!(["target"]));
         assert_eq!(defs[16]["function"]["parameters"]["required"], json!(["target"]));
         assert_eq!(defs[17]["function"]["parameters"]["required"], json!(["target"]));
+        assert!(defs[18]["function"]["parameters"].get("required").is_none());
+        assert_eq!(
+            defs[18]["function"]["parameters"]["properties"]["focus"]["type"],
+            json!("string")
+        );
     }
 
     #[test]
@@ -1574,6 +1675,7 @@ mod tests {
             spawned_on_root_seq: Some(1),
             is_side_chat: false,
             auto_delete_on_finish: false,
+            context_tokens: 0,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1599,13 +1701,35 @@ mod tests {
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Move_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Delete_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Ask_Choice"));
+        assert!(!is_tool_permitted_for_chat(Some(&restricted), "Compact"));
         assert!(!is_tool_permitted_for_chat(
             Some(&restricted),
             "mcp__github__list_issues"
         ));
 
+        let mut restricted_with_compact = restricted.clone();
+        restricted_with_compact.allowed_tools =
+            Some(vec!["Read_File".to_string(), "Compact".to_string()]);
+        assert!(is_tool_permitted_for_chat(
+            Some(&restricted_with_compact),
+            "Compact"
+        ));
+
+        let mut read_only_worker =
+            make_test_chat("sub-ro", Some("root-1"), Some("ro-scout"), false, "idle");
+        read_only_worker.read_only = true;
+        read_only_worker.can_spawn = false;
+        assert!(is_tool_permitted_for_chat(Some(&read_only_worker), "Compact"));
+
+        let mut side_chat =
+            make_test_chat("side-1", Some("root-1"), Some("btw-1"), true, "idle");
+        side_chat.is_side_chat = true;
+        assert!(is_tool_permitted_for_chat(Some(&side_chat), "Compact"));
+        assert!(!is_tool_permitted_for_chat(Some(&side_chat), "Ask_Choice"));
+
         let root_chat = make_test_chat("root-1", None, None, true, "idle");
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Ask_Choice"));
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Compact"));
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Move_File"));
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Delete_File"));
         assert!(is_tool_permitted_for_chat(
@@ -1710,6 +1834,18 @@ mod tests {
             ),
             "-> @main: Found root cause in parser"
         );
+        assert_eq!(
+            summarize_tool_call("Compact", r#"{}"#, &cwd),
+            "compact context"
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "Compact",
+                r#"{"focus":"  preserve   SSE   compaction\nevents  "}"#,
+                &cwd
+            ),
+            "preserve SSE compaction events"
+        );
         assert_eq!(summarize_tool_call("Read_File", "{invalid", &cwd), "");
     }
 
@@ -1739,9 +1875,11 @@ mod tests {
             "Spawn_Subagent",
             "Send_Agent_Message",
             "List_Agents",
+            "Compact",
         ] {
             assert!(with_project.contains(name));
         }
+        assert!(with_project.contains("<context_window>"));
 
         let without_project = build_system_prompt(None, None, &cwd);
         assert!(without_project.contains("Default working directory"));
@@ -1853,9 +1991,35 @@ mod tests {
             spawned_on_root_seq: parent_chat_id.map(|_| 1),
             is_side_chat: false,
             auto_delete_on_finish: false,
+            context_tokens: 0,
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn context_window_formatters_render_percentages_and_high_usage_nudges() {
+        let normal_tail = format_context_window_tail(84_200);
+        assert_eq!(
+            normal_tail,
+            "<context_window>\nCurrent context window: 84,200 / 256,000 tokens (32.9%).\n</context_window>"
+        );
+        assert_eq!(
+            format_inline_context_meter(84_200),
+            "[context_window: 84,200 / 256,000 tokens (32.9%)]"
+        );
+
+        let high_tail = format_context_window_tail(210_000);
+        assert!(high_tail.starts_with(
+            "<context_window>\nCurrent context window: 210,000 / 256,000 tokens (82.0%)."
+        ));
+        assert!(high_tail.contains("Compact"));
+        assert!(high_tail.ends_with("</context_window>"));
+
+        let high_inline = format_inline_context_meter(210_000);
+        assert!(high_inline.starts_with("[context_window: 210,000 / 256,000 tokens (82.0%)"));
+        assert!(high_inline.contains("Compact"));
+        assert!(high_inline.ends_with(']'));
     }
 
     #[test]

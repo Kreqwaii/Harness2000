@@ -9,11 +9,19 @@ pub struct ToolCallDelta {
     pub extra_content: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StreamDelta {
     pub thinking: Option<String>,
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
+    pub usage: Option<TokenUsage>,
 }
 
 /// Byte-buffered SSE frame extractor that preserves multi-byte UTF-8 sequences across chunk boundaries.
@@ -121,12 +129,20 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
         return Err(msg);
     }
 
+    let usage = value
+        .get("usage")
+        .filter(|v| v.is_object())
+        .and_then(extract_token_usage);
+
     let Some(choice) = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
     else {
-        return Ok(Some(StreamDelta::default()));
+        return Ok(Some(StreamDelta {
+            usage,
+            ..Default::default()
+        }));
     };
 
     let delta_obj = choice.get("delta");
@@ -141,7 +157,42 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
         }
     }
 
+    result.usage = usage;
+
     Ok(Some(result))
+}
+
+fn extract_token_usage(usage_obj: &Value) -> Option<TokenUsage> {
+    let prompt_tokens = usage_obj
+        .get("prompt_tokens")
+        .or_else(|| usage_obj.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = usage_obj
+        .get("completion_tokens")
+        .or_else(|| usage_obj.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_total = usage_obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let sum = prompt_tokens.saturating_add(completion_tokens);
+    let total_tokens = if raw_total == 0 && sum > 0 {
+        sum
+    } else {
+        raw_total
+    };
+
+    if prompt_tokens == 0 && completion_tokens == 0 && total_tokens == 0 {
+        return None;
+    }
+
+    Some(TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
 }
 
 fn extract_delta_fields(obj: &Value) -> StreamDelta {
@@ -180,10 +231,11 @@ fn extract_delta_fields(obj: &Value) -> StreamDelta {
                 .collect()
         })
         .unwrap_or_default();
-    StreamDelta {
+        StreamDelta {
         thinking,
         content,
         tool_calls,
+        usage: None,
     }
 }
 
@@ -297,6 +349,20 @@ mod tests {
         assert_eq!(
             d2.tool_calls[1].arguments_delta.as_deref(),
             Some("{\"command\":\"pwd\"}")
+        );
+    }
+
+    #[test]
+    fn usage_extracted_on_empty_choices_and_computes_fallback_total() {
+        let final_chunk = r#"{"choices":[],"usage":{"prompt_tokens":4200,"completion_tokens":350,"total_tokens":0}}"#;
+        let delta = parse_openai_chunk(final_chunk).unwrap().unwrap();
+        assert_eq!(
+            delta.usage,
+            Some(TokenUsage {
+                prompt_tokens: 4200,
+                completion_tokens: 350,
+                total_tokens: 4550,
+            })
         );
     }
 }

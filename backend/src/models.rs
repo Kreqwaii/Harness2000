@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// Default context window limit in tokens for context usage and auto-compaction calculations.
+pub const CONTEXT_WINDOW_LIMIT_TOKENS: u64 = 256_000;
+
 /// Reasoning effort level persisted on chats and forwarded to OpenAI-compatible backends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +56,8 @@ pub enum StageName {
     Thinking,
     RunningTool,
     Streaming,
+    #[serde(rename = "compacting")]
+    Compacting,
 }
 
 impl StageName {
@@ -65,6 +70,7 @@ impl StageName {
             Self::Thinking => "Thinking",
             Self::RunningTool => "Running tool",
             Self::Streaming => "Streaming",
+            Self::Compacting => "Compacting",
         }
     }
 }
@@ -258,6 +264,8 @@ pub struct ChatSummary {
     pub is_side_chat: bool,
     #[serde(default)]
     pub auto_delete_on_finish: bool,
+    #[serde(default)]
+    pub context_tokens: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -271,6 +279,11 @@ impl ChatSummary {
     /// Returns a compact 8-character identifier prefix for cross-chat agent addressing.
     pub fn short_id(&self) -> &str {
         &self.id[..self.id.len().min(8)]
+    }
+
+    /// Returns the configured context window limit in tokens for this chat.
+    pub fn context_window(&self) -> u64 {
+        CONTEXT_WINDOW_LIMIT_TOKENS
     }
 }
 
@@ -549,11 +562,51 @@ pub struct MessageDto {
     pub created_at: String,
 }
 
-/// Full chat response combining chat metadata, ordered messages, and any live active turn snapshot.
+/// Persisted context compaction checkpoint summarizing earlier history up to a message or tool block boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionDto {
+    pub id: String,
+    pub chat_id: String,
+    pub after_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_block_idx: Option<usize>,
+    #[serde(default)]
+    pub focus: String,
+    pub summary: String,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub created_at: String,
+}
+
+/// Request payload for manually compacting a chat's context with optional preservation focus instructions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactChatRequest {
+    #[serde(default)]
+    pub focus: String,
+}
+
+/// SSE payload reporting updated context token consumption against the active context window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SseContextUsagePayload {
+    pub context_tokens: u64,
+    pub context_window: u64,
+}
+
+/// SSE payload emitted when a manual or automatic context compaction completes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SseCompactedPayload {
+    pub compaction: CompactionDto,
+    pub context_tokens: u64,
+    pub context_window: u64,
+}
+
+/// Full chat response combining chat metadata, ordered messages, compactions, and any live active turn snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatDetailResponse {
     pub chat: ChatSummary,
     pub messages: Vec<MessageDto>,
+    #[serde(default)]
+    pub compactions: Vec<CompactionDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_turn: Option<LiveTurnSnapshot>,
 }
@@ -602,7 +655,7 @@ pub struct RestoredImageDto {
     pub data_base64: String,
 }
 
-/// Response returned after rewinding a chat, including restored prompt text, images, and remaining messages.
+/// Response returned after rewinding a chat, including restored prompt text, images, remaining messages, and compactions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindResponse {
     pub restored_text: String,
@@ -611,6 +664,10 @@ pub struct RewindResponse {
     #[serde(default)]
     pub restored_images: Vec<RestoredImageDto>,
     pub messages: Vec<MessageDto>,
+    #[serde(default)]
+    pub compactions: Vec<CompactionDto>,
+    #[serde(default)]
+    pub context_tokens: u64,
 }
 
 /// Lifecycle state of a managed background terminal session.
@@ -713,6 +770,7 @@ mod tests {
         assert_eq!(StageName::Thinking.label(), "Thinking");
         assert_eq!(StageName::RunningTool.label(), "Running tool");
         assert_eq!(StageName::Streaming.label(), "Streaming");
+        assert_eq!(StageName::Compacting.label(), "Compacting");
 
         let json = serde_json::to_string(&StageName::BuildingPrompt).expect("serialize stage");
         assert_eq!(json, "\"building_prompt\"");
@@ -720,6 +778,10 @@ mod tests {
         let running_tool_json =
             serde_json::to_string(&StageName::RunningTool).expect("serialize running_tool stage");
         assert_eq!(running_tool_json, "\"running_tool\"");
+
+        let compacting_json =
+            serde_json::to_string(&StageName::Compacting).expect("serialize compacting stage");
+        assert_eq!(compacting_json, "\"compacting\"");
     }
 
     #[test]

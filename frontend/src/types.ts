@@ -1,12 +1,27 @@
+export const CONTEXT_WINDOW_LIMIT_TOKENS = 256_000;
+
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high';
 
 export type StageName =
   | 'building_prompt'
   | 'sending_request'
   | 'waiting_response'
+  | 'compacting'
   | 'thinking'
   | 'running_tool'
   | 'streaming';
+
+export interface Compaction {
+  id: string;
+  chat_id: string;
+  after_seq: number;
+  after_block_idx?: number | null;
+  focus?: string;
+  summary: string;
+  tokens_before: number;
+  tokens_after: number;
+  created_at: string;
+}
 
 export interface StageTiming {
   stage: StageName;
@@ -82,6 +97,7 @@ export interface ChatSummary {
   spawned_on_root_seq?: number | null;
   is_side_chat?: boolean;
   auto_delete_on_finish?: boolean;
+  context_tokens?: number;
   created_at: string;
   updated_at: string;
 }
@@ -211,6 +227,7 @@ export interface LiveTurnSnapshot {
 export interface ChatDetailResponse {
   chat: ChatSummary;
   messages: Message[];
+  compactions?: Compaction[];
   live_turn?: LiveTurnSnapshot | null;
 }
 
@@ -228,6 +245,8 @@ export interface RewindResponse {
   restored_segments?: MessageSegment[];
   restored_images?: RestoredImage[];
   messages: Message[];
+  compactions?: Compaction[];
+  context_tokens?: number;
 }
 
 export type TerminalStatus = 'running' | 'exited' | 'killed';
@@ -308,6 +327,17 @@ export interface SseTitleUpdatedPayload {
   title: string;
 }
 
+export interface SseContextUsagePayload {
+  context_tokens: number;
+  context_window: number;
+}
+
+export interface SseCompactedPayload {
+  compaction: Compaction;
+  context_tokens: number;
+  context_window: number;
+}
+
 export interface SseDonePayload {
   message: Message | null;
   timings: TurnTimings;
@@ -343,6 +373,8 @@ export type SseEvent =
   | { event: 'tool_call_start'; data: SseToolCallStartPayload }
   | { event: 'tool_call_result'; data: SseToolCallResultPayload }
   | { event: 'title_updated'; data: SseTitleUpdatedPayload }
+  | { event: 'context_usage'; data: SseContextUsagePayload }
+  | { event: 'compacted'; data: SseCompactedPayload }
   | { event: 'done'; data: SseDonePayload }
   | { event: 'error'; data: SseErrorPayload };
 
@@ -384,4 +416,26 @@ export interface SaveMcpServerInput {
   cwd: string;
   url: string;
   headers: Record<string, string>;
+}
+
+export interface SttStatusResponse {
+  available: boolean;
+  model_loaded: boolean;
+  recording: boolean;
+  recording_ms: number;
+  error?: string | null;
+}
+
+export interface SttStartResponse {
+  recording: boolean;
+}
+
+export interface SttStopResponse {
+  text: string;
+  duration_ms: number;
+  rms: number;
+}
+
+export interface SttCancelResponse {
+  cancelled: boolean;
 }

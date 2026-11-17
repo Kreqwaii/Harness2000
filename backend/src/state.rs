@@ -197,6 +197,7 @@ pub struct AppState {
     pub attachments: AttachmentStore,
     pub choices: ChoiceRegistry,
     pub mcp: McpManager,
+    pub stt: crate::stt::SttService,
     pub config_dir: PathBuf,
 }
 
@@ -252,7 +253,14 @@ impl AppState {
         });
 
         let snapshots = SnapshotManager::new(db.clone(), snapshots_dir);
+        let attachments_for_stt = attachments_dir.clone();
         let attachments = AttachmentStore::new(db.clone(), attachments_dir);
+        let default_cfg = crate::config::Config::load();
+        let stt = crate::stt::SttService::new(
+            default_cfg.whisper_bin_dir,
+            default_cfg.whisper_model_path,
+            attachments_for_stt,
+        );
 
         let exit_snapshots = snapshots.clone();
         let on_exit: ExitCallback = Arc::new(move |chat_id, turn_seq| {
@@ -287,11 +295,18 @@ impl AppState {
             attachments,
             choices,
             mcp,
+            stt,
             config_dir,
         };
 
         let _ = self_cell.set(state.clone());
         state
+    }
+
+    /// Replaces the speech-to-text service instance with custom paths.
+    pub fn with_stt(mut self, stt: crate::stt::SttService) -> Self {
+        self.stt = stt;
+        self
     }
 
     /// Registers a live in-memory snapshot for an active turn so reconnects and reloads can hydrate immediately.

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::error::AppError;
+pub use crate::llm::sse::TokenUsage;
 use crate::llm::sse::{parse_openai_chunk, SseFramer, ToolCallDelta};
 use crate::models::{ReasoningLevel, StageName};
 
@@ -17,6 +18,8 @@ const TITLE_TIMEOUT_SECS: u64 = 25;
 const ERROR_BODY_LIMIT_BYTES: usize = 1024;
 const TITLE_MAX_CHARS: usize = 60;
 const LOCAL_PROXY_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 2500];
+const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
+const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
 fn is_local_proxy_url(url: &str) -> bool {
     let after_scheme = url
@@ -74,7 +77,6 @@ pub enum LlmContent {
 }
 
 impl LlmContent {
-    #[cfg(test)]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text.as_str()),
@@ -237,10 +239,90 @@ impl LlmMessage {
         }
     }
 
-    #[cfg(test)]
     pub fn text_content(&self) -> Option<&str> {
         self.content.as_ref().and_then(LlmContent::as_str)
     }
+}
+
+/// Fast heuristic token estimator (~1 token per 4 ASCII bytes, ~1 token per 2 non-ASCII chars, accounting for punctuation/newlines).
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+
+    let mut ascii_bytes = 0_u64;
+    let mut non_ascii_chars = 0_u64;
+    let mut struct_chars = 0_u64;
+
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+            if matches!(
+                ch,
+                '\n' | '{' | '}' | '[' | ']' | '(' | ')' | ':' | ';' | ',' | '"' | '<' | '>'
+            ) {
+                struct_chars += 1;
+            }
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+
+    let ascii_tokens = (ascii_bytes + (struct_chars / 2)).div_ceil(4);
+    let non_ascii_tokens = non_ascii_chars.div_ceil(2);
+    (ascii_tokens + non_ascii_tokens).max(1)
+}
+
+/// Estimates total prompt tokens across all assembled LLM messages and optional tool declarations.
+pub fn estimate_llm_context_tokens(messages: &[LlmMessage], tools: Option<&[Value]>) -> u64 {
+    let mut total = 0_u64;
+
+    for msg in messages {
+        total = total.saturating_add(MESSAGE_OVERHEAD_TOKENS);
+        total = total.saturating_add(estimate_text_tokens(&msg.role));
+
+        if let Some(content) = &msg.content {
+            match content {
+                LlmContent::Text(text) => {
+                    total = total.saturating_add(estimate_text_tokens(text));
+                }
+                LlmContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            LlmContentPart::Text { text } => {
+                                total = total.saturating_add(estimate_text_tokens(text));
+                            }
+                            LlmContentPart::ImageUrl { .. } => {
+                                total = total.saturating_add(IMAGE_PART_ESTIMATED_TOKENS);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(reasoning) = &msg.reasoning_content {
+            total = total.saturating_add(estimate_text_tokens(reasoning));
+        }
+
+        if let Some(tool_calls) = &msg.tool_calls {
+            for call in tool_calls {
+                total = total.saturating_add(estimate_text_tokens(&call.to_string()));
+            }
+        }
+
+        if let Some(tool_call_id) = &msg.tool_call_id {
+            total = total.saturating_add(estimate_text_tokens(tool_call_id));
+        }
+    }
+
+    if let Some(tool_defs) = tools {
+        for tool in tool_defs {
+            total = total.saturating_add(estimate_text_tokens(&tool.to_string()));
+        }
+    }
+
+    total
 }
 
 #[derive(Debug)]
@@ -249,6 +331,7 @@ pub enum LlmStreamEvent {
     ThinkingDelta(String),
     ContentDelta(String),
     ToolCallsReady(Vec<RawToolCall>),
+    Usage(TokenUsage),
     Finished { stopped: bool },
     Failed(String),
 }
@@ -961,6 +1044,12 @@ async fn process_frame(
         }
     }
 
+    if let Some(usage) = delta.usage {
+        if tx.send(LlmStreamEvent::Usage(usage)).await.is_err() {
+            return FrameOutcome::Done;
+        }
+    }
+
     FrameOutcome::Continue
 }
 
@@ -1586,5 +1675,52 @@ mod tests {
                 StageName::RunningTool,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn usage_event_emitted_from_sse_frame_and_token_estimation_works() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut active_stage = None;
+        let mut builders = BTreeMap::new();
+
+        let frames = [
+            "{\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":1250,\"completion_tokens\":42,\"total_tokens\":1292}}",
+        ];
+
+        for f in frames {
+            assert!(matches!(
+                process_frame(f, &mut active_stage, &mut builders, &tx).await,
+                FrameOutcome::Continue
+            ));
+        }
+        finish_stream(builders, &tx).await;
+        drop(tx);
+
+        let mut got_usage = None;
+        while let Some(ev) = rx.recv().await {
+            if let LlmStreamEvent::Usage(u) = ev {
+                got_usage = Some(u);
+            }
+        }
+        assert_eq!(
+            got_usage,
+            Some(TokenUsage {
+                prompt_tokens: 1250,
+                completion_tokens: 42,
+                total_tokens: 1292,
+            })
+        );
+
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert!(estimate_text_tokens("Hello world") >= 2);
+        assert!(estimate_text_tokens("Привет мир") >= 4);
+
+        let msgs = vec![
+            LlmMessage::system("System instruction"),
+            LlmMessage::user_with_images("Check this image", &["data:image/png;base64,AAA".to_string()]),
+        ];
+        let estimated = estimate_llm_context_tokens(&msgs, None);
+        assert!(estimated > 1_000);
     }
 }

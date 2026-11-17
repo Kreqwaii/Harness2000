@@ -25,6 +25,7 @@ import {
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  Minimize2,
   OctagonX,
   Plug,
   RotateCcw,
@@ -40,6 +41,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  Compaction,
   LightboxImage,
   LiveStreamState,
   LiveTurnBlock,
@@ -59,6 +61,7 @@ import { StageTimer } from './StageTimer';
 export interface MessageListProps {
   chatId?: string | null;
   messages: Message[];
+  compactions?: Compaction[];
   queuedMessages?: QueuedSteerMessage[];
   liveStream: LiveStreamState | null;
   isGenerating?: boolean;
@@ -299,6 +302,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <OctagonX size={13} aria-hidden="true" />;
     case 'Delete_Subagent':
       return <Trash2 size={13} aria-hidden="true" />;
+    case 'Compact':
+      return <Minimize2 size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }
@@ -1078,62 +1083,134 @@ const UserMessageRow = memo(function UserMessageRow({
   );
 });
 
+const CompactedDivider = memo(function CompactedDivider({
+  compaction,
+}: {
+  compaction: Compaction;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+
+  return (
+    <div className="compacted-divider" data-compaction-id={compaction.id}>
+      <span className="compacted-divider-line" aria-hidden="true" />
+      <button
+        type="button"
+        className="compacted-divider-btn"
+        aria-expanded={isOpen}
+        onClick={() => setIsOpen((prev) => !prev)}
+      >
+        {isOpen ? (
+          <ChevronDown size={13} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={13} aria-hidden="true" />
+        )}
+        <span>Compacted</span>
+      </button>
+      <span className="compacted-divider-line" aria-hidden="true" />
+      {isOpen && compaction.summary.trim().length > 0 && (
+        <div className="compacted-body">
+          <MarkdownRenderer content={compaction.summary} />
+        </div>
+      )}
+    </div>
+  );
+});
+
 function renderPersistedBlocks(
   chatId: string | null | undefined,
   msgId: string,
   blocks: TurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
+  midTurnCompactions?: Compaction[],
 ) {
-  return blocks.map((block, idx) => {
-    if (block.type === 'thinking') {
-      if (block.content.trim().length === 0) return null;
-      return (
-        <ThoughtsBlock
-          key={`${msgId}-thinking-${idx}`}
-          thinking={block.content}
-          isLiveThinking={false}
-          defaultOpen={false}
-        />
-      );
-    }
-    if (block.type === 'tool_call') {
-      if (block.name === 'Ask_Choice') {
-        const parsedChoice = parseAskChoiceArgs(block.arguments);
-        if (parsedChoice) {
-          return (
-            <ChoiceToolCard
-              key={block.id || `${msgId}-choice-${idx}`}
-              chatId={chatId}
-              toolCallId={block.id}
-              parsed={parsedChoice}
-              result={block.result ?? null}
-              isError={block.is_error}
+  const hasCompactions = Boolean(midTurnCompactions && midTurnCompactions.length > 0);
+  const leadingCompactions = hasCompactions
+    ? midTurnCompactions!.filter((c) => (c.after_block_idx ?? 0) <= 0)
+    : [];
+
+  return (
+    <>
+      {leadingCompactions.map((c) => (
+        <CompactedDivider key={c.id} compaction={c} />
+      ))}
+      {blocks.map((block, idx) => {
+        let blockNode = null;
+        if (block.type === 'thinking') {
+          if (block.content.trim().length > 0) {
+            blockNode = (
+              <ThoughtsBlock
+                key={`${msgId}-thinking-${idx}`}
+                thinking={block.content}
+                isLiveThinking={false}
+                defaultOpen={false}
+              />
+            );
+          }
+        } else if (block.type === 'tool_call') {
+          if (block.name === 'Ask_Choice') {
+            const parsedChoice = parseAskChoiceArgs(block.arguments);
+            if (parsedChoice) {
+              blockNode = (
+                <ChoiceToolCard
+                  key={block.id || `${msgId}-choice-${idx}`}
+                  chatId={chatId}
+                  toolCallId={block.id}
+                  parsed={parsedChoice}
+                  result={block.result ?? null}
+                  isError={block.is_error}
+                />
+              );
+            }
+          }
+          if (!blockNode) {
+            blockNode = (
+              <ToolCallBlock
+                key={block.id || `${msgId}-tool-${idx}`}
+                name={block.name}
+                summary={block.summary}
+                argumentsText={block.arguments}
+                result={block.result ?? null}
+                isError={block.is_error}
+                durationMs={block.duration_ms ?? null}
+                image={block.image ?? null}
+                onPreviewImages={onPreviewImages}
+              />
+            );
+          }
+        } else if (block.content.length > 0) {
+          blockNode = (
+            <MarkdownRenderer
+              key={`${msgId}-content-${idx}`}
+              content={block.content}
             />
           );
         }
-      }
-      return (
-        <ToolCallBlock
-          key={block.id || `${msgId}-tool-${idx}`}
-          name={block.name}
-          summary={block.summary}
-          argumentsText={block.arguments}
-          result={block.result ?? null}
-          isError={block.is_error}
-          durationMs={block.duration_ms ?? null}
-          image={block.image ?? null}
-          onPreviewImages={onPreviewImages}
-        />
-      );
-    }
-    if (block.content.length === 0) return null;
-    return (
-      <MarkdownRenderer
-        key={`${msgId}-content-${idx}`}
-        content={block.content}
-      />
-    );
-  });
+
+        const isLastBlock = idx === blocks.length - 1;
+        const afterThisBlockCompactions = hasCompactions
+          ? midTurnCompactions!.filter((c) => {
+              const targetIdx = c.after_block_idx ?? 0;
+              return isLastBlock
+                ? targetIdx >= blocks.length
+                : targetIdx === idx + 1;
+            })
+          : [];
+
+        if (!blockNode && afterThisBlockCompactions.length === 0) {
+          return null;
+        }
+
+        return (
+          <div key={`${msgId}-block-wrap-${idx}`} style={{ display: 'contents' }}>
+            {blockNode}
+            {afterThisBlockCompactions.map((c) => (
+              <CompactedDivider key={c.id} compaction={c} />
+            ))}
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 function renderLiveBlocks(
@@ -1141,6 +1218,7 @@ function renderLiveBlocks(
   liveStream: LiveStreamState,
   blocks: LiveTurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
+  liveCompactions?: Compaction[],
 ) {
   let lastThinkingIdx = -1;
   let lastContentIdx = -1;
@@ -1149,68 +1227,114 @@ function renderLiveBlocks(
     if (blocks[i].type === 'content') lastContentIdx = i;
   }
 
-  return blocks.map((block, idx) => {
-    if (block.type === 'thinking') {
-      if (block.displayedContent.length === 0) return null;
-      const isLiveThinking =
-        liveStream.activeStage === 'thinking' && idx === lastThinkingIdx;
-      const isAnimatingThinking =
-        isLiveThinking || block.displayedContent.length < block.targetContent.length;
-      return (
-        <ThoughtsBlock
-          key={`${liveStream.totalStartedAtMs}-thinking-${idx}`}
-          thinking={block.displayedContent}
-          isLiveThinking={isLiveThinking}
-          autoScroll={isAnimatingThinking}
-          defaultOpen={isLiveThinking}
-        />
-      );
-    }
-    if (block.type === 'tool_call') {
-      if (block.name === 'Ask_Choice') {
-        const parsedChoice = parseAskChoiceArgs(block.arguments);
-        if (parsedChoice) {
-          return (
-            <ChoiceToolCard
-              key={block.id || `${liveStream.totalStartedAtMs}-choice-${idx}`}
-              chatId={chatId}
-              toolCallId={block.id}
-              parsed={parsedChoice}
-              result={block.result}
-              isError={block.is_error}
+  const hasCompactions = Boolean(liveCompactions && liveCompactions.length > 0);
+  const leadingCompactions = hasCompactions
+    ? liveCompactions!.filter(
+        (c) => typeof c.after_block_idx === 'number' && c.after_block_idx <= 0,
+      )
+    : [];
+
+  return (
+    <>
+      {leadingCompactions.map((c) => (
+        <CompactedDivider key={c.id} compaction={c} />
+      ))}
+      {blocks.map((block, idx) => {
+        let blockNode = null;
+        if (block.type === 'thinking') {
+          if (block.displayedContent.length > 0) {
+            const isLiveThinking =
+              liveStream.activeStage === 'thinking' && idx === lastThinkingIdx;
+            const isAnimatingThinking =
+              isLiveThinking || block.displayedContent.length < block.targetContent.length;
+            blockNode = (
+              <ThoughtsBlock
+                key={`${liveStream.totalStartedAtMs}-thinking-${idx}`}
+                thinking={block.displayedContent}
+                isLiveThinking={isLiveThinking}
+                autoScroll={isAnimatingThinking}
+                defaultOpen={isLiveThinking}
+              />
+            );
+          }
+        } else if (block.type === 'tool_call') {
+          if (block.name === 'Ask_Choice') {
+            const parsedChoice = parseAskChoiceArgs(block.arguments);
+            if (parsedChoice) {
+              blockNode = (
+                <ChoiceToolCard
+                  key={block.id || `${liveStream.totalStartedAtMs}-choice-${idx}`}
+                  chatId={chatId}
+                  toolCallId={block.id}
+                  parsed={parsedChoice}
+                  result={block.result}
+                  isError={block.is_error}
+                />
+              );
+            }
+          }
+          if (!blockNode) {
+            blockNode = (
+              <ToolCallBlock
+                key={block.id || `${liveStream.totalStartedAtMs}-tool-${idx}`}
+                name={block.name}
+                summary={block.summary}
+                argumentsText={block.arguments}
+                result={block.result}
+                isError={block.is_error}
+                durationMs={block.duration_ms}
+                isRunning={block.result === null}
+                image={block.image ?? null}
+                onPreviewImages={onPreviewImages}
+              />
+            );
+          }
+        } else if (block.displayedContent.length > 0) {
+          blockNode = (
+            <MarkdownRenderer
+              key={`${liveStream.totalStartedAtMs}-content-${idx}`}
+              content={block.displayedContent}
+              streaming={idx === lastContentIdx}
             />
           );
         }
-      }
-      return (
-        <ToolCallBlock
-          key={block.id || `${liveStream.totalStartedAtMs}-tool-${idx}`}
-          name={block.name}
-          summary={block.summary}
-          argumentsText={block.arguments}
-          result={block.result}
-          isError={block.is_error}
-          durationMs={block.duration_ms}
-          isRunning={block.result === null}
-          image={block.image ?? null}
-          onPreviewImages={onPreviewImages}
-        />
-      );
-    }
-    if (block.displayedContent.length === 0) return null;
-    return (
-      <MarkdownRenderer
-        key={`${liveStream.totalStartedAtMs}-content-${idx}`}
-        content={block.displayedContent}
-        streaming={idx === lastContentIdx}
-      />
-    );
-  });
+
+        const isLastBlock = idx === blocks.length - 1;
+        const afterThisBlockCompactions = hasCompactions
+          ? liveCompactions!.filter((c) => {
+              if (c.after_block_idx === undefined || c.after_block_idx === null) {
+                return isLastBlock;
+              }
+              return isLastBlock
+                ? c.after_block_idx >= blocks.length
+                : c.after_block_idx === idx + 1;
+            })
+          : [];
+
+        if (!blockNode && afterThisBlockCompactions.length === 0) {
+          return null;
+        }
+
+        return (
+          <div
+            key={`${liveStream.totalStartedAtMs}-live-block-wrap-${idx}`}
+            style={{ display: 'contents' }}
+          >
+            {blockNode}
+            {afterThisBlockCompactions.map((c) => (
+              <CompactedDivider key={c.id} compaction={c} />
+            ))}
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 interface AssistantMessageRowProps {
   chatId?: string | null;
   msg: Message;
+  midTurnCompactions?: Compaction[];
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
@@ -1218,6 +1342,7 @@ interface AssistantMessageRowProps {
 const AssistantMessageRow = memo(function AssistantMessageRow({
   chatId,
   msg,
+  midTurnCompactions,
   onCopy,
   onPreviewImages,
 }: AssistantMessageRowProps) {
@@ -1236,9 +1361,20 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   return (
     <div className="message-assistant">
       {hasBlocks ? (
-        renderPersistedBlocks(chatId, msg.id, msg.blocks, onPreviewImages)
+        renderPersistedBlocks(
+          chatId,
+          msg.id,
+          msg.blocks,
+          onPreviewImages,
+          midTurnCompactions,
+        )
       ) : (
         <>
+          {midTurnCompactions
+            ?.filter((c) => (c.after_block_idx ?? 0) <= 0)
+            .map((c) => (
+              <CompactedDivider key={c.id} compaction={c} />
+            ))}
           {msg.thinking.trim().length > 0 && (
             <ThoughtsBlock
               thinking={msg.thinking}
@@ -1247,6 +1383,11 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
             />
           )}
           {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
+          {midTurnCompactions
+            ?.filter((c) => (c.after_block_idx ?? 0) > 0)
+            .map((c) => (
+              <CompactedDivider key={c.id} compaction={c} />
+            ))}
         </>
       )}
       {msg.stopped && <span className="stopped-badge">Stopped</span>}
@@ -1266,6 +1407,8 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
 interface MessageHistoryProps {
   chatId?: string | null;
   messages: Message[];
+  compactions: Compaction[];
+  hasLiveStream: boolean;
   disabledRewind: boolean;
   hideRewind?: boolean;
   onCopy: (text: string) => void;
@@ -1277,6 +1420,8 @@ interface MessageHistoryProps {
 const MessageHistory = memo(function MessageHistory({
   chatId,
   messages,
+  compactions,
+  hasLiveStream,
   disabledRewind,
   hideRewind,
   onCopy,
@@ -1284,43 +1429,87 @@ const MessageHistory = memo(function MessageHistory({
   onPreviewImages,
   onOpenAgentByHandle,
 }: MessageHistoryProps) {
+  const initialCompactions = compactions.filter((c) => c.after_seq <= 0);
+  const lastPersistedSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
+  const trailingCompactions = !hasLiveStream
+    ? compactions.filter((c) => c.after_seq > lastPersistedSeq)
+    : [];
+
   return (
     <>
-      {messages.map((msg) => {
+      {initialCompactions.map((c) => (
+        <CompactedDivider key={c.id} compaction={c} />
+      ))}
+      {messages.map((msg, idx) => {
+        const isLastMsg = idx === messages.length - 1;
+        const midTurnForMsg = compactions.filter(
+          (c) =>
+            c.after_seq === msg.seq &&
+            typeof c.after_block_idx === 'number' &&
+            !(hasLiveStream && isLastMsg && msg.role === 'user'),
+        );
+        const postMsgCompactions = compactions.filter(
+          (c) =>
+            c.after_seq === msg.seq &&
+            (c.after_block_idx === undefined ||
+              c.after_block_idx === null ||
+              (msg.role === 'user' && !(hasLiveStream && isLastMsg))),
+        );
+
+        let rowNode = null;
         if (msg.role === 'user') {
           if (msg.wakeup_source?.startsWith('agent:')) {
-            return (
+            rowNode = (
               <AgentWakeupRow
                 key={msg.id}
                 msg={msg}
                 onOpenAgentByHandle={onOpenAgentByHandle}
               />
             );
+          } else {
+            rowNode = msg.wakeup_source ? (
+              <TerminalWakeupRow key={msg.id} msg={msg} />
+            ) : (
+              <UserMessageRow
+                key={msg.id}
+                msg={msg}
+                disabledRewind={disabledRewind}
+                hideRewind={hideRewind}
+                onCopy={onCopy}
+                onRewind={onRewind}
+                onPreviewImages={onPreviewImages}
+              />
+            );
           }
-          return msg.wakeup_source ? (
-            <TerminalWakeupRow key={msg.id} msg={msg} />
-          ) : (
-            <UserMessageRow
+        } else {
+          rowNode = (
+            <AssistantMessageRow
               key={msg.id}
+              chatId={chatId}
               msg={msg}
-              disabledRewind={disabledRewind}
-              hideRewind={hideRewind}
+              midTurnCompactions={midTurnForMsg}
               onCopy={onCopy}
-              onRewind={onRewind}
               onPreviewImages={onPreviewImages}
             />
           );
         }
+
+        if (postMsgCompactions.length === 0) {
+          return rowNode;
+        }
+
         return (
-          <AssistantMessageRow
-            key={msg.id}
-            chatId={chatId}
-            msg={msg}
-            onCopy={onCopy}
-            onPreviewImages={onPreviewImages}
-          />
+          <div key={`${msg.id}-with-compactions`} style={{ display: 'contents' }}>
+            {rowNode}
+            {postMsgCompactions.map((c) => (
+              <CompactedDivider key={c.id} compaction={c} />
+            ))}
+          </div>
         );
       })}
+      {trailingCompactions.map((c) => (
+        <CompactedDivider key={c.id} compaction={c} />
+      ))}
     </>
   );
 });
@@ -1328,6 +1517,7 @@ const MessageHistory = memo(function MessageHistory({
 export function MessageList({
   chatId,
   messages,
+  compactions = [],
   queuedMessages,
   liveStream,
   isGenerating,
@@ -1538,7 +1728,13 @@ export function MessageList({
     );
   }
 
-  if (messages.length === 0 && !liveStream && !effectiveGenerating && !queuedMessages?.length) {
+  if (
+    messages.length === 0 &&
+    compactions.length === 0 &&
+    !liveStream &&
+    !effectiveGenerating &&
+    !queuedMessages?.length
+  ) {
     return (
       <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="empty-state">
@@ -1559,6 +1755,17 @@ export function MessageList({
   }
 
   const hasLiveBlocks = Boolean(liveStream?.blocks && liveStream.blocks.length > 0);
+  const lastPersistedSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
+  const lastPersistedRole = messages.length > 0 ? messages[messages.length - 1].role : null;
+  const liveTurnCompactions = liveStream
+    ? compactions.filter(
+        (c) =>
+          c.after_seq > lastPersistedSeq ||
+          (c.after_seq === lastPersistedSeq &&
+            lastPersistedRole === 'user' &&
+            typeof c.after_block_idx === 'number'),
+      )
+    : [];
 
   return (
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
@@ -1566,6 +1773,8 @@ export function MessageList({
         <MessageHistory
           chatId={chatId}
           messages={messages}
+          compactions={compactions}
+          hasLiveStream={Boolean(liveStream)}
           disabledRewind={effectiveGenerating || Boolean(disableRewind)}
           hideRewind={hideRewind}
           onCopy={onCopy}
@@ -1577,7 +1786,13 @@ export function MessageList({
         {liveStream && (
           <div className="message-assistant message-assistant-live">
             {hasLiveBlocks ? (
-              renderLiveBlocks(chatId, liveStream, liveStream.blocks, onPreviewImages)
+              renderLiveBlocks(
+                chatId,
+                liveStream,
+                liveStream.blocks,
+                onPreviewImages,
+                liveTurnCompactions,
+              )
             ) : (
               <>
                 {liveStream.displayedThinking.length > 0 && (
@@ -1598,6 +1813,9 @@ export function MessageList({
                 {liveStream.displayedContent.length > 0 && (
                   <MarkdownRenderer content={liveStream.displayedContent} streaming />
                 )}
+                {liveTurnCompactions.map((c) => (
+                  <CompactedDivider key={c.id} compaction={c} />
+                ))}
               </>
             )}
             <StageTimer live={liveStream} />

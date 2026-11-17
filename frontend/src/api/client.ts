@@ -12,14 +12,23 @@ import type {
   SaveMcpServerInput,
   SendMessageRequest,
   SseActiveTurnsSyncPayload,
+  SseCompactedPayload,
+  SseContextUsagePayload,
+  SseDeltaPayload,
   SseDonePayload,
   SseErrorPayload,
+  SseEvent,
   SseStagePayload,
   SseTitleUpdatedPayload,
   SseToolCallResultPayload,
   SseToolCallStartPayload,
   SseTurnEventPayload,
+  SseUserSavedPayload,
   SseWakeupTurnEventPayload,
+  SttCancelResponse,
+  SttStartResponse,
+  SttStatusResponse,
+  SttStopResponse,
   SubagentSwarmResponse,
   TerminalSummary,
   UpdateChatRequest,
@@ -41,6 +50,8 @@ export interface ChatStreamHandlers {
   onToolCallStart?: (payload: SseToolCallStartPayload, meta?: SseEventMeta) => void;
   onToolCallResult?: (payload: SseToolCallResultPayload, meta?: SseEventMeta) => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload, meta?: SseEventMeta) => void;
+  onContextUsage?: (payload: SseContextUsagePayload, meta?: SseEventMeta) => void;
+  onCompacted?: (payload: SseCompactedPayload, meta?: SseEventMeta) => void;
   onDone?: (payload: SseDonePayload, meta?: SseEventMeta) => void;
   onError?: (payload: SseErrorPayload, meta?: SseEventMeta) => void;
 }
@@ -167,6 +178,16 @@ export function dispatchSseEvent(
     case 'title_updated': {
       if (!isObjectRecord(parsed)) return;
       handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload, meta);
+      return;
+    }
+    case 'context_usage': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onContextUsage?.(parsed as unknown as SseContextUsagePayload, meta);
+      return;
+    }
+    case 'compacted': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onCompacted?.(parsed as unknown as SseCompactedPayload, meta);
       return;
     }
     case 'done': {
@@ -565,6 +586,28 @@ export const api = {
     });
   },
 
+  getSttStatus(): Promise<SttStatusResponse> {
+    return request<SttStatusResponse>('/stt/status');
+  },
+
+  startSttRecording(): Promise<SttStartResponse> {
+    return request<SttStartResponse>('/stt/start', {
+      method: 'POST',
+    });
+  },
+
+  stopSttRecording(): Promise<SttStopResponse> {
+    return request<SttStopResponse>('/stt/stop', {
+      method: 'POST',
+    });
+  },
+
+  cancelSttRecording(): Promise<SttCancelResponse> {
+    return request<SttCancelResponse>('/stt/cancel', {
+      method: 'POST',
+    });
+  },
+
   async sendChatStream(
     chatId: string,
     body: SendMessageRequest,
@@ -591,6 +634,117 @@ export const api = {
     await readSseStream(
       response.body,
       (eventName, rawData, eventId) => dispatchSseEvent(eventName, rawData, handlers, eventId),
+      signal,
+    );
+  },
+
+  async compactChat(
+    chatId: string,
+    focus: string,
+    onEvent: (ev: SseEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/compact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ focus }),
+      signal,
+    });
+
+    if (!response.ok) {
+      const rawText = await response.text();
+      const parsed = parseJsonSafe(rawText);
+      throw new Error(extractErrorMessage(response.status, response.statusText, rawText, parsed));
+    }
+
+    if (!response.body) {
+      throw new Error('Streaming response body is unavailable');
+    }
+
+    await readSseStream(
+      response.body,
+      (eventName, rawData) => {
+        const parsed = parseJsonSafe(rawData);
+        switch (eventName) {
+          case 'user_saved': {
+            if (!isObjectRecord(parsed)) return;
+            const message =
+              'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
+            onEvent({ event: 'user_saved', data: { message } as SseUserSavedPayload });
+            return;
+          }
+          case 'stage': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({ event: 'stage', data: parsed as unknown as SseStagePayload });
+            return;
+          }
+          case 'thinking': {
+            if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
+            onEvent({ event: 'thinking', data: { delta: parsed.delta } as SseDeltaPayload });
+            return;
+          }
+          case 'content': {
+            if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
+            onEvent({ event: 'content', data: { delta: parsed.delta } as SseDeltaPayload });
+            return;
+          }
+          case 'tool_call_start': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({
+              event: 'tool_call_start',
+              data: parsed as unknown as SseToolCallStartPayload,
+            });
+            return;
+          }
+          case 'tool_call_result': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({
+              event: 'tool_call_result',
+              data: parsed as unknown as SseToolCallResultPayload,
+            });
+            return;
+          }
+          case 'title_updated': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({
+              event: 'title_updated',
+              data: parsed as unknown as SseTitleUpdatedPayload,
+            });
+            return;
+          }
+          case 'context_usage': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({
+              event: 'context_usage',
+              data: parsed as unknown as SseContextUsagePayload,
+            });
+            return;
+          }
+          case 'compacted': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({
+              event: 'compacted',
+              data: parsed as unknown as SseCompactedPayload,
+            });
+            return;
+          }
+          case 'done': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent({ event: 'done', data: parsed as unknown as SseDonePayload });
+            return;
+          }
+          case 'error': {
+            if (isObjectRecord(parsed) && typeof parsed.message === 'string') {
+              onEvent({ event: 'error', data: parsed as unknown as SseErrorPayload });
+              return;
+            }
+            onEvent({ event: 'error', data: { message: rawData || 'Stream error' } });
+            return;
+          }
+          default:
+            return;
+        }
+      },
       signal,
     );
   },

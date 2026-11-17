@@ -5,6 +5,7 @@ pub mod events;
 pub mod mcp;
 pub mod projects;
 pub mod providers;
+pub mod stt;
 pub mod terminals;
 
 use std::path::{Path, PathBuf};
@@ -84,6 +85,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
         .route("/api/chats/:id/side-chats", post(chats::create_side_chat))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
+        .route("/api/chats/:id/compact", post(chat_stream::compact_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .route("/api/chats/:id/choice", post(chats::submit_choice))
         .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))
@@ -98,6 +100,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/mcp-servers/:id/reconnect",
             post(mcp::reconnect_server),
+        )
+        .route("/api/stt/status", get(stt::get_status))
+        .route("/api/stt/start", post(stt::start_recording))
+        .route("/api/stt/stop", post(stt::stop_recording))
+        .route("/api/stt/cancel", post(stt::cancel_recording))
+        .route(
+            "/api/stt/transcribe",
+            post(stt::transcribe_audio)
+                .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
         )
         .with_state(state)
         .layer(CorsLayer::permissive())

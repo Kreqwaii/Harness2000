@@ -13,6 +13,7 @@ const TICK_INTERVAL_MS = 25;
 
 const VISIBLE_STAGE_ORDER: readonly VisibleStageName[] = [
   'waiting_response',
+  'compacting',
   'thinking',
   'running_tool',
   'streaming',
@@ -20,6 +21,7 @@ const VISIBLE_STAGE_ORDER: readonly VisibleStageName[] = [
 
 const STAGE_LABELS: Record<VisibleStageName, string> = {
   waiting_response: 'Waiting for response',
+  compacting: 'Compacting',
   thinking: 'Thinking',
   running_tool: 'Running tool',
   streaming: 'Streaming',
@@ -27,6 +29,7 @@ const STAGE_LABELS: Record<VisibleStageName, string> = {
 
 const SHORT_STAGE_LABELS: Record<VisibleStageName, string> = {
   waiting_response: 'Waiting',
+  compacting: 'Compacting',
   thinking: 'Thinking',
   running_tool: 'Tool',
   streaming: 'Streaming',

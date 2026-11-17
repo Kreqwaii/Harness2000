@@ -107,6 +107,7 @@ pub async fn create_provider(
     let base_url = base_url.trim().to_string();
     let api_key = api_key.trim().to_string();
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
         "INSERT INTO providers (id, name, base_url, api_key, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -134,6 +135,7 @@ pub async fn update_provider(
     id: &str,
     req: &UpdateProviderRequest,
 ) -> Result<ProviderDto, AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut record = get_provider_record(pool, id).await?;
 
     if let Some(ref name) = req.name {
@@ -163,6 +165,7 @@ pub async fn update_provider(
 
 /// Deletes a provider by ID.
 pub async fn delete_provider(pool: &SqlitePool, id: &str) -> Result<(), AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
     let result = sqlx::query("DELETE FROM providers WHERE id = ?")
         .bind(id)
         .execute(pool)
@@ -190,6 +193,7 @@ pub async fn replace_selected_models(
         }
     }
 
+    let _write_guard = crate::db::acquire_write_guard().await;
     let mut tx = pool.begin().await?;
 
     let updated = sqlx::query("UPDATE providers SET created_at = created_at WHERE id = ?")

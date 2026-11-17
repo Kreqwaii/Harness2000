@@ -16,17 +16,21 @@ import {
   Check,
   ChevronUp,
   Cpu,
+  Loader2,
+  Mic,
   Quote,
   Server,
   Square,
   X,
 } from 'lucide-react';
-import type {
-  ComposerImage,
-  ComposerSegment,
-  MessageSegment,
-  Provider,
-  ReasoningLevel,
+import { api } from '../api/client';
+import {
+  CONTEXT_WINDOW_LIMIT_TOKENS,
+  type ComposerImage,
+  type ComposerSegment,
+  type MessageSegment,
+  type Provider,
+  type ReasoningLevel,
 } from '../types';
 import { extractImageFilesFromDataTransfer } from '../utils/images';
 import {
@@ -66,7 +70,7 @@ export interface ComposerProps {
   onAddImages: (files: File[], totalDroppedCount?: number) => void;
   onRemoveImage: (imageId: string) => void;
   onPreviewImage: (index: number) => void;
-  onSend: () => void;
+  onSend: (overrideSegments?: ComposerSegment[]) => void;
   onStop: () => void;
   isGenerating: boolean;
   providers: Provider[];
@@ -78,6 +82,39 @@ export interface ComposerProps {
   onSelectReasoning: (reasoning: ReasoningLevel) => void;
   onOpenSettings: () => void;
   focusTrigger: number;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+interface SlashCommandOption {
+  command: '/btw' | '/compact';
+  description: string;
+}
+
+const SLASH_COMMANDS: readonly SlashCommandOption[] = [
+  { command: '/btw', description: 'Side Chat' },
+  { command: '/compact', description: 'Compact Context' },
+];
+
+const CONTEXT_RING_RADIUS = 7.5;
+const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
+const CONTEXT_WARNING_RATIO = 0.65;
+const CONTEXT_DANGER_RATIO = 0.85;
+
+function formatTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens));
+  if (safe === 0) return '0';
+  if (safe < 1000) return String(safe);
+  const k = safe / 1000;
+  return `${k.toFixed(1).replace(/\.0$/, '')}k`;
+}
+
+function formatContextRingTooltip(tokens: number, limit: number): string {
+  const safeTokens = Math.max(0, Math.round(tokens));
+  const safeLimit = limit > 0 ? limit : CONTEXT_WINDOW_LIMIT_TOKENS;
+  const pct = safeLimit > 0 ? (safeTokens / safeLimit) * 100 : 0;
+  const pctStr = pct <= 0 ? '0%' : `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+  return `${formatTokenCount(safeTokens)} / ${formatTokenCount(safeLimit)} · ${pctStr}`;
 }
 
 interface SavedRange {
@@ -104,6 +141,26 @@ interface InspectedQuote {
 }
 
 type OpenMenu = 'provider' | 'model' | 'reasoning' | null;
+type MicState = 'idle' | 'recording' | 'transcribing';
+
+let gComposerInstanceSeq = 0;
+let gActiveMicOwnerId: number | null = null;
+const gMicOwnerListeners = new Set<() => void>();
+
+function setGlobalMicOwner(ownerId: number | null): void {
+  if (gActiveMicOwnerId === ownerId) return;
+  gActiveMicOwnerId = ownerId;
+  for (const listener of gMicOwnerListeners) {
+    listener();
+  }
+}
+
+function formatRecordingDuration(elapsedMs: number): string {
+  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+}
 
 const MODEL_SEARCH_THRESHOLD = 6;
 const MAX_UNDO_HISTORY = 100;
@@ -174,17 +231,48 @@ export const Composer = memo(
       onSelectReasoning,
       onOpenSettings,
       focusTrigger,
+      contextTokens = 0,
+      contextWindow = CONTEXT_WINDOW_LIMIT_TOKENS,
     },
     ref,
   ) {
     const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
     const [modelSearch, setModelSearch] = useState('');
     const [inspectedQuote, setInspectedQuote] = useState<InspectedQuote | null>(null);
+    const [micState, setMicState] = useState<MicState>('idle');
+    const [recordingElapsedMs, setRecordingElapsedMs] = useState(0);
+    const [micError, setMicError] = useState<string | null>(null);
+
+    const instanceIdRef = useRef<number>(0);
+    if (instanceIdRef.current === 0) {
+      instanceIdRef.current = ++gComposerInstanceSeq;
+    }
+    const [otherComposerMicBusy, setOtherComposerMicBusy] = useState<boolean>(
+      () => gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current,
+    );
 
     const editorRef = useRef<HTMLDivElement | null>(null);
     const selectorsRef = useRef<HTMLDivElement | null>(null);
     const quotePreviewRef = useRef<HTMLDivElement | null>(null);
     const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
+    const micStateRef = useRef<MicState>('idle');
+    const startReqPromiseRef = useRef<Promise<unknown> | null>(null);
+    const micOpSeqRef = useRef<number>(0);
+    const recordStartMsRef = useRef<number>(0);
+    const isMountedRef = useRef<boolean>(true);
+    const pendingSendAfterTranscribeRef = useRef<boolean>(false);
+    const onSendRef = useRef(onSend);
+    onSendRef.current = onSend;
+    const imagesRef = useRef(images);
+    imagesRef.current = images;
+    const selectedProvider = useMemo(
+      () => providers.find((p) => p.id === selectedProviderId) ?? null,
+      [providers, selectedProviderId],
+    );
+    const hasValidModel = selectedProvider !== null && selectedModel.trim().length > 0;
+    const hasValidModelRef = useRef(hasValidModel);
+    hasValidModelRef.current = hasValidModel;
+    micStateRef.current = micState;
 
     const isComposingRef = useRef(false);
     const draftRef = useRef(draft);
@@ -321,6 +409,178 @@ export const Composer = memo(
       [commitSegmentsChange, getActiveOrSavedSelection, pushUndoSnapshot],
     );
 
+    const insertVoiceTextAtCursor = useCallback(
+      (rawText: string): ComposerSegment[] => {
+        const cleaned = rawText.replace(/\r\n/g, '\n').trim();
+        if (!cleaned) return draftRef.current;
+
+        const currentSegments = draftRef.current;
+        const sel = getActiveOrSavedSelection();
+        pushUndoSnapshot(currentSegments, sel);
+
+        let needLeadingSpace = false;
+        if (sel.start > 0 && !/^\s/.test(cleaned)) {
+          const kindBefore = getTokenKindBeforeOffset(currentSegments, sel.start);
+          if (kindBefore === 'quote') {
+            needLeadingSpace = true;
+          } else if (kindBefore === 'text') {
+            const beforeSlice = sliceSegments(currentSegments, sel.start - 1, sel.start);
+            const prevChar = beforeSlice[0]?.type === 'text' ? beforeSlice[0].text : '';
+            if (prevChar.length > 0 && !/\s/.test(prevChar)) {
+              needLeadingSpace = true;
+            }
+          }
+        }
+
+        let needTrailingSpace = false;
+        if (!/\s$/.test(cleaned)) {
+          const kindAfter = getTokenKindAfterOffset(currentSegments, sel.end);
+          if (kindAfter === 'quote') {
+            needTrailingSpace = true;
+          } else if (kindAfter === 'text') {
+            const afterSlice = sliceSegments(currentSegments, sel.end, sel.end + 1);
+            const nextChar = afterSlice[0]?.type === 'text' ? afterSlice[0].text : '';
+            if (nextChar.length > 0 && !/\s/.test(nextChar)) {
+              needTrailingSpace = true;
+            }
+          }
+        }
+
+        const textToInsert = `${needLeadingSpace ? ' ' : ''}${cleaned}${needTrailingSpace ? ' ' : ''}`;
+        const { segments: nextSegments, caretOffset } = replaceRangeInSegments(
+          currentSegments,
+          sel.start,
+          sel.end,
+          [{ type: 'text', text: textToInsert }],
+        );
+        const normalized = normalizeComposerSegments(nextSegments);
+        draftRef.current = normalized;
+        commitSegmentsChange(normalized, caretOffset, caretOffset, true);
+        return normalized;
+      },
+      [commitSegmentsChange, getActiveOrSavedSelection, pushUndoSnapshot],
+    );
+
+    const handleStartRecording = useCallback(async () => {
+      if (
+        micStateRef.current !== 'idle' ||
+        (gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current)
+      ) {
+        return;
+      }
+      getActiveOrSavedSelection();
+      if (editorRef.current && document.activeElement !== editorRef.current) {
+        focusEditorAtEnd();
+      }
+      pendingSendAfterTranscribeRef.current = false;
+      const opSeq = ++micOpSeqRef.current;
+      micStateRef.current = 'recording';
+      setMicError(null);
+      setGlobalMicOwner(instanceIdRef.current);
+      recordStartMsRef.current = Date.now();
+      setRecordingElapsedMs(0);
+      setMicState('recording');
+
+      const req = api.startSttRecording();
+      startReqPromiseRef.current = req;
+      try {
+        await req;
+        if (micOpSeqRef.current !== opSeq) {
+          void api.cancelSttRecording().catch(() => {});
+        }
+      } catch (err: unknown) {
+        if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
+        pendingSendAfterTranscribeRef.current = false;
+        micStateRef.current = 'idle';
+        setMicState('idle');
+        if (gActiveMicOwnerId === instanceIdRef.current) {
+          setGlobalMicOwner(null);
+        }
+        const msg = err instanceof Error ? err.message : 'Microphone unavailable';
+        setMicError(msg || 'Microphone unavailable');
+      } finally {
+        if (startReqPromiseRef.current === req) {
+          startReqPromiseRef.current = null;
+        }
+      }
+    }, [focusEditorAtEnd, getActiveOrSavedSelection]);
+
+    const handleStopRecording = useCallback(
+      async (sendAfter = false) => {
+        if (micStateRef.current === 'transcribing') {
+          if (sendAfter) {
+            pendingSendAfterTranscribeRef.current = true;
+          }
+          return;
+        }
+        if (micStateRef.current !== 'recording') return;
+        if (sendAfter) {
+          pendingSendAfterTranscribeRef.current = true;
+        }
+        const opSeq = ++micOpSeqRef.current;
+        micStateRef.current = 'transcribing';
+        setMicState('transcribing');
+        setMicError(null);
+
+        try {
+          if (startReqPromiseRef.current) {
+            await startReqPromiseRef.current;
+          }
+          const res = await api.stopSttRecording();
+          if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
+          micStateRef.current = 'idle';
+          setMicState('idle');
+          if (gActiveMicOwnerId === instanceIdRef.current) {
+            setGlobalMicOwner(null);
+          }
+          let finalSegments = draftRef.current;
+          if (res && typeof res.text === 'string' && res.text.trim().length > 0) {
+            finalSegments = insertVoiceTextAtCursor(res.text);
+          }
+          const shouldSend = sendAfter || pendingSendAfterTranscribeRef.current;
+          pendingSendAfterTranscribeRef.current = false;
+          if (
+            shouldSend &&
+            hasValidModelRef.current &&
+            (hasSendableDraftContent(finalSegments) || imagesRef.current.length > 0)
+          ) {
+            onSendRef.current(finalSegments);
+          }
+        } catch (err: unknown) {
+          if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
+          pendingSendAfterTranscribeRef.current = false;
+          micStateRef.current = 'idle';
+          setMicState('idle');
+          if (gActiveMicOwnerId === instanceIdRef.current) {
+            setGlobalMicOwner(null);
+          }
+          const msg = err instanceof Error ? err.message : 'Voice transcription failed';
+          setMicError(msg || 'Voice transcription failed');
+        }
+      },
+      [insertVoiceTextAtCursor],
+    );
+
+    const handleCancelRecording = useCallback(async () => {
+      if (micStateRef.current !== 'recording') return;
+      ++micOpSeqRef.current;
+      pendingSendAfterTranscribeRef.current = false;
+      micStateRef.current = 'idle';
+      setMicState('idle');
+      setMicError(null);
+      if (gActiveMicOwnerId === instanceIdRef.current) {
+        setGlobalMicOwner(null);
+      }
+      try {
+        if (startReqPromiseRef.current) {
+          await startReqPromiseRef.current.catch(() => {});
+        }
+        await api.cancelSttRecording();
+      } catch {
+        // Ignore cancel errors
+      }
+    }, []);
+
     useImperativeHandle(
       ref,
       () => ({
@@ -329,6 +589,54 @@ export const Composer = memo(
       }),
       [insertQuoteAtCursor, focusEditorAtEnd],
     );
+
+    useEffect(() => {
+      const syncOwner = () => {
+        setOtherComposerMicBusy(
+          gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current,
+        );
+      };
+      gMicOwnerListeners.add(syncOwner);
+      syncOwner();
+      return () => {
+        gMicOwnerListeners.delete(syncOwner);
+      };
+    }, []);
+
+    useEffect(() => {
+      if (micState !== 'recording') {
+        setRecordingElapsedMs(0);
+        return;
+      }
+      const updateElapsed = () => {
+        setRecordingElapsedMs(Math.max(0, Date.now() - recordStartMsRef.current));
+      };
+      updateElapsed();
+      const intervalId = window.setInterval(updateElapsed, 100);
+      return () => window.clearInterval(intervalId);
+    }, [micState]);
+
+    useEffect(() => {
+      if (!micError) return;
+      const timerId = window.setTimeout(() => {
+        setMicError(null);
+      }, 5000);
+      return () => window.clearTimeout(timerId);
+    }, [micError]);
+
+    useEffect(() => {
+      isMountedRef.current = true;
+      const instanceId = instanceIdRef.current;
+      return () => {
+        isMountedRef.current = false;
+        if (micStateRef.current === 'recording') {
+          void api.cancelSttRecording().catch(() => {});
+        }
+        if (gActiveMicOwnerId === instanceId) {
+          setGlobalMicOwner(null);
+        }
+      };
+    }, []);
 
     // Sync external draft updates (initial mount, chat switch, quote insert, rewind, send clear, undo)
     // without disturbing native DOM typing when `onInput` already updated the DOM.
@@ -341,6 +649,11 @@ export const Composer = memo(
         !keyChanged &&
         syncedDraftRef.current !== null &&
         areComposerSegmentsEqual(syncedDraftRef.current, draft);
+
+      const prevScrollTop = keyChanged ? 0 : editor.scrollTop;
+      const wasNearBottom =
+        !keyChanged &&
+        prevScrollTop + editor.clientHeight >= editor.scrollHeight - 12;
 
       if (!alreadySynced) {
         syncEditorDom(editor, draft);
@@ -357,6 +670,16 @@ export const Composer = memo(
         if (pending.shouldFocus || document.activeElement === editor) {
           writeLogicalSelectionToEditor(editor, pending.anchor, pending.focus);
         }
+        if (!alreadySynced) {
+          const totalLen = getSegmentsLogicalLength(draft);
+          if (wasNearBottom && pending.focus === totalLen) {
+            editor.scrollTop = editor.scrollHeight;
+          } else {
+            editor.scrollTop = prevScrollTop;
+          }
+        }
+      } else if (!alreadySynced) {
+        editor.scrollTop = prevScrollTop;
       }
     }, [draft, draftKey]);
 
@@ -379,6 +702,7 @@ export const Composer = memo(
     }, [draft, draftKey, inspectedQuote]);
 
     useEffect(() => {
+      pendingSendAfterTranscribeRef.current = false;
       setInspectedQuote(null);
     }, [draftKey]);
 
@@ -441,11 +765,6 @@ export const Composer = memo(
       };
     }, [inspectedQuote]);
 
-    const selectedProvider = useMemo(
-      () => providers.find((p) => p.id === selectedProviderId) ?? null,
-      [providers, selectedProviderId],
-    );
-
     const availableModels = useMemo(
       () => selectedProvider?.selected_models ?? [],
       [selectedProvider],
@@ -497,10 +816,52 @@ export const Composer = memo(
     const hasVisualContent = hasComposerVisualContent(draft);
     const hasSendableInput = hasSendableDraftContent(draft) || images.length > 0;
     const canSend =
-      hasSendableInput &&
-      selectedProvider !== null &&
-      selectedModel.trim().length > 0;
-    const showStopButton = isGenerating && !hasSendableInput;
+      (hasSendableInput || micState === 'recording' || micState === 'transcribing') &&
+      hasValidModel;
+    const showStopButton = isGenerating && !hasSendableInput && micState === 'idle';
+
+    const handleTriggerSend = useCallback(() => {
+      if (micStateRef.current === 'recording') {
+        void handleStopRecording(true);
+        return;
+      }
+      if (micStateRef.current === 'transcribing') {
+        pendingSendAfterTranscribeRef.current = true;
+        return;
+      }
+      if (canSend) {
+        onSend();
+      }
+    }, [canSend, handleStopRecording, onSend]);
+
+    useEffect(() => {
+      if (micState !== 'recording' && micState !== 'transcribing') return;
+      const onWindowKeyDown = (e: KeyboardEvent) => {
+        if (e.defaultPrevented || e.isComposing || isComposingRef.current) return;
+        const target = e.target;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement
+        ) {
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleTriggerSend();
+          return;
+        }
+        if (e.key === 'Escape' && micStateRef.current === 'recording') {
+          e.preventDefault();
+          e.stopPropagation();
+          void handleCancelRecording();
+        }
+      };
+      window.addEventListener('keydown', onWindowKeyDown, true);
+      return () => {
+        window.removeEventListener('keydown', onWindowKeyDown, true);
+      };
+    }, [micState, handleTriggerSend, handleCancelRecording]);
 
     const syncFromDomInput = useCallback(() => {
       const editor = editorRef.current;
@@ -567,12 +928,32 @@ export const Composer = memo(
       [commitSegmentsChange, getActiveOrSavedSelection, getChatStacks],
     );
 
-    const showBtwSlashHint =
-      draft.length === 1 &&
-      draft[0].type === 'text' &&
-      /^\/[a-z]*$/i.test(draft[0].text.trimStart()) &&
-      '/btw'.startsWith(draft[0].text.trimStart().toLowerCase()) &&
-      draft[0].text.trimStart().toLowerCase() !== '/btw';
+    const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
+
+    const matchingSlashCommands = useMemo(() => {
+      if (draft.length !== 1 || draft[0].type !== 'text') return [];
+      const trimmedStart = draft[0].text.trimStart();
+      if (!/^\/[a-z]*$/i.test(trimmedStart)) return [];
+      const lower = trimmedStart.toLowerCase();
+      return SLASH_COMMANDS.filter(
+        (item) => item.command.startsWith(lower) && item.command !== lower,
+      );
+    }, [draft]);
+
+    const effectiveSlashIndex =
+      matchingSlashCommands.length > 0
+        ? Math.min(slashSelectedIndex, matchingSlashCommands.length - 1)
+        : 0;
+
+    const applySlashCompletion = useCallback(
+      (cmd: SlashCommandOption['command']) => {
+        const text = `${cmd} `;
+        const completed: ComposerSegment[] = [{ type: 'text', text }];
+        commitSegmentsChange(completed, text.length, text.length, true);
+        editorRef.current?.focus();
+      },
+      [commitSegmentsChange],
+    );
 
     const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (event.nativeEvent.isComposing || isComposingRef.current) {
@@ -593,11 +974,27 @@ export const Composer = memo(
         return;
       }
 
-      if (event.key === 'Tab' && showBtwSlashHint) {
-        event.preventDefault();
-        const completed: ComposerSegment[] = [{ type: 'text', text: '/btw ' }];
-        commitSegmentsChange(completed, 5, 5, true);
-        return;
+      if (matchingSlashCommands.length > 0) {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          setSlashSelectedIndex((prev) => (prev + 1) % matchingSlashCommands.length);
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          setSlashSelectedIndex(
+            (prev) => (prev - 1 + matchingSlashCommands.length) % matchingSlashCommands.length,
+          );
+          return;
+        }
+        if (event.key === 'Tab') {
+          event.preventDefault();
+          const chosen = matchingSlashCommands[effectiveSlashIndex] ?? matchingSlashCommands[0];
+          if (chosen) {
+            applySlashCompletion(chosen.command);
+          }
+          return;
+        }
       }
 
       if (event.key === 'Enter') {
@@ -616,9 +1013,7 @@ export const Composer = memo(
           return;
         }
         event.preventDefault();
-        if (canSend) {
-          onSend();
-        }
+        handleTriggerSend();
         return;
       }
 
@@ -883,30 +1278,35 @@ export const Composer = memo(
 
     const placeholderText = !hasProviders
       ? 'Configure a provider in Settings to start chatting...'
-      : 'Ask anything (/btw for side chat)';
+      : 'Ask anything (/btw, /compact)';
 
-    const applyBtwSlashCompletion = () => {
-      const completed: ComposerSegment[] = [{ type: 'text', text: '/btw ' }];
-      commitSegmentsChange(completed, 5, 5, true);
-      editorRef.current?.focus();
-    };
+    const safeContextLimit =
+      contextWindow > 0 ? contextWindow : CONTEXT_WINDOW_LIMIT_TOKENS;
+    const safeContextTokens = Math.max(0, Math.round(contextTokens || 0));
+    const contextRatio = Math.max(
+      0,
+      Math.min(1, safeContextTokens / safeContextLimit),
+    );
+    const contextDashOffset = CONTEXT_RING_CIRCUMFERENCE * (1 - contextRatio);
+    const contextLevel =
+      contextRatio >= CONTEXT_DANGER_RATIO
+        ? 'danger'
+        : contextRatio >= CONTEXT_WARNING_RATIO
+          ? 'warning'
+          : 'normal';
+    const contextLevelClass =
+      contextLevel === 'danger'
+        ? ' is-danger'
+        : contextLevel === 'warning'
+          ? ' is-warning'
+          : '';
+    const contextTooltipText = formatContextRingTooltip(
+      safeContextTokens,
+      safeContextLimit,
+    );
 
     return (
       <div className="composer-wrap">
-        {showBtwSlashHint && (
-          <div className="composer-slash-popover" role="listbox" aria-label="Slash commands">
-            <button
-              type="button"
-              className="composer-slash-item"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={applyBtwSlashCompletion}
-            >
-              <span className="composer-slash-cmd">/btw</span>
-              <span className="composer-slash-desc">Side Chat</span>
-            </button>
-          </div>
-        )}
-
         {inspectedQuote && (
           <div
             ref={quotePreviewRef}
@@ -933,6 +1333,28 @@ export const Composer = memo(
         )}
 
         <div className={`composer-box${isDraggingFiles ? ' drag-active' : ''}`}>
+          {matchingSlashCommands.length > 0 && (
+            <div className="composer-slash-popover" role="listbox" aria-label="Slash commands">
+              {matchingSlashCommands.map((item, idx) => {
+                const isSelected = idx === effectiveSlashIndex;
+                return (
+                  <button
+                    key={item.command}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`composer-slash-item${isSelected ? ' selected active' : ''}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setSlashSelectedIndex(idx)}
+                    onClick={() => applySlashCompletion(item.command)}
+                  >
+                    <span className="composer-slash-cmd">{item.command}</span>
+                    <span className="composer-slash-desc">{item.description}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {images.length > 0 && (
             <div className="composer-attachments" aria-label="Attached images">
               {images.map((img, idx) => (
@@ -1206,29 +1628,133 @@ export const Composer = memo(
               </div>
             </div>
 
-            {showStopButton ? (
-              <button
-                type="button"
-                className="stop-btn"
-                onClick={onStop}
-                title="Stop generation"
-                aria-label="Stop generation"
+            <div className="composer-actions">
+              <div
+                className={`context-ring-wrap${contextLevelClass}`}
+                data-level={contextLevel}
+                aria-label={`Context usage: ${contextTooltipText}`}
               >
-                <Square size={14} fill="currentColor" aria-hidden="true" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="send-btn"
-                onClick={onSend}
-                disabled={!canSend}
-                title="Send message"
-                aria-label="Send message"
-              >
-                <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
-              </button>
-            )}
+                <svg className="context-ring-svg" viewBox="0 0 20 20" aria-hidden="true">
+                  <circle
+                    className="context-ring-track"
+                    cx="10"
+                    cy="10"
+                    r={CONTEXT_RING_RADIUS}
+                  />
+                  <circle
+                    className={`context-ring-fill${contextLevelClass}`}
+                    cx="10"
+                    cy="10"
+                    r={CONTEXT_RING_RADIUS}
+                    strokeDasharray={CONTEXT_RING_CIRCUMFERENCE}
+                    strokeDashoffset={contextDashOffset}
+                  />
+                </svg>
+                <div className="context-ring-tooltip" role="tooltip">
+                  {contextTooltipText}
+                </div>
+              </div>
+
+              {micState === 'recording' ? (
+                <div className="mic-recording-pill" role="group" aria-label="Voice recording">
+                  <button
+                    type="button"
+                    className="mic-cancel-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleCancelRecording()}
+                    title="Cancel recording"
+                    aria-label="Cancel recording"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                  <span className="mic-recording-dot" aria-hidden="true" />
+                  <span className="mic-recording-timer tabular-nums">
+                    {formatRecordingDuration(recordingElapsedMs)}
+                  </span>
+                  <button
+                    type="button"
+                    className="mic-stop-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleStopRecording()}
+                    title="Stop recording"
+                    aria-label="Stop recording"
+                  >
+                    <Square size={10} fill="currentColor" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : micState === 'transcribing' ? (
+                <button
+                  type="button"
+                  className="mic-btn transcribing"
+                  onMouseDown={(e) => e.preventDefault()}
+                  disabled
+                  title="Transcribing..."
+                  aria-label="Transcribing..."
+                >
+                  <Loader2 size={15} className="spin" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="mic-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
+                  onClick={() => void handleStartRecording()}
+                  disabled={otherComposerMicBusy}
+                  title={otherComposerMicBusy ? 'Microphone in use' : 'Voice input'}
+                  aria-label="Voice input"
+                >
+                  <Mic size={15} aria-hidden="true" />
+                </button>
+              )}
+
+              {showStopButton ? (
+                <button
+                  type="button"
+                  className="stop-btn"
+                  onClick={onStop}
+                  title="Stop generation"
+                  aria-label="Stop generation"
+                >
+                  <Square size={14} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="send-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleTriggerSend()}
+                  disabled={!canSend}
+                  title="Send message"
+                  aria-label="Send message"
+                >
+                  <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </div>
+
+          {micError && (
+            <div className="composer-mic-error" role="status" aria-live="polite">
+              <AlertTriangle size={12} aria-hidden="true" />
+              <span className="composer-mic-error-text">{micError}</span>
+              <button
+                type="button"
+                className="composer-mic-error-close"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setMicError(null)}
+                title="Dismiss"
+                aria-label="Dismiss"
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
