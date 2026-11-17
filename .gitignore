@@ -20,4 +20,6 @@ OldVer/backend/target/
 OldVer/frontend/node_modules/
 OldVer/frontend/dist/
 config/
+/memory/
+/tools/
 /stt/
