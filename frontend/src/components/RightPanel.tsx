@@ -1,13 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   ChevronRight,
+  FileUp,
   GitFork,
   Loader2,
-  Maximize2,
   MessageSquare,
   MessageSquarePlus,
-  Minimize2,
   PanelRightClose,
   Plus,
   Search,
@@ -29,15 +28,21 @@ import type {
   ReasoningLevel,
   RightPanelTab,
 } from '../types';
-import { readImageFilesToComposerImages } from '../utils/images';
+import {
+  dataTransferHasFiles,
+  extractAttachmentFilesFromDataTransfer,
+  isLightboxMediaMime,
+  readAttachmentFilesToComposerImages,
+  UNSUPPORTED_ATTACHMENT_ERROR,
+} from '../utils/images';
 import { extractBtwCommandSegments, hasSendableDraftContent } from '../utils/segments';
 import { Composer, type ComposerHandle } from './Composer';
 import { MessageList } from './MessageList';
 import { SubagentGraph } from './SubagentGraph';
+import { ConfirmModal } from './ConfirmModal';
 
 export interface RightPanelProps {
   open: boolean;
-  expanded: boolean;
   rootChat: ChatSummary | null;
   sideChats: ChatSummary[];
   subagents: ChatSummary[];
@@ -51,12 +56,12 @@ export interface RightPanelProps {
   activeTabQueuedMessages?: QueuedSteerMessage[];
   activeTabLiveStream: LiveStreamState | null;
   loadingSubagentMessages: boolean;
+  busyIdsKey: string;
   liveStreamsByChat: Record<string, LiveStreamState>;
   providers: Provider[];
   draft: ComposerSegment[];
   draftImages: ComposerImage[];
   onClosePanel: () => void;
-  onToggleExpand: () => void;
   onOpenLauncher: () => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -93,19 +98,19 @@ export interface RightPanelProps {
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenSettings: () => void;
   onError: (msg: string) => void;
+  isRemote?: boolean;
 }
 
-const MIN_PANEL_WIDTH = 340;
-const MAX_PANEL_WIDTH = 860;
+const MIN_PANEL_WIDTH = 280;
 const DEFAULT_PANEL_WIDTH = 430;
-const EXPANDED_PANEL_WIDTH = 640;
 const WIDTH_STORAGE_KEY = 'harness2000.rightPanelWidth';
 const EMPTY_COMPACTIONS: Compaction[] = [];
+const EMPTY_STRING_SET = new Set<string>();
 
 function readSavedWidth(): number {
   try {
     const raw = Number(window.localStorage.getItem(WIDTH_STORAGE_KEY));
-    if (Number.isFinite(raw) && raw >= MIN_PANEL_WIDTH && raw <= MAX_PANEL_WIDTH) {
+    if (Number.isFinite(raw) && raw >= MIN_PANEL_WIDTH) {
       return raw;
     }
   } catch {
@@ -126,7 +131,6 @@ function getSideChatDisplayTitle(chat: ChatSummary): string {
 
 export const RightPanel = memo(function RightPanel({
   open,
-  expanded,
   rootChat,
   sideChats,
   subagents,
@@ -140,12 +144,12 @@ export const RightPanel = memo(function RightPanel({
   activeTabQueuedMessages,
   activeTabLiveStream,
   loadingSubagentMessages,
+  busyIdsKey,
   liveStreamsByChat,
   providers,
   draft,
   draftImages,
   onClosePanel,
-  onToggleExpand,
   onOpenLauncher,
   onSelectTab,
   onCloseTab,
@@ -168,12 +172,24 @@ export const RightPanel = memo(function RightPanel({
   onPreviewImages,
   onOpenSettings,
   onError,
+  isRemote = false,
 }: RightPanelProps) {
   const [customWidth, setCustomWidth] = useState<number>(readSavedWidth);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [focusTrigger, setFocusTrigger] = useState(0);
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'side_chat' | 'subagent';
+    id: string;
+    name: string;
+  } | null>(null);
   const sideComposerRef = useRef<ComposerHandle | null>(null);
-  const resizingRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const resizingRef = useRef<{
+    startX: number;
+    startWidth: number;
+  } | null>(null);
 
   const activeTab = useMemo(
     () => (activeTabId ? (tabs.find((t) => t.id === activeTabId) ?? null) : null),
@@ -188,18 +204,21 @@ export const RightPanel = memo(function RightPanel({
     return subagents.find((s) => s.id === activeTab.chatId) ?? null;
   }, [activeTab, sideChats, subagents]);
 
+  const busyIds = useMemo(
+    () => (busyIdsKey ? new Set(busyIdsKey.split('\0')) : EMPTY_STRING_SET),
+    [busyIdsKey],
+  );
+
   const runningSubagentCount = useMemo(
     () =>
-      subagents.filter((s) => Boolean(liveStreamsByChat[s.id]) || s.status === 'generating')
-        .length,
-    [subagents, liveStreamsByChat],
+      subagents.filter((s) => busyIds.has(s.id) || s.status === 'generating').length,
+    [subagents, busyIds],
   );
 
   const runningSideChatCount = useMemo(
     () =>
-      sideChats.filter((s) => Boolean(liveStreamsByChat[s.id]) || s.status === 'generating')
-        .length,
-    [sideChats, liveStreamsByChat],
+      sideChats.filter((s) => busyIds.has(s.id) || s.status === 'generating').length,
+    [sideChats, busyIds],
   );
 
   const filteredSideChats = useMemo(() => {
@@ -242,12 +261,23 @@ export const RightPanel = memo(function RightPanel({
     }
   }, [activeChatItem?.id, focusSeq]);
 
+  useEffect(() => {
+    const handleResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const maxWidthForViewport = Math.max(MIN_PANEL_WIDTH, viewportWidth - 12);
+  const effectiveWidth = Math.min(customWidth, maxWidthForViewport);
+
   const handleResizeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const currentEffective = expanded
-      ? Math.max(customWidth, EXPANDED_PANEL_WIDTH)
-      : customWidth;
-    resizingRef.current = { startX: e.clientX, startWidth: currentEffective };
+    resizingRef.current = {
+      startX: e.clientX,
+      startWidth: effectiveWidth,
+    };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
   };
@@ -256,9 +286,10 @@ export const RightPanel = memo(function RightPanel({
     const handleMouseMove = (e: MouseEvent) => {
       if (!resizingRef.current) return;
       const delta = resizingRef.current.startX - e.clientX;
+      const maxAllowed = Math.max(MIN_PANEL_WIDTH, window.innerWidth - 12);
       const next = Math.max(
         MIN_PANEL_WIDTH,
-        Math.min(MAX_PANEL_WIDTH, Math.round(resizingRef.current.startWidth + delta)),
+        Math.min(maxAllowed, Math.round(resizingRef.current.startWidth + delta)),
       );
       setCustomWidth(next);
       try {
@@ -283,100 +314,270 @@ export const RightPanel = memo(function RightPanel({
     };
   }, []);
 
+  const latestSideRef = useRef({
+    activeChatItem,
+    sideChats,
+    subagents,
+    providers,
+    draft,
+    draftImages,
+    onFocusMainChat,
+    onOpenSideChat,
+    onOpenSubagent,
+    onCreateSideChat,
+    onDraftChange,
+    onAddDraftImages,
+    onRemoveDraftImage,
+    onRestoreDraftIfEmpty,
+    onSendMessage,
+    onStopChat,
+    onRewindChat,
+    onUpdateChatConfig,
+    onPreviewImages,
+    onError,
+  });
+  useLayoutEffect(() => {
+    latestSideRef.current = {
+      activeChatItem,
+      sideChats,
+      subagents,
+      providers,
+      draft,
+      draftImages,
+      onFocusMainChat,
+      onOpenSideChat,
+      onOpenSubagent,
+      onCreateSideChat,
+      onDraftChange,
+      onAddDraftImages,
+      onRemoveDraftImage,
+      onRestoreDraftIfEmpty,
+      onSendMessage,
+      onStopChat,
+      onRewindChat,
+      onUpdateChatConfig,
+      onPreviewImages,
+      onError,
+    };
+  });
+
   const handleQuoteInSideChat = useCallback((text: string) => {
     sideComposerRef.current?.insertQuote(text);
   }, []);
 
-  const handleOpenAgentByHandle = useCallback(
-    (handle: string) => {
-      const clean = handle.replace(/^@/, '').trim().toLowerCase();
-      if (clean === 'main' || clean === 'root') {
-        onFocusMainChat();
-        return;
-      }
-      const sideMatch = sideChats.find((s) => getHandle(s).toLowerCase() === clean);
-      if (sideMatch) {
-        onOpenSideChat(sideMatch.id);
-        return;
-      }
-      const subMatch = subagents.find((s) => getHandle(s).toLowerCase() === clean);
-      if (subMatch) {
-        onOpenSubagent(subMatch.id);
-      }
-    },
-    [sideChats, subagents, onFocusMainChat, onOpenSideChat, onOpenSubagent],
-  );
+  const handleOpenAgentByHandle = useCallback((handle: string) => {
+    const {
+      sideChats: curSideChats,
+      subagents: curSubagents,
+      onFocusMainChat: focusMain,
+      onOpenSideChat: openSide,
+      onOpenSubagent: openSub,
+    } = latestSideRef.current;
+    const clean = handle.replace(/^@/, '').trim().toLowerCase();
+    if (clean === 'main' || clean === 'root') {
+      focusMain();
+      return;
+    }
+    const sideMatch = curSideChats.find((s) => getHandle(s).toLowerCase() === clean);
+    if (sideMatch) {
+      openSide(sideMatch.id);
+      return;
+    }
+    const subMatch = curSubagents.find((s) => getHandle(s).toLowerCase() === clean);
+    if (subMatch) {
+      openSub(subMatch.id);
+    }
+  }, []);
 
   const handleSideAddImages = useCallback(
     (files: File[], totalDroppedCount?: number) => {
-      if (!activeChatItem) return;
+      const {
+        activeChatItem: currentItem,
+        onAddDraftImages: addImages,
+        onError: reportError,
+      } = latestSideRef.current;
+      if (!currentItem) return;
       if (files.length === 0) {
         if ((totalDroppedCount ?? 0) > 0) {
-          onError('Only image files can be attached');
+          reportError(UNSUPPORTED_ATTACHMENT_ERROR);
         }
         return;
       }
-      const cid = activeChatItem.id;
-      void readImageFilesToComposerImages(files)
-        .then((converted) => onAddDraftImages(cid, converted))
+      const cid = currentItem.id;
+      void readAttachmentFilesToComposerImages(files)
+        .then((converted) => addImages(cid, converted))
         .catch((err: unknown) =>
-          onError(err instanceof Error ? err.message : 'Failed to read attached image'),
+          reportError(err instanceof Error ? err.message : 'Failed to read attached file'),
         );
     },
-    [activeChatItem, onAddDraftImages, onError],
+    [],
   );
 
-  const handleSideSend = useCallback(
-    (overrideSegments?: ComposerSegment[]) => {
-      if (!activeChatItem) return;
-      const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : draft;
-      if (!hasSendableDraftContent(contentSegments) && draftImages.length === 0) return;
+  const [isDraggingSideFiles, setIsDraggingSideFiles] = useState(false);
+  const sideDragDepthRef = useRef(0);
 
-      const btw = extractBtwCommandSegments(contentSegments);
-      if (btw.matched) {
-        const chatKey = activeChatItem.id;
-        const imagesToSend = draftImages;
-        onDraftChange(chatKey, []);
-        for (const img of imagesToSend) {
-          onRemoveDraftImage(chatKey, img.id);
-        }
-        void onCreateSideChat(btw.remaining, imagesToSend).then((created) => {
-          if (!created) {
-            onRestoreDraftIfEmpty(chatKey, contentSegments, imagesToSend);
-          }
-        });
-        return;
-      }
+  useEffect(() => {
+    sideDragDepthRef.current = 0;
+    setIsDraggingSideFiles(false);
+  }, [activeChatItem?.id, open]);
 
-      onSendMessage(activeChatItem.id, contentSegments, draftImages);
+  useEffect(() => {
+    if (!open) {
+      setPendingDelete(null);
+    }
+  }, [open, rootChat?.id]);
+
+  const handleSideDragEnter = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    sideDragDepthRef.current += 1;
+    setIsDraggingSideFiles(true);
+  }, []);
+
+  const handleSideDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    setIsDraggingSideFiles((prev) => (prev ? prev : true));
+  }, []);
+
+  const handleSideDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    sideDragDepthRef.current = Math.max(0, sideDragDepthRef.current - 1);
+    if (sideDragDepthRef.current === 0) {
+      setIsDraggingSideFiles(false);
+    }
+  }, []);
+
+  const handleSideDrop = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      if (!dataTransferHasFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      sideDragDepthRef.current = 0;
+      setIsDraggingSideFiles(false);
+      const { files, totalFileCount } = extractAttachmentFilesFromDataTransfer(
+        event.dataTransfer,
+      );
+      handleSideAddImages(files, totalFileCount);
     },
-    [
-    activeChatItem,
-    draft,
-    draftImages,
-    onCreateSideChat,
-    onDraftChange,
-    onRemoveDraftImage,
-    onRestoreDraftIfEmpty,
-    onSendMessage,
-  ]);
+    [handleSideAddImages],
+  );
 
-  const handleSideRewind = useCallback(
-    (seq: number) => {
-      if (!activeChatItem || !activeChatItem.is_side_chat) return;
-      void onRewindChat(activeChatItem.id, seq).then((ok) => {
-        if (ok) {
-          setFocusTrigger((n) => n + 1);
-          sideComposerRef.current?.focus();
+  const handleSideSend = useCallback((overrideSegments?: ComposerSegment[]) => {
+    const {
+      activeChatItem: currentItem,
+      draft: currentDraft,
+      draftImages: currentDraftImages,
+      onCreateSideChat: createSide,
+      onDraftChange: changeDraft,
+      onRemoveDraftImage: removeImg,
+      onRestoreDraftIfEmpty: restoreDraft,
+      onSendMessage: sendMsg,
+    } = latestSideRef.current;
+    if (!currentItem) return;
+    const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : currentDraft;
+    if (!hasSendableDraftContent(contentSegments) && currentDraftImages.length === 0) return;
+
+    const btw = extractBtwCommandSegments(contentSegments);
+    if (btw.matched) {
+      const chatKey = currentItem.id;
+      const imagesToSend = currentDraftImages;
+      changeDraft(chatKey, []);
+      for (const img of imagesToSend) {
+        removeImg(chatKey, img.id);
+      }
+      void createSide(btw.remaining, imagesToSend).then((created) => {
+        if (!created) {
+          restoreDraft(chatKey, contentSegments, imagesToSend);
         }
       });
-    },
-    [activeChatItem, onRewindChat],
-  );
+      return;
+    }
 
-  const effectiveWidth = expanded
-    ? Math.max(customWidth, EXPANDED_PANEL_WIDTH)
-    : customWidth;
+    sendMsg(currentItem.id, contentSegments, currentDraftImages);
+  }, []);
+
+  const handleSideRewind = useCallback((seq: number) => {
+    const { activeChatItem: currentItem, onRewindChat: rewind } = latestSideRef.current;
+    if (!currentItem || !currentItem.is_side_chat) return;
+    void rewind(currentItem.id, seq).then((ok) => {
+      if (ok) {
+        setFocusTrigger((n) => n + 1);
+        sideComposerRef.current?.focus();
+      }
+    });
+  }, []);
+
+  const handleSideDraftChange = useCallback((segs: ComposerSegment[]) => {
+    const { activeChatItem: currentItem, onDraftChange: changeDraft } = latestSideRef.current;
+    if (currentItem) {
+      changeDraft(currentItem.id, segs);
+    }
+  }, []);
+
+  const handleSideRemoveImage = useCallback((imgId: string) => {
+    const { activeChatItem: currentItem, onRemoveDraftImage: removeImg } =
+      latestSideRef.current;
+    if (currentItem) {
+      removeImg(currentItem.id, imgId);
+    }
+  }, []);
+
+  const handleSidePreviewImage = useCallback((idx: number) => {
+    const { draftImages: imgs, onPreviewImages: preview } = latestSideRef.current;
+    const target = imgs[idx];
+    if (!target || !isLightboxMediaMime(target.mimeType)) return;
+    const previewable = imgs.filter((img) => isLightboxMediaMime(img.mimeType));
+    const previewIndex = previewable.findIndex((img) => img.id === target.id);
+    if (previewIndex < 0) return;
+    preview(
+      previewable.map((img) => ({
+        src: img.previewUrl,
+        alt: img.filename,
+        mimeType: img.mimeType,
+      })),
+      previewIndex,
+    );
+  }, []);
+
+  const handleSideStop = useCallback(() => {
+    const { activeChatItem: currentItem, onStopChat: stop } = latestSideRef.current;
+    if (currentItem) {
+      stop(currentItem.id);
+    }
+  }, []);
+
+  const handleSideSelectProvider = useCallback((pid: string) => {
+    const {
+      activeChatItem: currentItem,
+      providers: curProviders,
+      onUpdateChatConfig: updateCfg,
+    } = latestSideRef.current;
+    if (!currentItem) return;
+    const prov = curProviders.find((p) => p.id === pid);
+    const keepModel = prov?.selected_models.includes(currentItem.model);
+    updateCfg(currentItem.id, {
+      provider_id: pid,
+      model: keepModel ? currentItem.model : (prov?.selected_models[0] ?? ''),
+    });
+  }, []);
+
+  const handleSideSelectModel = useCallback((model: string) => {
+    const { activeChatItem: currentItem, onUpdateChatConfig: updateCfg } =
+      latestSideRef.current;
+    if (currentItem) {
+      updateCfg(currentItem.id, { model });
+    }
+  }, []);
+
+  const handleSideSelectReasoning = useCallback((reasoning: ReasoningLevel) => {
+    const { activeChatItem: currentItem, onUpdateChatConfig: updateCfg } =
+      latestSideRef.current;
+    if (currentItem) {
+      updateCfg(currentItem.id, { reasoning });
+    }
+  }, []);
 
   if (!open) {
     return null;
@@ -384,7 +585,9 @@ export const RightPanel = memo(function RightPanel({
 
   const isSideGenerating = Boolean(
     activeChatItem &&
-      (Boolean(activeTabLiveStream) || activeChatItem.status === 'generating'),
+      (Boolean(activeTabLiveStream) ||
+        busyIds.has(activeChatItem.id) ||
+        activeChatItem.status === 'generating'),
   );
 
   const showLauncher = tabs.length === 0 || activeTab === null;
@@ -392,7 +595,7 @@ export const RightPanel = memo(function RightPanel({
   return (
     <aside
       className="right-panel"
-      style={{ width: effectiveWidth, minWidth: effectiveWidth }}
+      style={{ width: effectiveWidth }}
       aria-label="Side workspace panel"
     >
       <div
@@ -421,16 +624,12 @@ export const RightPanel = memo(function RightPanel({
               } else if (tab.kind === 'side_chat') {
                 const sc = sideChats.find((s) => s.id === tab.chatId);
                 label = sc ? getSideChatDisplayTitle(sc) : 'Side Chat';
-                busy = Boolean(
-                  sc && (Boolean(liveStreamsByChat[sc.id]) || sc.status === 'generating'),
-                );
+                busy = Boolean(sc && (busyIds.has(sc.id) || sc.status === 'generating'));
                 kindIcon = <MessageSquare size={12} className="right-panel-tab-icon" />;
               } else {
                 const sub = subagents.find((s) => s.id === tab.chatId);
                 label = sub ? `@${getHandle(sub)}` : '@agent';
-                busy = Boolean(
-                  sub && (Boolean(liveStreamsByChat[sub.id]) || sub.status === 'generating'),
-                );
+                busy = Boolean(sub && (busyIds.has(sub.id) || sub.status === 'generating'));
                 kindIcon = <Bot size={12} className="right-panel-tab-icon" />;
               }
 
@@ -495,15 +694,6 @@ export const RightPanel = memo(function RightPanel({
               <Plus size={15} />
             </button>
           )}
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleExpand}
-            title={expanded ? 'Restore panel width' : 'Expand panel'}
-            aria-label={expanded ? 'Restore panel width' : 'Expand panel'}
-          >
-            {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-          </button>
           <button
             type="button"
             className="icon-btn"
@@ -590,8 +780,7 @@ export const RightPanel = memo(function RightPanel({
             ) : (
               <div className="right-panel-task-list">
                 {filteredSideChats.map((sc) => {
-                  const busy =
-                    Boolean(liveStreamsByChat[sc.id]) || sc.status === 'generating';
+                  const busy = busyIds.has(sc.id) || sc.status === 'generating';
                   const displayTitle = getSideChatDisplayTitle(sc);
                   return (
                     <div key={sc.id} className="right-panel-task-row">
@@ -611,7 +800,13 @@ export const RightPanel = memo(function RightPanel({
                       <button
                         type="button"
                         className="right-panel-task-del"
-                        onClick={() => onDeleteItem(sc.id)}
+                        onClick={() =>
+                          setPendingDelete({
+                            kind: 'side_chat',
+                            id: sc.id,
+                            name: displayTitle,
+                          })
+                        }
                         title={`Delete ${displayTitle}`}
                         aria-label={`Delete ${displayTitle}`}
                       >
@@ -643,8 +838,7 @@ export const RightPanel = memo(function RightPanel({
             ) : (
               <div className="right-panel-task-list">
                 {filteredSubagents.map((sub) => {
-                  const busy =
-                    Boolean(liveStreamsByChat[sub.id]) || sub.status === 'generating';
+                  const busy = busyIds.has(sub.id) || sub.status === 'generating';
                   const handle = getHandle(sub);
                   return (
                     <div key={sub.id} className="right-panel-task-row">
@@ -664,7 +858,13 @@ export const RightPanel = memo(function RightPanel({
                       <button
                         type="button"
                         className="right-panel-task-del"
-                        onClick={() => onDeleteItem(sub.id)}
+                        onClick={() =>
+                          setPendingDelete({
+                            kind: 'subagent',
+                            id: sub.id,
+                            name: `@${handle}`,
+                          })
+                        }
                         title={`Delete @${handle}`}
                         aria-label={`Delete @${handle}`}
                       >
@@ -684,8 +884,7 @@ export const RightPanel = memo(function RightPanel({
           {subagents.length > 0 && (
             <div className="right-panel-agent-strip">
               {subagents.map((sub) => {
-                const busy =
-                  Boolean(liveStreamsByChat[sub.id]) || sub.status === 'generating';
+                const busy = busyIds.has(sub.id) || sub.status === 'generating';
                 const handle = getHandle(sub);
                 return (
                   <button
@@ -705,18 +904,34 @@ export const RightPanel = memo(function RightPanel({
 
           <SubagentGraph
             rootChat={rootChat}
+            sideChats={sideChats}
             subagents={subagents}
             agentMessages={agentMessages}
             liveStreamsByChat={liveStreamsByChat}
             selectedSubagentId={null}
             onSelectSubagent={onOpenSubagent}
+            onSelectSideChat={onOpenSideChat}
             onFocusMainChat={onFocusMainChat}
           />
         </div>
       )}
 
       {!showLauncher && activeChatItem && (
-        <div className="right-panel-sidechat">
+        <div
+          className="right-panel-sidechat"
+          onDragEnter={handleSideDragEnter}
+          onDragOver={handleSideDragOver}
+          onDragLeave={handleSideDragLeave}
+          onDrop={handleSideDrop}
+        >
+          {isDraggingSideFiles && (
+            <div className="drop-overlay" aria-hidden="true">
+              <div className="drop-overlay-card">
+                <FileUp size={24} aria-hidden="true" />
+                <span>Drop files to attach</span>
+              </div>
+            </div>
+          )}
           {!activeChatItem.is_side_chat && activeChatItem.agent_role && (
             <div className="sidechat-role-banner" title={activeChatItem.agent_role}>
               {activeChatItem.agent_role}
@@ -759,44 +974,48 @@ export const RightPanel = memo(function RightPanel({
               draftKey={activeChatItem.id}
               draft={draft}
               images={draftImages}
-              onDraftChange={(segs) => onDraftChange(activeChatItem.id, segs)}
+              onDraftChange={handleSideDraftChange}
               onAddImages={handleSideAddImages}
-              onRemoveImage={(imgId) => onRemoveDraftImage(activeChatItem.id, imgId)}
-              onPreviewImage={(idx) => {
-                if (draftImages.length === 0) return;
-                onPreviewImages(
-                  draftImages.map((img) => ({ src: img.previewUrl, alt: img.filename })),
-                  idx,
-                );
-              }}
+              onRemoveImage={handleSideRemoveImage}
+              onPreviewImage={handleSidePreviewImage}
               onSend={handleSideSend}
-              onStop={() => onStopChat(activeChatItem.id)}
+              onStop={handleSideStop}
               isGenerating={isSideGenerating}
               providers={providers}
               selectedProviderId={activeChatItem.provider_id}
               selectedModel={activeChatItem.model}
               selectedReasoning={activeChatItem.reasoning}
-              onSelectProvider={(pid) => {
-                const prov = providers.find((p) => p.id === pid);
-                const keepModel = prov?.selected_models.includes(activeChatItem.model);
-                onUpdateChatConfig(activeChatItem.id, {
-                  provider_id: pid,
-                  model: keepModel ? activeChatItem.model : (prov?.selected_models[0] ?? ''),
-                });
-              }}
-              onSelectModel={(model) =>
-                onUpdateChatConfig(activeChatItem.id, { model })
-              }
-              onSelectReasoning={(reasoning) =>
-                onUpdateChatConfig(activeChatItem.id, { reasoning })
-              }
+              onSelectProvider={handleSideSelectProvider}
+              onSelectModel={handleSideSelectModel}
+              onSelectReasoning={handleSideSelectReasoning}
               onOpenSettings={onOpenSettings}
               focusTrigger={focusTrigger}
               contextTokens={activeTabContextTokens ?? activeChatItem.context_tokens ?? 0}
+              isRemote={isRemote}
             />
           </div>
         </div>
       )}
+      <ConfirmModal
+        open={pendingDelete !== null}
+        title={
+          pendingDelete?.kind === 'subagent' ? 'Delete subagent' : 'Delete side chat'
+        }
+        targetName={pendingDelete?.name}
+        description={
+          pendingDelete?.kind === 'subagent'
+            ? 'This subagent session and its history will be permanently deleted.'
+            : 'This side chat and its messages will be permanently deleted.'
+        }
+        confirmLabel="Delete"
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => {
+          if (!pendingDelete) return;
+          const id = pendingDelete.id;
+          setPendingDelete(null);
+          onDeleteItem(id);
+        }}
+      />
     </aside>
   );
 });

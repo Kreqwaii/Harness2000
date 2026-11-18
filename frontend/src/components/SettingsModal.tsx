@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
+import { TunnelSettingsPane } from './TunnelSettingsPane';
+import { ConfirmModal } from './ConfirmModal';
 import type {
   McpServerDto,
   McpTransport,
@@ -13,6 +15,8 @@ export interface SettingsModalProps {
   providers: Provider[];
   onClose: () => void;
   onProvidersChanged: () => Promise<void> | void;
+  isRemote?: boolean;
+  onLockRemote?: () => void;
 }
 
 const DEFAULT_BASE_URL_PLACEHOLDER = 'https://api.openai.com/v1';
@@ -72,6 +76,7 @@ function ProviderEditorPane({
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const displayedModels = useMemo(
     () => mergeUniqueModels(fetchedModels, checkedModels),
@@ -305,7 +310,7 @@ function ProviderEditorPane({
             <button
               type="button"
               className="btn btn-danger"
-              onClick={handleDeleteProvider}
+              onClick={() => setConfirmDeleteOpen(true)}
               disabled={busy}
             >
               {deletingProvider ? (
@@ -414,6 +419,19 @@ function ProviderEditorPane({
 
       {statusMessage && <div className="settings-status">{statusMessage}</div>}
       {errorMessage && <div className="settings-error">{errorMessage}</div>}
+
+      <ConfirmModal
+        open={confirmDeleteOpen && activeProvider !== null}
+        title="Delete provider"
+        targetName={activeProvider?.name}
+        description="This provider and its saved configuration will be removed."
+        confirmLabel="Delete"
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => {
+          setConfirmDeleteOpen(false);
+          void handleDeleteProvider();
+        }}
+      />
     </div>
   );
 }
@@ -495,6 +513,7 @@ function McpServerEditorPane({
   const [deleting, setDeleting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   const syncFromDto = (dto: McpServerDto) => {
     setName(dto.name);
@@ -808,7 +827,7 @@ function McpServerEditorPane({
             <button
               type="button"
               className="btn btn-danger"
-              onClick={handleDelete}
+              onClick={() => setConfirmDeleteOpen(true)}
               disabled={busy}
             >
               {deleting ? (
@@ -848,16 +867,31 @@ function McpServerEditorPane({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={confirmDeleteOpen && activeServer !== null}
+        title="Delete MCP server"
+        targetName={activeServer?.name}
+        description="This MCP server configuration will be removed."
+        confirmLabel="Delete"
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => {
+          setConfirmDeleteOpen(false);
+          void handleDelete();
+        }}
+      />
     </div>
   );
 }
 
-type SettingsTab = 'providers' | 'mcp';
+type SettingsTab = 'providers' | 'mcp' | 'remote';
 
 export function SettingsModal({
   providers,
   onClose,
   onProvidersChanged,
+  isRemote = false,
+  onLockRemote,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
   const [selectedId, setSelectedId] = useState<string | null>(() => providers[0]?.id ?? null);
@@ -985,6 +1019,15 @@ export function SettingsModal({
               >
                 MCP Servers
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'remote'}
+                className={`settings-tab${activeTab === 'remote' ? ' active' : ''}`}
+                onClick={() => setActiveTab('remote')}
+              >
+                Remote
+              </button>
             </div>
           </div>
           <button
@@ -1052,7 +1095,7 @@ export function SettingsModal({
               onProvidersChanged={onProvidersChanged}
             />
           </div>
-        ) : (
+        ) : activeTab === 'mcp' ? (
           <div className="settings-body">
             <div className="settings-providers-pane">
               <button
@@ -1125,6 +1168,10 @@ export function SettingsModal({
               onSetCreating={setIsCreatingMcp}
               onServersUpdated={setMcpServers}
             />
+          </div>
+        ) : (
+          <div className="settings-body settings-body-single">
+            <TunnelSettingsPane isRemote={isRemote} onLockRemote={onLockRemote} />
           </div>
         )}
       </div>

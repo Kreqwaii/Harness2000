@@ -9,7 +9,7 @@ use crate::error::AppError;
 use crate::llm::client::estimate_text_tokens;
 use crate::models::{
     ChatSummary, CompactionDto, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel,
-    RewindResponse, TurnBlock, TurnTimings, UpdateChatRequest,
+    RewindResponse, ToolCallDetailResponse, TurnBlock, TurnTimings, UpdateChatRequest,
 };
 
 #[derive(sqlx::FromRow)]
@@ -606,6 +606,7 @@ fn estimate_turn_block_tokens(block: &TurnBlock) -> u64 {
             }
             sum.saturating_add(8)
         }
+        TurnBlock::Wakeup { content, .. } => estimate_text_tokens(content).saturating_add(4),
     }
 }
 
@@ -771,6 +772,55 @@ pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<Messa
             row_to_message_dto(row, images)
         })
         .collect()
+}
+
+/// Fetches untrimmed `arguments` and `result` for a single `ToolCall` block inside a persisted message.
+pub async fn get_message_tool_call(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_id: &str,
+    tool_call_id: &str,
+) -> Result<Option<ToolCallDetailResponse>, AppError> {
+    let blocks_json: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT blocks_json FROM messages WHERE id = ? AND chat_id = ?",
+    )
+    .bind(message_id)
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(Some(raw)) = blocks_json else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let blocks = serde_json::from_str::<Vec<TurnBlock>>(&raw).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to deserialize blocks for message '{message_id}': {e}"
+        ))
+    })?;
+
+    for block in blocks {
+        if let TurnBlock::ToolCall {
+            id,
+            arguments,
+            result,
+            ..
+        } = block
+        {
+            if id == tool_call_id {
+                return Ok(Some(ToolCallDetailResponse {
+                    id,
+                    arguments,
+                    result,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Appends a message with optional structured turn blocks, wakeup metadata, and explicit `origin_root_seq`.
@@ -1707,6 +1757,7 @@ mod tests {
                 is_error: false,
                 duration_ms: Some(12),
                 image: None,
+                truncated: None,
             },
             TurnBlock::Content {
                 content: "Done.".to_string(),
@@ -1878,6 +1929,7 @@ mod tests {
                 mime_type: tool_img.mime_type.clone(),
                 url: AttachmentStore::attachment_url(&tool_img.id),
             })),
+            truncated: None,
         }];
         let asst_with_img = insert_assistant_message_with_attachments(
             &pool,
@@ -1964,6 +2016,7 @@ mod tests {
             is_error: false,
             duration_ms: None,
             image: None,
+            truncated: None,
         }];
         let first = upsert_assistant_checkpoint(
             &pool,
@@ -2163,6 +2216,7 @@ mod tests {
             is_error: false,
             duration_ms: Some(120),
             image: None,
+            truncated: None,
         }];
         let cp1 = upsert_assistant_checkpoint(
             &pool,
@@ -2296,5 +2350,67 @@ mod tests {
             .await
             .expect("second backfill");
         assert_eq!(updated_again, 0);
+    }
+
+    #[tokio::test]
+    async fn get_message_tool_call_fetches_single_tool_call_payload() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        let blocks = vec![
+            TurnBlock::Thinking {
+                content: "inspecting".to_string(),
+            },
+            TurnBlock::ToolCall {
+                id: "tc-full-1".to_string(),
+                name: "Read_File".to_string(),
+                summary: "large.rs".to_string(),
+                arguments: "{\"path\":\"large.rs\"}".to_string(),
+                extra_content: None,
+                result: Some("full-tool-output".to_string()),
+                is_error: false,
+                duration_ms: Some(15),
+                image: None,
+                truncated: None,
+            },
+        ];
+        let asst_msg = insert_message_full(
+            &pool,
+            &chat.id,
+            "assistant",
+            "inspecting",
+            "",
+            Some(&blocks),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("insert assistant message");
+
+        let fetched = get_message_tool_call(&pool, &chat.id, &asst_msg.id, "tc-full-1")
+            .await
+            .expect("query tool call")
+            .expect("tool call found");
+        assert_eq!(
+            fetched,
+            ToolCallDetailResponse {
+                id: "tc-full-1".to_string(),
+                arguments: "{\"path\":\"large.rs\"}".to_string(),
+                result: Some("full-tool-output".to_string()),
+            }
+        );
+
+        let missing_call = get_message_tool_call(&pool, &chat.id, &asst_msg.id, "missing")
+            .await
+            .expect("query missing tool call");
+        assert!(missing_call.is_none());
+
+        let wrong_chat = get_message_tool_call(&pool, "other-chat", &asst_msg.id, "tc-full-1")
+            .await
+            .expect("query wrong chat");
+        assert!(wrong_chat.is_none());
     }
 }

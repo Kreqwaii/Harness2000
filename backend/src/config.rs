@@ -10,6 +10,8 @@ const DEFAULT_CONFIG_DIRNAME: &str = "config";
 const DEFAULT_STT_DIRNAME: &str = "stt";
 const DEFAULT_STT_MODELS_DIRNAME: &str = "models";
 const DEFAULT_WHISPER_MODEL_FILENAME: &str = "ggml-large-v3-turbo-q8_0.bin";
+const DEFAULT_FRONTEND_DIRNAME: &str = "frontend";
+const DEFAULT_FRONTEND_DIST_DIRNAME: &str = "dist";
 
 const ENV_HOST: &str = "HARNESS_HOST";
 const ENV_PORT: &str = "HARNESS_PORT";
@@ -22,6 +24,7 @@ const ENV_WHISPER_BIN_DIR: &str = "HARNESS_WHISPER_BIN_DIR";
 const ENV_STT_DIR: &str = "HARNESS_STT_DIR";
 const ENV_WHISPER_MODEL_PATH: &str = "HARNESS_WHISPER_MODEL_PATH";
 const ENV_STT_PRELOAD: &str = "HARNESS_STT_PRELOAD";
+const ENV_FRONTEND_DIST_DIR: &str = "HARNESS_FRONTEND_DIST_DIR";
 
 /// Runtime configuration loaded from environment variables with workspace defaults.
 #[derive(Debug, Clone)]
@@ -36,6 +39,7 @@ pub struct Config {
     pub whisper_bin_dir: PathBuf,
     pub whisper_model_path: PathBuf,
     pub stt_preload: bool,
+    pub frontend_dist_dir: PathBuf,
 }
 
 impl Config {
@@ -82,6 +86,12 @@ impl Config {
         let stt_preload = non_empty_env(&lookup, ENV_STT_PRELOAD)
             .map(|raw| !matches!(raw.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(true);
+        let frontend_dist_dir = non_empty_env(&lookup, ENV_FRONTEND_DIST_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                root.join(DEFAULT_FRONTEND_DIRNAME)
+                    .join(DEFAULT_FRONTEND_DIST_DIRNAME)
+            });
 
         Self {
             host,
@@ -94,6 +104,7 @@ impl Config {
             whisper_bin_dir,
             whisper_model_path,
             stt_preload,
+            frontend_dist_dir,
         }
     }
 
@@ -164,6 +175,7 @@ mod tests {
                 .join("ggml-large-v3-turbo-q8_0.bin")
         );
         assert!(cfg.stt_preload);
+        assert_eq!(cfg.frontend_dist_dir, root.join("frontend").join("dist"));
     }
 
     #[test]
@@ -179,6 +191,7 @@ mod tests {
             (ENV_WHISPER_BIN_DIR, "/tmp/custom_stt"),
             (ENV_WHISPER_MODEL_PATH, "/tmp/custom_stt/custom.bin"),
             (ENV_STT_PRELOAD, "0"),
+            (ENV_FRONTEND_DIST_DIR, "/tmp/custom_dist"),
         ]);
         let cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             env.get(k).map(|v| (*v).to_string())
@@ -197,6 +210,7 @@ mod tests {
             PathBuf::from("/tmp/custom_stt/custom.bin")
         );
         assert!(!cfg.stt_preload);
+        assert_eq!(cfg.frontend_dist_dir, PathBuf::from("/tmp/custom_dist"));
 
         let bad_port_cfg = Config::from_lookup(PathBuf::from("/workspace"), |k| {
             if k == ENV_PORT {
@@ -217,6 +231,10 @@ mod tests {
         assert_eq!(
             bad_port_cfg.config_dir,
             PathBuf::from("/workspace").join(DEFAULT_CONFIG_DIRNAME)
+        );
+        assert_eq!(
+            bad_port_cfg.frontend_dist_dir,
+            PathBuf::from("/workspace").join("frontend").join("dist")
         );
     }
 

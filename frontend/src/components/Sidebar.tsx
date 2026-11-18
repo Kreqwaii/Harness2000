@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { ChatSummary, Project } from '../types';
 import { api } from '../api/client';
+import { ConfirmModal } from './ConfirmModal';
 
 export interface SidebarProps {
   projects: Project[];
@@ -28,6 +29,8 @@ export interface SidebarProps {
   onRenameChat: (id: string, title: string) => void;
   onDeleteChat: (id: string) => void;
   onOpenSettings: () => void;
+  isRemote?: boolean;
+  onSelectChatAfterMobile?: () => void;
 }
 
 const AGE_REFRESH_INTERVAL_MS = 30_000;
@@ -197,12 +200,19 @@ export const Sidebar = memo(function Sidebar({
   onRenameChat,
   onDeleteChat,
   onOpenSettings,
+  isRemote = false,
+  onSelectChatAfterMobile,
 }: SidebarProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [pickingProject, setPickingProject] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    kind: 'project' | 'chat';
+    id: string;
+    name: string;
+  } | null>(null);
 
   const editInputRef = useRef<HTMLInputElement | null>(null);
   const cancelEditRef = useRef(false);
@@ -302,7 +312,9 @@ export const Sidebar = memo(function Sidebar({
 
   const handleDeleteChatRow = (id: string) => {
     setEditingChatId(null);
-    onDeleteChat(id);
+    const target = chats.find((c) => c.id === id);
+    const name = target?.title.trim() || 'New Chat';
+    setPendingDelete({ kind: 'chat', id, name });
   };
 
   const handleAddProjectClick = () => {
@@ -325,6 +337,22 @@ export const Sidebar = memo(function Sidebar({
     onSelectProject(project.id);
   };
 
+  const handleSelectChat = useCallback(
+    (id: string) => {
+      onSelectChat(id);
+      onSelectChatAfterMobile?.();
+    },
+    [onSelectChat, onSelectChatAfterMobile],
+  );
+
+  const handleNewChat = useCallback(
+    (projectId?: string | null) => {
+      onNewChat(projectId);
+      onSelectChatAfterMobile?.();
+    },
+    [onNewChat, onSelectChatAfterMobile],
+  );
+
   const renderChatRow = (chat: ChatSummary) => (
     <ChatItemRow
       key={chat.id}
@@ -336,7 +364,7 @@ export const Sidebar = memo(function Sidebar({
       nowMs={nowMs}
       editingTitle={editingTitle}
       editInputRef={editInputRef}
-      onSelectChat={onSelectChat}
+      onSelectChat={handleSelectChat}
       onStartRename={startRename}
       onEditingTitleChange={setEditingTitle}
       onCommitRename={commitRename}
@@ -347,11 +375,19 @@ export const Sidebar = memo(function Sidebar({
   );
 
   return (
-    <aside
-      className={`sidebar${collapsed ? ' collapsed' : ''}`}
-      aria-label="Chat navigation"
-      aria-hidden={collapsed}
-    >
+    <>
+      {!collapsed && (
+        <div
+          className="sidebar-backdrop"
+          onClick={onToggleCollapse}
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        className={`sidebar${collapsed ? ' collapsed' : ''}`}
+        aria-label="Chat navigation"
+        aria-hidden={collapsed}
+      >
       <div className="sidebar-inner">
         <div className="sidebar-topbar">
           <button
@@ -370,7 +406,7 @@ export const Sidebar = memo(function Sidebar({
           <button
             type="button"
             className="new-chat-btn"
-            onClick={() => onNewChat(activeProjectId)}
+            onClick={() => handleNewChat(activeProjectId)}
             tabIndex={collapsed ? -1 : undefined}
           >
             <Plus size={15} strokeWidth={1.8} aria-hidden="true" />
@@ -432,7 +468,7 @@ export const Sidebar = memo(function Sidebar({
                       onClick={(e) => {
                         e.stopPropagation();
                         setExpandedProjects((prev) => ({ ...prev, [project.id]: true }));
-                        onNewChat(project.id);
+                        handleNewChat(project.id);
                       }}
                     >
                       <Plus size={13} aria-hidden="true" />
@@ -445,7 +481,11 @@ export const Sidebar = memo(function Sidebar({
                       tabIndex={collapsed ? -1 : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteProject(project.id);
+                        setPendingDelete({
+                          kind: 'project',
+                          id: project.id,
+                          name: project.name,
+                        });
                       }}
                     >
                       <Trash2 size={13} aria-hidden="true" />
@@ -467,7 +507,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               className="sidebar-icon-btn"
-              onClick={() => onNewChat(null)}
+              onClick={() => handleNewChat(null)}
               title="New chat"
               aria-label="New standalone chat"
               tabIndex={collapsed ? -1 : undefined}
@@ -495,23 +535,48 @@ export const Sidebar = memo(function Sidebar({
             <Settings size={16} aria-hidden="true" />
             <span>Settings</span>
           </button>
-          <button
-            type="button"
-            className="sidebar-rules-btn"
-            onClick={() =>
-              void api.openRulesFolder().catch((err) => {
-                console.error('Failed to open Rules folder:', err);
-              })
-            }
-            title="Open Rules folder"
-            aria-label="Open Rules folder"
-            tabIndex={collapsed ? -1 : undefined}
-          >
-            <FolderOpen size={16} aria-hidden="true" />
-          </button>
+          {!isRemote && (
+            <button
+              type="button"
+              className="sidebar-rules-btn"
+              onClick={() =>
+                void api.openRulesFolder().catch((err) => {
+                  console.error('Failed to open Rules folder:', err);
+                })
+              }
+              title="Open Rules folder"
+              aria-label="Open Rules folder"
+              tabIndex={collapsed ? -1 : undefined}
+            >
+              <FolderOpen size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
-    </aside>
+      </aside>
+      <ConfirmModal
+        open={pendingDelete !== null}
+        title={pendingDelete?.kind === 'project' ? 'Remove project' : 'Delete chat'}
+        targetName={pendingDelete?.name}
+        description={
+          pendingDelete?.kind === 'project'
+            ? 'Chats inside stay intact and move to standalone chats.'
+            : 'This chat and all its messages will be permanently deleted.'
+        }
+        confirmLabel={pendingDelete?.kind === 'project' ? 'Remove' : 'Delete'}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={() => {
+          if (!pendingDelete) return;
+          const item = pendingDelete;
+          setPendingDelete(null);
+          if (item.kind === 'project') {
+            onDeleteProject(item.id);
+          } else {
+            onDeleteChat(item.id);
+          }
+        }}
+      />
+    </>
   );
 });
 

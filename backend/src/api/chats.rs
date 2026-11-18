@@ -1,10 +1,11 @@
 use std::{collections::HashSet, time::Duration};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
@@ -12,13 +13,72 @@ use crate::{
     error::AppError,
     models::{
         ChatDetailResponse, ChatSummary, CreateChatRequest, CreateSideChatRequest, GlobalEvent,
-        ReasoningLevel, RewindRequest, RewindResponse, SubagentSwarmResponse, SubmitChoiceRequest,
-        UpdateChatRequest,
+        MessageDto, ReasoningLevel, RewindRequest, RewindResponse, SubagentSwarmResponse,
+        SubmitChoiceRequest, ToolCallDetailResponse, TurnBlock, UpdateChatRequest,
     },
     state::AppState,
 };
 
 const WAIT_TITLE_TIMEOUT_SECS: u64 = 30;
+const COMPACT_TOOL_THRESHOLD_BYTES: usize = 4096;
+const COMPACT_TOOL_PREVIEW_BYTES: usize = 1024;
+const COMPACT_TOOL_SUFFIX: &str = "\n… [truncated]";
+const COMPACT_AGENT_MSG_BYTES: usize = 160;
+const COMPACT_ELLIPSIS_SUFFIX: &str = "…";
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetChatQuery {
+    pub compact_tools: Option<u8>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetSubagentsQuery {
+    pub compact: Option<u8>,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&s[..end]);
+    out.push_str(suffix);
+    out
+}
+
+fn compact_message_tool_blocks(messages: &mut [MessageDto]) {
+    for msg in messages {
+        for block in &mut msg.blocks {
+            if let TurnBlock::ToolCall {
+                arguments,
+                result,
+                truncated,
+                ..
+            } = block
+            {
+                let mut was_truncated = false;
+                if arguments.len() > COMPACT_TOOL_THRESHOLD_BYTES {
+                    *arguments =
+                        truncate_utf8(arguments, COMPACT_TOOL_PREVIEW_BYTES, COMPACT_TOOL_SUFFIX);
+                    was_truncated = true;
+                }
+                if let Some(ref mut res) = result {
+                    if res.len() > COMPACT_TOOL_THRESHOLD_BYTES {
+                        *res = truncate_utf8(res, COMPACT_TOOL_PREVIEW_BYTES, COMPACT_TOOL_SUFFIX);
+                        was_truncated = true;
+                    }
+                }
+                if was_truncated {
+                    *truncated = Some(true);
+                }
+            }
+        }
+    }
+}
 
 fn overlay_status(state: &AppState, mut chat: ChatSummary) -> ChatSummary {
     chat.status = if state.is_generating(&chat.id) {
@@ -78,14 +138,17 @@ pub async fn create_chat(
     };
 
     let chat = db::chats::create_chat(&state.db, provider_id, model, reasoning, project_id).await?;
-    tracing::info!(chat_id = %chat.id, "Created chat");
-    Ok((StatusCode::CREATED, Json(overlay_status(&state, chat))))
+    let overlaid = overlay_status(&state, chat);
+    state.broadcast_event(GlobalEvent::ChatCreated(overlaid.clone()));
+    tracing::info!(chat_id = %overlaid.id, "Created chat");
+    Ok((StatusCode::CREATED, Json(overlaid)))
 }
 
 /// Returns chat metadata with live status, ordered message history, and any active live turn snapshot.
 pub async fn get_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<GetChatQuery>,
 ) -> Result<Json<ChatDetailResponse>, AppError> {
     let mut live_turn = state.get_live_turn(&id);
     let mut chat = db::chats::get_chat(&state.db, &id).await?;
@@ -143,6 +206,10 @@ pub async fn get_chat(
         }
     }
 
+    if query.compact_tools == Some(1) {
+        compact_message_tool_blocks(&mut messages);
+    }
+
     Ok(Json(ChatDetailResponse {
         chat,
         messages,
@@ -162,7 +229,9 @@ pub async fn update_chat(
     }
     let chat = db::chats::update_chat(&state.db, &id, &req).await?;
     let overlaid = overlay_status(&state, chat);
-    if !overlaid.is_root_chat() {
+    if overlaid.is_root_chat() {
+        state.broadcast_event(GlobalEvent::ChatUpdated(overlaid.clone()));
+    } else {
         state.broadcast_event(GlobalEvent::SubagentUpdated(overlaid.clone()));
     }
     Ok(Json(overlaid))
@@ -191,6 +260,7 @@ pub async fn create_side_chat(
 pub async fn get_chat_subagents(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<GetSubagentsQuery>,
 ) -> Result<Json<SubagentSwarmResponse>, AppError> {
     let chat = db::chats::get_chat(&state.db, &id).await?;
     let root_chat_id = db::subagents::root_id_of(&chat).to_string();
@@ -204,7 +274,15 @@ pub async fn get_chat_subagents(
         .into_iter()
         .map(|sc| overlay_status(&state, sc))
         .collect();
-    let messages = db::subagents::list_agent_messages(&state.db, &root_chat_id).await?;
+    let mut messages = db::subagents::list_agent_messages(&state.db, &root_chat_id).await?;
+    if query.compact == Some(1) {
+        for msg in &mut messages {
+            if msg.content.len() > COMPACT_AGENT_MSG_BYTES {
+                msg.content =
+                    truncate_utf8(&msg.content, COMPACT_AGENT_MSG_BYTES, COMPACT_ELLIPSIS_SUFFIX);
+            }
+        }
+    }
 
     Ok(Json(SubagentSwarmResponse {
         root_chat_id,
@@ -244,7 +322,9 @@ pub async fn purge_chat_and_descendants(
         state.attachments.cleanup_chat_dir(cid).await;
     }
 
-    if !chat.is_root_chat() {
+    if chat.is_root_chat() {
+        state.broadcast_event(GlobalEvent::ChatDeleted { id: id.to_string() });
+    } else {
         state.broadcast_event(GlobalEvent::SubagentsRemoved {
             root_chat_id,
             chat_ids: delete_ids.clone(),
@@ -254,7 +334,7 @@ pub async fn purge_chat_and_descendants(
     Ok(delete_ids)
 }
 
-/// Stops any active turns across the chat's subtree and deletes it along with disk artifacts.
+/// Stops active turns across the chat's subtree and deletes it along with disk artifacts.
 pub async fn delete_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -471,6 +551,14 @@ pub async fn rewind_chat(
     );
 
     drop(permits);
+    if let Ok(fresh) = db::chats::get_chat(&state.db, &id).await {
+        let overlaid = overlay_status(&state, fresh);
+        if is_root {
+            state.broadcast_event(GlobalEvent::ChatUpdated(overlaid));
+        } else {
+            state.broadcast_event(GlobalEvent::SubagentUpdated(overlaid));
+        }
+    }
     let earlier_wakeups = state.take_pending_wakeups(&id);
     if !earlier_wakeups.is_empty() {
         tokio::spawn(crate::api::chat_stream::handle_wakeup_batch(
@@ -522,5 +610,103 @@ pub async fn submit_choice(
         Ok(selected) => Ok(Json(json!({ "ok": true, "selection": selected }))),
         Err(msg) if msg.contains("empty") => Err(AppError::BadRequest(msg)),
         Err(msg) => Err(AppError::Conflict(msg)),
+    }
+}
+
+/// Fetches full untrimmed `arguments` and `result` for a single persisted `ToolCall` block.
+pub async fn get_message_tool_call(
+    State(state): State<AppState>,
+    Path((id, message_id, tool_call_id)): Path<(String, String, String)>,
+) -> Result<Json<ToolCallDetailResponse>, AppError> {
+    let detail = db::chats::get_message_tool_call(&state.db, &id, &message_id, &tool_call_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Tool call '{tool_call_id}' not found in message '{message_id}'"
+            ))
+        })?;
+    Ok(Json(detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_message_tool_blocks_truncates_oversized_utf8_fields_and_sets_flag() {
+        let big_cyrillic = "Ж".repeat(3000); // 6000 UTF-8 bytes (> 4096)
+        let mut messages = vec![MessageDto {
+            id: "m1".to_string(),
+            chat_id: "c1".to_string(),
+            seq: 1,
+            role: "assistant".to_string(),
+            thinking: String::new(),
+            content: String::new(),
+            segments: Vec::new(),
+            images: Vec::new(),
+            blocks: vec![
+                TurnBlock::ToolCall {
+                    id: "small".to_string(),
+                    name: "Read_File".to_string(),
+                    summary: "small.rs".to_string(),
+                    arguments: "{\"path\":\"small.rs\"}".to_string(),
+                    extra_content: None,
+                    result: Some("short result".to_string()),
+                    is_error: false,
+                    duration_ms: Some(1),
+                    image: None,
+                    truncated: None,
+                },
+                TurnBlock::ToolCall {
+                    id: "large".to_string(),
+                    name: "Read_File".to_string(),
+                    summary: "big.rs".to_string(),
+                    arguments: "{\"path\":\"big.rs\"}".to_string(),
+                    extra_content: None,
+                    result: Some(big_cyrillic),
+                    is_error: false,
+                    duration_ms: Some(5),
+                    image: None,
+                    truncated: None,
+                },
+            ],
+            wakeup_source: None,
+            origin_root_seq: None,
+            timings: None,
+            stopped: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }];
+
+        compact_message_tool_blocks(&mut messages);
+
+        if let TurnBlock::ToolCall {
+            arguments,
+            result,
+            truncated,
+            ..
+        } = &messages[0].blocks[0]
+        {
+            assert_eq!(arguments, "{\"path\":\"small.rs\"}");
+            assert_eq!(result.as_deref(), Some("short result"));
+            assert_eq!(*truncated, None);
+        } else {
+            panic!("expected ToolCall");
+        }
+
+        if let TurnBlock::ToolCall {
+            arguments,
+            result,
+            truncated,
+            ..
+        } = &messages[0].blocks[1]
+        {
+            assert_eq!(arguments, "{\"path\":\"big.rs\"}");
+            let res = result.as_deref().expect("result present");
+            assert!(res.ends_with(COMPACT_TOOL_SUFFIX));
+            assert!(res.len() <= COMPACT_TOOL_PREVIEW_BYTES + COMPACT_TOOL_SUFFIX.len());
+            assert_eq!(*truncated, Some(true));
+        } else {
+            panic!("expected ToolCall");
+        }
     }
 }

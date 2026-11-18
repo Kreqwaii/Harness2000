@@ -34,7 +34,7 @@ use crate::{
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
-const GLOBAL_EVENTS_CAPACITY: usize = 4096;
+const GLOBAL_EVENTS_CAPACITY: usize = 16384;
 
 /// Result delivered to a caller awaiting a synchronous `Spawn_Subagent` or `Send_Agent_Message` reply.
 #[derive(Debug, Clone)]
@@ -149,6 +149,7 @@ pub struct ActiveTurnState {
     pub content: String,
     pub needs_content_separator: bool,
     pub blocks: Vec<TurnBlock>,
+    pub context_tokens: Option<u64>,
 }
 
 impl ActiveTurnState {
@@ -166,6 +167,25 @@ impl ActiveTurnState {
             thinking: self.thinking.clone(),
             content: self.content.clone(),
             blocks: self.blocks.clone(),
+            context_tokens: self.context_tokens,
+        }
+    }
+
+    fn to_meta_snapshot(&self, now: Instant) -> LiveTurnSnapshot {
+        LiveTurnSnapshot {
+            chat_id: self.chat_id.clone(),
+            run_id: self.run_id.clone(),
+            last_seq: self.last_seq,
+            after_seq: self.after_seq,
+            checkpoint_message_id: self.checkpoint_message_id.clone(),
+            active_stage: self.active_stage,
+            completed_stages: self.completed_stages.clone(),
+            stage_elapsed_ms: now.duration_since(self.stage_started_at).as_millis() as u64,
+            total_elapsed_ms: now.duration_since(self.turn_started_at).as_millis() as u64,
+            thinking: String::new(),
+            content: String::new(),
+            blocks: Vec::new(),
+            context_tokens: self.context_tokens,
         }
     }
 }
@@ -198,13 +218,27 @@ pub enum LiveTurnPatch<'a> {
         duration_ms: u64,
         image: Option<&'a MessageImageDto>,
     },
+    WakeupBlock {
+        wakeup_source: &'a str,
+        content: &'a str,
+    },
     ResetStep {
         thinking: &'a str,
         content: &'a str,
         blocks: &'a [TurnBlock],
     },
+    ContextTokens(u64),
     None,
 }
+
+pub type SharedSubscriberWatchSet = Arc<std::sync::RwLock<HashSet<String>>>;
+pub type SubscriberRegistry = Arc<Mutex<HashMap<String, SharedSubscriberWatchSet>>>;
+pub type SelectiveSubscriberRegistration = (
+    String,
+    SharedSubscriberWatchSet,
+    broadcast::Receiver<GlobalEvent>,
+    Vec<LiveTurnSnapshot>,
+);
 
 /// Shared application state injected into Axum route handlers.
 #[derive(Clone)]
@@ -215,6 +249,7 @@ pub struct AppState {
     pub active_turn_snapshots: Arc<Mutex<HashMap<String, ActiveTurnState>>>,
     pub active_titles: Arc<Mutex<HashMap<String, TitleTaskEntry>>>,
     pub events_tx: broadcast::Sender<GlobalEvent>,
+    pub event_subscribers: SubscriberRegistry,
     pub terminals: TerminalManager,
     pub ps_pool: WarmPowershellPool,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<WakeupNotice>>>>,
@@ -226,6 +261,7 @@ pub struct AppState {
     pub choices: ChoiceRegistry,
     pub mcp: McpManager,
     pub stt: crate::stt::SttService,
+    pub remote: Arc<crate::remote::RemoteManager>,
     pub config_dir: PathBuf,
 }
 
@@ -307,6 +343,7 @@ impl AppState {
         let ps_pool = WarmPowershellPool::default();
         let choices = ChoiceRegistry::new();
         let mcp = McpManager::new(db.clone(), http.clone());
+        let remote = Arc::new(crate::remote::RemoteManager::disabled());
 
         let state = Self {
             db,
@@ -315,6 +352,7 @@ impl AppState {
             active_turn_snapshots: Arc::new(Mutex::new(HashMap::new())),
             active_titles: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
+            event_subscribers: Arc::new(Mutex::new(HashMap::new())),
             terminals,
             ps_pool,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
@@ -326,6 +364,7 @@ impl AppState {
             choices,
             mcp,
             stt,
+            remote,
             config_dir,
         };
 
@@ -336,6 +375,12 @@ impl AppState {
     /// Replaces the speech-to-text service instance with custom paths.
     pub fn with_stt(mut self, stt: crate::stt::SttService) -> Self {
         self.stt = stt;
+        self
+    }
+
+    /// Replaces the remote tunnel manager instance.
+    pub fn with_remote(mut self, remote: Arc<crate::remote::RemoteManager>) -> Self {
+        self.remote = remote;
         self
     }
 
@@ -362,6 +407,7 @@ impl AppState {
                 content: String::new(),
                 needs_content_separator: false,
                 blocks: Vec::new(),
+                context_tokens: None,
             },
         );
     }
@@ -442,6 +488,7 @@ impl AppState {
                         is_error: false,
                         duration_ms: None,
                         image: None,
+                        truncated: None,
                     });
                 }
                 LiveTurnPatch::ToolCallResult {
@@ -469,6 +516,16 @@ impl AppState {
                         *img_slot = image.cloned().map(Box::new);
                     }
                 }
+                LiveTurnPatch::WakeupBlock {
+                    wakeup_source,
+                    content,
+                } => {
+                    entry.needs_content_separator = true;
+                    entry.blocks.push(TurnBlock::Wakeup {
+                        wakeup_source: wakeup_source.to_string(),
+                        content: content.to_string(),
+                    });
+                }
                 LiveTurnPatch::ResetStep {
                     thinking,
                     content,
@@ -481,6 +538,9 @@ impl AppState {
                     entry.blocks = blocks.to_vec();
                     entry.needs_content_separator =
                         matches!(entry.blocks.last(), Some(TurnBlock::ToolCall { .. }));
+                }
+                LiveTurnPatch::ContextTokens(tokens) => {
+                    entry.context_tokens = Some(tokens);
                 }
                 LiveTurnPatch::None => {}
             }
@@ -573,6 +633,112 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.values().map(|e| e.to_snapshot(now)).collect()
+    }
+
+    /// Registers a selective `/api/events` SSE subscriber and atomically subscribes to `events_tx`
+    /// while returning full snapshots for `initial_watch` and lightweight meta snapshots for unwatched turns.
+    pub fn register_selective_subscriber(
+        &self,
+        initial_watch: HashSet<String>,
+    ) -> SelectiveSubscriberRegistration {
+        let subscriber_id = uuid::Uuid::new_v4().to_string();
+        let watch_arc = Arc::new(std::sync::RwLock::new(initial_watch));
+
+        {
+            let mut subs = self
+                .event_subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.insert(subscriber_id.clone(), Arc::clone(&watch_arc));
+        }
+
+        let now = Instant::now();
+        let guard = self
+            .active_turn_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rx = self.events_tx.subscribe();
+        let watched = watch_arc
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let initial_turns = guard
+            .values()
+            .map(|e| {
+                if watched.contains(&e.chat_id) {
+                    e.to_snapshot(now)
+                } else {
+                    e.to_meta_snapshot(now)
+                }
+            })
+            .collect();
+        drop(watched);
+
+        (subscriber_id, watch_arc, rx, initial_turns)
+    }
+
+    /// Removes a selective `/api/events` SSE subscriber when its stream closes.
+    pub fn unregister_selective_subscriber(&self, subscriber_id: &str) {
+        let mut subs = self
+            .event_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subs.remove(subscriber_id);
+    }
+
+    /// Updates the watched chat IDs for `subscriber_id` and returns full live turn snapshots
+    /// for active turns in `chat_ids`, or `None` if `subscriber_id` is not registered.
+    pub fn update_subscriber_watch(
+        &self,
+        subscriber_id: &str,
+        chat_ids: HashSet<String>,
+    ) -> Option<Vec<LiveTurnSnapshot>> {
+        let watch_arc = {
+            let subs = self
+                .event_subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.get(subscriber_id).cloned()?
+        };
+
+        let now = Instant::now();
+        let guard = self
+            .active_turn_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let snapshots = guard
+            .values()
+            .filter(|e| chat_ids.contains(&e.chat_id))
+            .map(|e| e.to_snapshot(now))
+            .collect();
+
+        {
+            let mut watched = watch_arc
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *watched = chat_ids;
+        }
+
+        Some(snapshots)
+    }
+
+    /// Snapshots active turns for selective SSE lag resynchronization (full for `watched`, meta for others).
+    pub fn snapshot_selective_live_turns(&self, watched: &HashSet<String>) -> Vec<LiveTurnSnapshot> {
+        let now = Instant::now();
+        let guard = self
+            .active_turn_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .map(|e| {
+                if watched.contains(&e.chat_id) {
+                    e.to_snapshot(now)
+                } else {
+                    e.to_meta_snapshot(now)
+                }
+            })
+            .collect()
     }
 
     /// Broadcasts a global event to any subscribed `/api/events` SSE clients.
@@ -1453,15 +1619,24 @@ mod tests {
             serde_json::json!({ "delta": "hello" }),
             LiveTurnPatch::Content { delta: "hello" },
         );
-        assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+        let seq4 = state.record_and_broadcast_turn_event(
+            "chat-1",
+            "run-1",
+            false,
+            "context_usage",
+            serde_json::json!({ "context_tokens": 1234, "context_window": 256000 }),
+            LiveTurnPatch::ContextTokens(1234),
+        );
+        assert_eq!((seq1, seq2, seq3, seq4), (1, 2, 3, 4));
 
         let (mut rx, active) = state.subscribe_with_active_turns();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].last_seq, 3);
+        assert_eq!(active[0].last_seq, 4);
         assert_eq!(active[0].active_stage, StageName::Thinking);
         assert_eq!(active[0].thinking, "step 1");
         assert_eq!(active[0].content, "hello");
         assert_eq!(active[0].blocks.len(), 2);
+        assert_eq!(active[0].context_tokens, Some(1234));
 
         let done_seq = state.finish_live_turn_and_broadcast(
             "chat-1",
@@ -1470,7 +1645,7 @@ mod tests {
             "done",
             serde_json::json!({ "stopped": false }),
         );
-        assert_eq!(done_seq, 4);
+        assert_eq!(done_seq, 5);
         assert!(state.get_live_turn("chat-1").is_none());
 
         let received = rx.recv().await.expect("receive done event");
@@ -1484,7 +1659,7 @@ mod tests {
             } => {
                 assert_eq!(chat_id, "chat-1");
                 assert_eq!(run_id, "run-1");
-                assert_eq!(seq, 4);
+                assert_eq!(seq, 5);
                 assert_eq!(event, "done");
             }
             other => panic!("unexpected event: {other:?}"),
@@ -1638,5 +1813,73 @@ mod tests {
         assert_eq!(state.active_scheduled_timer_count("chat-2"), 1);
         state.clear_pending_wakeups("chat-2");
         assert_eq!(state.active_scheduled_timer_count("chat-2"), 0);
+    }
+
+    #[tokio::test]
+    async fn selective_subscriber_registry_returns_meta_vs_full_snapshots_and_updates_watch() {
+        let state = test_state().await;
+
+        state.begin_live_turn("chat-watched", "run-w", Some(1));
+        state.record_and_broadcast_turn_event(
+            "chat-watched",
+            "run-w",
+            false,
+            "content",
+            serde_json::json!({ "delta": "watched content" }),
+            LiveTurnPatch::Content {
+                delta: "watched content",
+            },
+        );
+
+        state.begin_live_turn("chat-unwatched", "run-u", Some(2));
+        state.record_and_broadcast_turn_event(
+            "chat-unwatched",
+            "run-u",
+            false,
+            "thinking",
+            serde_json::json!({ "delta": "heavy secret thought" }),
+            LiveTurnPatch::Thinking {
+                delta: "heavy secret thought",
+            },
+        );
+
+        let (sub_id, watch_arc, _rx, initial_turns) =
+            state.register_selective_subscriber(HashSet::from(["chat-watched".to_string()]));
+        assert_eq!(initial_turns.len(), 2);
+
+        let watched_snap = initial_turns
+            .iter()
+            .find(|t| t.chat_id == "chat-watched")
+            .expect("watched snapshot");
+        assert_eq!(watched_snap.content, "watched content");
+        assert_eq!(watched_snap.blocks.len(), 1);
+
+        let unwatched_snap = initial_turns
+            .iter()
+            .find(|t| t.chat_id == "chat-unwatched")
+            .expect("unwatched meta snapshot");
+        assert!(unwatched_snap.thinking.is_empty());
+        assert!(unwatched_snap.content.is_empty());
+        assert!(unwatched_snap.blocks.is_empty());
+        assert_eq!(unwatched_snap.run_id, "run-u");
+        assert_eq!(unwatched_snap.last_seq, 1);
+
+        // Switching watch set to chat-unwatched hydrates its full snapshot.
+        let updated = state
+            .update_subscriber_watch(&sub_id, HashSet::from(["chat-unwatched".to_string()]))
+            .expect("subscriber exists");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].chat_id, "chat-unwatched");
+        assert_eq!(updated[0].thinking, "heavy secret thought");
+        assert!(watch_arc
+            .read()
+            .expect("read watch")
+            .contains("chat-unwatched"));
+
+        // Unregister cleans up and subsequent update returns None.
+        state.unregister_selective_subscriber(&sub_id);
+        assert!(state
+            .update_subscriber_watch(&sub_id, HashSet::new())
+            .is_none());
     }
 }

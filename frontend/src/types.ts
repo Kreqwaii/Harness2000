@@ -47,6 +47,12 @@ export type TurnBlock =
       is_error: boolean;
       duration_ms?: number | null;
       image?: MessageImage | null;
+      truncated?: boolean;
+    }
+  | {
+      type: 'wakeup';
+      wakeup_source: string;
+      content: string;
     };
 
 export interface Project {
@@ -179,6 +185,7 @@ export interface RestoredImage {
 export interface LightboxImage {
   src: string;
   alt: string;
+  mimeType?: string;
 }
 
 export type MessageSegment =
@@ -222,6 +229,7 @@ export interface LiveTurnSnapshot {
   thinking: string;
   content: string;
   blocks: TurnBlock[];
+  context_tokens?: number;
 }
 
 export interface ChatDetailResponse {
@@ -229,6 +237,12 @@ export interface ChatDetailResponse {
   messages: Message[];
   compactions?: Compaction[];
   live_turn?: LiveTurnSnapshot | null;
+}
+
+export interface ToolCallDetailResponse {
+  id: string;
+  arguments: string;
+  result: string | null;
 }
 
 export interface SendMessageRequest {
@@ -278,6 +292,12 @@ export type LiveTurnBlock =
       is_error: boolean;
       duration_ms: number | null;
       image?: MessageImage | null;
+      truncated?: boolean;
+    }
+  | {
+      type: 'wakeup';
+      wakeup_source: string;
+      content: string;
     };
 
 export interface LiveStreamState {
@@ -294,7 +314,8 @@ export interface LiveStreamState {
 }
 
 export interface SseUserSavedPayload {
-  message: Message;
+  message: Message | null;
+  unwatched?: boolean;
 }
 
 export interface SseStagePayload {
@@ -322,6 +343,11 @@ export interface SseToolCallResultPayload {
   image?: MessageImage | null;
 }
 
+export interface SseWakeupBlockPayload {
+  wakeup_source: string;
+  content: string;
+}
+
 export interface SseTitleUpdatedPayload {
   chat_id: string;
   title: string;
@@ -343,6 +369,7 @@ export interface SseDonePayload {
   timings: TurnTimings;
   stopped: boolean;
   title_pending?: boolean;
+  unwatched?: boolean;
 }
 
 export interface SseErrorPayload {
@@ -363,6 +390,8 @@ export type SseTurnEventPayload = SseScopedTurnEventPayload;
 
 export interface SseActiveTurnsSyncPayload {
   turns: LiveTurnSnapshot[];
+  resync_required?: boolean;
+  subscriber_id?: string;
 }
 
 export type SseEvent =
@@ -372,6 +401,7 @@ export type SseEvent =
   | { event: 'content'; data: SseDeltaPayload }
   | { event: 'tool_call_start'; data: SseToolCallStartPayload }
   | { event: 'tool_call_result'; data: SseToolCallResultPayload }
+  | { event: 'wakeup_block'; data: SseWakeupBlockPayload }
   | { event: 'title_updated'; data: SseTitleUpdatedPayload }
   | { event: 'context_usage'; data: SseContextUsagePayload }
   | { event: 'compacted'; data: SseCompactedPayload }

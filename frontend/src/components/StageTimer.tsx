@@ -9,7 +9,18 @@ export interface StageTimerProps {
 
 type VisibleStageName = Exclude<StageName, 'building_prompt' | 'sending_request'>;
 
-const TICK_INTERVAL_MS = 25;
+const DESKTOP_TICK_INTERVAL_MS = 25;
+const MOBILE_TICK_INTERVAL_MS = 50;
+const MOBILE_MEDIA_QUERY = '(max-width: 768px)';
+
+function getTickIntervalMs(): number {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia(MOBILE_MEDIA_QUERY).matches
+      ? MOBILE_TICK_INTERVAL_MS
+      : DESKTOP_TICK_INTERVAL_MS;
+  }
+  return DESKTOP_TICK_INTERVAL_MS;
+}
 
 const VISIBLE_STAGE_ORDER: readonly VisibleStageName[] = [
   'waiting_response',
@@ -58,15 +69,67 @@ function aggregateVisibleStages(
 }
 
 export const StageTimer = memo(function StageTimer({ live, timings }: StageTimerProps) {
-  const [nowMs, setNowMs] = useState<number>(() => performance.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const isLiveRunning = Boolean(live && live.activeStage !== null);
 
   useEffect(() => {
+    if (live) {
+      setNowMs(Date.now());
+    }
+  }, [live]);
+
+  useEffect(() => {
     if (!isLiveRunning) return;
-    const intervalId = window.setInterval(() => {
-      setNowMs(performance.now());
-    }, TICK_INTERVAL_MS);
-    return () => window.clearInterval(intervalId);
+
+    let intervalId: number | null = null;
+
+    const stopTimer = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const startTimer = () => {
+      if (document.hidden) {
+        stopTimer();
+        return;
+      }
+      setNowMs(Date.now());
+      stopTimer();
+      intervalId = window.setInterval(() => {
+        setNowMs(Date.now());
+      }, getTickIntervalMs());
+    };
+
+    startTimer();
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    };
+
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia(MOBILE_MEDIA_QUERY)
+        : null;
+
+    const handleMediaChange = () => {
+      if (!document.hidden) {
+        startTimer();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    mediaQuery?.addEventListener?.('change', handleMediaChange);
+    return () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      mediaQuery?.removeEventListener?.('change', handleMediaChange);
+    };
   }, [isLiveRunning]);
 
   if (live) {

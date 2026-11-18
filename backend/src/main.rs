@@ -8,15 +8,18 @@ mod error;
 mod llm;
 pub mod mcp;
 mod models;
+mod remote;
 mod snapshots;
 mod state;
 pub mod stt;
 mod tools;
+mod tunnel;
 
 use std::error::Error;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let config = config::Config::load();
     harness2000_logging::init_logging(&config.log_path, "harness2000=info,tower_http=warn")?;
 
@@ -46,11 +49,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         config.config_dir.clone(),
     )
     .with_stt(stt_service);
+    let remote = std::sync::Arc::new(
+        remote::RemoteManager::init(&state.db, &config.config_dir).await?,
+    );
+    let state = state.with_remote(remote.clone());
     state.mcp.spawn_startup_connect();
     if config.stt_preload {
         state.stt.spawn_preload();
     }
-    let app = api::router(state);
+    let app = api::router_with_dist(state, config.frontend_dist_dir.clone());
+    tunnel::spawn_tunnel_worker(remote, app.clone());
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

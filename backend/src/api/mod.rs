@@ -5,6 +5,7 @@ pub mod events;
 pub mod mcp;
 pub mod projects;
 pub mod providers;
+pub mod remote;
 pub mod stt;
 pub mod terminals;
 
@@ -18,18 +19,55 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+};
 
 use crate::state::AppState;
 
 const MAX_SEND_MESSAGE_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Builds the HTTP and SSE API router with permissive CORS.
+#[allow(dead_code)]
 pub fn router(state: AppState) -> Router {
+    api_router(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            remote::tunnel_auth_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+}
+
+/// Builds the HTTP and SSE API router with SPA static asset serving fallback from `frontend_dist_dir`.
+pub fn router_with_dist(state: AppState, frontend_dist_dir: PathBuf) -> Router {
+    let spa_service = ServeDir::new(&frontend_dist_dir)
+        .not_found_service(ServeFile::new(frontend_dist_dir.join("index.html")));
+    api_router(state.clone())
+        .fallback_service(spa_service)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            remote::tunnel_auth_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+}
+
+fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/remote/session", get(remote::get_session))
+        .route("/api/remote/auth", post(remote::auth_pin))
+        .route("/api/remote/logout", post(remote::logout))
+        .route(
+            "/api/remote/settings",
+            get(remote::get_settings).put(remote::update_settings),
+        )
         .route("/api/open-rules-folder", post(open_rules_folder))
         .route("/api/events", get(events::stream_events))
+        .route(
+            "/api/events/watch",
+            axum::routing::put(events::update_events_watch),
+        )
         .route(
             "/api/projects",
             get(projects::list_projects).post(projects::create_project),
@@ -82,6 +120,10 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
         )
         .route("/api/attachments/:id", get(attachments::get_attachment))
+        .route(
+            "/api/chats/:id/messages/:message_id/tool-calls/:tool_call_id",
+            get(chats::get_message_tool_call),
+        )
         .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
         .route("/api/chats/:id/side-chats", post(chats::create_side_chat))
         .route("/api/chats/:id/stop", post(chats::stop_chat))
@@ -111,7 +153,6 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
         )
         .with_state(state)
-        .layer(CorsLayer::permissive())
 }
 
 async fn health() -> Json<Value> {

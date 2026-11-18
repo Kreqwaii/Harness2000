@@ -156,14 +156,6 @@ export const TerminalBar = memo(function TerminalBar({
 
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
-  const prevRunningCountRef = useRef(runningCount);
-
-  useEffect(() => {
-    if (runningCount > prevRunningCountRef.current) {
-      setManualOpen(null);
-    }
-    prevRunningCountRef.current = runningCount;
-  }, [runningCount]);
 
   if (terminals.length === 0) {
     return null;

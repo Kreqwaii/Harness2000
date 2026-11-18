@@ -15,6 +15,17 @@ if errorlevel 1 (
 )
 popd
 
+echo Building Harness2000 frontend...
+pushd frontend
+call npm run build
+if errorlevel 1 (
+    popd
+    echo Frontend build failed.
+    pause
+    exit /b 1
+)
+popd
+
 start "Harness2000 Backend" cmd /k "cd /d "%~dp0backend" && target\debug\harness2000.exe"
 start "Harness2000 Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
 

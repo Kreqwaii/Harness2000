@@ -9,6 +9,7 @@ import argparse
 import base64
 import contextlib
 import ctypes
+import hashlib
 import http.server
 import json
 import os
@@ -25,6 +26,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_LOG_PATH = os.path.join(ROOT, "TestLogs.txt")
@@ -390,6 +392,8 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_post_mid_turn_compact(last_user)
             elif "[CASE:AUTONOMY_RETRY_RECOVER]" in last_user:
                 self._stream_autonomy_retry_recover(autonomy_retry_attempt)
+            elif "[CASE:THINKING_ONLY_AFTER_TOOLS_RECOVER]" in last_user:
+                self._stream_thinking_only_after_tools_recover(tool_msgs)
             elif "[CASE:FAIL_AFTER_BG_WAKEUP]" in last_user:
                 self._stream_fail_after_bg_wakeup()
             elif "[Background Terminal Finished]" in last_user and "WAKE_AFTER_FAIL_OK" in last_user:
@@ -447,6 +451,8 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_bg_long_survive(tool_msgs)
             elif "[CASE:RW_SCRIPT]" in last_user:
                 self._stream_rw_script(last_user, after_user_msgs)
+            elif "[CASE:SELECTIVE_BURST]" in last_user:
+                self._stream_selective_burst(last_user, tool_msgs)
             elif "[CASE:PARALLEL:" in last_user:
                 marker = last_user.split("[CASE:PARALLEL:", 1)[1].split("]", 1)[0]
                 self._stream_parallel(marker)
@@ -642,6 +648,37 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         self._write_flush(
             _sse_chunk_bytes({"content": "CLEAN_RECOVERED_FINAL"}, finish_reason="stop")
+        )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_thinking_only_after_tools_recover(self, tool_msgs: list[dict]) -> None:
+        time.sleep(0.02)
+        if len(tool_msgs) == 0:
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_think_only_1",
+                    name="List_Agents",
+                    arguments="{}",
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        attempt = self.server.state.next_mid_waiting_drop_attempt(
+            "THINKING_ONLY_AFTER_TOOLS_RECOVER"
+        )
+        if attempt == 1:
+            self._write_flush(
+                _sse_chunk_bytes(
+                    {"reasoning_content": "GHOST_THINKING_ONLY_AFTER_TOOLS"},
+                    finish_reason="stop",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._write_flush(
+            _sse_chunk_bytes({"content": "RECOVERED_AFTER_THINKING_ONLY_OK"}, finish_reason="stop")
         )
         self._write_flush(b"data: [DONE]\n\n")
 
@@ -1078,24 +1115,64 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         self._write_flush(_sse_chunk_bytes({"content": str(params.get("reply", "Script done."))}))
         self._write_flush(b"data: [DONE]\n\n")
 
+    def _stream_selective_burst(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:SELECTIVE_BURST]")
+        tag = str(params.get("tag", "BURST"))
+        delay_s = float(params.get("delay_s", 0.04))
+        if len(tool_msgs) == 0:
+            time.sleep(delay_s)
+            think_burst = b"".join(
+                _sse_chunk_bytes({"reasoning_content": f"{tag}_T{i}|"}) for i in range(12)
+            )
+            self._write_flush(think_burst)
+            time.sleep(0.025)
+            content_burst = b"".join(
+                _sse_chunk_bytes({"content": f"{tag}_C{i}|"}) for i in range(12)
+            )
+            self._write_flush(content_burst)
+            time.sleep(0.025)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id=f"call_sel_{tag}",
+                    name="List_Agents",
+                    arguments=json.dumps({"all": False}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.015)
+        self._write_flush(_sse_chunk_bytes({"content": f"DONE_{tag}"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
 
 def _rmtree_force(path: str) -> None:
     if not os.path.exists(path):
         return
-    for root, dirs, files in os.walk(path, topdown=False):
-        for name in files:
-            fp = os.path.join(root, name)
-            try:
-                os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
-        for name in dirs:
-            dp = os.path.join(root, name)
-            try:
-                os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            except OSError:
-                pass
-    shutil.rmtree(path, ignore_errors=False)
+    last_exc: Exception | None = None
+    for _ in range(20):
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in files:
+                fp = os.path.join(root, name)
+                try:
+                    os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+            for name in dirs:
+                dp = os.path.join(root, name)
+                try:
+                    os.chmod(dp, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+                except OSError:
+                    pass
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.1)
+    if last_exc is not None:
+        raise last_exc
 
 
 @contextlib.contextmanager
@@ -1283,8 +1360,9 @@ def wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
 class GlobalEventsSubscriber:
     """Background SSE listener for GET /api/events."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, path: str = "/api/events") -> None:
         self.base_url = base_url
+        self.path = path
         self.events: list[tuple[str, dict | str]] = []
         self._cond = threading.Condition()
         self._stop = threading.Event()
@@ -1309,7 +1387,7 @@ class GlobalEventsSubscriber:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                req = urllib.request.Request(self.base_url + "/api/events", method="GET")
+                req = urllib.request.Request(self.base_url + self.path, method="GET")
                 req.add_header("Accept", "text/event-stream")
                 with urllib.request.urlopen(req, timeout=15.0) as resp:
                     self._resp = resp
@@ -3596,6 +3674,81 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and del_img_code in (200, 204)
                 and dir_removed_after_del,
                 f"title_ok={title_updated} has_img={title_has_image} before={dir_existed_before_del} after_gone={dir_removed_after_del}",
+            )
+
+            # Video-only user message sends data:video/mp4;base64 and generates title via filename without uploading raw video
+            mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"
+            mp4_b64 = base64.b64encode(mp4_bytes).decode("ascii")
+            _, chat_vid = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+            )
+            chat_vid_id = chat_vid["id"]
+            req_idx_vid = len(mock_state.snapshot_chats())
+            st_vid, events_vid, err_vid = http_sse(
+                base_url,
+                f"/api/chats/{chat_vid_id}/send",
+                {
+                    "content": "",
+                    "images": [
+                        {
+                            "filename": "clip.mp4",
+                            "mime_type": "video/mp4",
+                            "data_base64": mp4_b64,
+                        }
+                    ],
+                },
+            )
+            vid_title_updated = False
+            for _ in range(20):
+                _, chat_vid_detail = http_json(base_url, "GET", f"/api/chats/{chat_vid_id}")
+                if (
+                    isinstance(chat_vid_detail, dict)
+                    and chat_vid_detail.get("chat", {}).get("title") == EXPECTED_AUTO_TITLE
+                ):
+                    vid_title_updated = True
+                    break
+                time.sleep(0.1)
+            vid_snaps = mock_state.snapshot_chats()[req_idx_vid:]
+            vid_stream_reqs = [r for r in vid_snaps if r["body"].get("stream") is True]
+            vid_title_reqs = [r for r in vid_snaps if r["body"].get("stream") is False]
+            vid_llm_has_data_uri = False
+            if vid_stream_reqs:
+                for m in vid_stream_reqs[0]["body"].get("messages", []):
+                    c = m.get("content")
+                    if m.get("role") == "user" and isinstance(c, list):
+                        vid_llm_has_data_uri = any(
+                            isinstance(p, dict)
+                            and p.get("type") == "image_url"
+                            and p.get("image_url", {}).get("url") == f"data:video/mp4;base64,{mp4_b64}"
+                            for p in c
+                        )
+            vid_title_has_media = False
+            vid_title_uses_filename = False
+            if vid_title_reqs:
+                for m in vid_title_reqs[0]["body"].get("messages", []):
+                    c = m.get("content")
+                    if m.get("role") == "user":
+                        if isinstance(c, list):
+                            vid_title_has_media = any(
+                                isinstance(p, dict) and p.get("type") == "image_url" for p in c
+                            )
+                        elif isinstance(c, str) and "clip.mp4" in c:
+                            vid_title_uses_filename = True
+            _, _ = http_json(base_url, "DELETE", f"/api/chats/{chat_vid_id}")
+            logger.check(
+                "video-only user message sends video data URI to LLM and titles from filename without video upload",
+                st_vid == 200
+                and err_vid is None
+                and any(n == "done" for n, _ in events_vid)
+                and vid_llm_has_data_uri
+                and len(vid_title_reqs) >= 1
+                and not vid_title_has_media
+                and vid_title_uses_filename
+                and vid_title_updated,
+                f"st={st_vid} llm_vid={vid_llm_has_data_uri} title_reqs={len(vid_title_reqs)} title_media={vid_title_has_media} fname={vid_title_uses_filename} updated={vid_title_updated}",
             )
 
             # 9c. View_Image Tool: original resolution, SSE image payload, multi-turn history & rewind cleanup
@@ -6665,6 +6818,35 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"resets={len(auto_a_resets)} done={len(auto_a_done)} content={auto_a_content!r}",
             )
 
+            # Test A2: thinking_only_after_tools_step_retries_and_recovers
+            _, chat_auto_a2 = http_json(base_url, "POST", "/api/chats", {})
+            chat_auto_a2_id = chat_auto_a2["id"]
+            auto_a2_code, auto_a2_events, auto_a2_err = http_sse(
+                base_url,
+                f"/api/chats/{chat_auto_a2_id}/send",
+                {"content": "[CASE:THINKING_ONLY_AFTER_TOOLS_RECOVER] Test thinking-only step after tool call"},
+                timeout=25.0,
+            )
+            auto_a2_resets = [p for n, p in auto_a2_events if n == "step_reset" and isinstance(p, dict)]
+            auto_a2_done = [p for n, p in auto_a2_events if n == "done" and isinstance(p, dict)]
+            _, auto_a2_detail = http_json(base_url, "GET", f"/api/chats/{chat_auto_a2_id}")
+            auto_a2_asst = [
+                m for m in auto_a2_detail.get("messages", []) if m.get("role") == "assistant"
+            ]
+            auto_a2_content = auto_a2_asst[-1].get("content", "") if auto_a2_asst else ""
+            auto_a2_thinking = auto_a2_asst[-1].get("thinking", "") if auto_a2_asst else ""
+            logger.check(
+                "thinking_only_after_tools_step_retries_and_recovers: emits step_reset on thinking-only [DONE] after tool calls and recovers final answer",
+                auto_a2_code == 200
+                and auto_a2_err is None
+                and len(auto_a2_resets) >= 1
+                and len(auto_a2_done) == 1
+                and auto_a2_done[0].get("stopped") is False
+                and auto_a2_content == "RECOVERED_AFTER_THINKING_ONLY_OK"
+                and "GHOST_THINKING_ONLY_AFTER_TOOLS" not in auto_a2_thinking,
+                f"resets={len(auto_a2_resets)} done={len(auto_a2_done)} content={auto_a2_content!r} thinking={auto_a2_thinking!r}",
+            )
+
             # Test B: autonomy_failed_turn_drains_pending_wakeups_and_notifies_parent
             _, chat_auto_b1 = http_json(base_url, "POST", "/api/chats", {})
             chat_auto_b1_id = chat_auto_b1["id"]
@@ -6835,6 +7017,568 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"dt_code={dt_code} dt_err={dt_err} dt_list={dt_list} last={dt_last_content[:180]}",
             )
 
+            # 10b. Global SSE Chat Lifecycle Sync (chat_created, chat_updated, subagent_updated, chat_deleted)
+            sync_sub = GlobalEventsSubscriber(base_url)
+            try:
+                sync_connected = sync_sub.start(timeout=5.0)
+                sync_ready = sync_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+
+                sc_root_code, sc_root_chat = http_json(base_url, "POST", "/api/chats", {})
+                sc_root_id = sc_root_chat.get("id", "") if isinstance(sc_root_chat, dict) else ""
+                ev_chat_created = (
+                    sync_sub.wait_for(
+                        lambda n, p: n == "chat_created"
+                        and isinstance(p, dict)
+                        and p.get("id") == sc_root_id,
+                        timeout=3.0,
+                    )
+                    if sc_root_id
+                    else None
+                )
+
+                sc_patch_code, _ = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{sc_root_id}",
+                    {"title": "SSE Sync Renamed"},
+                )
+                ev_chat_updated = (
+                    sync_sub.wait_for(
+                        lambda n, p: n == "chat_updated"
+                        and isinstance(p, dict)
+                        and p.get("id") == sc_root_id
+                        and p.get("title") == "SSE Sync Renamed",
+                        timeout=3.0,
+                    )
+                    if sc_root_id
+                    else None
+                )
+
+                sc_side_code, sc_side_chat = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{sc_root_id}/side-chats",
+                    {},
+                )
+                sc_side_id = sc_side_chat.get("id", "") if isinstance(sc_side_chat, dict) else ""
+                ev_side_created = (
+                    sync_sub.wait_for(
+                        lambda n, p: n == "subagent_updated"
+                        and isinstance(p, dict)
+                        and p.get("id") == sc_side_id
+                        and p.get("is_side_chat") is True,
+                        timeout=3.0,
+                    )
+                    if sc_side_id
+                    else None
+                )
+                sc_side_patch_code, _ = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{sc_side_id}",
+                    {"title": "Side Before Rewind"},
+                )
+                sc_send_code, _, sc_send_err = http_sse(
+                    base_url,
+                    f"/api/chats/{sc_side_id}/send",
+                    {"content": "Quick /btw SSE rewind check", "reasoning": "off"},
+                    timeout=10.0,
+                )
+                pre_rw_idx = len(sync_sub.snapshot())
+                sc_rw_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{sc_side_id}/rewind",
+                    {"message_seq": 1},
+                )
+                ev_side_rewound = None
+                if sc_side_id:
+                    rw_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < rw_deadline:
+                        ev_side_rewound = next(
+                            (
+                                (n, p)
+                                for n, p in sync_sub.snapshot()[pre_rw_idx:]
+                                if n == "subagent_updated"
+                                and isinstance(p, dict)
+                                and p.get("id") == sc_side_id
+                                and p.get("title") == ""
+                                and p.get("context_tokens") == 0
+                            ),
+                            None,
+                        )
+                        if ev_side_rewound is not None:
+                            break
+                        time.sleep(0.02)
+
+                sc_del_code, _ = http_json(base_url, "DELETE", f"/api/chats/{sc_root_id}")
+                ev_chat_deleted = (
+                    sync_sub.wait_for(
+                        lambda n, p: n == "chat_deleted"
+                        and isinstance(p, dict)
+                        and p.get("id") == sc_root_id,
+                        timeout=3.0,
+                    )
+                    if sc_root_id
+                    else None
+                )
+                logger.check(
+                    "GET /api/events broadcasts chat_created, chat_updated, subagent_updated (side-chat create/rewind), and chat_deleted",
+                    sync_connected
+                    and sync_ready is not None
+                    and sc_root_code == 201
+                    and ev_chat_created is not None
+                    and sc_patch_code == 200
+                    and ev_chat_updated is not None
+                    and sc_side_code == 201
+                    and ev_side_created is not None
+                    and sc_side_patch_code == 200
+                    and sc_send_code == 200
+                    and sc_send_err is None
+                    and sc_rw_code == 200
+                    and ev_side_rewound is not None
+                    and sc_del_code == 200
+                    and ev_chat_deleted is not None,
+                    f"conn={sync_connected} created={ev_chat_created is not None} updated={ev_chat_updated is not None} side_cr={ev_side_created is not None} send={sc_send_code}/{sc_send_err} rw={sc_rw_code} side_rw={ev_side_rewound is not None} del={sc_del_code} ev_del={ev_chat_deleted is not None}",
+                )
+            finally:
+                sync_sub.stop()
+
+            # 10c. Selective /api/events?selective=1 + PUT /api/events/watch + 16ms delta coalescing
+            logger.info("\n=== Selective SSE Watch, Delta Coalescing & Lazy Payloads ===")
+            _, sel_chat_a = http_json(base_url, "POST", "/api/chats", {})
+            _, sel_chat_b = http_json(base_url, "POST", "/api/chats", {})
+            sel_chat_a_id = sel_chat_a["id"]
+            sel_chat_b_id = sel_chat_b["id"]
+            http_json(base_url, "PATCH", f"/api/chats/{sel_chat_a_id}", {"reasoning": "medium"})
+            http_json(base_url, "PATCH", f"/api/chats/{sel_chat_b_id}", {"reasoning": "medium"})
+
+            sel_sub = GlobalEventsSubscriber(
+                base_url, path=f"/api/events?selective=1&watch={sel_chat_a_id}"
+            )
+            try:
+                sel_connected = sel_sub.start(timeout=5.0)
+                sel_sync = sel_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=4.0,
+                )
+                sub_id = sel_sync[1].get("subscriber_id") if sel_sync else None
+                logger.check(
+                    "selective /api/events emits subscriber_id in active_turns_sync",
+                    sel_connected
+                    and sel_sync is not None
+                    and isinstance(sub_id, str)
+                    and len(sub_id) > 0,
+                    f"conn={sel_connected} sync={sel_sync}",
+                )
+
+                def _run_sel_turn(cid: str, tag: str, out_box: list) -> None:
+                    res = http_sse(
+                        base_url,
+                        f"/api/chats/{cid}/send",
+                        {
+                            "content": "[CASE:SELECTIVE_BURST] "
+                            + json.dumps({"tag": tag, "delay_s": 0.04}),
+                            "reasoning": "medium",
+                        },
+                        timeout=20.0,
+                    )
+                    out_box.append(res)
+
+                res_a: list = []
+                res_b: list = []
+                t_a = threading.Thread(
+                    target=_run_sel_turn, args=(sel_chat_a_id, "SEL_A", res_a), daemon=True
+                )
+                t_b = threading.Thread(
+                    target=_run_sel_turn, args=(sel_chat_b_id, "SEL_B", res_b), daemon=True
+                )
+                t_a.start()
+                t_b.start()
+                t_a.join(timeout=25.0)
+                t_b.join(timeout=25.0)
+
+                done_a_ev = sel_sub.wait_for(
+                    lambda n, p: n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_a_id
+                    and p.get("event") == "done",
+                    timeout=5.0,
+                )
+                done_b_ev = sel_sub.wait_for(
+                    lambda n, p: n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_b_id
+                    and p.get("event") == "done",
+                    timeout=5.0,
+                )
+                evs_1 = sel_sub.snapshot()
+                a_evs = [
+                    p
+                    for n, p in evs_1
+                    if n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_a_id
+                ]
+                b_evs = [
+                    p
+                    for n, p in evs_1
+                    if n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_b_id
+                ]
+
+                b_forbidden = [
+                    p.get("event")
+                    for p in b_evs
+                    if p.get("event")
+                    in ("thinking", "content", "tool_call_start", "tool_call_result")
+                ]
+                b_done_evs = [p for p in b_evs if p.get("event") == "done"]
+                b_done_data = (
+                    b_done_evs[0].get("data", {})
+                    if b_done_evs and isinstance(b_done_evs[0].get("data"), dict)
+                    else {}
+                )
+                logger.check(
+                    "selective SSE drops unwatched deltas/tools and emits unwatched done with message=None",
+                    len(res_b) == 1
+                    and res_b[0][0] == 200
+                    and res_b[0][2] is None
+                    and done_b_ev is not None
+                    and len(b_forbidden) == 0
+                    and len(b_done_evs) == 1
+                    and b_done_data.get("unwatched") is True
+                    and "message" in b_done_data
+                    and b_done_data.get("message") is None,
+                    f"forbidden={b_forbidden} done_count={len(b_done_evs)} done_data={b_done_data}",
+                )
+
+                a_think_evs = [p for p in a_evs if p.get("event") == "thinking"]
+                a_content_evs = [p for p in a_evs if p.get("event") == "content"]
+                a_tc_start = [p for p in a_evs if p.get("event") == "tool_call_start"]
+                a_tc_res = [p for p in a_evs if p.get("event") == "tool_call_result"]
+                a_done_evs = [p for p in a_evs if p.get("event") == "done"]
+                a_done_data = (
+                    a_done_evs[0].get("data", {})
+                    if a_done_evs and isinstance(a_done_evs[0].get("data"), dict)
+                    else {}
+                )
+                a_think_joined = "".join(
+                    str(p.get("data", {}).get("delta", "")) for p in a_think_evs
+                )
+                a_content_joined = "".join(
+                    str(p.get("data", {}).get("delta", "")) for p in a_content_evs
+                )
+                expected_a_think = "".join(f"SEL_A_T{i}|" for i in range(12))
+                expected_a_content = "".join(f"SEL_A_C{i}|" for i in range(12)) + "DONE_SEL_A"
+                a_seqs = [p.get("seq") for p in a_evs]
+                a_seq_strict = len(a_seqs) >= 5 and all(
+                    isinstance(a_seqs[i], int) and a_seqs[i] < a_seqs[i + 1]
+                    for i in range(len(a_seqs) - 1)
+                )
+                logger.check(
+                    "selective SSE coalesces 16ms deltas and preserves full watched turn_events in strict order",
+                    len(res_a) == 1
+                    and res_a[0][0] == 200
+                    and res_a[0][2] is None
+                    and done_a_ev is not None
+                    and 1 <= len(a_think_evs) < 12
+                    and 1 <= len(a_content_evs) < 13
+                    and a_think_joined == expected_a_think
+                    and a_content_joined == expected_a_content
+                    and len(a_tc_start) >= 1
+                    and len(a_tc_res) >= 1
+                    and len(a_done_evs) == 1
+                    and isinstance(a_done_data.get("message"), dict)
+                    and a_done_data.get("unwatched") is not True
+                    and a_seq_strict
+                    and a_evs[-1].get("event") == "done",
+                    f"think_n={len(a_think_evs)} content_n={len(a_content_evs)} tc=({len(a_tc_start)},{len(a_tc_res)}) seq_ok={a_seq_strict} last={a_evs[-1].get('event') if a_evs else None}",
+                )
+
+                # Test PUT /api/events/watch 404 on unknown subscriber_id and live switch from chatA -> chatB
+                w404_code, _ = http_json(
+                    base_url,
+                    "PUT",
+                    "/api/events/watch",
+                    {
+                        "subscriber_id": "00000000-0000-0000-0000-000000000000",
+                        "chat_ids": [sel_chat_a_id],
+                    },
+                )
+                w_code, w_body = http_json(
+                    base_url,
+                    "PUT",
+                    "/api/events/watch",
+                    {"subscriber_id": str(sub_id), "chat_ids": [sel_chat_b_id]},
+                )
+                after_switch_idx = len(sel_sub.snapshot())
+
+                res_a2: list = []
+                res_b2: list = []
+                t_a2 = threading.Thread(
+                    target=_run_sel_turn, args=(sel_chat_a_id, "SW_A", res_a2), daemon=True
+                )
+                t_b2 = threading.Thread(
+                    target=_run_sel_turn, args=(sel_chat_b_id, "SW_B", res_b2), daemon=True
+                )
+                t_a2.start()
+                t_b2.start()
+                t_a2.join(timeout=25.0)
+                t_b2.join(timeout=25.0)
+
+                sw_deadline = time.monotonic() + 5.0
+                sw_done_a = None
+                sw_done_b = None
+                while time.monotonic() < sw_deadline:
+                    slice_evs = sel_sub.snapshot()[after_switch_idx:]
+                    sw_done_a = next(
+                        (
+                            p
+                            for n, p in slice_evs
+                            if n == "turn_event"
+                            and isinstance(p, dict)
+                            and p.get("chat_id") == sel_chat_a_id
+                            and p.get("event") == "done"
+                        ),
+                        None,
+                    )
+                    sw_done_b = next(
+                        (
+                            p
+                            for n, p in slice_evs
+                            if n == "turn_event"
+                            and isinstance(p, dict)
+                            and p.get("chat_id") == sel_chat_b_id
+                            and p.get("event") == "done"
+                        ),
+                        None,
+                    )
+                    if sw_done_a is not None and sw_done_b is not None:
+                        break
+                    time.sleep(0.02)
+
+                evs_2 = sel_sub.snapshot()[after_switch_idx:]
+                a2_evs = [
+                    p
+                    for n, p in evs_2
+                    if n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_a_id
+                ]
+                b2_evs = [
+                    p
+                    for n, p in evs_2
+                    if n == "turn_event"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == sel_chat_b_id
+                ]
+                a2_forbidden = [
+                    p.get("event")
+                    for p in a2_evs
+                    if p.get("event")
+                    in ("thinking", "content", "tool_call_start", "tool_call_result")
+                ]
+                b2_content = "".join(
+                    str(p.get("data", {}).get("delta", ""))
+                    for p in b2_evs
+                    if p.get("event") == "content"
+                )
+                logger.check(
+                    "PUT /api/events/watch switches watched chat live and returns 404 for unknown subscriber_id",
+                    w404_code == 404
+                    and w_code == 200
+                    and isinstance(w_body, dict)
+                    and isinstance(w_body.get("live_turns"), list)
+                    and sw_done_a is not None
+                    and sw_done_b is not None
+                    and len(a2_forbidden) == 0
+                    and sw_done_a.get("data", {}).get("unwatched") is True
+                    and sw_done_a.get("data", {}).get("message") is None
+                    and "DONE_SW_B" in b2_content
+                    and isinstance(sw_done_b.get("data", {}).get("message"), dict),
+                    f"w404={w404_code} w_code={w_code} a2_forbidden={a2_forbidden} b2_has_done={'DONE_SW_B' in b2_content}",
+                )
+            finally:
+                sel_sub.stop()
+
+            # 10d. Lazy Tool Call Outputs (?compact_tools=1 + /tool-calls/:call_id) & /subagents?compact=1
+            large_tool_file = os.path.join(tmpdir, "large_tool_payload.txt")
+            large_lines = [f"TOOL_ROW_{idx:03d}_" + ("Z" * 52) for idx in range(100)]
+            large_lines.append("LARGE_TOOL_END_MARKER")
+            with open(large_tool_file, "w", encoding="utf-8") as ltf:
+                ltf.write("\n".join(large_lines))
+
+            _, lazy_chat = http_json(base_url, "POST", "/api/chats", {})
+            lazy_chat_id = lazy_chat["id"]
+            lazy_script = {
+                "steps": [
+                    [{"name": "Read_File", "args": {"path": large_tool_file}}]
+                ],
+                "reply": "Read large file complete.",
+            }
+            lz_send_code, _, lz_send_err = http_sse(
+                base_url,
+                f"/api/chats/{lazy_chat_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(lazy_script)},
+                timeout=20.0,
+            )
+
+            full_get_code, full_chat = http_json(base_url, "GET", f"/api/chats/{lazy_chat_id}")
+            compact_get_code, compact_chat = http_json(
+                base_url, "GET", f"/api/chats/{lazy_chat_id}?compact_tools=1"
+            )
+
+            def _find_tool_block(chat_payload: dict | list | None):
+                if not isinstance(chat_payload, dict):
+                    return None, None
+                for msg in chat_payload.get("messages", []):
+                    for blk in msg.get("blocks", []):
+                        if isinstance(blk, dict) and blk.get("type") == "tool_call":
+                            return msg.get("id"), blk
+                return None, None
+
+            full_msg_id, full_blk = _find_tool_block(full_chat)
+            compact_msg_id, compact_blk = _find_tool_block(compact_chat)
+            full_res_str = str(full_blk.get("result", "")) if full_blk else ""
+            compact_res_str = str(compact_blk.get("result", "")) if compact_blk else ""
+            call_id = full_blk.get("id") if full_blk else ""
+
+            tc_det_code, tc_det_body = (
+                http_json(
+                    base_url,
+                    "GET",
+                    f"/api/chats/{lazy_chat_id}/messages/{full_msg_id}/tool-calls/{call_id}",
+                )
+                if full_msg_id and call_id
+                else (0, None)
+            )
+            tc_404_code, _ = (
+                http_json(
+                    base_url,
+                    "GET",
+                    f"/api/chats/{lazy_chat_id}/messages/{full_msg_id}/tool-calls/nonexistent_call_999",
+                )
+                if full_msg_id
+                else (0, None)
+            )
+
+            logger.check(
+                "GET /api/chats/:id?compact_tools=1 truncates >4KB tool output and /tool-calls/:call_id fetches exact full payload (+404)",
+                lz_send_code == 200
+                and lz_send_err is None
+                and full_get_code == 200
+                and compact_get_code == 200
+                and full_blk is not None
+                and compact_blk is not None
+                and len(full_res_str.encode("utf-8")) > 5000
+                and "LARGE_TOOL_END_MARKER" in full_res_str
+                and full_blk.get("truncated") is not True
+                and len(compact_res_str.encode("utf-8")) < 1500
+                and compact_blk.get("truncated") is True
+                and compact_res_str.endswith("\n\u2026 [truncated]")
+                and tc_det_code == 200
+                and isinstance(tc_det_body, dict)
+                and tc_det_body.get("id") == call_id
+                and tc_det_body.get("arguments") == full_blk.get("arguments")
+                and tc_det_body.get("result") == full_res_str
+                and tc_404_code == 404,
+                f"full_bytes={len(full_res_str.encode('utf-8'))} compact_bytes={len(compact_res_str.encode('utf-8'))} trunc={compact_blk.get('truncated') if compact_blk else None} det={tc_det_code} tc404={tc_404_code}",
+            )
+
+            # Subagents ?compact=1 truncates long UTF-8 Cyrillic agent messages (>200 bytes) cleanly at char boundaries
+            long_cyrillic_msg = (
+                "x" + ("\u0410\u0411\u0412\u0413\u0414\u0415\u0416\u0417" * 16) + "_UTF8_END"
+            )
+            _, swarm_opt_chat = http_json(base_url, "POST", "/api/chats", {})
+            swarm_opt_id = swarm_opt_chat["id"]
+            swarm_opt_script = {
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "utf8worker",
+                                "task": "Stand by for UTF-8 compact check.",
+                                "wait": True,
+                            },
+                        }
+                    ],
+                    [
+                        {
+                            "name": "Send_Agent_Message",
+                            "args": {
+                                "to": "@utf8worker",
+                                "message": long_cyrillic_msg,
+                                "wait": True,
+                            },
+                        }
+                    ],
+                ],
+                "reply": "UTF8 swarm message sent.",
+            }
+            sw_opt_code, _, sw_opt_err = http_sse(
+                base_url,
+                f"/api/chats/{swarm_opt_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(swarm_opt_script)},
+                timeout=25.0,
+            )
+            sub_full_code, sub_full_body = http_json(
+                base_url, "GET", f"/api/chats/{swarm_opt_id}/subagents"
+            )
+            sub_cmp_code, sub_cmp_body = http_json(
+                base_url, "GET", f"/api/chats/{swarm_opt_id}/subagents?compact=1"
+            )
+            full_amsg = next(
+                (
+                    m
+                    for m in (sub_full_body.get("messages", []) if isinstance(sub_full_body, dict) else [])
+                    if "_UTF8_END" in str(m.get("content", ""))
+                ),
+                None,
+            )
+            cmp_amsg = (
+                next(
+                    (
+                        m
+                        for m in (sub_cmp_body.get("messages", []) if isinstance(sub_cmp_body, dict) else [])
+                        if m.get("id") == full_amsg.get("id")
+                    ),
+                    None,
+                )
+                if full_amsg
+                else None
+            )
+            cmp_text = str(cmp_amsg.get("content", "")) if cmp_amsg else ""
+            cmp_valid_utf8 = False
+            if cmp_amsg is not None and cmp_text.endswith("\u2026") and "\ufffd" not in cmp_text:
+                try:
+                    cmp_bytes = cmp_text.encode("utf-8")
+                    cmp_valid_utf8 = (
+                        len(cmp_bytes) <= 163
+                        and long_cyrillic_msg.startswith(cmp_text[:-1])
+                        and len(cmp_text) < len(long_cyrillic_msg)
+                    )
+                except UnicodeEncodeError:
+                    cmp_valid_utf8 = False
+            logger.check(
+                "GET /api/chats/:id/subagents?compact=1 truncates >200B Cyrillic agent messages without broken UTF-8",
+                sw_opt_code == 200
+                and sw_opt_err is None
+                and sub_full_code == 200
+                and sub_cmp_code == 200
+                and full_amsg is not None
+                and full_amsg.get("content") == long_cyrillic_msg
+                and len(long_cyrillic_msg.encode("utf-8")) > 200
+                and cmp_amsg is not None
+                and cmp_valid_utf8,
+                f"sw_code={sw_opt_code} full_found={full_amsg is not None} cmp_bytes={len(cmp_text.encode('utf-8')) if cmp_amsg else -1} valid_utf8={cmp_valid_utf8}",
+            )
+
             # Delete provider leaves chat intact with null provider_id
             p_del_code, _ = http_json(base_url, "DELETE", f"/api/providers/{provider_id}")
             _, chats_after_pdel = http_json(base_url, "GET", "/api/chats")
@@ -6888,6 +7632,8 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             run_frontend_send_failure_restore_check(logger)
             run_frontend_compact_check(logger)
             run_frontend_stop_steer_and_side_rewind_check(logger)
+            run_frontend_sync_regression_check(logger)
+            run_frontend_perf_store_check(logger)
 
 
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
@@ -6899,18 +7645,21 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "import vm from 'node:vm';"
         f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
         "const body = stripTypeScriptTypes(raw)"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
         "  .replace(/import\\.meta\\.hot/g, 'globalThis.__currentHot');"
         "const js = '(() => {\\n' + body + '\\n})();';"
         "const signals = [];"
         "const ctx = vm.createContext({"
         "  console, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException,"
         "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
-        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
         "  __mockSegments: { normalizeComposerSegments: (x) => x, hasSendableDraftContent: () => false, extractCompactCommandSegments: () => ({ matched: false, focus: '' }), areComposerSegmentsEqual: () => false, segmentsToPlainText: () => '', toWireSegments: (x) => x, fromWireSegments: (x) => x },"
         "  __mockClient: {"
         "    api: {"
@@ -6920,6 +7669,8 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "      listTerminals: async () => [],"
         "      getChat: async () => ({ chat: { id: 'c1', title: 'Test', status: 'idle' }, messages: [] }),"
         "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: (_handlers, signal) => { signals.push(signal); return new Promise(() => {}); },"
         "    }"
         "  }"
@@ -6998,6 +7749,8 @@ def run_live_smoke(base_url: str, logger: SuiteLogger) -> None:
     run_frontend_send_failure_restore_check(logger)
     run_frontend_compact_check(logger)
     run_frontend_stop_steer_and_side_rewind_check(logger)
+    run_frontend_sync_regression_check(logger)
+    run_frontend_perf_store_check(logger)
 
 
 def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
@@ -7009,11 +7762,14 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "import vm from 'node:vm';"
         f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
         "const body = stripTypeScriptTypes(raw)"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
         "  .replace(/import\\.meta\\.hot/g, 'undefined');"
         "const js = '(() => {\\n' + body + '\\n})();';"
         "function makeStorage() {"
@@ -7043,7 +7799,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "    console, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
         "    window: win, localStorage, sessionStorage,"
         "    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
-        "    __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "    __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
         "    __mockSegments: {"
         "      normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
         "      areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
@@ -7061,6 +7817,8 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "        listTerminals: async () => [],"
         "        getChat: async (id) => ({ chat: { id, title: id, status: 'idle', is_side_chat: id === 'sc1', root_chat_id: id === 'sc1' ? 'c1' : null }, messages: [] }),"
         "        getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [{ id: 'sc1', title: 'Btw', status: 'idle', root_chat_id: 'c1', is_side_chat: true }], messages: [] }),"
+        "        updateEventsWatch: async () => ({ live_turns: [] }),"
+        "        getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "        subscribeGlobalEvents: () => new Promise(() => {}),"
         "      }"
         "    }"
@@ -7237,11 +7995,14 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "import vm from 'node:vm';"
         f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
         "const body = stripTypeScriptTypes(raw)"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
         "  .replace(/import\\.meta\\.hot/g, 'undefined');"
         "const js = '(() => {\\n' + body + '\\n})();';"
         "let streamMode = 'fail500';"
@@ -7249,7 +8010,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "const ctx = vm.createContext({"
         "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
         "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
-        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
         "  __mockSegments: {"
         "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
         "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
@@ -7267,6 +8028,8 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "      listTerminals: async () => [],"
         "      getChat: async (id) => ({ chat: { id, title: id, status: 'idle' }, messages: [] }),"
         "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: () => new Promise(() => {}),"
         "      sendChatStream: async (_chatId, _req, handlers) => {"
         "        if (streamMode === 'holdActive') {"
@@ -7369,11 +8132,14 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "import vm from 'node:vm';"
         f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
         "const body = stripTypeScriptTypes(raw)"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
         "  .replace(/import\\.meta\\.hot/g, 'undefined');"
         "const js = '(() => {\\n' + body + '\\n})();';"
         "let compactMode = 'ok';"
@@ -7382,7 +8148,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "const ctx = vm.createContext({"
         "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
         "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
-        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
         "  __mockSegments: {"
         "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
         "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
@@ -7407,6 +8173,8 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "      listTerminals: async () => [],"
         "      getChat: async (id) => ({ chat: { id, title: id, status: 'idle' }, messages: [], compactions: [] }),"
         "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: () => new Promise(() => {}),"
         "      sendChatStream: async () => { sendStreamCalled = true; },"
         "      compactChat: async (chatId, focus, onEvent) => {"
@@ -7496,11 +8264,14 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
         f"const rightPanelRaw = fs.readFileSync({json.dumps(right_panel_path)}, 'utf8');"
         "const body = stripTypeScriptTypes(raw)"
-        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
         "  .replace(/import\\.meta\\.hot/g, 'undefined');"
         "const js = '(() => {\\n' + body + '\\n})();';"
         "let activeSignalAborted = false;"
@@ -7513,7 +8284,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "const ctx = vm.createContext({"
         "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
         "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
-        "  __mockReact: { useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
         "  __mockSegments: {"
         "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
         "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
@@ -7542,6 +8313,8 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "        side_chats: [{ id: 'sc1', root_chat_id: 'c1', is_side_chat: true, title: 'Side 1', status: 'idle', model: 'm1', reasoning: 'medium', updated_at: '2026-01-01T00:00:00Z' }],"
         "        messages: [],"
         "      }),"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: () => new Promise(() => {}),"
         "      stopChat: async () => { stopTriggered = true; return { stopped: true, stopped_count: 1 }; },"
         "      rewindChat: async (chatId, seq) => ({"
@@ -7658,6 +8431,913 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
     )
 
 
+def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Store Sync Regression Checks ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "const makeStorage = (init = {}) => {"
+        "  const map = new Map(Object.entries(init));"
+        "  return {"
+        "    get length() { return map.size; },"
+        "    key: (i) => Array.from(map.keys())[i] ?? null,"
+        "    getItem: (k) => (map.has(k) ? map.get(k) : null),"
+        "    setItem: (k, v) => { map.set(k, String(v)); },"
+        "    removeItem: (k) => { map.delete(k); },"
+        "  };"
+        "};"
+        "let delayC1Ms = 0;"
+        "let sub1Removed = false;"
+        "let scEmptyCreated = false;"
+        "let stopChatThrows = false;"
+        "let globalHandlers = null;"
+        "let c1Messages = [];"
+        "let sc1Messages = ["
+        "  { id: 'sc1-m1', chat_id: 'sc1', seq: 1, role: 'user', content: 'side q1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:00Z' },"
+        "  { id: 'sc1-m2', chat_id: 'sc1', seq: 2, role: 'assistant', content: 'side a1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:01Z' },"
+        "];"
+        "const sc2Messages = ["
+        "  { id: 'sc2-m1', chat_id: 'sc2', seq: 1, role: 'user', content: 'side2 q1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:00Z' },"
+        "  { id: 'sc2-m2', chat_id: 'sc2', seq: 2, role: 'assistant', content: 'side2 a1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:01Z' },"
+        "];"
+        "let scEmptyMessages = [];"
+        "const ctx = vm.createContext({"
+        "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},"
+        "  window: {"
+        "    localStorage: makeStorage({"
+        "      'harness2000.rightPanelOpen': '1',"
+        "      'harness2000.rightPanelTabs': JSON.stringify({"
+        "        c1: [{ id: 'sc1', kind: 'side_chat', chatId: 'sc1' }, { id: 'sub1', kind: 'subagent', chatId: 'sub1' }],"
+        "        c2: [{ id: 'sc2', kind: 'side_chat', chatId: 'sc2' }, { id: 'sub2', kind: 'subagent', chatId: 'sub2' }],"
+        "      }),"
+        "      'harness2000.activeRightTab': JSON.stringify({ c1: 'sub1', c2: 'sub2' }),"
+        "    }),"
+        "    sessionStorage: makeStorage(),"
+        "    addEventListener: () => {},"
+        "    removeEventListener: () => {},"
+        "  },"
+        "  __mockReact: { useRef: (init) => ({ current: init }), useSyncExternalStore: (_sub, get) => get() },"
+        "  __mockSegments: {"
+        "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "    extractCompactCommandSegments: () => ({ matched: false, focus: '' }),"
+        "    hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "    segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "    toWireSegments: (x) => x,"
+        "    fromWireSegments: (_segs, text) => text ? [{ type: 'text', text }] : [],"
+        "  },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [],"
+        "      listChats: async () => ["
+        "        { id: 'c1', title: 'Chat 1', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' },"
+        "        { id: 'c2', title: 'Chat 2', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' },"
+        "      ],"
+        "      listTerminals: async () => [],"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
+        "      getChat: async (id) => {"
+        "        if (id === 'c1' && delayC1Ms > 0) await new Promise((r) => setTimeout(r, delayC1Ms));"
+        "        if (id === 'c1') return { chat: { id: 'c1', title: 'Chat 1', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: c1Messages, compactions: [] };"
+        "        if (id === 'c2') return { chat: { id: 'c2', title: 'Chat 2', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [], compactions: [] };"
+        "        if (id === 'sc1') return { chat: { id: 'sc1', root_chat_id: 'c1', is_side_chat: true, title: 'Side 1', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: sc1Messages, compactions: [] };"
+        "        if (id === 'sc2') return { chat: { id: 'sc2', root_chat_id: 'c2', is_side_chat: true, title: 'Side 2', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: sc2Messages, compactions: [] };"
+        "        if (id === 'sc-empty') return { chat: { id: 'sc-empty', root_chat_id: 'c2', is_side_chat: true, title: 'Side Empty', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: scEmptyMessages, compactions: [] };"
+        "        if (id === 'sub1') return { chat: { id: 'sub1', root_chat_id: 'c1', parent_chat_id: 'c1', title: 'Sub 1', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [], compactions: [] };"
+        "        if (id === 'sub2') return { chat: { id: 'sub2', root_chat_id: 'c2', parent_chat_id: 'c2', title: 'Sub 2', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [], compactions: [] };"
+        "        return { chat: { id, title: id, status: 'idle', updated_at: '2026-01-01T00:00:00Z' }, live_turn: null, messages: [], compactions: [] };"
+        "      },"
+        "      getChatSubagents: async (rootId) => {"
+        "        if (rootId === 'c1') {"
+        "          return {"
+        "            root_chat_id: 'c1',"
+        "            subagents: sub1Removed ? [] : [{ id: 'sub1', root_chat_id: 'c1', parent_chat_id: 'c1', title: 'Sub 1', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "            side_chats: [{ id: 'sc1', root_chat_id: 'c1', is_side_chat: true, title: 'Side 1', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "            messages: [],"
+        "          };"
+        "        }"
+        "        if (rootId === 'c2') {"
+        "          const sideChats = [{ id: 'sc2', root_chat_id: 'c2', is_side_chat: true, title: 'Side 2', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }];"
+        "          if (scEmptyCreated) sideChats.push({ id: 'sc-empty', root_chat_id: 'c2', is_side_chat: true, title: 'Side Empty', status: 'idle', updated_at: '2026-01-01T00:00:00Z' });"
+        "          return {"
+        "            root_chat_id: 'c2',"
+        "            subagents: [{ id: 'sub2', root_chat_id: 'c2', parent_chat_id: 'c2', title: 'Sub 2', status: 'idle', updated_at: '2026-01-01T00:00:00Z' }],"
+        "            side_chats: sideChats,"
+        "            messages: [],"
+        "          };"
+        "        }"
+        "        return { root_chat_id: rootId, subagents: [], side_chats: [], messages: [] };"
+        "      },"
+        "      createSideChat: async (sourceId) => {"
+        "        scEmptyCreated = true;"
+        "        return { id: 'sc-empty', root_chat_id: sourceId, is_side_chat: true, title: 'Side Empty', status: 'idle', provider_id: 'p1', model: 'm1', reasoning: 'off', updated_at: '2026-01-01T00:00:00Z' };"
+        "      },"
+        "      subscribeGlobalEvents: (handlers) => { globalHandlers = handlers; return new Promise(() => {}); },"
+        "      stopChat: async () => {"
+        "        if (stopChatThrows) throw new Error('network down');"
+        "        return { stopped: true, stopped_count: 1 };"
+        "      },"
+        "      sendChatStream: async (_chatId, _req, handlers, signal) => {"
+        "        handlers.onUserSaved({ id: 'u-stop', chat_id: 'c1', seq: 4, role: 'user', content: 'fail stop', thinking: '', blocks: [], created_at: '2026-01-01T00:00:04Z' }, { runId: 'srv-stop-fail', seq: 1 });"
+        "        handlers.onStage({ stage: 'waiting_response', completed: [], elapsed_total_ms: 5 }, { runId: 'srv-stop-fail', seq: 2 });"
+        "        await new Promise((_res, rej) => {"
+        "          if (signal?.aborted) { rej(new DOMException('Aborted', 'AbortError')); return; }"
+        "          signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')), { once: true });"
+        "        });"
+        "      },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "vm.runInContext(js, ctx);"
+        "await ctx.__lastActions.init();"
+        "await new Promise((r) => setTimeout(r, 20));"
+        "const globalHandlersCaptured = Boolean(globalHandlers && typeof globalHandlers.onChatCreated === 'function' && typeof globalHandlers.onChatUpdated === 'function' && typeof globalHandlers.onChatDeleted === 'function');"
+        "const sc1UnloadedBefore = ctx.__lastUseStore().messagesByChat['sc1'] === undefined;"
+        "sub1Removed = true;"
+        "globalHandlers.onSubagentsRemoved({ root_chat_id: 'c1', chat_ids: ['sub1'] });"
+        "const afterSubRmSync = ctx.__lastUseStore();"
+        "const switchedToSc1OnRemove = afterSubRmSync.activeRightTabIdByRoot['c1'] === 'sc1' && afterSubRmSync.activeSubagentIdByRoot['c1'] === 'sc1';"
+        "await new Promise((r) => setTimeout(r, 25));"
+        "const afterSubRmAsync = ctx.__lastUseStore();"
+        "const sc1LoadedOnRemove = afterSubRmAsync.messagesByChat['sc1']?.length === 2;"
+        "await ctx.__lastActions.selectChat('c2');"
+        "await new Promise((r) => setTimeout(r, 20));"
+        "const sc2UnloadedBefore = ctx.__lastUseStore().messagesByChat['sc2'] === undefined;"
+        "ctx.__lastActions.closeRightPanelTab('sub2');"
+        "const afterCloseTabSync = ctx.__lastUseStore();"
+        "const switchedToSc2OnClose = afterCloseTabSync.activeRightTabIdByRoot['c2'] === 'sc2' && afterCloseTabSync.activeSubagentIdByRoot['c2'] === 'sc2';"
+        "await new Promise((r) => setTimeout(r, 25));"
+        "const sc2LoadedOnClose = ctx.__lastUseStore().messagesByChat['sc2']?.length === 2;"
+        "delayC1Ms = 20;"
+        "c1Messages = [{ id: 'm1', chat_id: 'c1', seq: 1, role: 'user', content: 'fetched msg 1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:00Z' }];"
+        "const selRaceP = ctx.__lastActions.selectChat('c1');"
+        "await new Promise((r) => setTimeout(r, 5));"
+        "globalHandlers.onTurnEvent({ chat_id: 'c1', run_id: 'sse-race-1', seq: 1, event: 'user_saved', data: { id: 'm2', chat_id: 'c1', seq: 2, role: 'user', content: 'sse msg 2', thinking: '', blocks: [], created_at: '2026-01-01T00:00:01Z' } });"
+        "globalHandlers.onTurnEvent({ chat_id: 'c1', run_id: 'sse-race-1', seq: 2, event: 'done', data: { message: { id: 'm3', chat_id: 'c1', seq: 3, role: 'assistant', content: 'sse msg 3', thinking: '', blocks: [], created_at: '2026-01-01T00:00:02Z' }, stopped: false, title_pending: false } });"
+        "await selRaceP;"
+        "delayC1Ms = 0;"
+        "const raceMsgs = ctx.__lastUseStore().messagesByChat['c1'] || [];"
+        "const racePreservedAllThree = raceMsgs.length === 3 && raceMsgs.map((m) => m.seq).join(',') === '1,2,3';"
+        "globalHandlers.onTurnEvent({ chat_id: 'c1', run_id: 'meta-run-1', seq: 1, event: 'title_updated', data: { chat_id: 'c1', title: 'Meta Sync Title' } });"
+        "globalHandlers.onTurnEvent({ chat_id: 'c1', run_id: 'meta-run-2', seq: 1, event: 'compacted', data: { compaction: { id: 'cmp-meta-1', chat_id: 'c1', after_seq: 3, focus: '', summary: 'compacted summary', tokens_before: 1200, tokens_after: 200, created_at: '2026-01-01T00:00:03Z' }, context_tokens: 200, context_window: 256000 } });"
+        "const afterMeta = ctx.__lastUseStore();"
+        "const metaDidNotResurrectLive = afterMeta.liveStreamsByChat['c1'] === undefined && afterMeta.chats.find((c) => c.id === 'c1')?.status === 'idle' && afterMeta.chats.find((c) => c.id === 'c1')?.title === 'Meta Sync Title' && afterMeta.compactionsByChat['c1']?.length === 1;"
+        "await ctx.__lastActions.selectChat('c2');"
+        "sc1Messages = ["
+        "  ...sc1Messages,"
+        "  { id: 'sc1-m3', chat_id: 'sc1', seq: 3, role: 'user', content: 'side q2', thinking: '', blocks: [], created_at: '2026-01-01T00:00:02Z' },"
+        "];"
+        "await ctx.__lastActions.selectChat('c1');"
+        "await new Promise((r) => setTimeout(r, 25));"
+        "const sc1RefreshedOnReturn = ctx.__lastUseStore().messagesByChat['sc1']?.length === 3;"
+        "await ctx.__lastActions.selectChat('c2');"
+        "await ctx.__lastActions.createAndOpenSideChat({ sourceChatId: 'c2' });"
+        "const emptyBeforeReturn = ctx.__lastUseStore().messagesByChat['sc-empty']?.length === 0;"
+        "await ctx.__lastActions.selectChat('c1');"
+        "scEmptyMessages = ["
+        "  { id: 'sce-1', chat_id: 'sc-empty', seq: 1, role: 'user', content: 'm1', thinking: '', blocks: [], created_at: '2026-01-01T00:00:00Z' },"
+        "  { id: 'sce-2', chat_id: 'sc-empty', seq: 2, role: 'assistant', content: 'm2', thinking: '', blocks: [], created_at: '2026-01-01T00:00:01Z' },"
+        "  { id: 'sce-3', chat_id: 'sc-empty', seq: 3, role: 'user', content: 'm3', thinking: '', blocks: [], created_at: '2026-01-01T00:00:02Z' },"
+        "];"
+        "await ctx.__lastActions.selectChat('c2');"
+        "await new Promise((r) => setTimeout(r, 25));"
+        "const scEmptyRefreshedOnReturn = emptyBeforeReturn && ctx.__lastUseStore().messagesByChat['sc-empty']?.length === 3;"
+        "await ctx.__lastActions.selectChat('c1');"
+        "stopChatThrows = true;"
+        "const pFailStopSend = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'fail stop' }], []);"
+        "await new Promise((r) => setTimeout(r, 10));"
+        "await ctx.__lastActions.stopGeneration('c1');"
+        "await new Promise((r) => setTimeout(r, 25));"
+        "await pFailStopSend;"
+        "const afterStopError = ctx.__lastUseStore();"
+        "const stopErrorClearsGenerating = afterStopError.liveStreamsByChat['c1'] === undefined && afterStopError.chats.find((c) => c.id === 'c1')?.status === 'idle' && String(afterStopError.error || '').includes('network down');"
+        "console.log(JSON.stringify({"
+        "  globalHandlersCaptured, sc1UnloadedBefore, switchedToSc1OnRemove, sc1LoadedOnRemove,"
+        "  sc2UnloadedBefore, switchedToSc2OnClose, sc2LoadedOnClose,"
+        "  racePreservedAllThree, metaDidNotResurrectLive,"
+        "  sc1RefreshedOnReturn, scEmptyRefreshedOnReturn, stopErrorClearsGenerating"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = res.returncode == 0 and all(
+        parsed.get(k) is True
+        for k in (
+            "globalHandlersCaptured",
+            "sc1UnloadedBefore",
+            "switchedToSc1OnRemove",
+            "sc1LoadedOnRemove",
+            "sc2UnloadedBefore",
+            "switchedToSc2OnClose",
+            "sc2LoadedOnClose",
+            "racePreservedAllThree",
+            "metaDidNotResurrectLive",
+            "sc1RefreshedOnReturn",
+            "scEmptyRefreshedOnReturn",
+            "stopErrorClearsGenerating",
+        )
+    )
+    logger.check(
+        "store.ts sync regressions: tab fallback auto-loads side_chat, selectChat race keeps fresher SSE msgs, meta events stay idle, return refreshes open side tab, and stop error clears generating",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
+
+
+def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
+    logger.info("\n=== Frontend Store Perf: shallowEqual, rAF Coalescing & LRU Cache ===")
+    store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
+    node_script = (
+        "import fs from 'node:fs';"
+        "import { stripTypeScriptTypes } from 'node:module';"
+        "import vm from 'node:vm';"
+        f"const raw = fs.readFileSync({json.dumps(store_path)}, 'utf8');"
+        "const body = stripTypeScriptTypes(raw)"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
+        "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
+        "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
+        "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
+        "  .replace(/export\\s+function\\s+shallowEqual/, 'globalThis.__lastShallowEqual = function shallowEqual')"
+        "  .replace(/export\\s+function\\s+/g, 'function ')"
+        "  .replace(/import\\.meta\\.hot/g, 'undefined');"
+        "const js = '(() => {\\n' + body + '\\n})();';"
+        "let rafSeq = 1;"
+        "const rafQueue = new Map();"
+        "let isMobile = false;"
+        "let globalHandlers = null;"
+        "let capturedSubscribe = null;"
+        "const chatIds = Array.from({ length: 12 }, (_, i) => `c${i + 1}`);"
+        "const ctx = vm.createContext({"
+        "  console, Error, setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, performance,"
+        "  window: {"
+        "    matchMedia: () => ({ matches: isMobile }),"
+        "    addEventListener: () => {},"
+        "    removeEventListener: () => {},"
+        "  },"
+        "  requestAnimationFrame: (cb) => { const id = rafSeq++; rafQueue.set(id, cb); return id; },"
+        "  cancelAnimationFrame: (id) => { rafQueue.delete(id); },"
+        "  __mockReact: {"
+        "    useRef: (init) => ({ current: init }),"
+        "    useSyncExternalStore: (sub, get) => { capturedSubscribe = sub; return get(); },"
+        "  },"
+        "  __mockSegments: {"
+        "    normalizeComposerSegments: (x) => Array.isArray(x) ? x.filter((s) => s && ((s.type === 'text' && s.text.length > 0) || (s.type === 'quote' && s.text.length > 0))) : [],"
+        "    areComposerSegmentsEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b),"
+        "    extractCompactCommandSegments: () => ({ matched: false, focus: '' }),"
+        "    hasSendableDraftContent: (x) => Array.isArray(x) && x.length > 0,"
+        "    segmentsToPlainText: (x) => (x || []).map((s) => s.text).join(''),"
+        "    toWireSegments: (x) => x,"
+        "    fromWireSegments: (x) => x,"
+        "  },"
+        "  __mockClient: {"
+        "    api: {"
+        "      listProviders: async () => [{ id: 'p1', name: 'Gemini', base_url: 'http://x', selected_models: ['m1'] }],"
+        "      listProjects: async () => [],"
+        "      listChats: async () => chatIds.map((id) => ({ id, title: id, status: 'idle', updated_at: '2026-01-01T00:00:00Z' })),"
+        "      listTerminals: async () => [],"
+        "      getChat: async (id) => ({"
+        "        chat: { id, title: id, status: 'idle', updated_at: '2026-01-01T00:00:00Z' },"
+        "        live_turn: null,"
+        "        messages: [{ id: `m-${id}`, chat_id: id, seq: 1, role: 'user', content: `msg ${id}`, thinking: '', blocks: [], created_at: '2026-01-01T00:00:00Z' }],"
+        "        compactions: [],"
+        "      }),"
+        "      getChatSubagents: async (rootId) => ({ root_chat_id: rootId, subagents: [], side_chats: [], messages: [] }),"
+        "      updateEventsWatch: async () => ({ live_turns: [] }),"
+        "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
+        "      subscribeGlobalEvents: (handlers) => { globalHandlers = handlers; return new Promise(() => {}); },"
+        "    }"
+        "  }"
+        "});"
+        "ctx.globalThis = ctx;"
+        "vm.runInContext(js, ctx);"
+        "const { shallowPrimitivesOk, shallowArraysOk, shallowObjectsOk } = vm.runInContext(`(() => {"
+        "  const se = globalThis.__lastShallowEqual;"
+        "  return {"
+        "    shallowPrimitivesOk: se(1, 1) === true && se(NaN, NaN) === true && se('a', 'a') === true && se(1, 2) === false && se('a', null) === false && se(null, {}) === false,"
+        "    shallowArraysOk: se([1, 'x', true], [1, 'x', true]) === true && se([1, 2], [1, 3]) === false && se([1], [1, 2]) === false && se([], {}) === false,"
+        "    shallowObjectsOk: se({ a: 1, b: 'ok' }, { b: 'ok', a: 1 }) === true && se({ a: 1 }, { a: 2 }) === false && se({ a: 1 }, { a: 1, b: undefined }) === false,"
+        "  };"
+        "})()`, ctx);"
+        "await ctx.__lastActions.init();"
+        "ctx.__lastUseStore();"
+        "isMobile = true;"
+        "globalHandlers.onTurnEvent({"
+        "  chat_id: 'c1',"
+        "  run_id: 'raf-run-1',"
+        "  seq: 1,"
+        "  event: 'stage',"
+        "  data: { stage: 'streaming', completed: [], elapsed_total_ms: 1 },"
+        "});"
+        "for (const [, cb] of Array.from(rafQueue.entries())) { rafQueue.clear(); cb(performance.now()); }"
+        "let notifyCount = 0;"
+        "const unsub = capturedSubscribe(() => { notifyCount += 1; });"
+        "for (let i = 2; i <= 51; i += 1) {"
+        "  globalHandlers.onTurnEvent({"
+        "    chat_id: 'c1',"
+        "    run_id: 'raf-run-1',"
+        "    seq: i,"
+        "    event: i % 2 === 0 ? 'thinking' : 'content',"
+        "    data: { delta: i % 2 === 0 ? `t${i};` : `c${i};` },"
+        "  });"
+        "}"
+        "const rafSyncNotifyZero = notifyCount === 0;"
+        "const rafBatch = Array.from(rafQueue.entries());"
+        "rafQueue.clear();"
+        "for (const [, cb] of rafBatch) cb(performance.now());"
+        "const rafTickNotifyOnce = notifyCount === 1;"
+        "const afterRafSnap = ctx.__lastUseStore();"
+        "const rafDeltasMerged = Boolean(afterRafSnap.liveStreamsByChat['c1']?.targetContent?.includes('c51;')) && Boolean(afterRafSnap.liveStreamsByChat['c1']?.targetThinking?.includes('t50;'));"
+        "unsub();"
+        "isMobile = false;"
+        "for (let i = 2; i <= 12; i += 1) {"
+        "  await ctx.__lastActions.selectChat(`c${i}`);"
+        "}"
+        "const afterLru = ctx.__lastUseStore();"
+        "const cachedKeys = Object.keys(afterLru.messagesByChat);"
+        "const lruCountOk = afterLru.activeChatId === 'c12' && cachedKeys.length <= 9 && cachedKeys.length === 9;"
+        "const lruEvictedOldest = !('c1' in afterLru.messagesByChat) && !('c2' in afterLru.messagesByChat) && !('c3' in afterLru.messagesByChat);"
+        "const lruKeptRecent = 'c12' in afterLru.messagesByChat && 'c11' in afterLru.messagesByChat && 'c4' in afterLru.messagesByChat;"
+        "console.log(JSON.stringify({"
+        "  shallowPrimitivesOk, shallowArraysOk, shallowObjectsOk,"
+        "  rafSyncNotifyZero, rafTickNotifyOnce, rafDeltasMerged,"
+        "  lruCountOk, lruEvictedOldest, lruKeptRecent"
+        "}));"
+    )
+    res = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", node_script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    parsed = {}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout.strip().splitlines()[-1])
+        except Exception:
+            parsed = {}
+    ok = res.returncode == 0 and all(
+        parsed.get(k) is True
+        for k in (
+            "shallowPrimitivesOk",
+            "shallowArraysOk",
+            "shallowObjectsOk",
+            "rafSyncNotifyZero",
+            "rafTickNotifyOnce",
+            "rafDeltasMerged",
+            "lruCountOk",
+            "lruEvictedOldest",
+            "lruKeptRecent",
+        )
+    )
+    logger.check(
+        "store.ts perf checks: shallowEqual works for primitives/arrays/objects, 50 SSE deltas coalesce via rAF into 0 sync + 1 tick notify, and messagesByChat LRU caps at 9 entries",
+        ok,
+        f"rc={res.returncode} result={parsed} stderr={res.stderr.strip()[:200]}",
+    )
+
+
+class MockTunnelBridgeServer:
+    """Minimal RFC 6455 WebSocket tunnel bridge speaking the Harness2000 binary frame protocol."""
+
+    WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    FRAME_REQ_OPEN = 0x01
+    FRAME_REQ_BODY = 0x02
+    FRAME_REQ_END = 0x03
+    FRAME_RES_OPEN = 0x11
+    FRAME_RES_BODY = 0x12
+    FRAME_RES_END = 0x13
+    FRAME_RES_ERR = 0x14
+    FRAME_PING = 0x20
+    FRAME_PONG = 0x21
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = int(self._sock.getsockname()[1])
+        self._sock.listen(4)
+        self._sock.settimeout(0.2)
+        self._stop = threading.Event()
+        self.connected = threading.Event()
+        self.connect_count = 0
+        self.connect_path = ""
+        self.auth_header = ""
+        self._client: socket.socket | None = None
+        self._clients: set[socket.socket] = set()
+        self._client_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._resp_cond = threading.Condition()
+        self._responses: dict[bytes, dict] = {}
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def wait_connected(self, timeout: float = 8.0) -> bool:
+        return self.connected.wait(timeout=timeout)
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._client_lock:
+            clients = list(self._clients)
+            self._client = None
+        self.connected.clear()
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                client.close()
+            except OSError:
+                pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=3.0)
+
+    def _recv_exact(self, conn: socket.socket, n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = conn.recv(n - len(buf))
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_ws_frame(self, conn: socket.socket) -> tuple[int, bytes] | None:
+        hdr = self._recv_exact(conn, 2)
+        if hdr is None:
+            return None
+        b0, b1 = hdr[0], hdr[1]
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        if length == 126:
+            ext = self._recv_exact(conn, 2)
+            if ext is None:
+                return None
+            length = struct.unpack(">H", ext)[0]
+        elif length == 127:
+            ext = self._recv_exact(conn, 8)
+            if ext is None:
+                return None
+            length = struct.unpack(">Q", ext)[0]
+        mask_key = b""
+        if masked:
+            mask_key = self._recv_exact(conn, 4)
+            if mask_key is None:
+                return None
+        payload = self._recv_exact(conn, length) if length > 0 else b""
+        if payload is None:
+            return None
+        if masked and payload:
+            payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _send_ws_frame(self, opcode: int, payload: bytes) -> None:
+        conn = self._client
+        if conn is None:
+            raise RuntimeError("Tunnel client is not connected")
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length <= 125:
+            header.append(length)
+        elif length <= 65535:
+            header.append(126)
+            header.extend(struct.pack(">H", length))
+        else:
+            header.append(127)
+            header.extend(struct.pack(">Q", length))
+        with self._send_lock:
+            conn.sendall(bytes(header) + payload)
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(None)
+            with self._client_lock:
+                self._clients.add(conn)
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        try:
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    conn.close()
+                    return
+                raw.extend(chunk)
+                if len(raw) > 32768:
+                    conn.close()
+                    return
+            head_bytes = bytes(raw.split(b"\r\n\r\n", 1)[0])
+            lines = head_bytes.decode("utf-8", errors="replace").split("\r\n")
+            req_parts = lines[0].split(" ")
+            self.connect_path = req_parts[1] if len(req_parts) > 1 else ""
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            self.auth_header = headers.get("authorization", "")
+            ws_key = headers.get("sec-websocket-key", "")
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + self.WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                "\r\n"
+            ).encode("ascii")
+            conn.sendall(handshake)
+            old_client: socket.socket | None = None
+            with self._client_lock:
+                if self._client is not None and self._client is not conn:
+                    old_client = self._client
+                self._client = conn
+                self.connect_count += 1
+            if old_client is not None:
+                try:
+                    old_client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    old_client.close()
+                except OSError:
+                    pass
+            self.connected.set()
+
+            while not self._stop.is_set():
+                frame = self._read_ws_frame(conn)
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x08:
+                    break
+                if opcode == 0x09:
+                    self._send_ws_frame(0x0A, payload)
+                    continue
+                if opcode == 0x0A or opcode != 0x02 or not payload:
+                    continue
+                tag = payload[0]
+                if tag == self.FRAME_PING:
+                    self._send_ws_frame(0x02, bytes([self.FRAME_PONG]) + payload[1:])
+                    continue
+                if len(payload) < 17:
+                    continue
+                req_id = payload[1:17]
+                with self._resp_cond:
+                    entry = self._responses.get(req_id)
+                    if entry is None:
+                        continue
+                    if tag == self.FRAME_RES_OPEN and len(payload) >= 19:
+                        entry["status"] = struct.unpack(">H", payload[17:19])[0]
+                        entry["headers"] = json.loads(payload[19:].decode("utf-8"))
+                    elif tag == self.FRAME_RES_BODY:
+                        entry["body"].extend(payload[17:])
+                    elif tag == self.FRAME_RES_END:
+                        entry["done"] = True
+                        self._resp_cond.notify_all()
+                    elif tag == self.FRAME_RES_ERR:
+                        entry["error"] = payload[17:].decode("utf-8", errors="replace")
+                        entry["done"] = True
+                        self._resp_cond.notify_all()
+        except OSError:
+            pass
+        finally:
+            dropped_active = False
+            with self._client_lock:
+                self._clients.discard(conn)
+                if self._client is conn:
+                    self._client = None
+                    self.connected.clear()
+                    dropped_active = True
+            if dropped_active:
+                with self._resp_cond:
+                    for entry in self._responses.values():
+                        if not entry["done"]:
+                            entry["error"] = "Tunnel client disconnected"
+                            entry["done"] = True
+                    self._resp_cond.notify_all()
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def tunnel_request(
+        self,
+        method: str,
+        path: str,
+        headers: list[tuple[str, str]] | None = None,
+        body: bytes = b"",
+        client_ip: str = "198.51.100.42",
+        timeout: float = 10.0,
+    ) -> tuple[int, list[tuple[str, str]], bytes, str | None]:
+        req_id = uuid.uuid4().bytes
+        entry = {
+            "status": 0,
+            "headers": [],
+            "body": bytearray(),
+            "done": False,
+            "error": None,
+        }
+        with self._resp_cond:
+            self._responses[req_id] = entry
+
+        meta = json.dumps(
+            {
+                "method": method,
+                "path": path,
+                "client_ip": client_ip,
+                "headers": headers or [],
+            }
+        ).encode("utf-8")
+        if self._client is None:
+            self.wait_connected(timeout=min(timeout, 2.0))
+        self._send_ws_frame(
+            0x02,
+            bytes([self.FRAME_REQ_OPEN]) + req_id + struct.pack(">I", len(meta)) + meta,
+        )
+        if body:
+            self._send_ws_frame(0x02, bytes([self.FRAME_REQ_BODY]) + req_id + body)
+        self._send_ws_frame(0x02, bytes([self.FRAME_REQ_END]) + req_id)
+
+        deadline = time.monotonic() + timeout
+        with self._resp_cond:
+            while not entry["done"]:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    self._responses.pop(req_id, None)
+                    raise TimeoutError(f"Tunnel request {method} {path} timed out")
+                self._resp_cond.wait(timeout=rem)
+            self._responses.pop(req_id, None)
+            return entry["status"], entry["headers"], bytes(entry["body"]), entry["error"]
+
+
+def run_remote_tunnel_suite(exe_path: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Remote Tunnel, PIN Auth & Dist Static Serving ===")
+    dist_dir = os.path.join(ROOT, "frontend", "dist")
+    has_dist = os.path.isfile(os.path.join(dist_dir, "index.html"))
+    logger.check("frontend/dist/index.html exists for static serving", has_dist, f"dist={dist_dir}")
+    if not has_dist:
+        return
+
+    bridge = MockTunnelBridgeServer()
+    bridge.start()
+    backend_port = pick_free_port()
+    base_url = f"http://127.0.0.1:{backend_port}"
+    tunnel_secret = "test-tunnel-secret-alpha-01"
+
+    with temp_dir_force(prefix="harness2000_remote_test_") as tmpdir:
+        test_db = os.path.join(tmpdir, "remote_test.db")
+        test_attachments = os.path.join(tmpdir, "remote_attachments")
+        test_log = os.path.join(tmpdir, "remote_AppLogs.txt")
+        test_config = os.path.join(tmpdir, "remote_config")
+        proc_out_path = os.path.join(tmpdir, "remote_stdout.log")
+
+        cmd = resolve_backend_command(exe_path, logger)
+        env = os.environ.copy()
+        env["HARNESS_HOST"] = "127.0.0.1"
+        env["HARNESS_PORT"] = str(backend_port)
+        env["HARNESS_DB_PATH"] = test_db
+        env["HARNESS_ATTACHMENTS_DIR"] = test_attachments
+        env["HARNESS_LOG_PATH"] = test_log
+        env["HARNESS_CONFIG_DIR"] = test_config
+        env["HARNESS_FRONTEND_DIST_DIR"] = dist_dir
+        env["HARNESS_STT_PRELOAD"] = "0"
+        env["HARNESS_TUNNEL_ENABLED"] = "true"
+        env["HARNESS_TUNNEL_URL"] = f"http://127.0.0.1:{bridge.port}"
+        env["HARNESS_TUNNEL_SECRET"] = tunnel_secret
+        env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+
+        proc_out_file = open(proc_out_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=BACKEND_DIR,
+            env=env,
+            stdout=proc_out_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            healthy = wait_for_health(base_url, proc, timeout=15.0)
+            logger.check("remote test backend healthy", healthy, f"url={base_url}")
+            if not healthy:
+                return
+
+            # 1. Local static SPA serving + local session bypasses PIN
+            idx_code, idx_headers, idx_bytes = http_bytes(base_url, "/")
+            idx_html = idx_bytes.decode("utf-8", errors="replace")
+            logger.check(
+                "local GET / serves built frontend/dist HTML",
+                idx_code == 200 and "<html" in idx_html.lower() and "harness2000" in idx_html.lower(),
+                f"status={idx_code} ctype={idx_headers.get('content-type')} bytes={len(idx_bytes)}",
+            )
+
+            sess_code, sess_body = http_json(base_url, "GET", "/api/remote/session")
+            logger.check(
+                "local GET /api/remote/session bypasses PIN",
+                sess_code == 200
+                and isinstance(sess_body, dict)
+                and sess_body.get("is_tunnel") is False
+                and sess_body.get("authenticated") is True,
+                f"status={sess_code} body={sess_body}",
+            )
+
+            # 2. Wait for WebSocket tunnel bridge connection and check settings
+            connected = bridge.wait_connected(timeout=8.0)
+            logger.check(
+                "backend connects outbound WebSocket to bridge with Bearer secret",
+                connected
+                and bridge.connect_path == "/_tunnel/connect"
+                and bridge.auth_header == f"Bearer {tunnel_secret}",
+                f"connected={connected} path={bridge.connect_path}",
+            )
+            if not connected:
+                return
+
+            rt_deadline = time.monotonic() + 3.0
+            rt_settings = None
+            while time.monotonic() < rt_deadline:
+                sc, sb = http_json(base_url, "GET", "/api/remote/settings")
+                if sc == 200 and isinstance(sb, dict) and sb.get("connected") is True:
+                    rt_settings = sb
+                    break
+                time.sleep(0.05)
+            logger.check(
+                "local GET /api/remote/settings reports connected=true and default PIN",
+                isinstance(rt_settings, dict)
+                and rt_settings.get("enabled") is True
+                and rt_settings.get("has_secret") is True
+                and rt_settings.get("connected") is True
+                and rt_settings.get("using_default_pin") is True,
+                f"settings={rt_settings}",
+            )
+
+            # 3. Settings validation + live PIN change locally
+            bad_pin_code, _ = http_json(base_url, "PUT", "/api/remote/settings", {"pin": "12"})
+            bad_url_code, _ = http_json(base_url, "PUT", "/api/remote/settings", {"url": "ftp://bad"})
+            good_pin_code, good_pin_body = http_json(
+                base_url, "PUT", "/api/remote/settings", {"pin": "4321"}
+            )
+            logger.check(
+                "local PUT /api/remote/settings validates PIN/URL and rotates PIN without dropping tunnel",
+                bad_pin_code == 400
+                and bad_url_code == 400
+                and good_pin_code == 200
+                and isinstance(good_pin_body, dict)
+                and good_pin_body.get("using_default_pin") is False
+                and bridge.connected.is_set()
+                and bridge.connect_count == 1,
+                f"bad_pin={bad_pin_code} bad_url={bad_url_code} good_pin={good_pin_code} connects={bridge.connect_count}",
+            )
+
+            # 4. Tunnel security gates (unauth 401, local-only 403, static HTML 200)
+            t_chats_unauth, _, _, _ = bridge.tunnel_request("GET", "/api/chats")
+            t_settings_forbid, _, _, _ = bridge.tunnel_request("GET", "/api/remote/settings")
+            t_pick_forbid, _, _, _ = bridge.tunnel_request("POST", "/api/projects/pick-folder")
+            t_sess_status, _, t_sess_bytes, _ = bridge.tunnel_request("GET", "/api/remote/session")
+            t_sess_json = json.loads(t_sess_bytes.decode("utf-8"))
+            t_root_status, _, t_root_bytes, _ = bridge.tunnel_request("GET", "/")
+            logger.check(
+                "tunnel blocks unauth /api/chats (401), local-only endpoints (403), and serves SPA (200)",
+                t_chats_unauth == 401
+                and t_settings_forbid == 403
+                and t_pick_forbid == 403
+                and t_sess_status == 200
+                and t_sess_json.get("is_tunnel") is True
+                and t_sess_json.get("authenticated") is False
+                and t_root_status == 200
+                and b"<html" in t_root_bytes.lower(),
+                f"unauth={t_chats_unauth} settings={t_settings_forbid} pick={t_pick_forbid} root={t_root_status}",
+            )
+
+            # 5. Tunnel PIN auth -> HttpOnly Secure cookie -> authorized API -> logout
+            wrong_pin_status, _, wrong_pin_bytes, _ = bridge.tunnel_request(
+                "POST",
+                "/api/remote/auth",
+                headers=[("content-type", "application/json")],
+                body=json.dumps({"pin": "0000"}).encode("utf-8"),
+            )
+            wrong_pin_json = json.loads(wrong_pin_bytes.decode("utf-8"))
+            ok_pin_status, ok_pin_headers, _, _ = bridge.tunnel_request(
+                "POST",
+                "/api/remote/auth",
+                headers=[("content-type", "application/json")],
+                body=json.dumps({"pin": "4321"}).encode("utf-8"),
+            )
+            set_cookie_vals = [v for k, v in ok_pin_headers if k.lower() == "set-cookie"]
+            raw_set_cookie = set_cookie_vals[0] if set_cookie_vals else ""
+            cookie_pair = raw_set_cookie.split(";", 1)[0].strip() if raw_set_cookie else ""
+            lower_sc = raw_set_cookie.lower()
+            cookie_flags_ok = (
+                cookie_pair.startswith("h2k_session=")
+                and "httponly" in lower_sc
+                and "samesite=lax" in lower_sc
+                and "secure" in lower_sc
+            )
+            t_chats_auth, _, t_chats_bytes, _ = bridge.tunnel_request(
+                "GET",
+                "/api/chats",
+                headers=[("cookie", cookie_pair)],
+            )
+            t_logout_status, t_logout_headers, _, _ = bridge.tunnel_request(
+                "POST",
+                "/api/remote/logout",
+                headers=[("cookie", cookie_pair)],
+            )
+            logout_sc = " ".join(v for k, v in t_logout_headers if k.lower() == "set-cookie").lower()
+            logger.check(
+                "tunnel PIN auth issues HttpOnly+Secure cookie, unlocks /api/chats, and logout clears cookie",
+                wrong_pin_status == 401
+                and wrong_pin_json.get("remaining_attempts") == 4
+                and ok_pin_status == 200
+                and cookie_flags_ok
+                and t_chats_auth == 200
+                and t_chats_bytes.startswith(b"[")
+                and t_logout_status == 200
+                and "max-age=0" in logout_sc,
+                f"wrong={wrong_pin_status} ok={ok_pin_status} flags={cookie_flags_ok} chats={t_chats_auth} logout={t_logout_status}",
+            )
+
+            # 6. Rate-limit lock after 5 failed PIN attempts from an external IP
+            rl_statuses = []
+            for _ in range(6):
+                st, _, _, _ = bridge.tunnel_request(
+                    "POST",
+                    "/api/remote/auth",
+                    headers=[("content-type", "application/json")],
+                    body=json.dumps({"pin": "9999"}).encode("utf-8"),
+                    client_ip="203.0.113.77",
+                )
+                rl_statuses.append(st)
+            logger.check(
+                "tunnel PIN auth locks on 5th failed attempt and returns 429",
+                rl_statuses == [401, 401, 401, 401, 429, 429],
+                f"statuses={rl_statuses}",
+            )
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            finally:
+                try:
+                    proc_out_file.close()
+                except OSError:
+                    pass
+                bridge.stop()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Harness2000 HTTP/SSE stress test suite")
     parser.add_argument(
@@ -7689,6 +9369,7 @@ def main() -> None:
             run_live_smoke(args.base_url.rstrip("/"), logger)
         else:
             run_offline_suite(args.exe, args.port, logger)
+            run_remote_tunnel_suite(args.exe, logger)
     except Exception as exc:
         import traceback
         logger.info(traceback.format_exc())

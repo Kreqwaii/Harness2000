@@ -3,9 +3,12 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject,
   type UIEvent,
 } from 'react';
 import {
@@ -41,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { harnessActions } from '../state/store';
 import type {
   Compaction,
   LightboxImage,
@@ -84,6 +88,10 @@ export interface MessageListProps {
 const COPY_FEEDBACK_MS = 1800;
 const AUTO_SCROLL_THRESHOLD_PX = 48;
 const DETACH_SCROLL_UP_PX = 4;
+const VIRTUALIZATION_THRESHOLD = 24;
+const OVERSCAN_PX = 1000;
+const MAX_CACHED_CHATS = 16;
+const DEFAULT_COLUMN_GAP_PX = 18;
 const SELECTION_POPOVER_WIDTH_SINGLE = 86;
 const SELECTION_POPOVER_WIDTH_DUAL = 188;
 const SELECTION_POPOVER_HEIGHT = 30;
@@ -95,6 +103,97 @@ interface SelectionQuotePopoverState {
   text: string;
   top: number;
   left: number;
+}
+
+const globalHeightCacheByChat = new Map<string, Map<string, number>>();
+const globalSpoilerOpenCacheByChat = new Map<string, Set<string>>();
+
+function getOrCreateChatHeightMap(chatKey: string): Map<string, number> {
+  let map = globalHeightCacheByChat.get(chatKey);
+  if (map) {
+    globalHeightCacheByChat.delete(chatKey);
+    globalHeightCacheByChat.set(chatKey, map);
+    return map;
+  }
+  map = new Map<string, number>();
+  globalHeightCacheByChat.set(chatKey, map);
+  while (globalHeightCacheByChat.size > MAX_CACHED_CHATS) {
+    const oldestKey = globalHeightCacheByChat.keys().next().value;
+    if (oldestKey === undefined) break;
+    globalHeightCacheByChat.delete(oldestKey);
+  }
+  return map;
+}
+
+function getOrCreateChatSpoilerSet(chatKey: string): Set<string> {
+  let set = globalSpoilerOpenCacheByChat.get(chatKey);
+  if (set) {
+    globalSpoilerOpenCacheByChat.delete(chatKey);
+    globalSpoilerOpenCacheByChat.set(chatKey, set);
+    return set;
+  }
+  set = new Set<string>();
+  globalSpoilerOpenCacheByChat.set(chatKey, set);
+  while (globalSpoilerOpenCacheByChat.size > MAX_CACHED_CHATS) {
+    const oldestKey = globalSpoilerOpenCacheByChat.keys().next().value;
+    if (oldestKey === undefined) break;
+    globalSpoilerOpenCacheByChat.delete(oldestKey);
+  }
+  return set;
+}
+
+function estimateVirtualRowHeight(
+  msg: Message,
+  postCompactionsCount: number,
+  midCompactionsCount: number,
+  columnGapPx: number,
+): number {
+  let height: number;
+  if (msg.role === 'user') {
+    if (msg.wakeup_source) {
+      height = 38;
+    } else {
+      const textLen = msg.content.length;
+      const newlineCount = (msg.content.match(/\n/g) ?? []).length;
+      const lines = Math.max(1, Math.ceil(textLen / 64) + newlineCount);
+      const imageExtra = (msg.images?.length ?? 0) > 0 ? 140 : 0;
+      height = 56 + lines * 21 + imageExtra;
+    }
+  } else {
+    height = 48;
+    const blocks = msg.blocks;
+    if (Array.isArray(blocks) && blocks.length > 0) {
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i];
+        if (block.type === 'thinking') {
+          if (block.content.trim().length > 0) height += 36;
+        } else if (block.type === 'tool_call') {
+          height += block.name === 'Ask_Choice' ? 148 : 36;
+        } else if (block.type === 'wakeup') {
+          height += 38;
+        } else if (block.content.length > 0) {
+          const newlineCount = (block.content.match(/\n/g) ?? []).length;
+          const lines = Math.max(1, Math.ceil(block.content.length / 72) + newlineCount * 0.85);
+          height += 18 + lines * 22;
+        }
+      }
+    } else {
+      if (msg.thinking.trim().length > 0) height += 36;
+      if (msg.content.length > 0) {
+        const newlineCount = (msg.content.match(/\n/g) ?? []).length;
+        const lines = Math.max(1, Math.ceil(msg.content.length / 72) + newlineCount * 0.85);
+        height += 18 + lines * 22;
+      }
+    }
+    if (midCompactionsCount > 0) {
+      height += midCompactionsCount * 36;
+    }
+  }
+
+  if (postCompactionsCount > 0) {
+    height += postCompactionsCount * (32 + columnGapPx);
+  }
+  return Math.max(36, Math.round(height));
 }
 
 function QuoteMarkIcon() {
@@ -478,6 +577,9 @@ const CopyActionButton = memo(function CopyActionButton({
 });
 
 interface ThoughtsBlockProps {
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
   thinking: string;
   isLiveThinking: boolean;
   autoScroll?: boolean;
@@ -485,6 +587,9 @@ interface ThoughtsBlockProps {
 }
 
 const ThoughtsBlock = memo(function ThoughtsBlock({
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
   thinking,
   isLiveThinking,
   autoScroll,
@@ -494,8 +599,14 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const prevScrollTopRef = useRef<number>(0);
+  const autoScrollRafRef = useRef<number | null>(null);
 
-  const isOpen = manualOpen !== null ? manualOpen : defaultOpen;
+  const isOpen =
+    manualOpen !== null
+      ? manualOpen
+      : persistedOpen !== undefined
+        ? persistedOpen
+        : defaultOpen;
   const shouldAutoScroll = autoScroll ?? isLiveThinking;
 
   const handleBodyScroll = () => {
@@ -510,13 +621,32 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
     prevScrollTopRef.current = el.scrollTop;
   };
 
-  useLayoutEffect(() => {
-    if (!shouldAutoScroll || !isOpen) return;
-    const el = bodyRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-    prevScrollTopRef.current = el.scrollTop;
+  useEffect(() => {
+    if (!shouldAutoScroll || !isOpen) {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+      return;
+    }
+    if (!stickToBottomRef.current || autoScrollRafRef.current !== null) return;
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      const el = bodyRef.current;
+      if (!el || !stickToBottomRef.current) return;
+      el.scrollTop = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
+    });
   }, [thinking, isOpen, shouldAutoScroll]);
+
+  useEffect(() => {
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   return (
     <div className="thoughts-box">
@@ -529,6 +659,9 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
             stickToBottomRef.current = true;
           }
           setManualOpen(nextOpen);
+          if (spoilerId && onToggleSpoiler) {
+            onToggleSpoiler(spoilerId, nextOpen);
+          }
         }}
         aria-expanded={isOpen}
       >
@@ -621,6 +754,7 @@ interface ChoiceToolCardProps {
   parsed: ParsedChoiceArgs;
   result?: string | null;
   isError: boolean;
+  isHistoricalSettled?: boolean;
 }
 
 const ChoiceToolCard = memo(function ChoiceToolCard({
@@ -629,12 +763,13 @@ const ChoiceToolCard = memo(function ChoiceToolCard({
   parsed,
   result,
   isError,
+  isHistoricalSettled = false,
 }: ChoiceToolCardProps) {
   const [submittingChoice, setSubmittingChoice] = useState<string | null>(null);
   const [submittedChoice, setSubmittedChoice] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const isPending = result === null || result === undefined;
+  const isPending = !isHistoricalSettled && (result === null || result === undefined);
   const selectedOption =
     typeof result === 'string' && result.startsWith('Selected: ')
       ? result.slice('Selected: '.length).trim()
@@ -644,10 +779,11 @@ const ChoiceToolCard = memo(function ChoiceToolCard({
     !result.startsWith('Selected: ') &&
     result.includes('custom message');
   const isCancelled =
-    typeof result === 'string' &&
-    !result.startsWith('Selected: ') &&
-    !isCustomAnswered &&
-    (isError || result.length > 0);
+    (isHistoricalSettled && (result === null || result === undefined)) ||
+    (typeof result === 'string' &&
+      !result.startsWith('Selected: ') &&
+      !isCustomAnswered &&
+      (isError || result.length > 0));
 
   const handleSelectOption = async (label: string) => {
     if (!isPending || !chatId || submittingChoice !== null || submittedChoice !== null) {
@@ -739,6 +875,13 @@ const ChoiceToolCard = memo(function ChoiceToolCard({
 });
 
 interface ToolCallBlockProps {
+  chatId?: string | null;
+  messageId?: string;
+  toolCallId?: string;
+  truncated?: boolean;
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
   name: string;
   summary: string;
   argumentsText: string;
@@ -751,6 +894,13 @@ interface ToolCallBlockProps {
 }
 
 const ToolCallBlock = memo(function ToolCallBlock({
+  chatId,
+  messageId,
+  toolCallId,
+  truncated,
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
   name,
   summary,
   argumentsText,
@@ -761,17 +911,51 @@ const ToolCallBlock = memo(function ToolCallBlock({
   image,
   onPreviewImages,
 }: ToolCallBlockProps) {
-  const [isOpen, setIsOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState<boolean | null>(null);
+  const [completedDetailKey, setCompletedDetailKey] = useState<string | null>(null);
+  const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
   const running = isRunning ?? result == null;
   const formattedArgs = isOpen ? formatToolArguments(argumentsText) : '';
   const displayName = formatToolDisplayName(name);
+  const detailRequestKey =
+    isOpen && truncated && chatId && messageId && toolCallId
+      ? `${chatId}:${messageId}:${toolCallId}`
+      : null;
+  const loadingFullOutput =
+    detailRequestKey !== null && completedDetailKey !== detailRequestKey;
+
+  useEffect(() => {
+    if (!detailRequestKey || !chatId || !messageId || !toolCallId) {
+      return;
+    }
+    let cancelled = false;
+    void harnessActions.loadToolCallDetail(chatId, messageId, toolCallId).finally(() => {
+      if (!cancelled) {
+        setCompletedDetailKey(detailRequestKey);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [detailRequestKey, chatId, messageId, toolCallId]);
+
+  const handleToggle = () => {
+    const nextOpen = !isOpen;
+    if (nextOpen) {
+      setCompletedDetailKey(null);
+    }
+    setLocalOpen(nextOpen);
+    if (spoilerId && onToggleSpoiler) {
+      onToggleSpoiler(spoilerId, nextOpen);
+    }
+  };
 
   return (
     <div className="tool-box">
       <button
         type="button"
         className={`tool-header${running ? ' active' : ''}`}
-        onClick={() => setIsOpen((prev) => !prev)}
+        onClick={handleToggle}
         aria-expanded={isOpen}
       >
         {renderToolIcon(name, running)}
@@ -807,26 +991,109 @@ const ToolCallBlock = memo(function ToolCallBlock({
               {result.length > 0 ? result : '(empty output)'}
             </pre>
           )}
+          {truncated && loadingFullOutput && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '11px',
+                color: 'var(--text-muted)',
+                paddingTop: '2px',
+              }}
+            >
+              <Loader2 size={11} className="spin" aria-hidden="true" />
+              <span>Loading full output…</span>
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 });
 
-interface TerminalWakeupRowProps {
-  msg: Message;
+interface WakeupNoticeBlockProps {
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
+  wakeupSource: string;
+  content: string;
+  onOpenAgentByHandle?: (handle: string) => void;
 }
 
-const TerminalWakeupRow = memo(function TerminalWakeupRow({ msg }: TerminalWakeupRowProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const summary = parseWakeupSummary(msg.content);
+const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
+  wakeupSource,
+  content,
+  onOpenAgentByHandle,
+}: WakeupNoticeBlockProps) {
+  const [localOpen, setLocalOpen] = useState<boolean | null>(null);
+  const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
 
+  const handleToggle = () => {
+    const nextOpen = !isOpen;
+    setLocalOpen(nextOpen);
+    if (spoilerId && onToggleSpoiler) {
+      onToggleSpoiler(spoilerId, nextOpen);
+    }
+  };
+
+  if (wakeupSource.startsWith('agent:')) {
+    const { senderHandle, isAutoFinish, body, preview } = extractAgentWakeupParts(
+      wakeupSource,
+      content,
+    );
+
+    return (
+      <div className="wakeup-row agent-wakeup-row">
+        <div className="agent-wakeup-bar">
+          <button
+            type="button"
+            className="wakeup-header"
+            onClick={handleToggle}
+            aria-expanded={isOpen}
+          >
+            <Bot size={13} className="agent-wakeup-icon" aria-hidden="true" />
+            <span
+              className={`agent-wakeup-handle${onOpenAgentByHandle ? ' clickable' : ''}`}
+              onClick={(e) => {
+                if (onOpenAgentByHandle) {
+                  e.stopPropagation();
+                  onOpenAgentByHandle(senderHandle);
+                }
+              }}
+              title={onOpenAgentByHandle ? `Open @${senderHandle}` : undefined}
+            >
+              @{senderHandle}
+            </span>
+            <span className="tool-summary" title={preview}>
+              {isAutoFinish ? `finished: ${preview}` : preview}
+            </span>
+            {isOpen ? (
+              <ChevronDown size={14} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={14} aria-hidden="true" />
+            )}
+          </button>
+        </div>
+        {isOpen && (
+          <div className="agent-wakeup-body">
+            <MarkdownRenderer content={body} />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const summary = parseWakeupSummary(content);
   return (
     <div className="wakeup-row">
       <button
         type="button"
         className="wakeup-header"
-        onClick={() => setIsOpen((prev) => !prev)}
+        onClick={handleToggle}
         aria-expanded={isOpen}
       >
         <Terminal size={13} aria-hidden="true" />
@@ -841,63 +1108,7 @@ const TerminalWakeupRow = memo(function TerminalWakeupRow({ msg }: TerminalWakeu
       </button>
       {isOpen && (
         <div className="wakeup-body">
-          <pre className="tool-pre">{msg.content}</pre>
-        </div>
-      )}
-    </div>
-  );
-});
-
-interface AgentWakeupRowProps {
-  msg: Message;
-  onOpenAgentByHandle?: (handle: string) => void;
-}
-
-const AgentWakeupRow = memo(function AgentWakeupRow({
-  msg,
-  onOpenAgentByHandle,
-}: AgentWakeupRowProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const { senderHandle, isAutoFinish, body, preview } = extractAgentWakeupParts(
-    msg.wakeup_source ?? 'agent:subagent',
-    msg.content,
-  );
-
-  return (
-    <div className="wakeup-row agent-wakeup-row">
-      <div className="agent-wakeup-bar">
-        <button
-          type="button"
-          className="wakeup-header"
-          onClick={() => setIsOpen((prev) => !prev)}
-          aria-expanded={isOpen}
-        >
-          <Bot size={13} className="agent-wakeup-icon" aria-hidden="true" />
-          <span
-            className={`agent-wakeup-handle${onOpenAgentByHandle ? ' clickable' : ''}`}
-            onClick={(e) => {
-              if (onOpenAgentByHandle) {
-                e.stopPropagation();
-                onOpenAgentByHandle(senderHandle);
-              }
-            }}
-            title={onOpenAgentByHandle ? `Open @${senderHandle}` : undefined}
-          >
-            @{senderHandle}
-          </span>
-          <span className="tool-summary" title={preview}>
-            {isAutoFinish ? `finished: ${preview}` : preview}
-          </span>
-          {isOpen ? (
-            <ChevronDown size={14} aria-hidden="true" />
-          ) : (
-            <ChevronRight size={14} aria-hidden="true" />
-          )}
-        </button>
-      </div>
-      {isOpen && (
-        <div className="wakeup-body">
-          <pre className="tool-pre">{body}</pre>
+          <pre className="tool-pre">{content}</pre>
         </div>
       )}
     </div>
@@ -1089,10 +1300,25 @@ const UserMessageRow = memo(function UserMessageRow({
 
 const CompactedDivider = memo(function CompactedDivider({
   compaction,
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
 }: {
   compaction: Compaction;
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
 }) {
-  const [isOpen, setIsOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState<boolean | null>(null);
+  const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
+
+  const handleToggle = () => {
+    const nextOpen = !isOpen;
+    setLocalOpen(nextOpen);
+    if (spoilerId && onToggleSpoiler) {
+      onToggleSpoiler(spoilerId, nextOpen);
+    }
+  };
 
   return (
     <div className="compacted-divider" data-compaction-id={compaction.id}>
@@ -1101,7 +1327,7 @@ const CompactedDivider = memo(function CompactedDivider({
         type="button"
         className="compacted-divider-btn"
         aria-expanded={isOpen}
-        onClick={() => setIsOpen((prev) => !prev)}
+        onClick={handleToggle}
       >
         {isOpen ? (
           <ChevronDown size={13} aria-hidden="true" />
@@ -1126,6 +1352,9 @@ function renderPersistedBlocks(
   blocks: TurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
   midTurnCompactions?: Compaction[],
+  onOpenAgentByHandle?: (handle: string) => void,
+  isSpoilerOpen?: (spoilerId: string) => boolean,
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void,
 ) {
   const hasCompactions = Boolean(midTurnCompactions && midTurnCompactions.length > 0);
   const leadingCompactions = hasCompactions
@@ -1134,16 +1363,29 @@ function renderPersistedBlocks(
 
   return (
     <>
-      {leadingCompactions.map((c) => (
-        <CompactedDivider key={c.id} compaction={c} />
-      ))}
+      {leadingCompactions.map((c) => {
+        const compactionSpoilerId = `compaction:${c.id}`;
+        return (
+          <CompactedDivider
+            key={c.id}
+            compaction={c}
+            spoilerId={compactionSpoilerId}
+            persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
+            onToggleSpoiler={onToggleSpoiler}
+          />
+        );
+      })}
       {blocks.map((block, idx) => {
         let blockNode = null;
         if (block.type === 'thinking') {
           if (block.content.trim().length > 0) {
+            const thinkingSpoilerId = `thinking:${msgId}:${idx}`;
             blockNode = (
               <ThoughtsBlock
                 key={`${msgId}-thinking-${idx}`}
+                spoilerId={thinkingSpoilerId}
+                persistedOpen={isSpoilerOpen ? isSpoilerOpen(thinkingSpoilerId) : undefined}
+                onToggleSpoiler={onToggleSpoiler}
                 thinking={block.content}
                 isLiveThinking={false}
                 defaultOpen={false}
@@ -1162,14 +1404,23 @@ function renderPersistedBlocks(
                   parsed={parsedChoice}
                   result={block.result ?? null}
                   isError={block.is_error}
+                  isHistoricalSettled={true}
                 />
               );
             }
           }
           if (!blockNode) {
+            const toolSpoilerId = `tool:${msgId}:${block.id || idx}`;
             blockNode = (
               <ToolCallBlock
                 key={block.id || `${msgId}-tool-${idx}`}
+                chatId={chatId}
+                messageId={msgId}
+                toolCallId={block.id}
+                truncated={block.truncated}
+                spoilerId={toolSpoilerId}
+                persistedOpen={isSpoilerOpen ? isSpoilerOpen(toolSpoilerId) : undefined}
+                onToggleSpoiler={onToggleSpoiler}
                 name={block.name}
                 summary={block.summary}
                 argumentsText={block.arguments}
@@ -1181,6 +1432,19 @@ function renderPersistedBlocks(
               />
             );
           }
+        } else if (block.type === 'wakeup') {
+          const wakeupSpoilerId = `wakeup:${msgId}:${idx}`;
+          blockNode = (
+            <WakeupNoticeBlock
+              key={`${msgId}-wakeup-${idx}`}
+              spoilerId={wakeupSpoilerId}
+              persistedOpen={isSpoilerOpen ? isSpoilerOpen(wakeupSpoilerId) : undefined}
+              onToggleSpoiler={onToggleSpoiler}
+              wakeupSource={block.wakeup_source}
+              content={block.content}
+              onOpenAgentByHandle={onOpenAgentByHandle}
+            />
+          );
         } else if (block.content.length > 0) {
           blockNode = (
             <MarkdownRenderer
@@ -1207,9 +1471,18 @@ function renderPersistedBlocks(
         return (
           <div key={`${msgId}-block-wrap-${idx}`} style={{ display: 'contents' }}>
             {blockNode}
-            {afterThisBlockCompactions.map((c) => (
-              <CompactedDivider key={c.id} compaction={c} />
-            ))}
+            {afterThisBlockCompactions.map((c) => {
+              const compactionSpoilerId = `compaction:${c.id}`;
+              return (
+                <CompactedDivider
+                  key={c.id}
+                  compaction={c}
+                  spoilerId={compactionSpoilerId}
+                  persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
+                  onToggleSpoiler={onToggleSpoiler}
+                />
+              );
+            })}
           </div>
         );
       })}
@@ -1223,6 +1496,7 @@ function renderLiveBlocks(
   blocks: LiveTurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
   liveCompactions?: Compaction[],
+  onOpenAgentByHandle?: (handle: string) => void,
 ) {
   let lastThinkingIdx = -1;
   let lastContentIdx = -1;
@@ -1293,6 +1567,15 @@ function renderLiveBlocks(
               />
             );
           }
+        } else if (block.type === 'wakeup') {
+          blockNode = (
+            <WakeupNoticeBlock
+              key={`${liveStream.totalStartedAtMs}-wakeup-${idx}`}
+              wakeupSource={block.wakeup_source}
+              content={block.content}
+              onOpenAgentByHandle={onOpenAgentByHandle}
+            />
+          );
         } else if (block.displayedContent.length > 0) {
           blockNode = (
             <MarkdownRenderer
@@ -1341,6 +1624,9 @@ interface AssistantMessageRowProps {
   midTurnCompactions?: Compaction[];
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenAgentByHandle?: (handle: string) => void;
+  isSpoilerOpen?: (spoilerId: string) => boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
 }
 
 const AssistantMessageRow = memo(function AssistantMessageRow({
@@ -1349,6 +1635,9 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   midTurnCompactions,
   onCopy,
   onPreviewImages,
+  onOpenAgentByHandle,
+  isSpoilerOpen,
+  onToggleSpoiler,
 }: AssistantMessageRowProps) {
   const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.length > 0;
   const copyText =
@@ -1361,6 +1650,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           .map((b) => b.content)
           .join('\n\n')
       : '');
+  const fallbackThinkingSpoilerId = `thinking:${msg.id}:fallback`;
 
   return (
     <div className="message-assistant">
@@ -1371,16 +1661,33 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           msg.blocks,
           onPreviewImages,
           midTurnCompactions,
+          onOpenAgentByHandle,
+          isSpoilerOpen,
+          onToggleSpoiler,
         )
       ) : (
         <>
           {midTurnCompactions
             ?.filter((c) => (c.after_block_idx ?? 0) <= 0)
-            .map((c) => (
-              <CompactedDivider key={c.id} compaction={c} />
-            ))}
+            .map((c) => {
+              const compactionSpoilerId = `compaction:${c.id}`;
+              return (
+                <CompactedDivider
+                  key={c.id}
+                  compaction={c}
+                  spoilerId={compactionSpoilerId}
+                  persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
+                  onToggleSpoiler={onToggleSpoiler}
+                />
+              );
+            })}
           {msg.thinking.trim().length > 0 && (
             <ThoughtsBlock
+              spoilerId={fallbackThinkingSpoilerId}
+              persistedOpen={
+                isSpoilerOpen ? isSpoilerOpen(fallbackThinkingSpoilerId) : undefined
+              }
+              onToggleSpoiler={onToggleSpoiler}
               thinking={msg.thinking}
               isLiveThinking={false}
               defaultOpen={false}
@@ -1389,9 +1696,18 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
           {midTurnCompactions
             ?.filter((c) => (c.after_block_idx ?? 0) > 0)
-            .map((c) => (
-              <CompactedDivider key={c.id} compaction={c} />
-            ))}
+            .map((c) => {
+              const compactionSpoilerId = `compaction:${c.id}`;
+              return (
+                <CompactedDivider
+                  key={c.id}
+                  compaction={c}
+                  spoilerId={compactionSpoilerId}
+                  persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
+                  onToggleSpoiler={onToggleSpoiler}
+                />
+              );
+            })}
         </>
       )}
       {msg.stopped && <span className="stopped-badge">Stopped</span>}
@@ -1408,13 +1724,158 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   );
 });
 
+interface CompactionIndex {
+  initial: Compaction[];
+  bySeq: Map<number, Compaction[]>;
+  trailing: Compaction[];
+  liveTurn: Compaction[];
+}
+
+function buildCompactionIndex(
+  compactions: Compaction[],
+  messages: Message[],
+  hasLiveStream: boolean,
+): CompactionIndex {
+  const initial: Compaction[] = [];
+  const bySeq = new Map<number, Compaction[]>();
+  const trailing: Compaction[] = [];
+  const liveTurn: Compaction[] = [];
+
+  if (compactions.length === 0) {
+    return { initial, bySeq, trailing, liveTurn };
+  }
+
+  const lastPersistedSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
+  const lastPersistedRole = messages.length > 0 ? messages[messages.length - 1].role : null;
+
+  for (let i = 0; i < compactions.length; i += 1) {
+    const c = compactions[i];
+    if (c.after_seq <= 0) {
+      initial.push(c);
+    } else if (c.after_seq > lastPersistedSeq) {
+      if (!hasLiveStream) {
+        trailing.push(c);
+      } else {
+        liveTurn.push(c);
+      }
+    } else {
+      let bucket = bySeq.get(c.after_seq);
+      if (!bucket) {
+        bucket = [];
+        bySeq.set(c.after_seq, bucket);
+      }
+      bucket.push(c);
+      if (
+        hasLiveStream &&
+        c.after_seq === lastPersistedSeq &&
+        lastPersistedRole === 'user' &&
+        typeof c.after_block_idx === 'number'
+      ) {
+        liveTurn.push(c);
+      }
+    }
+  }
+
+  return { initial, bySeq, trailing, liveTurn };
+}
+
+function splitMessageCompactions(
+  seqBucket: Compaction[] | undefined,
+  msg: Message,
+  isLastMsg: boolean,
+  hasLiveStream: boolean,
+): { midTurnForMsg: Compaction[]; postMsgCompactions: Compaction[] } {
+  const midTurnForMsg: Compaction[] = [];
+  const postMsgCompactions: Compaction[] = [];
+  if (!seqBucket || seqBucket.length === 0) {
+    return { midTurnForMsg, postMsgCompactions };
+  }
+  const suppressForLiveUser = hasLiveStream && isLastMsg && msg.role === 'user';
+  for (let i = 0; i < seqBucket.length; i += 1) {
+    const c = seqBucket[i];
+    if (typeof c.after_block_idx === 'number' && !suppressForLiveUser) {
+      midTurnForMsg.push(c);
+    }
+    if (
+      c.after_block_idx === undefined ||
+      c.after_block_idx === null ||
+      (msg.role === 'user' && !suppressForLiveUser)
+    ) {
+      postMsgCompactions.push(c);
+    }
+  }
+  return { midTurnForMsg, postMsgCompactions };
+}
+
+interface VirtualMeasuredRowProps {
+  rowKey: string;
+  gapPx: number;
+  registerRowEl: (rowKey: string, el: HTMLDivElement | null) => void;
+  children: ReactNode;
+}
+
+const VirtualMeasuredRow = memo(function VirtualMeasuredRow({
+  rowKey,
+  gapPx,
+  registerRowEl,
+  children,
+}: VirtualMeasuredRowProps) {
+  const refCallback = useCallback(
+    (el: HTMLDivElement | null) => {
+      registerRowEl(rowKey, el);
+    },
+    [registerRowEl, rowKey],
+  );
+
+  return (
+    <div
+      ref={refCallback}
+      data-virtual-row-key={rowKey}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: `${gapPx}px`,
+        width: '100%',
+        minWidth: 0,
+        flexShrink: 0,
+      }}
+    >
+      {children}
+    </div>
+  );
+});
+
+interface VirtualViewportMetrics {
+  chatKey: string;
+  scrollTop: number;
+  clientHeight: number;
+  columnTop: number;
+  stickBottom: boolean;
+}
+
+const STATIC_VIEWPORT: VirtualViewportMetrics = {
+  chatKey: '',
+  scrollTop: 0,
+  clientHeight: 900,
+  columnTop: 0,
+  stickBottom: true,
+};
+
 interface MessageHistoryProps {
+  chatKey: string;
   chatId?: string | null;
   messages: Message[];
-  compactions: Compaction[];
+  compactionIndex: CompactionIndex;
   hasLiveStream: boolean;
   disabledRewind: boolean;
   hideRewind?: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  columnRef: RefObject<HTMLDivElement | null>;
+  stickToBottomRef: RefObject<boolean>;
+  viewport: VirtualViewportMetrics;
+  onSyncViewport: () => void;
+  isSpoilerOpen: (spoilerId: string) => boolean;
+  onToggleSpoiler: (spoilerId: string, nextOpen: boolean) => void;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
@@ -1422,103 +1883,498 @@ interface MessageHistoryProps {
 }
 
 const MessageHistory = memo(function MessageHistory({
+  chatKey,
   chatId,
   messages,
-  compactions,
+  compactionIndex,
   hasLiveStream,
   disabledRewind,
   hideRewind,
+  scrollRef,
+  columnRef,
+  stickToBottomRef,
+  viewport,
+  onSyncViewport,
+  isSpoilerOpen,
+  onToggleSpoiler,
   onCopy,
   onRewind,
   onPreviewImages,
   onOpenAgentByHandle,
 }: MessageHistoryProps) {
-  const initialCompactions = compactions.filter((c) => c.after_seq <= 0);
-  const lastPersistedSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
-  const trailingCompactions = !hasLiveStream
-    ? compactions.filter((c) => c.after_seq > lastPersistedSeq)
-    : [];
+  const isVirtualized = messages.length > VIRTUALIZATION_THRESHOLD;
+  const [measureVersion, setMeasureVersion] = useState<number>(0);
+  const [columnGapPx, setColumnGapPx] = useState<number>(DEFAULT_COLUMN_GAP_PX);
+  const [initialHeaderHeight, setInitialHeaderHeight] = useState<number>(0);
+  const initialHeaderRef = useRef<HTMLDivElement | null>(null);
+  const initialHeaderHeightRef = useRef<number>(0);
+  const mountedRowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const elementToKeyRef = useRef<WeakMap<Element, string>>(new WeakMap());
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
+  const rowTopOffsetsRef = useRef<Map<string, number>>(new Map());
+  const rowTopMap = isVirtualized ? new Map<string, number>() : null;
+
+  useLayoutEffect(() => {
+    if (rowTopMap) {
+      rowTopOffsetsRef.current = rowTopMap;
+    }
+  });
+
+  useLayoutEffect(() => {
+    const colEl = columnRef.current;
+    if (!colEl) return;
+    const syncColumnGap = () => {
+      const parsed = parseFloat(getComputedStyle(colEl).rowGap) || 0;
+      setColumnGapPx((prev) => (prev === parsed ? prev : parsed));
+    };
+    syncColumnGap();
+    window.addEventListener('resize', syncColumnGap);
+    return () => {
+      window.removeEventListener('resize', syncColumnGap);
+    };
+  }, [columnRef, isVirtualized, chatKey]);
+
+  useEffect(() => {
+    if (!isVirtualized || typeof ResizeObserver === 'undefined') {
+      if (resizeObserverRef.current) {
+        resizeObserverRef.current.disconnect();
+        resizeObserverRef.current = null;
+      }
+      return;
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const heightMap = getOrCreateChatHeightMap(chatKey);
+      const scrollEl = scrollRef.current;
+      const colEl = columnRef.current;
+      const currentScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+      const columnOffsetTop = colEl ? colEl.offsetTop : 0;
+
+      let changed = false;
+      let anchorScrollDelta = 0;
+
+      for (let i = 0; i < entries.length; i += 1) {
+        const target = entries[i].target as HTMLElement;
+        if (target === initialHeaderRef.current) {
+          const nextHeaderH = target.offsetHeight;
+          const prevHeaderH = initialHeaderHeightRef.current;
+          if (nextHeaderH > 0 && Math.abs(nextHeaderH - prevHeaderH) >= 0.5) {
+            initialHeaderHeightRef.current = nextHeaderH;
+            setInitialHeaderHeight(nextHeaderH);
+            changed = true;
+            if (!stickToBottomRef.current && columnOffsetTop < currentScrollTop - 1) {
+              anchorScrollDelta += nextHeaderH - prevHeaderH;
+            }
+          }
+          continue;
+        }
+
+        const rowKey = elementToKeyRef.current.get(target);
+        if (!rowKey) continue;
+        const measuredH = target.offsetHeight;
+        if (measuredH <= 0) continue;
+
+        const prevH = heightMap.get(rowKey);
+        if (prevH === undefined || Math.abs(measuredH - prevH) >= 0.5) {
+          const rowTopInColumn = rowTopOffsetsRef.current.get(rowKey);
+          const baselineH = prevH;
+          heightMap.set(rowKey, measuredH);
+          changed = true;
+
+          if (
+            !stickToBottomRef.current &&
+            baselineH !== undefined &&
+            rowTopInColumn !== undefined &&
+            columnOffsetTop + rowTopInColumn < currentScrollTop - 1
+          ) {
+            anchorScrollDelta += measuredH - baselineH;
+          }
+        }
+      }
+
+      if (anchorScrollDelta !== 0 && scrollEl && !stickToBottomRef.current) {
+        scrollEl.scrollTop += anchorScrollDelta;
+        onSyncViewport();
+      }
+
+      if (changed) {
+        setMeasureVersion((v) => v + 1);
+      }
+    });
+
+    resizeObserverRef.current = observer;
+    if (initialHeaderRef.current) {
+      observer.observe(initialHeaderRef.current);
+    }
+    mountedRowElementsRef.current.forEach((el) => {
+      observer.observe(el);
+    });
+
+    return () => {
+      observer.disconnect();
+      if (resizeObserverRef.current === observer) {
+        resizeObserverRef.current = null;
+      }
+    };
+  }, [isVirtualized, chatKey, scrollRef, columnRef, stickToBottomRef, onSyncViewport]);
+
+  const registerInitialHeaderEl = useCallback((el: HTMLDivElement | null) => {
+    const prev = initialHeaderRef.current;
+    if (prev === el) return;
+    if (prev && resizeObserverRef.current) {
+      resizeObserverRef.current.unobserve(prev);
+    }
+    initialHeaderRef.current = el;
+    if (el) {
+      initialHeaderHeightRef.current = el.offsetHeight;
+      resizeObserverRef.current?.observe(el);
+    } else {
+      initialHeaderHeightRef.current = 0;
+    }
+  }, []);
+
+  const registerRowEl = useCallback(
+    (rowKey: string, el: HTMLDivElement | null) => {
+      const mounted = mountedRowElementsRef.current;
+      const prev = mounted.get(rowKey);
+      if (prev === el) return;
+      if (prev) {
+        resizeObserverRef.current?.unobserve(prev);
+        mounted.delete(rowKey);
+      }
+      if (el) {
+        mounted.set(rowKey, el);
+        elementToKeyRef.current.set(el, rowKey);
+        const measured = el.offsetHeight;
+        if (measured > 0) {
+          const heightMap = getOrCreateChatHeightMap(chatKey);
+          heightMap.set(rowKey, measured);
+        }
+        resizeObserverRef.current?.observe(el);
+      }
+    },
+    [chatKey],
+  );
+
+  const renderMessageRowNodes = (msg: Message, idx: number) => {
+    const isLastMsg = idx === messages.length - 1;
+    const { midTurnForMsg, postMsgCompactions } = splitMessageCompactions(
+      compactionIndex.bySeq.get(msg.seq),
+      msg,
+      isLastMsg,
+      hasLiveStream,
+    );
+
+    let rowNode = null;
+    if (msg.role === 'user') {
+      if (msg.wakeup_source) {
+        const wakeupSpoilerId = `wakeup:${msg.id}:user`;
+        rowNode = (
+          <WakeupNoticeBlock
+            key={msg.id}
+            spoilerId={wakeupSpoilerId}
+            persistedOpen={isSpoilerOpen(wakeupSpoilerId)}
+            onToggleSpoiler={onToggleSpoiler}
+            wakeupSource={msg.wakeup_source}
+            content={msg.content}
+            onOpenAgentByHandle={onOpenAgentByHandle}
+          />
+        );
+      } else {
+        rowNode = (
+          <UserMessageRow
+            key={msg.id}
+            msg={msg}
+            disabledRewind={disabledRewind}
+            hideRewind={hideRewind}
+            onCopy={onCopy}
+            onRewind={onRewind}
+            onPreviewImages={onPreviewImages}
+          />
+        );
+      }
+    } else {
+      rowNode = (
+        <AssistantMessageRow
+          key={msg.id}
+          chatId={chatId}
+          msg={msg}
+          midTurnCompactions={midTurnForMsg}
+          onCopy={onCopy}
+          onPreviewImages={onPreviewImages}
+          onOpenAgentByHandle={onOpenAgentByHandle}
+          isSpoilerOpen={isSpoilerOpen}
+          onToggleSpoiler={onToggleSpoiler}
+        />
+      );
+    }
+
+    return { rowNode, postMsgCompactions };
+  };
+
+  if (!isVirtualized) {
+    return (
+      <>
+        {compactionIndex.initial.map((c) => {
+          const compactionSpoilerId = `compaction:${c.id}`;
+          return (
+            <CompactedDivider
+              key={c.id}
+              compaction={c}
+              spoilerId={compactionSpoilerId}
+              persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+              onToggleSpoiler={onToggleSpoiler}
+            />
+          );
+        })}
+        {messages.map((msg, idx) => {
+          const { rowNode, postMsgCompactions } = renderMessageRowNodes(msg, idx);
+          if (postMsgCompactions.length === 0) {
+            return rowNode;
+          }
+          return (
+            <div key={`${msg.id}-with-compactions`} style={{ display: 'contents' }}>
+              {rowNode}
+              {postMsgCompactions.map((c) => {
+                const compactionSpoilerId = `compaction:${c.id}`;
+                return (
+                  <CompactedDivider
+                    key={c.id}
+                    compaction={c}
+                    spoilerId={compactionSpoilerId}
+                    persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+                    onToggleSpoiler={onToggleSpoiler}
+                  />
+                );
+              })}
+            </div>
+          );
+        })}
+        {compactionIndex.trailing.map((c) => {
+          const compactionSpoilerId = `compaction:${c.id}`;
+          return (
+            <CompactedDivider
+              key={c.id}
+              compaction={c}
+              spoilerId={compactionSpoilerId}
+              persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+              onToggleSpoiler={onToggleSpoiler}
+            />
+          );
+        })}
+      </>
+    );
+  }
+
+  // Touch measureVersion so React recomputes the virtual window on ResizeObserver updates.
+  void measureVersion;
+
+  const totalCount = messages.length;
+  const gap = columnGapPx;
+  const heightMap = getOrCreateChatHeightMap(chatKey);
+
+  const hasInitialCompactions = compactionIndex.initial.length > 0;
+  const initialBlockOffset = hasInitialCompactions
+    ? (initialHeaderHeight || compactionIndex.initial.length * (32 + gap) - gap) + gap
+    : 0;
+
+  const rowHeights = new Array<number>(totalCount);
+  const rowOffsets = new Array<number>(totalCount);
+
+  let runningOffset = initialBlockOffset;
+  for (let i = 0; i < totalCount; i += 1) {
+    const msg = messages[i];
+    const cached = heightMap.get(msg.id);
+    let h: number;
+    if (cached !== undefined) {
+      h = cached;
+    } else {
+      const isLastMsg = i === totalCount - 1;
+      const { midTurnForMsg, postMsgCompactions } = splitMessageCompactions(
+        compactionIndex.bySeq.get(msg.seq),
+        msg,
+        isLastMsg,
+        hasLiveStream,
+      );
+      h = estimateVirtualRowHeight(
+        msg,
+        postMsgCompactions.length,
+        midTurnForMsg.length,
+        gap,
+      );
+      heightMap.set(msg.id, h);
+    }
+    rowHeights[i] = h;
+    rowOffsets[i] = runningOffset;
+    rowTopMap!.set(msg.id, runningOffset);
+    runningOffset += h + gap;
+  }
+
+  const stickBottom = viewport.stickBottom;
+  const viewportHeight = viewport.clientHeight > 0 ? viewport.clientHeight : 900;
+
+  let startIdx = 0;
+  let endIdx = totalCount - 1;
+
+  if (stickBottom) {
+    const neededTailHeight = viewportHeight + OVERSCAN_PX;
+    let accTail = 0;
+    endIdx = totalCount - 1;
+    startIdx = endIdx;
+    while (startIdx > 0) {
+      accTail += rowHeights[startIdx] + gap;
+      if (accTail >= neededTailHeight) break;
+      startIdx -= 1;
+    }
+  } else {
+    const columnTop = viewport.columnTop;
+    const relTop = Math.max(0, viewport.scrollTop - columnTop - OVERSCAN_PX);
+    const relBottom =
+      viewport.scrollTop - columnTop + viewportHeight + OVERSCAN_PX;
+
+    let lo = 0;
+    let hi = totalCount - 1;
+    startIdx = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (rowOffsets[mid] + rowHeights[mid] < relTop) {
+        lo = mid + 1;
+        startIdx = Math.min(totalCount - 1, lo);
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    lo = startIdx;
+    hi = totalCount - 1;
+    endIdx = totalCount - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (rowOffsets[mid] <= relBottom) {
+        endIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (endIdx < startIdx) {
+      endIdx = startIdx;
+    }
+  }
+
+  if (stickBottom) {
+    endIdx = totalCount - 1;
+  }
+
+  // Exact flex-gap spacer math:
+  // Full position of row[s] relative to messages start is sum(h[0..s-1]) + s * gap.
+  // Rendering topSpacer as a flex child before row[s] adds 1 flex gap automatically,
+  // so topSpacerPx = sum(h[0..s-1]) + Math.max(0, s - 1) * gap (for s > 0).
+  let topSum = 0;
+  for (let i = 0; i < startIdx; i += 1) {
+    topSum += rowHeights[i];
+  }
+  const topSpacerPx = startIdx > 0 ? topSum + Math.max(0, startIdx - 1) * gap : 0;
+
+  let bottomSum = 0;
+  for (let i = endIdx + 1; i < totalCount; i += 1) {
+    bottomSum += rowHeights[i];
+  }
+  const bottomSpacerPx =
+    !stickBottom && endIdx < totalCount - 1
+      ? bottomSum + Math.max(0, totalCount - 1 - (endIdx + 1)) * gap
+      : 0;
+
+  const visibleMessages = messages.slice(startIdx, endIdx + 1);
 
   return (
     <>
-      {initialCompactions.map((c) => (
-        <CompactedDivider key={c.id} compaction={c} />
-      ))}
-      {messages.map((msg, idx) => {
-        const isLastMsg = idx === messages.length - 1;
-        const midTurnForMsg = compactions.filter(
-          (c) =>
-            c.after_seq === msg.seq &&
-            typeof c.after_block_idx === 'number' &&
-            !(hasLiveStream && isLastMsg && msg.role === 'user'),
-        );
-        const postMsgCompactions = compactions.filter(
-          (c) =>
-            c.after_seq === msg.seq &&
-            (c.after_block_idx === undefined ||
-              c.after_block_idx === null ||
-              (msg.role === 'user' && !(hasLiveStream && isLastMsg))),
-        );
-
-        let rowNode = null;
-        if (msg.role === 'user') {
-          if (msg.wakeup_source?.startsWith('agent:')) {
-            rowNode = (
-              <AgentWakeupRow
-                key={msg.id}
-                msg={msg}
-                onOpenAgentByHandle={onOpenAgentByHandle}
+      {hasInitialCompactions && (
+        <div
+          ref={registerInitialHeaderEl}
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: `${gap}px`,
+            width: '100%',
+            minWidth: 0,
+            flexShrink: 0,
+          }}
+        >
+          {compactionIndex.initial.map((c) => {
+            const compactionSpoilerId = `compaction:${c.id}`;
+            return (
+              <CompactedDivider
+                key={c.id}
+                compaction={c}
+                spoilerId={compactionSpoilerId}
+                persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+                onToggleSpoiler={onToggleSpoiler}
               />
             );
-          } else {
-            rowNode = msg.wakeup_source ? (
-              <TerminalWakeupRow key={msg.id} msg={msg} />
-            ) : (
-              <UserMessageRow
-                key={msg.id}
-                msg={msg}
-                disabledRewind={disabledRewind}
-                hideRewind={hideRewind}
-                onCopy={onCopy}
-                onRewind={onRewind}
-                onPreviewImages={onPreviewImages}
-              />
-            );
-          }
-        } else {
-          rowNode = (
-            <AssistantMessageRow
-              key={msg.id}
-              chatId={chatId}
-              msg={msg}
-              midTurnCompactions={midTurnForMsg}
-              onCopy={onCopy}
-              onPreviewImages={onPreviewImages}
-            />
-          );
-        }
+          })}
+        </div>
+      )}
 
-        if (postMsgCompactions.length === 0) {
-          return rowNode;
-        }
+      {startIdx > 0 && (
+        <div
+          aria-hidden="true"
+          style={{ height: `${topSpacerPx}px`, flexShrink: 0 }}
+        />
+      )}
 
+      {visibleMessages.map((msg, offsetIdx) => {
+        const realIdx = startIdx + offsetIdx;
+        const { rowNode, postMsgCompactions } = renderMessageRowNodes(msg, realIdx);
         return (
-          <div key={`${msg.id}-with-compactions`} style={{ display: 'contents' }}>
+          <VirtualMeasuredRow
+            key={msg.id}
+            rowKey={msg.id}
+            gapPx={gap}
+            registerRowEl={registerRowEl}
+          >
             {rowNode}
-            {postMsgCompactions.map((c) => (
-              <CompactedDivider key={c.id} compaction={c} />
-            ))}
-          </div>
+            {postMsgCompactions.map((c) => {
+              const compactionSpoilerId = `compaction:${c.id}`;
+              return (
+                <CompactedDivider
+                  key={c.id}
+                  compaction={c}
+                  spoilerId={compactionSpoilerId}
+                  persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+                  onToggleSpoiler={onToggleSpoiler}
+                />
+              );
+            })}
+          </VirtualMeasuredRow>
         );
       })}
-      {trailingCompactions.map((c) => (
-        <CompactedDivider key={c.id} compaction={c} />
-      ))}
+
+      {!stickBottom && endIdx < totalCount - 1 && (
+        <div
+          aria-hidden="true"
+          style={{ height: `${bottomSpacerPx}px`, flexShrink: 0 }}
+        />
+      )}
+
+      {compactionIndex.trailing.map((c) => {
+        const compactionSpoilerId = `compaction:${c.id}`;
+        return (
+          <CompactedDivider
+            key={c.id}
+            compaction={c}
+            spoilerId={compactionSpoilerId}
+            persistedOpen={isSpoilerOpen(compactionSpoilerId)}
+            onToggleSpoiler={onToggleSpoiler}
+          />
+        );
+      })}
     </>
   );
 });
 
-export function MessageList({
+export const MessageList = memo(function MessageList({
   chatId,
   messages,
   compactions = [],
@@ -1544,6 +2400,8 @@ export function MessageList({
   const selectionPopoverRef = useRef<HTMLDivElement | null>(null);
   const isPointerSelectingRef = useRef<boolean>(false);
   const rafIdRef = useRef<number | null>(null);
+  const scrollBottomRafRef = useRef<number | null>(null);
+  const virtualScrollRafRef = useRef<number | null>(null);
   const currentChatKey = chatId ?? '';
   const currentChatKeyRef = useRef<string>(currentChatKey);
   const [selectionState, setSelectionState] = useState<{
@@ -1552,14 +2410,105 @@ export function MessageList({
   } | null>(null);
   const selectionPopover =
     selectionState?.chatKey === currentChatKey ? selectionState.popover : null;
+  const [viewportMetrics, setViewportMetrics] = useState<VirtualViewportMetrics>(() => ({
+    chatKey: currentChatKey,
+    scrollTop: 0,
+    clientHeight: 900,
+    columnTop: 0,
+    stickBottom: true,
+  }));
 
   const stickToBottomRef = useRef<boolean>(true);
   const prevOuterScrollTopRef = useRef<number>(0);
   const prevChatIdRef = useRef<string | null | undefined>(chatId);
+  const pendingInitialMessagesSnapRef = useRef<boolean>(messages.length === 0);
   const prevMessageCountRef = useRef<number>(messages.length);
   const prevQueuedCountRef = useRef<number>(queuedMessages?.length ?? 0);
   const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
   const effectiveGenerating = isGenerating ?? liveStream !== null;
+
+  const isSpoilerOpen = useCallback(
+    (spoilerId: string): boolean => {
+      return getOrCreateChatSpoilerSet(currentChatKey).has(spoilerId);
+    },
+    [currentChatKey],
+  );
+
+  const handleToggleSpoiler = useCallback(
+    (spoilerId: string, nextOpen: boolean) => {
+      const set = getOrCreateChatSpoilerSet(currentChatKey);
+      if (nextOpen) {
+        set.add(spoilerId);
+      } else {
+        set.delete(spoilerId);
+      }
+    },
+    [currentChatKey],
+  );
+
+  const syncViewportMetrics = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const colEl = messageColumnRef.current;
+    const colTop = colEl ? colEl.offsetTop : 0;
+    const stick = stickToBottomRef.current;
+    const key = currentChatKeyRef.current;
+    const clientHeight = el.clientHeight;
+    const scrollTop = el.scrollTop;
+
+    setViewportMetrics((prev) => {
+      if (stick) {
+        if (
+          prev.chatKey === key &&
+          prev.stickBottom === true &&
+          prev.clientHeight === clientHeight
+        ) {
+          return prev;
+        }
+        return {
+          chatKey: key,
+          scrollTop,
+          clientHeight,
+          columnTop: colTop,
+          stickBottom: true,
+        };
+      }
+      if (
+        prev.chatKey === key &&
+        prev.stickBottom === false &&
+        prev.scrollTop === scrollTop &&
+        prev.clientHeight === clientHeight &&
+        prev.columnTop === colTop
+      ) {
+        return prev;
+      }
+      return {
+        chatKey: key,
+        scrollTop,
+        clientHeight,
+        columnTop: colTop,
+        stickBottom: false,
+      };
+    });
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      syncViewportMetrics();
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [syncViewportMetrics]);
+
+  const hasLiveStream = Boolean(liveStream);
+  const compactionIndex = useMemo(
+    () => buildCompactionIndex(compactions, messages, hasLiveStream),
+    [compactions, messages, hasLiveStream],
+  );
 
   const hasAskBtw = Boolean(onAskBtw);
   const updateSelectionPopover = useCallback(() => {
@@ -1680,35 +2629,87 @@ export function MessageList({
       stickToBottomRef.current = true;
     }
     prevOuterScrollTopRef.current = el.scrollTop;
+
+    if (messages.length > VIRTUALIZATION_THRESHOLD && virtualScrollRafRef.current === null) {
+      virtualScrollRafRef.current = requestAnimationFrame(() => {
+        virtualScrollRafRef.current = null;
+        syncViewportMetrics();
+      });
+    }
+
     if (!isPointerSelectingRef.current) {
-      updateSelectionPopover();
+      const hasActiveSelection = window.getSelection()?.isCollapsed === false;
+      if (hasActiveSelection) {
+        updateSelectionPopover();
+      } else if (selectionPopover !== null) {
+        setSelectionState(null);
+      }
     }
   };
 
+  // Synchronous scroll to bottom ONLY on chatId switch (and initial load of that chat's messages)
+  // so opening a chat never flashes the top of the scroll container.
   useLayoutEffect(() => {
+    const chatChanged = chatId !== prevChatIdRef.current;
+    if (chatChanged) {
+      stickToBottomRef.current = true;
+      pendingInitialMessagesSnapRef.current = messages.length === 0;
+    }
+    const initialSnapReady =
+      pendingInitialMessagesSnapRef.current &&
+      (messages.length > 0 || Boolean(liveStream) || (queuedMessages?.length ?? 0) > 0);
+    if (!chatChanged && !initialSnapReady) return;
+
+    prevChatIdRef.current = chatId;
+    prevMessageCountRef.current = messages.length;
+    prevQueuedCountRef.current = queuedMessages?.length ?? 0;
+    prevHasLiveRef.current = Boolean(liveStream);
+    stickToBottomRef.current = true;
+    if (messages.length > 0 || Boolean(liveStream) || (queuedMessages?.length ?? 0) > 0) {
+      pendingInitialMessagesSnapRef.current = false;
+    }
+
+    if (scrollBottomRafRef.current !== null) {
+      cancelAnimationFrame(scrollBottomRafRef.current);
+      scrollBottomRafRef.current = null;
+    }
+
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      prevOuterScrollTopRef.current = el.scrollTop;
+    }
+  }, [chatId, messages.length, queuedMessages?.length, liveStream]);
+
+  // Coalesce streaming / message-growth auto-scroll via a single requestAnimationFrame
+  // to avoid synchronous layout thrashing on every token across multiple open panels.
+  useEffect(() => {
     const hasLive = Boolean(liveStream);
     const queuedCount = queuedMessages?.length ?? 0;
-    const chatChanged = chatId !== prevChatIdRef.current;
     const grewMessages = messages.length > prevMessageCountRef.current;
     const grewQueued = queuedCount > prevQueuedCountRef.current;
     const startedLive = hasLive && !prevHasLiveRef.current;
 
-    if (chatChanged || grewMessages || grewQueued || startedLive) {
+    if (grewMessages || grewQueued || startedLive) {
       stickToBottomRef.current = true;
     }
 
-    prevChatIdRef.current = chatId;
     prevMessageCountRef.current = messages.length;
     prevQueuedCountRef.current = queuedCount;
     prevHasLiveRef.current = hasLive;
 
-    const el = scrollRef.current;
-    if (el && stickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-      prevOuterScrollTopRef.current = el.scrollTop;
-    }
+    if (!stickToBottomRef.current || scrollBottomRafRef.current !== null) return;
+
+    scrollBottomRafRef.current = requestAnimationFrame(() => {
+      scrollBottomRafRef.current = null;
+      const el = scrollRef.current;
+      if (el && stickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        prevOuterScrollTopRef.current = el.scrollTop;
+        syncViewportMetrics();
+      }
+    });
   }, [
-    chatId,
     messages,
     queuedMessages,
     liveStream,
@@ -1717,7 +2718,21 @@ export function MessageList({
     liveStream?.displayedThinking,
     liveStream?.activeStage,
     liveStream?.blocks,
+    syncViewportMetrics,
   ]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollBottomRafRef.current !== null) {
+        cancelAnimationFrame(scrollBottomRafRef.current);
+        scrollBottomRafRef.current = null;
+      }
+      if (virtualScrollRafRef.current !== null) {
+        cancelAnimationFrame(virtualScrollRafRef.current);
+        virtualScrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   if (loading && messages.length === 0 && !liveStream && !queuedMessages?.length) {
     return (
@@ -1759,28 +2774,38 @@ export function MessageList({
   }
 
   const hasLiveBlocks = Boolean(liveStream?.blocks && liveStream.blocks.length > 0);
-  const lastPersistedSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
-  const lastPersistedRole = messages.length > 0 ? messages[messages.length - 1].role : null;
-  const liveTurnCompactions = liveStream
-    ? compactions.filter(
-        (c) =>
-          c.after_seq > lastPersistedSeq ||
-          (c.after_seq === lastPersistedSeq &&
-            lastPersistedRole === 'user' &&
-            typeof c.after_block_idx === 'number'),
-      )
-    : [];
+  const liveTurnCompactions = compactionIndex.liveTurn;
+  const activeViewport: VirtualViewportMetrics =
+    messages.length <= VIRTUALIZATION_THRESHOLD
+      ? STATIC_VIEWPORT
+      : viewportMetrics.chatKey === currentChatKey
+        ? viewportMetrics
+        : {
+            chatKey: currentChatKey,
+            scrollTop: 0,
+            clientHeight: viewportMetrics.clientHeight > 0 ? viewportMetrics.clientHeight : 900,
+            columnTop: 0,
+            stickBottom: true,
+          };
 
   return (
     <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
       <div className="message-column" ref={messageColumnRef}>
         <MessageHistory
+          chatKey={currentChatKey}
           chatId={chatId}
           messages={messages}
-          compactions={compactions}
-          hasLiveStream={Boolean(liveStream)}
+          compactionIndex={compactionIndex}
+          hasLiveStream={hasLiveStream}
           disabledRewind={effectiveGenerating || Boolean(disableRewind)}
           hideRewind={hideRewind}
+          scrollRef={scrollRef}
+          columnRef={messageColumnRef}
+          stickToBottomRef={stickToBottomRef}
+          viewport={activeViewport}
+          onSyncViewport={syncViewportMetrics}
+          isSpoilerOpen={isSpoilerOpen}
+          onToggleSpoiler={handleToggleSpoiler}
           onCopy={onCopy}
           onRewind={onRewind}
           onPreviewImages={onPreviewImages}
@@ -1796,6 +2821,7 @@ export function MessageList({
                 liveStream.blocks,
                 onPreviewImages,
                 liveTurnCompactions,
+                onOpenAgentByHandle,
               )
             ) : (
               <>
@@ -1827,46 +2853,62 @@ export function MessageList({
         )}
 
         {queuedMessages &&
-          queuedMessages.map((qm) => (
-            <div key={qm.id} className="message-user" style={{ opacity: 0.72 }}>
-              <div className="message-user-bubble">
-                {qm.images.length > 0 && (
-                  <div className="message-user-images">
-                    {qm.images.map((img, idx) => (
-                      <button
-                        key={img.id}
-                        type="button"
-                        className="message-user-img-btn"
-                        onClick={() =>
-                          onPreviewImages(
-                            qm.images.map((i) => ({ src: i.previewUrl, alt: i.filename })),
-                            idx,
-                          )
-                        }
-                        title={img.filename}
-                        aria-label={`Preview ${img.filename}`}
-                      >
-                        <img src={img.previewUrl} alt={img.filename} loading="lazy" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {qm.segments.length > 0 && (
-                  <div className="message-user-text">
-                    {qm.segments.map((seg, idx) =>
-                      seg.type === 'text' ? (
-                        <span key={`qt-${idx}`}>{seg.text}</span>
-                      ) : (
-                        <span key={`qq-${idx}`} className="msg-quote-chip" title={seg.text}>
-                          {formatQuotePreview(seg.text)}
-                        </span>
-                      ),
-                    )}
-                  </div>
-                )}
+          queuedMessages.map((qm) => {
+            const queuedMedia: MessageImage[] = qm.images.map((img) => ({
+              id: img.id,
+              filename: img.filename,
+              mime_type: img.mimeType,
+              url: img.previewUrl,
+            }));
+            const queuedImagesOnly = queuedMedia.filter((item) =>
+              item.mime_type.startsWith('image/'),
+            );
+            const queuedLightboxImages: LightboxImage[] = queuedImagesOnly.map((img) => ({
+              src: img.url,
+              alt: img.filename,
+              mimeType: img.mime_type,
+            }));
+            return (
+              <div key={qm.id} className="message-user" style={{ opacity: 0.72 }}>
+                <div className="message-user-bubble">
+                  {queuedMedia.length > 0 && (
+                    <div className="message-user-images">
+                      {queuedMedia.map((media) => {
+                        const imageIdx = media.mime_type.startsWith('image/')
+                          ? queuedImagesOnly.findIndex((item) => item.id === media.id)
+                          : -1;
+                        return (
+                          <MediaAttachmentPreview
+                            key={media.id}
+                            media={media}
+                            variant="user"
+                            onOpenImage={
+                              imageIdx >= 0
+                                ? () => onPreviewImages(queuedLightboxImages, imageIdx)
+                                : undefined
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                  {qm.segments.length > 0 && (
+                    <div className="message-user-text">
+                      {qm.segments.map((seg, idx) =>
+                        seg.type === 'text' ? (
+                          <span key={`qt-${idx}`}>{seg.text}</span>
+                        ) : (
+                          <span key={`qq-${idx}`} className="msg-quote-chip" title={seg.text}>
+                            {formatQuotePreview(seg.text)}
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
         {!liveStream && effectiveGenerating && (
           <div className="message-assistant message-assistant-live">
@@ -1919,4 +2961,4 @@ export function MessageList({
       )}
     </div>
   );
-}
+});

@@ -4,6 +4,7 @@ import type {
   ChatSummary,
   CreateChatRequest,
   CreateProviderRequest,
+  LiveTurnSnapshot,
   McpServerDto,
   Message,
   Project,
@@ -24,6 +25,7 @@ import type {
   SseToolCallStartPayload,
   SseTurnEventPayload,
   SseUserSavedPayload,
+  SseWakeupBlockPayload,
   SseWakeupTurnEventPayload,
   SttCancelResponse,
   SttStartResponse,
@@ -31,12 +33,21 @@ import type {
   SttStopResponse,
   SubagentSwarmResponse,
   TerminalSummary,
+  ToolCallDetailResponse,
   TurnBlock,
   UpdateChatRequest,
   UpdateProviderRequest,
 } from '../types';
 
 const API_BASE = '/api';
+
+export const REMOTE_UNAUTHORIZED_EVENT = 'harness:remote-unauthorized';
+
+export function notifyRemoteUnauthorized(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(REMOTE_UNAUTHORIZED_EVENT));
+  }
+}
 
 export interface SseEventMeta {
   runId?: string;
@@ -62,6 +73,7 @@ export interface ChatStreamHandlers {
   onStepReset?: (payload: SseStepResetPayload, meta?: SseEventMeta) => void;
   onToolCallStart?: (payload: SseToolCallStartPayload, meta?: SseEventMeta) => void;
   onToolCallResult?: (payload: SseToolCallResultPayload, meta?: SseEventMeta) => void;
+  onWakeupBlock?: (payload: SseWakeupBlockPayload, meta?: SseEventMeta) => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload, meta?: SseEventMeta) => void;
   onContextUsage?: (payload: SseContextUsagePayload, meta?: SseEventMeta) => void;
   onCompacted?: (payload: SseCompactedPayload, meta?: SseEventMeta) => void;
@@ -74,6 +86,9 @@ export interface GlobalEventHandlers {
   onTerminalRemoved?: (payload: { id: string }) => void;
   onProjectsChanged?: () => void;
   onTitleUpdated?: (payload: SseTitleUpdatedPayload) => void;
+  onChatCreated?: (chat: ChatSummary) => void;
+  onChatUpdated?: (chat: ChatSummary) => void;
+  onChatDeleted?: (payload: { id: string }) => void;
   onSubagentUpdated?: (subagent: ChatSummary) => void;
   onSubagentsRemoved?: (payload: { root_chat_id: string; chat_ids: string[] }) => void;
   onSubagentMessagesRewound?: (payload: {
@@ -85,6 +100,7 @@ export interface GlobalEventHandlers {
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
+  onDisconnect?: () => void;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -123,14 +139,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: 'include',
     headers,
   });
+
+  if (response.status === 401) {
+    notifyRemoteUnauthorized();
+  }
 
   const rawText = await response.text();
   const parsed = parseJsonSafe(rawText);
 
   if (!response.ok) {
-    throw new Error(extractErrorMessage(response.status, response.statusText, rawText, parsed));
+    const err = new Error(
+      extractErrorMessage(response.status, response.statusText, rawText, parsed),
+    ) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
 
   return parsed as T;
@@ -159,7 +184,8 @@ export function dispatchSseEvent(
     case 'user_saved': {
       if (!isObjectRecord(parsed)) return;
       const message =
-        'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
+        'message' in parsed ? (parsed.message as Message | null) : (parsed as unknown as Message);
+      if (!message) return;
       handlers.onUserSaved?.(message, meta);
       return;
     }
@@ -199,6 +225,11 @@ export function dispatchSseEvent(
     case 'tool_call_result': {
       if (!isObjectRecord(parsed)) return;
       handlers.onToolCallResult?.(parsed as unknown as SseToolCallResultPayload, meta);
+      return;
+    }
+    case 'wakeup_block': {
+      if (!isObjectRecord(parsed)) return;
+      handlers.onWakeupBlock?.(parsed as unknown as SseWakeupBlockPayload, meta);
       return;
     }
     case 'title_updated': {
@@ -259,6 +290,21 @@ function dispatchGlobalEvent(
     case 'title_updated': {
       if (!isObjectRecord(parsed)) return;
       handlers.onTitleUpdated?.(parsed as unknown as SseTitleUpdatedPayload);
+      return;
+    }
+    case 'chat_created': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onChatCreated?.(parsed as unknown as ChatSummary);
+      return;
+    }
+    case 'chat_updated': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onChatUpdated?.(parsed as unknown as ChatSummary);
+      return;
+    }
+    case 'chat_deleted': {
+      if (!isObjectRecord(parsed) || typeof parsed.id !== 'string') return;
+      handlers.onChatDeleted?.({ id: parsed.id });
       return;
     }
     case 'subagent_updated': {
@@ -386,11 +432,13 @@ async function readSseStream(
       }
     }
 
-    if (buffer.length > 0) {
-      processLine(buffer);
-    }
-    if (dataLines.length > 0) {
-      onEvent(eventName, dataLines.join('\n'), eventId || undefined);
+    if (!signal?.aborted) {
+      if (buffer.length > 0) {
+        processLine(buffer);
+      }
+      if (dataLines.length > 0) {
+        onEvent(eventName, dataLines.join('\n'), eventId || undefined);
+      }
     }
   } finally {
     reader.releaseLock();
@@ -517,12 +565,39 @@ export const api = {
     });
   },
 
-  getChat(id: string): Promise<ChatDetailResponse> {
-    return request<ChatDetailResponse>(`/chats/${encodeURIComponent(id)}`);
+  getChat(chatId: string, options?: { compactTools?: boolean }): Promise<ChatDetailResponse> {
+    const query = options?.compactTools !== false ? '?compact_tools=1' : '';
+    return request<ChatDetailResponse>(`/chats/${encodeURIComponent(chatId)}${query}`);
   },
 
-  getChatSubagents(id: string): Promise<SubagentSwarmResponse> {
-    return request<SubagentSwarmResponse>(`/chats/${encodeURIComponent(id)}/subagents`);
+  getChatSubagents(
+    chatId: string,
+    options?: { compact?: boolean },
+  ): Promise<SubagentSwarmResponse> {
+    const query = options?.compact !== false ? '?compact=1' : '';
+    return request<SubagentSwarmResponse>(
+      `/chats/${encodeURIComponent(chatId)}/subagents${query}`,
+    );
+  },
+
+  getToolCallDetail(
+    chatId: string,
+    messageId: string,
+    toolCallId: string,
+  ): Promise<ToolCallDetailResponse> {
+    return request<ToolCallDetailResponse>(
+      `/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/tool-calls/${encodeURIComponent(toolCallId)}`,
+    );
+  },
+
+  updateEventsWatch(
+    subscriberId: string,
+    chatIds: string[],
+  ): Promise<{ live_turns: LiveTurnSnapshot[] }> {
+    return request<{ live_turns: LiveTurnSnapshot[] }>('/events/watch', {
+      method: 'PUT',
+      body: JSON.stringify({ subscriber_id: subscriberId, chat_ids: chatIds }),
+    });
   },
 
   createSideChat(
@@ -642,12 +717,16 @@ export const api = {
   ): Promise<void> {
     const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/send`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal,
     });
 
     if (!response.ok) {
+      if (response.status === 401) {
+        notifyRemoteUnauthorized();
+      }
       const rawText = await response.text();
       const parsed = parseJsonSafe(rawText);
       throw new Error(extractErrorMessage(response.status, response.statusText, rawText, parsed));
@@ -667,17 +746,21 @@ export const api = {
   async compactChat(
     chatId: string,
     focus: string,
-    onEvent: (ev: StreamEvent) => void,
+    onEvent: (ev: StreamEvent, meta?: SseEventMeta) => void,
     signal?: AbortSignal,
   ): Promise<void> {
     const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/compact`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ focus }),
       signal,
     });
 
     if (!response.ok) {
+      if (response.status === 401) {
+        notifyRemoteUnauthorized();
+      }
       const rawText = await response.text();
       const parsed = parseJsonSafe(rawText);
       throw new Error(extractErrorMessage(response.status, response.statusText, rawText, parsed));
@@ -689,29 +772,30 @@ export const api = {
 
     await readSseStream(
       response.body,
-      (eventName, rawData) => {
+      (eventName, rawData, eventId) => {
         const parsed = parseJsonSafe(rawData);
+        const meta = parseSseEventId(eventId);
         switch (eventName) {
           case 'user_saved': {
             if (!isObjectRecord(parsed)) return;
             const message =
               'message' in parsed ? (parsed.message as Message) : (parsed as unknown as Message);
-            onEvent({ event: 'user_saved', data: { message } as SseUserSavedPayload });
+            onEvent({ event: 'user_saved', data: { message } as SseUserSavedPayload }, meta);
             return;
           }
           case 'stage': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({ event: 'stage', data: parsed as unknown as SseStagePayload });
+            onEvent({ event: 'stage', data: parsed as unknown as SseStagePayload }, meta);
             return;
           }
           case 'thinking': {
             if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
-            onEvent({ event: 'thinking', data: { delta: parsed.delta } as SseDeltaPayload });
+            onEvent({ event: 'thinking', data: { delta: parsed.delta } as SseDeltaPayload }, meta);
             return;
           }
           case 'content': {
             if (!isObjectRecord(parsed) || typeof parsed.delta !== 'string' || !parsed.delta) return;
-            onEvent({ event: 'content', data: { delta: parsed.delta } as SseDeltaPayload });
+            onEvent({ event: 'content', data: { delta: parsed.delta } as SseDeltaPayload }, meta);
             return;
           }
           case 'step_reset': {
@@ -724,60 +808,86 @@ export const api = {
               ...(typeof parsed.delay_ms === 'number' ? { delay_ms: parsed.delay_ms } : {}),
               ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
             };
-            onEvent({ event: 'step_reset', data: payload });
+            onEvent({ event: 'step_reset', data: payload }, meta);
             return;
           }
           case 'tool_call_start': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({
-              event: 'tool_call_start',
-              data: parsed as unknown as SseToolCallStartPayload,
-            });
+            onEvent(
+              {
+                event: 'tool_call_start',
+                data: parsed as unknown as SseToolCallStartPayload,
+              },
+              meta,
+            );
             return;
           }
           case 'tool_call_result': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({
-              event: 'tool_call_result',
-              data: parsed as unknown as SseToolCallResultPayload,
-            });
+            onEvent(
+              {
+                event: 'tool_call_result',
+                data: parsed as unknown as SseToolCallResultPayload,
+              },
+              meta,
+            );
+            return;
+          }
+          case 'wakeup_block': {
+            if (!isObjectRecord(parsed)) return;
+            onEvent(
+              {
+                event: 'wakeup_block',
+                data: parsed as unknown as SseWakeupBlockPayload,
+              },
+              meta,
+            );
             return;
           }
           case 'title_updated': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({
-              event: 'title_updated',
-              data: parsed as unknown as SseTitleUpdatedPayload,
-            });
+            onEvent(
+              {
+                event: 'title_updated',
+                data: parsed as unknown as SseTitleUpdatedPayload,
+              },
+              meta,
+            );
             return;
           }
           case 'context_usage': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({
-              event: 'context_usage',
-              data: parsed as unknown as SseContextUsagePayload,
-            });
+            onEvent(
+              {
+                event: 'context_usage',
+                data: parsed as unknown as SseContextUsagePayload,
+              },
+              meta,
+            );
             return;
           }
           case 'compacted': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({
-              event: 'compacted',
-              data: parsed as unknown as SseCompactedPayload,
-            });
+            onEvent(
+              {
+                event: 'compacted',
+                data: parsed as unknown as SseCompactedPayload,
+              },
+              meta,
+            );
             return;
           }
           case 'done': {
             if (!isObjectRecord(parsed)) return;
-            onEvent({ event: 'done', data: parsed as unknown as SseDonePayload });
+            onEvent({ event: 'done', data: parsed as unknown as SseDonePayload }, meta);
             return;
           }
           case 'error': {
             if (isObjectRecord(parsed) && typeof parsed.message === 'string') {
-              onEvent({ event: 'error', data: parsed as unknown as SseErrorPayload });
+              onEvent({ event: 'error', data: parsed as unknown as SseErrorPayload }, meta);
               return;
             }
-            onEvent({ event: 'error', data: { message: rawData || 'Stream error' } });
+            onEvent({ event: 'error', data: { message: rawData || 'Stream error' } }, meta);
             return;
           }
           default:
@@ -791,20 +901,39 @@ export const api = {
   async subscribeGlobalEvents(
     handlers: GlobalEventHandlers,
     signal?: AbortSignal,
+    options?: { selective?: boolean; getInitialWatchIds?: () => string[] },
   ): Promise<void> {
     let backoffMs = 500;
 
     while (!signal?.aborted) {
+      let connected = false;
       try {
-        const response = await fetch(`${API_BASE}/events`, {
+        let eventsPath = '/events';
+        if (options?.selective) {
+          const params = new URLSearchParams({ selective: '1' });
+          const watchIds = (options.getInitialWatchIds?.() ?? []).filter(Boolean);
+          if (watchIds.length > 0) {
+            params.set('watch', watchIds.join(','));
+          }
+          eventsPath = `/events?${params.toString()}`;
+        }
+
+        const response = await fetch(`${API_BASE}${eventsPath}`, {
+          credentials: 'include',
           headers: { Accept: 'text/event-stream' },
           signal,
         });
+
+        if (response.status === 401) {
+          notifyRemoteUnauthorized();
+          return;
+        }
 
         if (!response.ok || !response.body) {
           throw new Error(`Global events connection failed (${response.status})`);
         }
 
+        connected = true;
         backoffMs = 500;
         await readSseStream(
           response.body,
@@ -813,8 +942,15 @@ export const api = {
         );
       } catch (err) {
         if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          if (connected) {
+            handlers.onDisconnect?.();
+          }
           return;
         }
+      }
+
+      if (connected) {
+        handlers.onDisconnect?.();
       }
 
       if (signal?.aborted) {

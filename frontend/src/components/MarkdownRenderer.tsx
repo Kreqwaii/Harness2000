@@ -1,4 +1,4 @@
-import { isValidElement, memo, useEffect, useRef, useState } from 'react';
+import { isValidElement, memo, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
@@ -131,25 +131,107 @@ function isFenceClosingLine(line: string, fenceMarker: string): boolean {
   return true;
 }
 
-// Splits a growing Markdown stream into immutable top-level chunks so finished
-// paragraphs, lists, math, and code blocks are never re-parsed on subsequent frames.
-function splitStreamingMarkdownBlocks(content: string): {
+const MAX_STREAMING_CACHE_ENTRIES = 64;
+
+interface StreamingMarkdownCache {
+  lastContent: string;
+  frozenPrefix: string;
   frozen: string[];
+  scannedOffset: number;
+  tail: string;
+}
+
+const streamingMarkdownCacheMap = new Map<string, StreamingMarkdownCache>();
+
+function setStreamingMarkdownCache(
+  instanceId: string,
+  entry: StreamingMarkdownCache,
+): void {
+  if (streamingMarkdownCacheMap.has(instanceId)) {
+    streamingMarkdownCacheMap.delete(instanceId);
+  }
+  streamingMarkdownCacheMap.set(instanceId, entry);
+  while (streamingMarkdownCacheMap.size > MAX_STREAMING_CACHE_ENTRIES) {
+    const oldestKey = streamingMarkdownCacheMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    streamingMarkdownCacheMap.delete(oldestKey);
+  }
+}
+
+function resolveStreamingMarkdownChunks(
+  instanceId: string,
+  content: string,
+): { frozen: string[]; tail: string } {
+  const prevCache = streamingMarkdownCacheMap.get(instanceId) ?? null;
+
+  if (prevCache !== null && prevCache.lastContent === content) {
+    return { frozen: prevCache.frozen, tail: prevCache.tail };
+  }
+
+  const canResume =
+    prevCache !== null &&
+    prevCache.scannedOffset > 0 &&
+    content.length >= prevCache.scannedOffset &&
+    content.startsWith(prevCache.frozenPrefix);
+
+  const baseFrozen = canResume ? prevCache.frozen : [];
+  const startOffset = canResume ? prevCache.scannedOffset : 0;
+
+  const { newFrozen, nextOffset, tail } = scanStreamingMarkdownTail(
+    content,
+    startOffset,
+  );
+
+  const frozen =
+    newFrozen.length > 0
+      ? baseFrozen.length > 0
+        ? [...baseFrozen, ...newFrozen]
+        : newFrozen
+      : baseFrozen;
+
+  setStreamingMarkdownCache(instanceId, {
+    lastContent: content,
+    frozenPrefix:
+      nextOffset === startOffset && canResume
+        ? prevCache.frozenPrefix
+        : nextOffset > 0
+          ? content.slice(0, nextOffset)
+          : '',
+    frozen,
+    scannedOffset: nextOffset,
+    tail,
+  });
+
+  return { frozen, tail };
+}
+
+// Splits a growing Markdown tail from `startOffset` into newly frozen top-level
+// chunks so finished paragraphs, lists, math, and code blocks are never re-parsed.
+function scanStreamingMarkdownTail(
+  content: string,
+  startOffset: number,
+): {
+  newFrozen: string[];
+  nextOffset: number;
   tail: string;
 } {
   if (content.length < MIN_FROZEN_CHUNK_CHARS + MIN_TAIL_LOOKAHEAD_CHARS) {
-    return { frozen: [], tail: content };
+    return {
+      newFrozen: [],
+      nextOffset: startOffset,
+      tail: startOffset === 0 ? content : content.slice(startOffset),
+    };
   }
 
-  const frozen: string[] = [];
-  let chunkStart = 0;
-  let blankRunStart = 0;
+  const newFrozen: string[] = [];
+  let chunkStart = startOffset;
+  let blankRunStart = startOffset;
   let prevLineBlank = false;
   let lastBlockIsList = false;
   let fenceMarker: string | null = null;
   let mathMarker: string | null = null;
 
-  let cursor = 0;
+  let cursor = startOffset;
   const totalLen = content.length;
 
   while (cursor < totalLen) {
@@ -194,7 +276,7 @@ function splitStreamingMarkdownBlocks(content: string): {
       !(lastBlockIsList && LIST_ITEM_RE.test(line));
 
     if (canFreezeBeforeLine) {
-      frozen.push(content.slice(chunkStart, blankRunStart));
+      newFrozen.push(content.slice(chunkStart, blankRunStart));
       chunkStart = lineStart;
       lastBlockIsList = false;
     }
@@ -229,7 +311,8 @@ function splitStreamingMarkdownBlocks(content: string): {
   }
 
   return {
-    frozen,
+    newFrozen,
+    nextOffset: chunkStart,
     tail: content.slice(chunkStart),
   };
 }
@@ -250,6 +333,20 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   streaming = false,
 }: MarkdownRendererProps) {
+  const instanceId = useId();
+
+  useEffect(() => {
+    if (!streaming) {
+      streamingMarkdownCacheMap.delete(instanceId);
+    }
+  }, [instanceId, streaming]);
+
+  useEffect(() => {
+    return () => {
+      streamingMarkdownCacheMap.delete(instanceId);
+    };
+  }, [instanceId]);
+
   if (!streaming) {
     return (
       <div className="markdown-body">
@@ -258,7 +355,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     );
   }
 
-  const { frozen, tail } = splitStreamingMarkdownBlocks(content);
+  const { frozen, tail } = resolveStreamingMarkdownChunks(instanceId, content);
 
   return (
     <div className="markdown-body">

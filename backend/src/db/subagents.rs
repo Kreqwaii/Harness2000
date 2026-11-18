@@ -1622,6 +1622,7 @@ mod tests {
                 is_error: false,
                 duration_ms: Some(10),
                 image: None,
+                truncated: None,
             },
             TurnBlock::Content {
                 content: "Post-compact output".to_string(),

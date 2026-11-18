@@ -16,14 +16,19 @@ import {
   Check,
   ChevronUp,
   Cpu,
+  FileText,
   Loader2,
   Mic,
+  Play,
   Quote,
   Server,
   Square,
+  Volume2,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { transcribeRemoteWav } from '../api/remote';
+import { BrowserAudioRecorder } from '../utils/audioWav';
 import {
   CONTEXT_WINDOW_LIMIT_TOKENS,
   type ComposerImage,
@@ -32,7 +37,7 @@ import {
   type Provider,
   type ReasoningLevel,
 } from '../types';
-import { extractImageFilesFromDataTransfer } from '../utils/images';
+import { extractAttachmentFilesFromDataTransfer } from '../utils/images';
 import {
   readLogicalSelectionFromEditor,
   readSegmentsFromEditor,
@@ -84,6 +89,8 @@ export interface ComposerProps {
   focusTrigger: number;
   contextTokens?: number;
   contextWindow?: number;
+  isRemote?: boolean;
+  useBrowserMic?: boolean;
 }
 
 interface SlashCommandOption {
@@ -233,6 +240,8 @@ export const Composer = memo(
       focusTrigger,
       contextTokens = 0,
       contextWindow = CONTEXT_WINDOW_LIMIT_TOKENS,
+      isRemote = false,
+      useBrowserMic = false,
     },
     ref,
   ) {
@@ -261,6 +270,15 @@ export const Composer = memo(
     const recordStartMsRef = useRef<number>(0);
     const isMountedRef = useRef<boolean>(true);
     const pendingSendAfterTranscribeRef = useRef<boolean>(false);
+    const browserRecorderRef = useRef<BrowserAudioRecorder | null>(null);
+    const usingBrowserMicRef = useRef<boolean>(false);
+    const shouldUseBrowserMic =
+      useBrowserMic ||
+      isRemote ||
+      (typeof window !== 'undefined' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1' &&
+        window.location.hostname !== '[::1]');
     const onSendRef = useRef(onSend);
     onSendRef.current = onSend;
     const imagesRef = useRef(images);
@@ -481,14 +499,33 @@ export const Composer = memo(
       setRecordingElapsedMs(0);
       setMicState('recording');
 
-      const req = api.startSttRecording();
+      const useBrowser = shouldUseBrowserMic;
+      usingBrowserMicRef.current = useBrowser;
+      let req: Promise<unknown>;
+      if (useBrowser) {
+        const recorder = new BrowserAudioRecorder();
+        browserRecorderRef.current = recorder;
+        req = recorder.start();
+      } else {
+        browserRecorderRef.current = null;
+        req = api.startSttRecording();
+      }
       startReqPromiseRef.current = req;
       try {
         await req;
         if (micOpSeqRef.current !== opSeq) {
-          void api.cancelSttRecording().catch(() => {});
+          if (useBrowser) {
+            browserRecorderRef.current?.cancel();
+            browserRecorderRef.current = null;
+          } else {
+            void api.cancelSttRecording().catch(() => {});
+          }
         }
       } catch (err: unknown) {
+        if (useBrowser) {
+          browserRecorderRef.current?.cancel();
+          browserRecorderRef.current = null;
+        }
         if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
         pendingSendAfterTranscribeRef.current = false;
         micStateRef.current = 'idle';
@@ -503,7 +540,7 @@ export const Composer = memo(
           startReqPromiseRef.current = null;
         }
       }
-    }, [focusEditorAtEnd, getActiveOrSavedSelection]);
+    }, [focusEditorAtEnd, getActiveOrSavedSelection, shouldUseBrowserMic]);
 
     const handleStopRecording = useCallback(
       async (sendAfter = false) => {
@@ -526,7 +563,16 @@ export const Composer = memo(
           if (startReqPromiseRef.current) {
             await startReqPromiseRef.current;
           }
-          const res = await api.stopSttRecording();
+          let res: { text: string };
+          if (usingBrowserMicRef.current && browserRecorderRef.current) {
+            const recorder = browserRecorderRef.current;
+            browserRecorderRef.current = null;
+            const wavBase64 = await recorder.stop();
+            if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
+            res = await transcribeRemoteWav(wavBase64);
+          } else {
+            res = await api.stopSttRecording();
+          }
           if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
           micStateRef.current = 'idle';
           setMicState('idle');
@@ -575,7 +621,12 @@ export const Composer = memo(
         if (startReqPromiseRef.current) {
           await startReqPromiseRef.current.catch(() => {});
         }
-        await api.cancelSttRecording();
+        if (usingBrowserMicRef.current) {
+          browserRecorderRef.current?.cancel();
+          browserRecorderRef.current = null;
+        } else {
+          await api.cancelSttRecording();
+        }
       } catch {
         // Ignore cancel errors
       }
@@ -630,7 +681,12 @@ export const Composer = memo(
       return () => {
         isMountedRef.current = false;
         if (micStateRef.current === 'recording') {
-          void api.cancelSttRecording().catch(() => {});
+          if (usingBrowserMicRef.current) {
+            browserRecorderRef.current?.cancel();
+            browserRecorderRef.current = null;
+          } else {
+            void api.cancelSttRecording().catch(() => {});
+          }
         }
         if (gActiveMicOwnerId === instanceId) {
           setGlobalMicOwner(null);
@@ -1127,9 +1183,13 @@ export const Composer = memo(
     };
 
     const handleEditorPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
-      const { imageFiles } = extractImageFilesFromDataTransfer(event.clipboardData);
-      if (imageFiles.length > 0) {
-        onAddImages(imageFiles);
+      const { files, totalFileCount } = extractAttachmentFilesFromDataTransfer(event.clipboardData);
+      if (files.length > 0) {
+        onAddImages(files, totalFileCount);
+      } else if (totalFileCount > 0) {
+        event.preventDefault();
+        onAddImages(files, totalFileCount);
+        return;
       }
 
       const rawSegments = event.clipboardData.getData(SEGMENT_CLIPBOARD_MIME);
@@ -1356,32 +1416,110 @@ export const Composer = memo(
             </div>
           )}
           {images.length > 0 && (
-            <div className="composer-attachments" aria-label="Attached images">
-              {images.map((img, idx) => (
-                <div key={img.id} className="composer-thumb">
-                  <button
-                    type="button"
-                    className="composer-thumb-preview"
-                    onClick={() => onPreviewImage(idx)}
-                    title={img.filename}
-                    aria-label={`Preview ${img.filename}`}
-                  >
-                    <img src={img.previewUrl} alt={img.filename} />
-                  </button>
-                  <button
-                    type="button"
-                    className="composer-thumb-remove"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveImage(img.id);
-                    }}
-                    title={`Remove ${img.filename}`}
-                    aria-label={`Remove ${img.filename}`}
-                  >
-                    <X size={11} strokeWidth={2.4} aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
+            <div className="composer-attachments" aria-label="Attached files">
+              {images.map((img, idx) => {
+                if (img.mimeType.startsWith('image/')) {
+                  return (
+                    <div key={img.id} className="composer-thumb">
+                      <button
+                        type="button"
+                        className="composer-thumb-preview"
+                        onClick={() => onPreviewImage(idx)}
+                        title={img.filename}
+                        aria-label={`Preview ${img.filename}`}
+                      >
+                        <img src={img.previewUrl} alt={img.filename} />
+                      </button>
+                      <button
+                        type="button"
+                        className="composer-thumb-remove"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveImage(img.id);
+                        }}
+                        title={`Remove ${img.filename}`}
+                        aria-label={`Remove ${img.filename}`}
+                      >
+                        <X size={11} strokeWidth={2.4} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                }
+
+                if (img.mimeType.startsWith('video/')) {
+                  return (
+                    <div key={img.id} className="composer-thumb composer-thumb-video">
+                      <button
+                        type="button"
+                        className="composer-thumb-preview composer-thumb-preview-video"
+                        onClick={() => onPreviewImage(idx)}
+                        title={img.filename}
+                        aria-label={`Preview ${img.filename}`}
+                      >
+                        <video
+                          src={img.previewUrl}
+                          muted
+                          preload="metadata"
+                          playsInline
+                        />
+                        <span className="composer-thumb-play" aria-hidden="true">
+                          <Play size={11} fill="currentColor" />
+                        </span>
+                        <span className="composer-thumb-name">{img.filename}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="composer-thumb-remove"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveImage(img.id);
+                        }}
+                        title={`Remove ${img.filename}`}
+                        aria-label={`Remove ${img.filename}`}
+                      >
+                        <X size={11} strokeWidth={2.4} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                }
+
+                const isAudio = img.mimeType.startsWith('audio/');
+                const isPdf = img.mimeType === 'application/pdf';
+                return (
+                  <div key={img.id} className="composer-file-chip">
+                    {isAudio ? (
+                      <button
+                        type="button"
+                        className="composer-file-chip-main"
+                        onClick={() => onPreviewImage(idx)}
+                        title={img.filename}
+                        aria-label={`Preview ${img.filename}`}
+                      >
+                        <Volume2 size={13} aria-hidden="true" />
+                        <span className="composer-file-chip-name">{img.filename}</span>
+                      </button>
+                    ) : (
+                      <div className="composer-file-chip-main" title={img.filename}>
+                        <FileText size={13} aria-hidden="true" />
+                        <span className="composer-file-chip-name">{img.filename}</span>
+                        {isPdf && <span className="media-pdf-tag">PDF</span>}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      className="composer-file-chip-remove"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveImage(img.id);
+                      }}
+                      title={`Remove ${img.filename}`}
+                      aria-label={`Remove ${img.filename}`}
+                    >
+                      <X size={11} strokeWidth={2.4} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1440,7 +1578,7 @@ export const Composer = memo(
           <div className="composer-controls">
             <div className="composer-selectors" ref={selectorsRef}>
               {/* Provider Dropdown */}
-              <div className="dropdown">
+              <div className="dropdown dropdown-provider">
                 <button
                   type="button"
                   className={`dropdown-trigger${openMenu === 'provider' ? ' open' : ''}${
@@ -1500,7 +1638,7 @@ export const Composer = memo(
               </div>
 
               {/* Model Dropdown */}
-              <div className="dropdown">
+              <div className="dropdown dropdown-model">
                 <button
                   type="button"
                   className={`dropdown-trigger${openMenu === 'model' ? ' open' : ''}${
@@ -1586,7 +1724,7 @@ export const Composer = memo(
               </div>
 
               {/* Reasoning Dropdown */}
-              <div className="dropdown">
+              <div className="dropdown dropdown-reasoning">
                 <button
                   type="button"
                   className={`dropdown-trigger${openMenu === 'reasoning' ? ' open' : ''}`}
@@ -1596,7 +1734,10 @@ export const Composer = memo(
                   title="Reasoning effort"
                 >
                   <BrainCircuit size={14} aria-hidden="true" />
-                  <span className="dropdown-label">Reasoning: {reasoningLabel}</span>
+                  <span className="dropdown-label">
+                    <span className="composer-reasoning-prefix">Reasoning: </span>
+                    {reasoningLabel}
+                  </span>
                   <ChevronUp size={13} aria-hidden="true" />
                 </button>
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Volume2, X } from 'lucide-react';
 import type { LightboxImage } from '../types';
 
 export interface ImageLightboxProps {
@@ -35,13 +35,18 @@ export function ImageLightbox({ images, initialIndex, onClose }: ImageLightboxPr
   if (!current) return null;
 
   const hasMultiple = images.length > 1;
+  const mimeType = current.mimeType?.toLowerCase() ?? '';
+  const isVideo =
+    mimeType.startsWith('video/') || current.src.startsWith('data:video/');
+  const isAudio =
+    mimeType.startsWith('audio/') || current.src.startsWith('data:audio/');
 
   return (
     <div
       className="lightbox-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={current.alt || 'Image preview'}
+      aria-label={current.alt || 'Media preview'}
       onClick={onClose}
     >
       <div className="lightbox-topbar" onClick={(e) => e.stopPropagation()}>
@@ -82,7 +87,34 @@ export function ImageLightbox({ images, initialIndex, onClose }: ImageLightboxPr
       )}
 
       <div className="lightbox-stage" onClick={(e) => e.stopPropagation()}>
-        <img className="lightbox-img" src={current.src} alt={current.alt} />
+        {isVideo ? (
+          <video
+            key={current.src}
+            className="lightbox-video"
+            src={current.src}
+            controls
+            autoPlay
+            playsInline
+          />
+        ) : isAudio ? (
+          <div className="lightbox-audio-card">
+            <div className="lightbox-audio-header">
+              <Volume2 size={18} aria-hidden="true" />
+              <span className="lightbox-audio-name" title={current.alt}>
+                {current.alt || 'Audio'}
+              </span>
+            </div>
+            <audio
+              key={current.src}
+              className="lightbox-audio-player"
+              src={current.src}
+              controls
+              autoPlay
+            />
+          </div>
+        ) : (
+          <img className="lightbox-img" src={current.src} alt={current.alt} />
+        )}
       </div>
 
       {hasMultiple && (

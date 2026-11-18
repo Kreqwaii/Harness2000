@@ -117,6 +117,12 @@ pub enum TurnBlock {
         duration_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<Box<MessageImageDto>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+    },
+    Wakeup {
+        wakeup_source: String,
+        content: String,
     },
 }
 
@@ -161,6 +167,8 @@ pub struct LiveTurnSnapshot {
     pub thinking: String,
     pub content: String,
     pub blocks: Vec<TurnBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// Raw provider database row including the unmasked API key.
@@ -707,6 +715,9 @@ pub struct TerminalStdinRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum GlobalEvent {
+    ChatCreated(ChatSummary),
+    ChatUpdated(ChatSummary),
+    ChatDeleted { id: String },
     TerminalUpdated(TerminalSummaryDto),
     TerminalRemoved { id: String },
     ProjectsChanged,
@@ -739,6 +750,28 @@ pub enum GlobalEvent {
         event: String,
         data: serde_json::Value,
     },
+}
+
+/// Request payload for updating watched chat IDs on a selective `/api/events` SSE subscription.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateEventsWatchRequest {
+    pub subscriber_id: String,
+    #[serde(default)]
+    pub chat_ids: Vec<String>,
+}
+
+/// Response payload returning full live turn snapshots for watched chats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateEventsWatchResponse {
+    pub live_turns: Vec<LiveTurnSnapshot>,
+}
+
+/// Full untrimmed payload for a single persisted `ToolCall` block fetched on demand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallDetailResponse {
+    pub id: String,
+    pub arguments: String,
+    pub result: Option<String>,
 }
 
 #[cfg(test)]
@@ -808,11 +841,13 @@ mod tests {
             is_error: false,
             duration_ms: None,
             image: None,
+            truncated: None,
         };
         let tool_json = serde_json::to_value(&tool_without_extra).expect("serialize tool call");
         assert_eq!(tool_json["type"], "tool_call");
         assert!(tool_json.get("extra_content").is_none());
         assert!(tool_json.get("image").is_none());
+        assert!(tool_json.get("truncated").is_none());
 
         let minimal_tool_json = serde_json::json!({
             "type": "tool_call",
@@ -835,6 +870,7 @@ mod tests {
                 is_error: false,
                 duration_ms: None,
                 image: None,
+                truncated: None,
             }
         );
     }

@@ -21,6 +21,10 @@ const STREAM_RETRY_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
 const MAX_RETRY_AFTER_MS: u64 = 60_000;
 const EMPTY_STREAM_ERROR_MSG: &str = "Upstream closed stream without sending any response tokens";
 const PREMATURE_EOF_ERROR_MSG: &str = "Upstream SSE stream ended prematurely before [DONE]";
+const THINKING_ONLY_ERROR_MSG: &str =
+    "Model ended turn after thinking without response text or tool calls";
+const EMPTY_DONE_ERROR_MSG: &str =
+    "Model returned an empty response without text or tool calls";
 const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 
@@ -362,6 +366,113 @@ enum FrameOutcome {
     Done,
     ReceiverClosed,
     Failed(String),
+}
+
+#[derive(Default)]
+struct StreamProgress {
+    active_stage: Option<StageName>,
+    tool_builders: BTreeMap<usize, RawToolCallBuilder>,
+    saw_done_marker: bool,
+    emitted_any_payload: bool,
+    emitted_thinking: bool,
+    emitted_content: bool,
+    last_finish_reason: Option<String>,
+}
+
+enum DoneOutcome {
+    Finish,
+    Retry(u64),
+    Stop,
+}
+
+fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
+    let has_tool_calls = !progress.tool_builders.is_empty();
+    if let Some(reason) = progress.last_finish_reason.as_deref() {
+        let lower = reason.trim().to_ascii_lowercase();
+        if !has_tool_calls && lower.contains("malformed_function_call") {
+            return Some(format!(
+                "Upstream returned finish_reason={reason} without tool calls"
+            ));
+        }
+        if !progress.emitted_content && !has_tool_calls {
+            return Some(if progress.emitted_thinking {
+                format!("{THINKING_ONLY_ERROR_MSG} (finish_reason: {reason})")
+            } else {
+                format!("{EMPTY_DONE_ERROR_MSG} (finish_reason: {reason})")
+            });
+        }
+    } else if !progress.emitted_content && !has_tool_calls {
+        return Some(if progress.emitted_thinking {
+            THINKING_ONLY_ERROR_MSG.to_string()
+        } else {
+            EMPTY_DONE_ERROR_MSG.to_string()
+        });
+    }
+    None
+}
+
+async fn evaluate_done_outcome(
+    attempt: &mut usize,
+    progress: &StreamProgress,
+    url: &str,
+    tx: &mpsc::Sender<LlmStreamEvent>,
+) -> DoneOutcome {
+    let Some(reason) = incomplete_step_reason(progress) else {
+        if let Some(finish_reason) = progress.last_finish_reason.as_deref() {
+            if !matches!(
+                finish_reason,
+                "stop" | "tool_calls" | "end_turn" | "tool_use"
+            ) {
+                tracing::info!(
+                    finish_reason = %finish_reason,
+                    has_tool_calls = !progress.tool_builders.is_empty(),
+                    emitted_content = progress.emitted_content,
+                    "Upstream finished step with non-standard finish_reason"
+                );
+            }
+        }
+        return DoneOutcome::Finish;
+    };
+
+    if *attempt < STREAM_RETRY_DELAYS_MS.len() {
+        let delay_ms = STREAM_RETRY_DELAYS_MS[*attempt];
+        *attempt += 1;
+        if progress.emitted_any_payload
+            && tx
+                .send(LlmStreamEvent::RetryReset {
+                    attempt: *attempt,
+                    delay_ms,
+                    reason: reason.clone(),
+                })
+                .await
+                .is_err()
+        {
+            return DoneOutcome::Stop;
+        }
+        tracing::warn!(
+            attempt = *attempt,
+            delay_ms = delay_ms,
+            emitted_any_payload = progress.emitted_any_payload,
+            emitted_thinking = progress.emitted_thinking,
+            emitted_content = progress.emitted_content,
+            finish_reason = ?progress.last_finish_reason,
+            url = %url,
+            reason = %reason,
+            "Upstream finished step without output; retrying"
+        );
+        return DoneOutcome::Retry(delay_ms);
+    }
+
+    tracing::error!(
+        emitted_thinking = progress.emitted_thinking,
+        emitted_content = progress.emitted_content,
+        finish_reason = ?progress.last_finish_reason,
+        url = %url,
+        reason = %reason,
+        "Upstream finished step without output and all retries were exhausted"
+    );
+    let _ = tx.send(LlmStreamEvent::Failed(reason)).await;
+    DoneOutcome::Stop
 }
 
 /// Validates and normalizes an upstream base URL.
@@ -783,12 +894,9 @@ pub async fn stream_chat_with_tools_and_session(
 
         let mut stream = response.bytes_stream();
         let mut framer = SseFramer::new();
-        let mut active_stage: Option<StageName> = None;
-        let mut tool_builders: BTreeMap<usize, RawToolCallBuilder> = BTreeMap::new();
-        let mut saw_done_marker = false;
-        let mut emitted_any_payload = false;
+        let mut progress = StreamProgress::default();
 
-        let retry_delay_ms = loop {
+        let retry_delay_ms = 'stream_loop: loop {
             tokio::select! {
                 biased;
                 _ = wait_for_cancel(&mut cancel_rx) => {
@@ -799,15 +907,18 @@ pub async fn stream_chat_with_tools_and_session(
                     match next_chunk {
                         Some(Ok(bytes)) => {
                             for frame in framer.push(&bytes) {
-                                match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
-                                    FrameOutcome::Continue => {
-                                        emitted_any_payload |= active_stage.is_some() || !tool_builders.is_empty();
-                                    }
+                                match process_frame(&frame, &mut progress, &tx).await {
+                                    FrameOutcome::Continue => {}
                                     FrameOutcome::Done => {
-                                        saw_done_marker = true;
-                                        let _ = saw_done_marker;
-                                        finish_stream(tool_builders, &tx).await;
-                                        return;
+                                        progress.saw_done_marker = true;
+                                        match evaluate_done_outcome(&mut attempt, &progress, &url, &tx).await {
+                                            DoneOutcome::Finish => {
+                                                finish_stream(progress.tool_builders, &tx).await;
+                                                return;
+                                            }
+                                            DoneOutcome::Retry(delay_ms) => break 'stream_loop delay_ms,
+                                            DoneOutcome::Stop => return,
+                                        }
                                     }
                                     FrameOutcome::ReceiverClosed => {
                                         return;
@@ -823,7 +934,7 @@ pub async fn stream_chat_with_tools_and_session(
                             if attempt < STREAM_RETRY_DELAYS_MS.len() {
                                 let delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
                                 attempt += 1;
-                                if emitted_any_payload
+                                if progress.emitted_any_payload
                                     && tx
                                         .send(LlmStreamEvent::RetryReset {
                                             attempt,
@@ -838,7 +949,7 @@ pub async fn stream_chat_with_tools_and_session(
                                 tracing::warn!(
                                     attempt = attempt,
                                     delay_ms = delay_ms,
-                                    emitted_any_payload = emitted_any_payload,
+                                    emitted_any_payload = progress.emitted_any_payload,
                                     error = %err,
                                     url = %url,
                                     "Upstream SSE stream read error; retrying"
@@ -850,16 +961,23 @@ pub async fn stream_chat_with_tools_and_session(
                             return;
                         }
                         None => {
+                            let mut retry_from_flush = None;
                             for frame in framer.flush() {
-                                match process_frame(&frame, &mut active_stage, &mut tool_builders, &tx).await {
-                                    FrameOutcome::Continue => {
-                                        emitted_any_payload |= active_stage.is_some() || !tool_builders.is_empty();
-                                    }
+                                match process_frame(&frame, &mut progress, &tx).await {
+                                    FrameOutcome::Continue => {}
                                     FrameOutcome::Done => {
-                                        saw_done_marker = true;
-                                        let _ = saw_done_marker;
-                                        finish_stream(tool_builders, &tx).await;
-                                        return;
+                                        progress.saw_done_marker = true;
+                                        match evaluate_done_outcome(&mut attempt, &progress, &url, &tx).await {
+                                            DoneOutcome::Finish => {
+                                                finish_stream(progress.tool_builders, &tx).await;
+                                                return;
+                                            }
+                                            DoneOutcome::Retry(delay_ms) => {
+                                                retry_from_flush = Some(delay_ms);
+                                                break;
+                                            }
+                                            DoneOutcome::Stop => return,
+                                        }
                                     }
                                     FrameOutcome::ReceiverClosed => {
                                         return;
@@ -870,11 +988,14 @@ pub async fn stream_chat_with_tools_and_session(
                                     }
                                 }
                             }
-                            if !saw_done_marker {
+                            if let Some(delay_ms) = retry_from_flush {
+                                break delay_ms;
+                            }
+                            if !progress.saw_done_marker {
                                 if attempt < STREAM_RETRY_DELAYS_MS.len() {
                                     let delay_ms = STREAM_RETRY_DELAYS_MS[attempt];
                                     attempt += 1;
-                                    if emitted_any_payload
+                                    if progress.emitted_any_payload
                                         && tx
                                             .send(LlmStreamEvent::RetryReset {
                                                 attempt,
@@ -889,26 +1010,26 @@ pub async fn stream_chat_with_tools_and_session(
                                     tracing::warn!(
                                         attempt = attempt,
                                         delay_ms = delay_ms,
-                                        emitted_any_payload = emitted_any_payload,
+                                        emitted_any_payload = progress.emitted_any_payload,
                                         url = %url,
                                         "Upstream closed SSE stream before [DONE]; retrying"
                                     );
                                     break delay_ms;
                                 }
-                                let err_msg = if emitted_any_payload {
+                                let err_msg = if progress.emitted_any_payload {
                                     PREMATURE_EOF_ERROR_MSG.to_string()
                                 } else {
                                     EMPTY_STREAM_ERROR_MSG.to_string()
                                 };
                                 tracing::error!(
                                     url = %url,
-                                    emitted_any_payload = emitted_any_payload,
+                                    emitted_any_payload = progress.emitted_any_payload,
                                     "Upstream closed SSE stream before [DONE] and all retries were exhausted"
                                 );
                                 let _ = tx.send(LlmStreamEvent::Failed(err_msg)).await;
                                 return;
                             }
-                            finish_stream(tool_builders, &tx).await;
+                            finish_stream(progress.tool_builders, &tx).await;
                             return;
                         }
                     }
@@ -1093,8 +1214,7 @@ async fn finish_stream(
 
 async fn process_frame(
     frame: &str,
-    active_stage: &mut Option<StageName>,
-    tool_builders: &mut BTreeMap<usize, RawToolCallBuilder>,
+    progress: &mut StreamProgress,
     tx: &mpsc::Sender<LlmStreamEvent>,
 ) -> FrameOutcome {
     let delta = match parse_openai_chunk(frame) {
@@ -1103,9 +1223,15 @@ async fn process_frame(
         Err(err) => return FrameOutcome::Failed(err),
     };
 
+    if let Some(reason) = delta.finish_reason {
+        progress.last_finish_reason = Some(reason);
+    }
+
     if let Some(thinking) = delta.thinking {
-        if *active_stage != Some(StageName::Thinking) {
-            *active_stage = Some(StageName::Thinking);
+        progress.emitted_thinking = true;
+        progress.emitted_any_payload = true;
+        if progress.active_stage != Some(StageName::Thinking) {
+            progress.active_stage = Some(StageName::Thinking);
             if tx
                 .send(LlmStreamEvent::StageEntered(StageName::Thinking))
                 .await
@@ -1124,8 +1250,12 @@ async fn process_frame(
     }
 
     if let Some(content) = delta.content {
-        if *active_stage != Some(StageName::Streaming) {
-            *active_stage = Some(StageName::Streaming);
+        if !content.trim().is_empty() {
+            progress.emitted_content = true;
+        }
+        progress.emitted_any_payload = true;
+        if progress.active_stage != Some(StageName::Streaming) {
+            progress.active_stage = Some(StageName::Streaming);
             if tx
                 .send(LlmStreamEvent::StageEntered(StageName::Streaming))
                 .await
@@ -1144,8 +1274,9 @@ async fn process_frame(
     }
 
     if !delta.tool_calls.is_empty() {
-        if *active_stage != Some(StageName::RunningTool) {
-            *active_stage = Some(StageName::RunningTool);
+        progress.emitted_any_payload = true;
+        if progress.active_stage != Some(StageName::RunningTool) {
+            progress.active_stage = Some(StageName::RunningTool);
             if tx
                 .send(LlmStreamEvent::StageEntered(StageName::RunningTool))
                 .await
@@ -1155,7 +1286,8 @@ async fn process_frame(
             }
         }
         for tc_delta in delta.tool_calls {
-            tool_builders
+            progress
+                .tool_builders
                 .entry(tc_delta.index)
                 .or_default()
                 .apply(tc_delta);
@@ -1768,8 +1900,7 @@ mod tests {
     #[tokio::test]
     async fn tool_call_deltas_exit_streaming_into_running_tool_immediately() {
         let (tx, mut rx) = mpsc::channel(16);
-        let mut active_stage = None;
-        let mut builders = BTreeMap::new();
+        let mut progress = StreamProgress::default();
 
         let frames = [
             "{\"choices\":[{\"delta\":{\"reasoning_content\":\"plan\"}}]}",
@@ -1780,11 +1911,11 @@ mod tests {
 
         for f in frames {
             assert!(matches!(
-                process_frame(f, &mut active_stage, &mut builders, &tx).await,
+                process_frame(f, &mut progress, &tx).await,
                 FrameOutcome::Continue
             ));
         }
-        finish_stream(builders, &tx).await;
+        finish_stream(progress.tool_builders, &tx).await;
         drop(tx);
 
         let mut stages = Vec::new();
@@ -1806,8 +1937,7 @@ mod tests {
     #[tokio::test]
     async fn usage_event_emitted_from_sse_frame_and_token_estimation_works() {
         let (tx, mut rx) = mpsc::channel(16);
-        let mut active_stage = None;
-        let mut builders = BTreeMap::new();
+        let mut progress = StreamProgress::default();
 
         let frames = [
             "{\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
@@ -1816,11 +1946,11 @@ mod tests {
 
         for f in frames {
             assert!(matches!(
-                process_frame(f, &mut active_stage, &mut builders, &tx).await,
+                process_frame(f, &mut progress, &tx).await,
                 FrameOutcome::Continue
             ));
         }
-        finish_stream(builders, &tx).await;
+        finish_stream(progress.tool_builders, &tx).await;
         drop(tx);
 
         let mut got_usage = None;
@@ -2226,5 +2356,248 @@ mod tests {
         assert!(!finished, "truncated stream must never emit Finished");
         assert_eq!(reset_count, STREAM_RETRY_DELAYS_MS.len());
         assert_eq!(failed.as_deref(), Some(PREMATURE_EOF_ERROR_MSG));
+    }
+
+    #[tokio::test]
+    async fn thinking_only_done_emits_retry_reset_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: reasoning only + finish_reason=stop + [DONE]
+            {
+                let (mut sock1, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock1.read(&mut buf).await;
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"GHOST_THOUGHT\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock1.write_all(resp.as_bytes()).await.expect("write 1");
+                let _ = sock1.shutdown().await;
+            }
+            // Attempt 2: real content + [DONE]
+            {
+                let (mut sock2, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock2.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"FINAL_ANSWER\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock2.write_all(resp.as_bytes()).await.expect("write 2");
+                let _ = sock2.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut resets = 0usize;
+        let mut failed = None;
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::ThinkingDelta(d) => thinking.push_str(&d),
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::RetryReset { .. } => {
+                    resets += 1;
+                    thinking.clear();
+                    content.clear();
+                }
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, None);
+        assert!(finished_ok);
+        assert_eq!(resets, 1);
+        assert!(thinking.is_empty());
+        assert_eq!(content, "FINAL_ANSWER");
+    }
+
+    #[tokio::test]
+    async fn thinking_only_done_fails_after_exhausting_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let total_attempts = STREAM_RETRY_DELAYS_MS.len() + 1;
+        let server_task = tokio::spawn(async move {
+            for i in 0..total_attempts {
+                let (mut sock, _) = listener.accept().await.unwrap_or_else(|_| panic!("accept {i}"));
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ONLY_THOUGHT\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut reset_count = 0;
+        let mut failed = None;
+        let mut finished = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset { .. } => reset_count += 1,
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(!finished);
+        assert_eq!(reset_count, STREAM_RETRY_DELAYS_MS.len());
+        assert_eq!(failed.as_deref(), Some(THINKING_ONLY_ERROR_MSG));
+    }
+
+    #[tokio::test]
+    async fn malformed_function_call_retries_and_recovers_tool_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: preamble text + MALFORMED_FUNCTION_CALL + [DONE]
+            {
+                let (mut sock1, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock1.read(&mut buf).await;
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"GHOST_TEXT\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock1.write_all(resp.as_bytes()).await.expect("write 1");
+                let _ = sock1.shutdown().await;
+            }
+            // Attempt 2: valid tool call + [DONE]
+            {
+                let (mut sock2, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock2.read(&mut buf).await;
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ok\",\"type\":\"function\",\"function\":{\"name\":\"Read_File\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock2.write_all(resp.as_bytes()).await.expect("write 2");
+                let _ = sock2.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut content = String::new();
+        let mut resets = 0usize;
+        let mut ready_tools = Vec::new();
+        let mut failed = None;
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::RetryReset { .. } => {
+                    resets += 1;
+                    content.clear();
+                }
+                LlmStreamEvent::ToolCallsReady(calls) => ready_tools = calls,
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                _ => {}
+            }
+        }
+        assert_eq!(failed, None);
+        assert!(finished_ok);
+        assert_eq!(resets, 1);
+        assert!(content.is_empty());
+        assert_eq!(ready_tools.len(), 1);
+        assert_eq!(ready_tools[0].name, "Read_File");
     }
 }

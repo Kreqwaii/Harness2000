@@ -451,9 +451,9 @@ fn normalize_image_mime(raw: &str) -> Result<(&'static str, &'static str), AppEr
         "audio/ogg" => Ok(("audio/ogg", "ogg")),
         "audio/flac" | "audio/x-flac" => Ok(("audio/flac", "flac")),
         "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Ok(("audio/mp4", "m4a")),
-        "video/mp4" => Ok(("video/mp4", "mp4")),
+        "video/mp4" | "video/x-m4v" => Ok(("video/mp4", "mp4")),
         "video/webm" => Ok(("video/webm", "webm")),
-        "video/quicktime" => Ok(("video/quicktime", "mov")),
+        "video/quicktime" | "video/mov" => Ok(("video/quicktime", "mov")),
         _ => Err(AppError::BadRequest(format!(
             "Unsupported attachment MIME type '{}'; supported types are PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, and MOV",
             raw.trim()
@@ -646,10 +646,20 @@ mod tests {
                 mime_type: "video/quicktime".to_string(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(b"qt-data"),
             },
+            SendMessageImageRequest {
+                filename: "clip.m4v".to_string(),
+                mime_type: "video/x-m4v".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"m4v-data"),
+            },
+            SendMessageImageRequest {
+                filename: "clip2.mov".to_string(),
+                mime_type: "video/mov; codecs=\"avc1\"".to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"mov2-data"),
+            },
         ];
 
         let prepared = prepare_incoming_images_sync("chat-media", &reqs).expect("prepare media");
-        assert_eq!(prepared.len(), 9);
+        assert_eq!(prepared.len(), 11);
 
         let expected = [
             ("application/pdf", ".pdf", b"%PDF-1.4".as_slice()),
@@ -661,6 +671,8 @@ mod tests {
             ("audio/mp4", ".m4a", b"m4a-data".as_slice()),
             ("video/webm", ".webm", b"\x1A\x45\xDF\xA3".as_slice()),
             ("video/quicktime", ".mov", b"qt-data".as_slice()),
+            ("video/mp4", ".mp4", b"m4v-data".as_slice()),
+            ("video/quicktime", ".mov", b"mov2-data".as_slice()),
         ];
 
         for (item, (mime, ext, raw_bytes)) in prepared.iter().zip(expected.iter()) {

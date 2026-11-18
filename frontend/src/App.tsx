@@ -1,13 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, ImagePlus, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { FileUp, GitFork, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
 import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
+import { PinLockScreen } from './components/PinLockScreen';
+import { RemoteProjectModal } from './components/RemoteProjectModal';
 import { RightPanel } from './components/RightPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
-import { harnessActions, useHarnessStore } from './state/store';
+import { REMOTE_UNAUTHORIZED_EVENT } from './api/client';
+import { getRemoteSession, type RemoteSessionInfo } from './api/remote';
+import {
+  harnessActions,
+  shallowEqual,
+  useStoreSelector,
+  type ChatConfigPatch,
+  type HarnessState,
+} from './state/store';
 import type {
   AgentMessage,
   ChatSummary,
@@ -15,15 +25,22 @@ import type {
   ComposerImage,
   ComposerSegment,
   LightboxImage,
+  LiveStreamState,
   Message,
+  Project,
+  Provider,
   QueuedSteerMessage,
   ReasoningLevel,
   RightPanelTab,
+  StageName,
+  TerminalSummary,
 } from './types';
 import {
   dataTransferHasFiles,
-  extractImageFilesFromDataTransfer,
-  readImageFilesToComposerImages,
+  extractAttachmentFilesFromDataTransfer,
+  isLightboxMediaMime,
+  readAttachmentFilesToComposerImages,
+  UNSUPPORTED_ATTACHMENT_ERROR,
 } from './utils/images';
 import {
   createQuoteId,
@@ -40,6 +57,31 @@ const EMPTY_TABS: RightPanelTab[] = [];
 const EMPTY_AGENT_MESSAGES: AgentMessage[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
 const EMPTY_COMPOSER_SEGMENTS: ComposerSegment[] = [];
+const EMPTY_PROVIDERS: Provider[] = [];
+const EMPTY_TERMINALS: TerminalSummary[] = [];
+const EMPTY_STRING_SET = new Set<string>();
+const EMPTY_LIVE_STREAMS: Record<string, LiveStreamState> = {};
+
+const STAGE_LIVE_STREAM_CACHE = new Map<StageName | null, LiveStreamState>();
+function getStageOnlyLiveStream(stage: StageName | null): LiveStreamState {
+  let stub = STAGE_LIVE_STREAM_CACHE.get(stage);
+  if (!stub) {
+    stub = {
+      activeStage: stage,
+      stageStartedAtMs: 0,
+      totalStartedAtMs: 0,
+      completedStages: [],
+      targetThinking: '',
+      displayedThinking: '',
+      targetContent: '',
+      displayedContent: '',
+      blocks: [],
+      isFinishing: false,
+    };
+    STAGE_LIVE_STREAM_CACHE.set(stage, stub);
+  }
+  return stub;
+}
 
 interface LightboxState {
   images: LightboxImage[];
@@ -52,9 +94,1071 @@ interface PendingDraftConfig {
   reasoning: ReasoningLevel;
 }
 
+function resolveEffectiveConfig(
+  hasActiveChat: boolean,
+  chatProviderId: string | null,
+  chatModel: string,
+  chatReasoning: ReasoningLevel,
+  providers: Provider[],
+  pendingConfig: PendingDraftConfig,
+): {
+  selectedProviderId: string | null;
+  selectedModel: string;
+  selectedReasoning: ReasoningLevel;
+} {
+  if (hasActiveChat) {
+    return {
+      selectedProviderId: chatProviderId,
+      selectedModel: chatModel,
+      selectedReasoning: chatReasoning,
+    };
+  }
+  let effectiveProvider: Provider | null = null;
+  if (providers.length > 0) {
+    if (pendingConfig.providerId) {
+      effectiveProvider =
+        providers.find((p) => p.id === pendingConfig.providerId) ?? providers[0];
+    } else {
+      effectiveProvider = providers[0];
+    }
+  }
+  const effectiveModel = effectiveProvider
+    ? pendingConfig.model && effectiveProvider.selected_models.includes(pendingConfig.model)
+      ? pendingConfig.model
+      : (effectiveProvider.selected_models[0] ?? '')
+    : '';
+  return {
+    selectedProviderId: effectiveProvider?.id ?? null,
+    selectedModel: effectiveModel,
+    selectedReasoning: pendingConfig.reasoning,
+  };
+}
+
+// Stable stateless store action wrappers (never re-created across renders)
+const handleCloseRightPanel = () => harnessActions.setRightPanelOpen(false);
+const handleToggleRightPanel = () => harnessActions.toggleRightPanel();
+const handleOpenRightPanelLauncher = () => harnessActions.openRightPanelLauncher();
+const handleSelectRightPanelTab = (tabId: string) => harnessActions.selectRightPanelTab(tabId);
+const handleCloseRightPanelTab = (tabId: string) => harnessActions.closeRightPanelTab(tabId);
+const handleOpenSideChatTab = (sideId: string) => {
+  void harnessActions.openRightPanelChatTab(sideId, 'side_chat');
+};
+const handleOpenSubagentsGraph = () => harnessActions.openSubagentsGraph();
+const handleOpenSubagentTab = (subId: string) => {
+  void harnessActions.openSubagentSideChat(subId);
+};
+const handleSideDraftChangeAction = (cid: string, segs: ComposerSegment[]) =>
+  harnessActions.setComposerDraft(cid, segs);
+const handleSideAddDraftImagesAction = (cid: string, imgs: ComposerImage[]) =>
+  harnessActions.addComposerImages(cid, imgs);
+const handleSideRemoveDraftImageAction = (cid: string, imgId: string) =>
+  harnessActions.removeComposerImage(cid, imgId);
+const handleSideRestoreDraftAction = (
+  cid: string,
+  segs: ComposerSegment[],
+  imgs: ComposerImage[],
+) => harnessActions.restoreComposerDraftIfEmpty(cid, segs, imgs);
+const handleSideSendMessageAction = (
+  cid: string,
+  segs: ComposerSegment[],
+  imgs: ComposerImage[],
+) => {
+  void harnessActions.sendMessage(cid, segs, imgs);
+};
+const handleSideStopChatAction = (cid: string) => {
+  void harnessActions.stopGeneration(cid);
+};
+const handleSideRewindChatAction = (cid: string, seq: number) =>
+  harnessActions.rewindToMessage(cid, seq);
+const handleSideDeleteItemAction = (cid: string) => {
+  void harnessActions.deleteChat(cid);
+};
+const handleSideUpdateChatConfigAction = (cid: string, patch: ChatConfigPatch) => {
+  void harnessActions.updateChatConfig(cid, patch);
+};
+const handleSetErrorAction = (msg: string) => harnessActions.setError(msg);
+const handleRenameChatAction = (id: string, title: string) => {
+  void harnessActions.updateChatConfig(id, { title });
+};
+const handleDeleteChatAction = (id: string) => {
+  void harnessActions.deleteChat(id);
+};
+const handleSelectProjectAction = (id: string | null) => {
+  harnessActions.selectProject(id);
+};
+const handleDeleteProjectAction = (id: string) => {
+  void harnessActions.deleteProject(id);
+};
+const handleKillTerminalAction = (id: string) => {
+  void harnessActions.killOrDismissTerminal(id);
+};
+const handleSendStdinAction = (id: string, input: string) => {
+  void harnessActions.sendTerminalStdin(id, input);
+};
+const handleCloseSettingsAction = () => {
+  harnessActions.setSettingsOpen(false);
+};
+const handleProvidersChangedAction = () => {
+  void harnessActions.refreshProviders();
+};
+const handleDismissErrorAction = () => {
+  harnessActions.clearError();
+};
+const handleSubmitRemoteProjectPath = async (path: string, name?: string) => {
+  await harnessActions.createProjectOrThrow(path, name);
+};
+
+// ---------------------------------------------------------------------------
+// 1. ConnectedSidebar — 0 re-renders/sec during token streaming
+// ---------------------------------------------------------------------------
+
+interface SidebarSelection {
+  projects: Project[];
+  activeProjectId: string | null;
+  chats: ChatSummary[];
+  activeChatId: string | null;
+  liveChatIdsKey: string;
+}
+
+function selectSidebarState(s: HarnessState): SidebarSelection {
+  const ids = new Set<string>();
+  for (let i = 0; i < s.chats.length; i++) {
+    const chat = s.chats[i];
+    if (Boolean(s.liveStreamsByChat[chat.id]) || chat.status === 'generating') {
+      ids.add(chat.id);
+    }
+  }
+  for (const [rootId, subs] of Object.entries(s.subagentsByRoot)) {
+    if (
+      !ids.has(rootId) &&
+      subs.some((sub) => Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating')
+    ) {
+      ids.add(rootId);
+    }
+  }
+  for (const [rootId, sides] of Object.entries(s.sideChatsByRoot)) {
+    if (
+      !ids.has(rootId) &&
+      sides.some((sc) => Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating')
+    ) {
+      ids.add(rootId);
+    }
+  }
+  const liveChatIdsKey = ids.size > 0 ? Array.from(ids).sort().join('\0') : '';
+  return {
+    projects: s.projects,
+    activeProjectId: s.activeProjectId,
+    chats: s.chats,
+    activeChatId: s.activeChatId,
+    liveChatIdsKey,
+  };
+}
+
+interface ConnectedSidebarProps {
+  collapsed: boolean;
+  isRemote: boolean;
+  onToggleCollapse: () => void;
+  onNewChat: (projectId?: string | null) => void;
+  onSelectChat: (id: string) => void;
+  onPickProjectFolder: () => Promise<void> | void;
+  onOpenSettings: () => void;
+  onSelectChatAfterMobile: () => void;
+}
+
+const ConnectedSidebar = memo(function ConnectedSidebar({
+  collapsed,
+  isRemote,
+  onToggleCollapse,
+  onNewChat,
+  onSelectChat,
+  onPickProjectFolder,
+  onOpenSettings,
+  onSelectChatAfterMobile,
+}: ConnectedSidebarProps) {
+  const { projects, activeProjectId, chats, activeChatId, liveChatIdsKey } =
+    useStoreSelector(selectSidebarState, shallowEqual);
+
+  const liveChatIds = useMemo(
+    () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : EMPTY_STRING_SET),
+    [liveChatIdsKey],
+  );
+
+  return (
+    <Sidebar
+      projects={projects}
+      activeProjectId={activeProjectId}
+      chats={chats}
+      activeChatId={activeChatId}
+      liveChatIds={liveChatIds}
+      collapsed={collapsed}
+      onToggleCollapse={onToggleCollapse}
+      onNewChat={onNewChat}
+      onSelectChat={onSelectChat}
+      onSelectProject={handleSelectProjectAction}
+      onPickProjectFolder={onPickProjectFolder}
+      onDeleteProject={handleDeleteProjectAction}
+      onRenameChat={handleRenameChatAction}
+      onDeleteChat={handleDeleteChatAction}
+      onOpenSettings={onOpenSettings}
+      isRemote={isRemote}
+      onSelectChatAfterMobile={onSelectChatAfterMobile}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. MainChatPane — isolated strictly to activeChatId
+// ---------------------------------------------------------------------------
+
+interface MainChatPaneSelection {
+  activeChatId: string | null;
+  messages: Message[];
+  compactions: Compaction[];
+  queuedMessages: QueuedSteerMessage[];
+  liveStream: LiveStreamState | null;
+  chatStatusGenerating: boolean;
+  hasRunningSubagents: boolean;
+  loadingMessages: boolean;
+  hasProviders: boolean;
+  agentDirectoryKey: string;
+}
+
+function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
+  const id = s.activeChatId;
+  const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const subs = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+  const sides = id ? (s.sideChatsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+
+  let hasRunningSubagents = false;
+  for (let i = 0; i < subs.length; i++) {
+    const sub = subs[i];
+    if (Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating') {
+      hasRunningSubagents = true;
+      break;
+    }
+  }
+
+  let agentDirectoryKey = '';
+  if (sides.length > 0 || subs.length > 0) {
+    const parts: string[] = [];
+    for (let i = 0; i < sides.length; i++) {
+      const sc = sides[i];
+      const handle = sc.agent_name?.trim().toLowerCase() ?? '';
+      parts.push(`S\t${handle}\t${sc.id}`);
+    }
+    for (let i = 0; i < subs.length; i++) {
+      const sub = subs[i];
+      const handle =
+        sub.agent_name?.trim().toLowerCase() ??
+        sub.title.replace(/^@/, '').trim().toLowerCase();
+      parts.push(`A\t${handle}\t${sub.id}`);
+    }
+    agentDirectoryKey = parts.join('\n');
+  }
+
+  return {
+    activeChatId: id,
+    messages: id ? (s.messagesByChat[id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
+    compactions: id ? (s.compactionsByChat[id] ?? EMPTY_COMPACTIONS) : EMPTY_COMPACTIONS,
+    queuedMessages: id ? (s.queuedSteersByChat[id] ?? EMPTY_QUEUED_STEERS) : EMPTY_QUEUED_STEERS,
+    liveStream: id ? (s.liveStreamsByChat[id] ?? null) : null,
+    chatStatusGenerating: activeChat?.status === 'generating',
+    hasRunningSubagents,
+    loadingMessages: s.loadingMessages,
+    hasProviders: s.providers.length > 0,
+    agentDirectoryKey,
+  };
+}
+
+interface MainChatPaneProps {
+  onCopy: (text: string) => void;
+  onRewind: (seq: number) => void;
+  onQuoteText: (text: string) => void;
+  onAskBtw: (text: string) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenSettings: () => void;
+}
+
+const MainChatPane = memo(function MainChatPane({
+  onCopy,
+  onRewind,
+  onQuoteText,
+  onAskBtw,
+  onPreviewImages,
+  onOpenSettings,
+}: MainChatPaneProps) {
+  const {
+    activeChatId,
+    messages,
+    compactions,
+    queuedMessages,
+    liveStream,
+    chatStatusGenerating,
+    hasRunningSubagents,
+    loadingMessages,
+    hasProviders,
+    agentDirectoryKey,
+  } = useStoreSelector(selectMainChatPaneState, shallowEqual);
+
+  const agentDirectoryKeyRef = useRef(agentDirectoryKey);
+  useLayoutEffect(() => {
+    agentDirectoryKeyRef.current = agentDirectoryKey;
+  }, [agentDirectoryKey]);
+
+  const handleOpenMainAgentByHandle = useCallback((handle: string) => {
+    const clean = handle.replace(/^@/, '').trim().toLowerCase();
+    const raw = agentDirectoryKeyRef.current;
+    if (!raw) return;
+    const rows = raw.split('\n');
+    for (let i = 0; i < rows.length; i++) {
+      const [kind, rowHandle, rowId] = rows[i].split('\t');
+      if (kind === 'S' && rowHandle === clean && rowId) {
+        void harnessActions.openRightPanelChatTab(rowId, 'side_chat');
+        return;
+      }
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const [kind, rowHandle, rowId] = rows[i].split('\t');
+      if (kind === 'A' && rowHandle === clean && rowId) {
+        void harnessActions.openSubagentSideChat(rowId);
+        return;
+      }
+    }
+  }, []);
+
+  return (
+    <MessageList
+      chatId={activeChatId}
+      messages={messages}
+      compactions={compactions}
+      queuedMessages={queuedMessages}
+      liveStream={liveStream}
+      isGenerating={Boolean(liveStream) || chatStatusGenerating}
+      disableRewind={hasRunningSubagents}
+      loading={loadingMessages}
+      onCopy={onCopy}
+      onRewind={onRewind}
+      onQuoteText={onQuoteText}
+      onAskBtw={onAskBtw}
+      onPreviewImages={onPreviewImages}
+      onOpenAgentByHandle={handleOpenMainAgentByHandle}
+      hasProviders={hasProviders}
+      onOpenSettings={onOpenSettings}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. ConnectedTerminalBar — 0 re-renders during text streaming
+// ---------------------------------------------------------------------------
+
+function selectActiveTerminals(s: HarnessState): TerminalSummary[] {
+  if (s.terminals.length === 0) return EMPTY_TERMINALS;
+  if (!s.activeChatId) return s.terminals;
+  const validIds = new Set<string>([s.activeChatId]);
+  const subs = s.subagentsByRoot[s.activeChatId] ?? EMPTY_SUBAGENTS;
+  for (let i = 0; i < subs.length; i++) {
+    validIds.add(subs[i].id);
+  }
+  const sides = s.sideChatsByRoot[s.activeChatId] ?? EMPTY_SUBAGENTS;
+  for (let i = 0; i < sides.length; i++) {
+    validIds.add(sides[i].id);
+  }
+  const filtered = s.terminals.filter((t) => validIds.has(t.chat_id));
+  return filtered.length === 0 ? EMPTY_TERMINALS : filtered;
+}
+
+const ConnectedTerminalBar = memo(function ConnectedTerminalBar() {
+  const activeTerminals = useStoreSelector(selectActiveTerminals, shallowEqual);
+  return (
+    <TerminalBar
+      terminals={activeTerminals}
+      onKillOrDismiss={handleKillTerminalAction}
+      onSendStdin={handleSendStdinAction}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 4. MainComposerPane — 0 re-renders/sec during token streaming
+// ---------------------------------------------------------------------------
+
+interface MainComposerSelection {
+  activeChatId: string | null;
+  activeProjectId: string | null;
+  hasActiveChat: boolean;
+  chatProviderId: string | null;
+  chatModel: string;
+  chatReasoning: ReasoningLevel;
+  providers: Provider[];
+  draft: ComposerSegment[];
+  draftImages: ComposerImage[];
+  contextTokens: number;
+  isGenerating: boolean;
+}
+
+function selectMainComposerState(s: HarnessState): MainComposerSelection {
+  const id = s.activeChatId;
+  const chat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const draftKey = id ?? '';
+  return {
+    activeChatId: id,
+    activeProjectId: s.activeProjectId,
+    hasActiveChat: chat !== null,
+    chatProviderId: chat ? chat.provider_id : null,
+    chatModel: chat ? chat.model : '',
+    chatReasoning: chat ? chat.reasoning : 'off',
+    providers: s.providers,
+    draft: s.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS,
+    draftImages: s.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES,
+    contextTokens: id ? (s.contextTokensByChat[id] ?? chat?.context_tokens ?? 0) : 0,
+    isGenerating: Boolean(id && s.liveStreamsByChat[id]) || chat?.status === 'generating',
+  };
+}
+
+interface MainComposerPaneProps {
+  composerRef: React.RefObject<ComposerHandle | null>;
+  isDraggingFiles: boolean;
+  focusTrigger: number;
+  isRemote: boolean;
+  pendingConfig: PendingDraftConfig;
+  onUpdatePendingConfig: React.Dispatch<React.SetStateAction<PendingDraftConfig>>;
+  onAddImages: (files: File[], totalDroppedCount?: number) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenSettings: () => void;
+}
+
+const MainComposerPane = memo(function MainComposerPane({
+  composerRef,
+  isDraggingFiles,
+  focusTrigger,
+  isRemote,
+  pendingConfig,
+  onUpdatePendingConfig,
+  onAddImages,
+  onPreviewImages,
+  onOpenSettings,
+}: MainComposerPaneProps) {
+  const {
+    activeChatId,
+    activeProjectId,
+    hasActiveChat,
+    chatProviderId,
+    chatModel,
+    chatReasoning,
+    providers,
+    draft,
+    draftImages,
+    contextTokens,
+    isGenerating,
+  } = useStoreSelector(selectMainComposerState, shallowEqual);
+
+  const landingSendInFlightRef = useRef(false);
+  const draftKey = activeChatId ?? '';
+
+  const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
+    () =>
+      resolveEffectiveConfig(
+        hasActiveChat,
+        chatProviderId,
+        chatModel,
+        chatReasoning,
+        providers,
+        pendingConfig,
+      ),
+    [hasActiveChat, chatProviderId, chatModel, chatReasoning, providers, pendingConfig],
+  );
+
+  const latestRef = useRef({
+    activeChatId,
+    activeProjectId,
+    hasActiveChat,
+    chatModel,
+    providers,
+    draftKey,
+    draft,
+    draftImages,
+    selectedProviderId,
+    selectedModel,
+    selectedReasoning,
+    onPreviewImages,
+    onUpdatePendingConfig,
+  });
+  useLayoutEffect(() => {
+    latestRef.current = {
+      activeChatId,
+      activeProjectId,
+      hasActiveChat,
+      chatModel,
+      providers,
+      draftKey,
+      draft,
+      draftImages,
+      selectedProviderId,
+      selectedModel,
+      selectedReasoning,
+      onPreviewImages,
+      onUpdatePendingConfig,
+    };
+  });
+
+  const handleDraftChange = useCallback((segments: ComposerSegment[]) => {
+    harnessActions.setComposerDraft(latestRef.current.draftKey, segments);
+  }, []);
+
+  const handleRemoveImage = useCallback((imageId: string) => {
+    harnessActions.removeComposerImage(latestRef.current.draftKey, imageId);
+  }, []);
+
+  const handlePreviewComposerImage = useCallback((index: number) => {
+    const { draftImages: imgs, onPreviewImages: preview } = latestRef.current;
+    const target = imgs[index];
+    if (!target || !isLightboxMediaMime(target.mimeType)) return;
+    const previewable = imgs.filter((img) => isLightboxMediaMime(img.mimeType));
+    const previewIndex = previewable.findIndex((img) => img.id === target.id);
+    if (previewIndex < 0) return;
+    preview(
+      previewable.map((img) => ({
+        src: img.previewUrl,
+        alt: img.filename,
+        mimeType: img.mimeType,
+      })),
+      previewIndex,
+    );
+  }, []);
+
+  const handleSelectProvider = useCallback((providerId: string) => {
+    const {
+      activeChatId: cid,
+      hasActiveChat: hasChat,
+      chatModel: currentModel,
+      providers: curProviders,
+      onUpdatePendingConfig: setPending,
+    } = latestRef.current;
+    const targetProvider = curProviders.find((p) => p.id === providerId) ?? null;
+    const nextModel = targetProvider?.selected_models[0] ?? '';
+
+    if (hasChat && cid) {
+      const keepCurrentModel =
+        targetProvider?.selected_models.includes(currentModel) ?? false;
+      void harnessActions.updateChatConfig(cid, {
+        provider_id: providerId,
+        model: keepCurrentModel ? currentModel : nextModel,
+      });
+    } else {
+      setPending((prev) => ({
+        ...prev,
+        providerId,
+        model: nextModel,
+      }));
+    }
+  }, []);
+
+  const handleSelectModel = useCallback((model: string) => {
+    const {
+      activeChatId: cid,
+      hasActiveChat: hasChat,
+      onUpdatePendingConfig: setPending,
+    } = latestRef.current;
+    if (hasChat && cid) {
+      void harnessActions.updateChatConfig(cid, { model });
+    } else {
+      setPending((prev) => ({ ...prev, model }));
+    }
+  }, []);
+
+  const handleSelectReasoning = useCallback((reasoning: ReasoningLevel) => {
+    const {
+      activeChatId: cid,
+      hasActiveChat: hasChat,
+      onUpdatePendingConfig: setPending,
+    } = latestRef.current;
+    if (hasChat && cid) {
+      void harnessActions.updateChatConfig(cid, { reasoning });
+    } else {
+      setPending((prev) => ({ ...prev, reasoning }));
+    }
+  }, []);
+
+  const handleSend = useCallback((overrideSegments?: ComposerSegment[]) => {
+    const {
+      activeChatId: cid,
+      activeProjectId: pid,
+      draftKey: key,
+      draft: curDraft,
+      draftImages: imagesToSend,
+      selectedProviderId: provId,
+      selectedModel: model,
+      selectedReasoning: reasoning,
+    } = latestRef.current;
+    const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : curDraft;
+    if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
+
+    const btw = extractBtwCommandSegments(contentSegments);
+    if (btw.matched) {
+      harnessActions.setComposerDraft(key, EMPTY_COMPOSER_SEGMENTS);
+      harnessActions.setComposerImages(key, []);
+      void harnessActions
+        .createAndOpenSideChat({
+          sourceChatId: cid,
+          sendSegments: btw.remaining,
+          sendImages: imagesToSend,
+          config: {
+            provider_id: provId,
+            model,
+            reasoning,
+            project_id: pid,
+          },
+        })
+        .then((created) => {
+          if (!created) {
+            harnessActions.restoreComposerDraftIfEmpty(key, contentSegments, imagesToSend);
+          }
+        });
+      return;
+    }
+
+    if (extractCompactCommandSegments(contentSegments).matched) {
+      if (!cid) {
+        harnessActions.setError('Cannot compact an empty chat. Start a conversation first.');
+        return;
+      }
+      void harnessActions.sendMessage(cid, contentSegments, imagesToSend);
+      return;
+    }
+
+    if (cid) {
+      void harnessActions.sendMessage(cid, contentSegments, imagesToSend);
+      return;
+    }
+
+    if (landingSendInFlightRef.current) return;
+    landingSendInFlightRef.current = true;
+    harnessActions.setComposerDraft('', EMPTY_COMPOSER_SEGMENTS);
+    harnessActions.setComposerImages('', []);
+
+    void (async () => {
+      try {
+        const created = await harnessActions.createNewChat({
+          provider_id: provId,
+          model,
+          reasoning,
+          project_id: pid,
+        });
+        if (!created) {
+          harnessActions.restoreComposerDraftIfEmpty('', contentSegments, imagesToSend);
+          return;
+        }
+        await harnessActions.sendMessage(created.id, contentSegments, imagesToSend);
+      } finally {
+        landingSendInFlightRef.current = false;
+      }
+    })();
+  }, []);
+
+  const handleStop = useCallback(() => {
+    const cid = latestRef.current.activeChatId;
+    if (!cid) return;
+    void harnessActions.stopGeneration(cid);
+  }, []);
+
+  return (
+    <Composer
+      ref={composerRef}
+      draftKey={draftKey}
+      draft={draft}
+      images={draftImages}
+      isDraggingFiles={isDraggingFiles}
+      onDraftChange={handleDraftChange}
+      onAddImages={onAddImages}
+      onRemoveImage={handleRemoveImage}
+      onPreviewImage={handlePreviewComposerImage}
+      onSend={handleSend}
+      onStop={handleStop}
+      isGenerating={isGenerating}
+      providers={providers}
+      selectedProviderId={selectedProviderId}
+      selectedModel={selectedModel}
+      selectedReasoning={selectedReasoning}
+      onSelectProvider={handleSelectProvider}
+      onSelectModel={handleSelectModel}
+      onSelectReasoning={handleSelectReasoning}
+      onOpenSettings={onOpenSettings}
+      focusTrigger={focusTrigger}
+      contextTokens={contextTokens}
+      isRemote={isRemote}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 5. ConnectedRightPanel — smart mode-aware stream isolation
+// ---------------------------------------------------------------------------
+
+interface RightPanelSelection {
+  open: boolean;
+  rootChat: ChatSummary | null;
+  sideChats: ChatSummary[];
+  subagents: ChatSummary[];
+  agentMessages: AgentMessage[];
+  tabs: RightPanelTab[];
+  activeTabId: string | null;
+  activeRightTabChatId: string | null;
+  activeRightTabKind: 'side_chat' | 'subagent' | null;
+  activeRightChatMessagesUndefined: boolean;
+  focusSeq: number;
+  activeTabMessages: Message[];
+  activeTabCompactions: Compaction[];
+  activeTabContextTokens: number;
+  activeTabQueuedMessages: QueuedSteerMessage[];
+  activeTabLiveStream: LiveStreamState | null;
+  loadingSubagentMessages: boolean;
+  busyIdsKey: string;
+  graphLiveStagesKey: string;
+  providers: Provider[];
+  draft: ComposerSegment[];
+  draftImages: ComposerImage[];
+}
+
+const CLOSED_RIGHT_PANEL_SELECTION: RightPanelSelection = {
+  open: false,
+  rootChat: null,
+  sideChats: EMPTY_SUBAGENTS,
+  subagents: EMPTY_SUBAGENTS,
+  agentMessages: EMPTY_AGENT_MESSAGES,
+  tabs: EMPTY_TABS,
+  activeTabId: null,
+  activeRightTabChatId: null,
+  activeRightTabKind: null,
+  activeRightChatMessagesUndefined: false,
+  focusSeq: 0,
+  activeTabMessages: EMPTY_MESSAGES,
+  activeTabCompactions: EMPTY_COMPACTIONS,
+  activeTabContextTokens: 0,
+  activeTabQueuedMessages: EMPTY_QUEUED_STEERS,
+  activeTabLiveStream: null,
+  loadingSubagentMessages: false,
+  busyIdsKey: '',
+  graphLiveStagesKey: '',
+  providers: EMPTY_PROVIDERS,
+  draft: EMPTY_COMPOSER_SEGMENTS,
+  draftImages: EMPTY_COMPOSER_IMAGES,
+};
+
+function selectRightPanelState(s: HarnessState): RightPanelSelection {
+  if (!s.rightPanelOpen) {
+    return CLOSED_RIGHT_PANEL_SELECTION;
+  }
+
+  const rootId = s.activeChatId;
+  const rootChat = rootId ? (s.chats.find((c) => c.id === rootId) ?? null) : null;
+  const subagents = rootId ? (s.subagentsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+  const sideChats = rootId ? (s.sideChatsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+  const tabs = rootId ? (s.rightPanelTabsByRoot[rootId] ?? EMPTY_TABS) : EMPTY_TABS;
+  const activeTabId = rootId ? (s.activeRightTabIdByRoot[rootId] ?? null) : null;
+  const activeTab = activeTabId ? (tabs.find((t) => t.id === activeTabId) ?? null) : null;
+
+  const isGraphTab = activeTab?.kind === 'graph';
+  const activeRightTabChatId =
+    activeTab && activeTab.kind !== 'graph' ? activeTab.chatId : null;
+  const activeRightTabKind =
+    activeTab && activeTab.kind !== 'graph' ? activeTab.kind : null;
+  const activeRightChatMessagesUndefined = Boolean(
+    activeRightTabChatId && s.messagesByChat[activeRightTabChatId] === undefined,
+  );
+
+  // Compact primitive busy-set key across root + sideChats + subagents
+  const busyIds: string[] = [];
+  if (rootChat && (Boolean(s.liveStreamsByChat[rootChat.id]) || rootChat.status === 'generating')) {
+    busyIds.push(rootChat.id);
+  }
+  for (let i = 0; i < sideChats.length; i++) {
+    const sc = sideChats[i];
+    if (Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating') {
+      busyIds.push(sc.id);
+    }
+  }
+  for (let i = 0; i < subagents.length; i++) {
+    const sub = subagents[i];
+    if (Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating') {
+      busyIds.push(sub.id);
+    }
+  }
+  const busyIdsKey = busyIds.length > 0 ? busyIds.sort().join('\0') : '';
+
+  // Only subscribe to per-node activeStage transitions when SubagentGraph is visible
+  let graphLiveStagesKey = '';
+  if (isGraphTab) {
+    const stageEntries: string[] = [];
+    if (rootChat) {
+      const rootLive = s.liveStreamsByChat[rootChat.id];
+      if (rootLive) {
+        stageEntries.push(`${rootChat.id}\t${rootLive.activeStage ?? ''}`);
+      }
+    }
+    for (let i = 0; i < sideChats.length; i++) {
+      const sc = sideChats[i];
+      const scLive = s.liveStreamsByChat[sc.id];
+      if (scLive) {
+        stageEntries.push(`${sc.id}\t${scLive.activeStage ?? ''}`);
+      }
+    }
+    for (let i = 0; i < subagents.length; i++) {
+      const sub = subagents[i];
+      const subLive = s.liveStreamsByChat[sub.id];
+      if (subLive) {
+        stageEntries.push(`${sub.id}\t${subLive.activeStage ?? ''}`);
+      }
+    }
+    graphLiveStagesKey = stageEntries.join('\n');
+  }
+
+  const agentMessages =
+    isGraphTab && rootId ? (s.agentMessagesByRoot[rootId] ?? EMPTY_AGENT_MESSAGES) : EMPTY_AGENT_MESSAGES;
+
+  return {
+    open: true,
+    rootChat,
+    sideChats,
+    subagents,
+    agentMessages,
+    tabs,
+    activeTabId,
+    activeRightTabChatId,
+    activeRightTabKind,
+    activeRightChatMessagesUndefined,
+    focusSeq: s.sideChatFocusSeq,
+    activeTabMessages: activeRightTabChatId
+      ? (s.messagesByChat[activeRightTabChatId] ?? EMPTY_MESSAGES)
+      : EMPTY_MESSAGES,
+    activeTabCompactions: activeRightTabChatId
+      ? (s.compactionsByChat[activeRightTabChatId] ?? EMPTY_COMPACTIONS)
+      : EMPTY_COMPACTIONS,
+    activeTabContextTokens: activeRightTabChatId
+      ? (s.contextTokensByChat[activeRightTabChatId] ?? 0)
+      : 0,
+    activeTabQueuedMessages: activeRightTabChatId
+      ? (s.queuedSteersByChat[activeRightTabChatId] ?? EMPTY_QUEUED_STEERS)
+      : EMPTY_QUEUED_STEERS,
+    activeTabLiveStream: activeRightTabChatId
+      ? (s.liveStreamsByChat[activeRightTabChatId] ?? null)
+      : null,
+    loadingSubagentMessages: s.loadingSubagentMessages,
+    busyIdsKey,
+    graphLiveStagesKey,
+    providers: s.providers,
+    draft: activeRightTabChatId
+      ? (s.composerDraftByChat[activeRightTabChatId] ?? EMPTY_COMPOSER_SEGMENTS)
+      : EMPTY_COMPOSER_SEGMENTS,
+    draftImages: activeRightTabChatId
+      ? (s.composerImagesByChat[activeRightTabChatId] ?? EMPTY_COMPOSER_IMAGES)
+      : EMPTY_COMPOSER_IMAGES,
+  };
+}
+
+interface ConnectedRightPanelProps {
+  isRemote: boolean;
+  onCreateSideChat: (
+    sendSegments?: ComposerSegment[],
+    sendImages?: ComposerImage[],
+  ) => Promise<boolean>;
+  onAskBtw: (text: string) => void;
+  onFocusMainChat: () => void;
+  onCopy: (text: string) => void;
+  onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenSettings: () => void;
+}
+
+const ConnectedRightPanel = memo(function ConnectedRightPanel({
+  isRemote,
+  onCreateSideChat,
+  onAskBtw,
+  onFocusMainChat,
+  onCopy,
+  onPreviewImages,
+  onOpenSettings,
+}: ConnectedRightPanelProps) {
+  const {
+    open,
+    rootChat,
+    sideChats,
+    subagents,
+    agentMessages,
+    tabs,
+    activeTabId,
+    activeRightTabChatId,
+    activeRightTabKind,
+    activeRightChatMessagesUndefined,
+    focusSeq,
+    activeTabMessages,
+    activeTabCompactions,
+    activeTabContextTokens,
+    activeTabQueuedMessages,
+    activeTabLiveStream,
+    loadingSubagentMessages,
+    busyIdsKey,
+    graphLiveStagesKey,
+    providers,
+    draft,
+    draftImages,
+  } = useStoreSelector(selectRightPanelState, shallowEqual);
+
+  useEffect(() => {
+    if (
+      open &&
+      activeRightTabChatId &&
+      activeRightTabKind &&
+      activeRightChatMessagesUndefined
+    ) {
+      harnessActions.ensureRightTabLoaded(activeRightTabChatId, activeRightTabKind);
+    }
+  }, [
+    open,
+    activeTabId,
+    activeRightTabKind,
+    activeRightTabChatId,
+    activeRightChatMessagesUndefined,
+  ]);
+
+  const graphLiveStreamsByChat = useMemo<Record<string, LiveStreamState>>(() => {
+    if (!graphLiveStagesKey) return EMPTY_LIVE_STREAMS;
+    const map: Record<string, LiveStreamState> = {};
+    const rows = graphLiveStagesKey.split('\n');
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const sep = row.indexOf('\t');
+      if (sep <= 0) continue;
+      const id = row.slice(0, sep);
+      const rawStage = row.slice(sep + 1);
+      map[id] = getStageOnlyLiveStream((rawStage || null) as StageName | null);
+    }
+    return map;
+  }, [graphLiveStagesKey]);
+
+  return (
+    <RightPanel
+      open={open}
+      rootChat={rootChat}
+      sideChats={sideChats}
+      subagents={subagents}
+      agentMessages={agentMessages}
+      tabs={tabs}
+      activeTabId={activeTabId}
+      focusSeq={focusSeq}
+      activeTabMessages={activeTabMessages}
+      activeTabCompactions={activeTabCompactions}
+      activeTabContextTokens={activeTabContextTokens}
+      activeTabQueuedMessages={activeTabQueuedMessages}
+      activeTabLiveStream={activeTabLiveStream}
+      loadingSubagentMessages={loadingSubagentMessages}
+      busyIdsKey={busyIdsKey}
+      liveStreamsByChat={graphLiveStreamsByChat}
+      providers={providers}
+      draft={draft}
+      draftImages={draftImages}
+      onClosePanel={handleCloseRightPanel}
+      onOpenLauncher={handleOpenRightPanelLauncher}
+      onSelectTab={handleSelectRightPanelTab}
+      onCloseTab={handleCloseRightPanelTab}
+      onCreateSideChat={onCreateSideChat}
+      onOpenSideChat={handleOpenSideChatTab}
+      onOpenSubagentGraph={handleOpenSubagentsGraph}
+      onOpenSubagent={handleOpenSubagentTab}
+      onAskBtw={onAskBtw}
+      onFocusMainChat={onFocusMainChat}
+      onDraftChange={handleSideDraftChangeAction}
+      onAddDraftImages={handleSideAddDraftImagesAction}
+      onRemoveDraftImage={handleSideRemoveDraftImageAction}
+      onRestoreDraftIfEmpty={handleSideRestoreDraftAction}
+      onSendMessage={handleSideSendMessageAction}
+      onStopChat={handleSideStopChatAction}
+      onRewindChat={handleSideRewindChatAction}
+      onDeleteItem={handleSideDeleteItemAction}
+      onUpdateChatConfig={handleSideUpdateChatConfigAction}
+      onCopy={onCopy}
+      onPreviewImages={onPreviewImages}
+      onOpenSettings={onOpenSettings}
+      onError={handleSetErrorAction}
+      isRemote={isRemote}
+    />
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 6. Root App — layout/navigation/modal shell (0 re-renders/sec during streaming)
+// ---------------------------------------------------------------------------
+
+interface AppShellSelection {
+  activeChatId: string | null;
+  activeProjectId: string | null;
+  hasActiveChat: boolean;
+  activeChatTitle: string;
+  activeChatProviderId: string | null;
+  activeChatModel: string;
+  activeChatReasoning: ReasoningLevel;
+  rightPanelOpen: boolean;
+  settingsOpen: boolean;
+  error: string | null;
+  providers: Provider[];
+  subagentsCount: number;
+  runningSubagentsCount: number;
+}
+
+function selectAppShellState(s: HarnessState): AppShellSelection {
+  const id = s.activeChatId;
+  const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const activeSubagents = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+
+  let runningSubagentsCount = 0;
+  if (!s.rightPanelOpen && activeSubagents.length > 0) {
+    for (let i = 0; i < activeSubagents.length; i++) {
+      const sub = activeSubagents[i];
+      if (Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating') {
+        runningSubagentsCount += 1;
+      }
+    }
+  }
+
+  return {
+    activeChatId: id,
+    activeProjectId: s.activeProjectId,
+    hasActiveChat: activeChat !== null,
+    activeChatTitle: activeChat ? activeChat.title.trim() || 'New Chat' : 'New Chat',
+    activeChatProviderId: activeChat ? activeChat.provider_id : null,
+    activeChatModel: activeChat ? activeChat.model : '',
+    activeChatReasoning: activeChat ? activeChat.reasoning : 'off',
+    rightPanelOpen: s.rightPanelOpen,
+    settingsOpen: s.settingsOpen,
+    error: s.error,
+    providers: s.providers,
+    subagentsCount: activeSubagents.length,
+    runningSubagentsCount,
+  };
+}
+
 export function App() {
-  const state = useHarnessStore();
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const {
+    activeChatId,
+    activeProjectId,
+    hasActiveChat,
+    activeChatTitle,
+    activeChatProviderId,
+    activeChatModel,
+    activeChatReasoning,
+    rightPanelOpen,
+    settingsOpen,
+    error,
+    providers,
+    subagentsCount,
+    runningSubagentsCount,
+  } = useStoreSelector(selectAppShellState, shallowEqual);
+
+  const [remoteSession, setRemoteSession] = useState<RemoteSessionInfo | null>(null);
+  const [remoteSessionError, setRemoteSessionError] = useState<string | null>(null);
+  const [showRemoteProjectModal, setShowRemoteProjectModal] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 768 : false,
+  );
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
@@ -64,244 +1168,198 @@ export function App() {
     reasoning: 'off',
   });
 
-  const landingSendInFlightRef = useRef(false);
   const dragDepthRef = useRef(0);
+  const composerRef = useRef<ComposerHandle | null>(null);
 
-  useEffect(() => {
+  const isRemote = Boolean(remoteSession?.is_tunnel);
+
+  const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
+    () =>
+      resolveEffectiveConfig(
+        hasActiveChat,
+        activeChatProviderId,
+        activeChatModel,
+        activeChatReasoning,
+        providers,
+        pendingConfig,
+      ),
+    [
+      hasActiveChat,
+      activeChatProviderId,
+      activeChatModel,
+      activeChatReasoning,
+      providers,
+      pendingConfig,
+    ],
+  );
+
+  const latestShellRef = useRef({
+    activeChatId,
+    activeProjectId,
+    draftKey: activeChatId ?? '',
+    selectedProviderId,
+    selectedModel,
+    selectedReasoning,
+  });
+  useLayoutEffect(() => {
+    latestShellRef.current = {
+      activeChatId,
+      activeProjectId,
+      draftKey: activeChatId ?? '',
+      selectedProviderId,
+      selectedModel,
+      selectedReasoning,
+    };
+  });
+
+  const closeMobileSidebar = useCallback(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 768) {
+      setSidebarCollapsed(true);
+    }
+  }, []);
+
+  const handleRetryRemoteSession = useCallback(() => {
+    setRemoteSessionError(null);
+    void getRemoteSession()
+      .then((session) => {
+        setRemoteSession(session);
+        if (!session.is_tunnel || session.authenticated) {
+          void harnessActions.init();
+        }
+      })
+      .catch((err: unknown) => {
+        setRemoteSessionError(
+          err instanceof Error ? err.message : 'Failed to connect to server.',
+        );
+      });
+  }, []);
+
+  const handleRemoteUnlocked = useCallback(() => {
+    setRemoteSession({
+      is_tunnel: true,
+      authenticated: true,
+      retry_after_secs: 0,
+    });
     void harnessActions.init();
   }, []);
 
-  const activeChat = useMemo(
-    () => state.chats.find((c) => c.id === state.activeChatId) ?? null,
-    [state.chats, state.activeChatId],
-  );
-
-  const activeSubagents = state.activeChatId
-    ? (state.subagentsByRoot[state.activeChatId] ?? EMPTY_SUBAGENTS)
-    : EMPTY_SUBAGENTS;
-
-  const activeSideChats = state.activeChatId
-    ? (state.sideChatsByRoot[state.activeChatId] ?? EMPTY_SUBAGENTS)
-    : EMPTY_SUBAGENTS;
-
-  const activeRightTabs = state.activeChatId
-    ? (state.rightPanelTabsByRoot[state.activeChatId] ?? EMPTY_TABS)
-    : EMPTY_TABS;
-
-  const activeRightTabId = state.activeChatId
-    ? (state.activeRightTabIdByRoot[state.activeChatId] ?? null)
-    : null;
-
-  const activeAgentMessages = state.activeChatId
-    ? (state.agentMessagesByRoot[state.activeChatId] ?? EMPTY_AGENT_MESSAGES)
-    : EMPTY_AGENT_MESSAGES;
-
-  const activeRightChatId =
-    activeRightTabId && activeRightTabId !== 'graph' ? activeRightTabId : null;
-
-  const subagentMessages = activeRightChatId
-    ? (state.messagesByChat[activeRightChatId] ?? EMPTY_MESSAGES)
-    : EMPTY_MESSAGES;
-
-  const subagentCompactions = activeRightChatId
-    ? (state.compactionsByChat[activeRightChatId] ?? EMPTY_COMPACTIONS)
-    : EMPTY_COMPACTIONS;
-
-  const subagentContextTokens = activeRightChatId
-    ? (state.contextTokensByChat[activeRightChatId] ?? 0)
-    : 0;
-
-  const subagentQueuedMessages = activeRightChatId
-    ? (state.queuedSteersByChat[activeRightChatId] ?? EMPTY_QUEUED_STEERS)
-    : EMPTY_QUEUED_STEERS;
-
-  const subagentLiveStream = activeRightChatId
-    ? (state.liveStreamsByChat[activeRightChatId] ?? null)
-    : null;
-
-  const subagentDraft = activeRightChatId
-    ? (state.composerDraftByChat[activeRightChatId] ?? EMPTY_COMPOSER_SEGMENTS)
-    : EMPTY_COMPOSER_SEGMENTS;
-
-  const subagentDraftImages = activeRightChatId
-    ? (state.composerImagesByChat[activeRightChatId] ?? EMPTY_COMPOSER_IMAGES)
-    : EMPTY_COMPOSER_IMAGES;
-
-  const runningSubagentsCount = useMemo(
-    () =>
-      activeSubagents.filter(
-        (s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating',
-      ).length,
-    [activeSubagents, state.liveStreamsByChat],
-  );
-
-  const effectivePendingProvider = useMemo(() => {
-    if (state.providers.length === 0) return null;
-    if (pendingConfig.providerId) {
-      const matched = state.providers.find((p) => p.id === pendingConfig.providerId);
-      if (matched) return matched;
-    }
-    return state.providers[0];
-  }, [state.providers, pendingConfig.providerId]);
-
-  const effectivePendingModel = useMemo(() => {
-    if (!effectivePendingProvider) return '';
-    if (
-      pendingConfig.model &&
-      effectivePendingProvider.selected_models.includes(pendingConfig.model)
-    ) {
-      return pendingConfig.model;
-    }
-    return effectivePendingProvider.selected_models[0] ?? '';
-  }, [effectivePendingProvider, pendingConfig.model]);
-
-  const selectedProviderId = activeChat
-    ? activeChat.provider_id
-    : (effectivePendingProvider?.id ?? null);
-
-  const selectedModel = activeChat ? activeChat.model : effectivePendingModel;
-  const selectedReasoning: ReasoningLevel = activeChat
-    ? activeChat.reasoning
-    : pendingConfig.reasoning;
-
-  const messages = state.activeChatId
-    ? (state.messagesByChat[state.activeChatId] ?? EMPTY_MESSAGES)
-    : EMPTY_MESSAGES;
-  const compactions = state.activeChatId
-    ? (state.compactionsByChat[state.activeChatId] ?? EMPTY_COMPACTIONS)
-    : EMPTY_COMPACTIONS;
-  const activeContextTokens = state.activeChatId
-    ? (state.contextTokensByChat[state.activeChatId] ?? activeChat?.context_tokens ?? 0)
-    : 0;
-  const queuedMessages = state.activeChatId
-    ? (state.queuedSteersByChat[state.activeChatId] ?? EMPTY_QUEUED_STEERS)
-    : EMPTY_QUEUED_STEERS;
-  const liveStream = state.activeChatId
-    ? (state.liveStreamsByChat[state.activeChatId] ?? null)
-    : null;
-  const isGenerating = Boolean(liveStream) || activeChat?.status === 'generating';
-
-  const liveChatIdsKey = useMemo(() => {
-    const ids = new Set<string>(Object.keys(state.liveStreamsByChat));
-    for (const chat of state.chats) {
-      if (chat.status === 'generating') {
-        ids.add(chat.id);
-      }
-    }
-    for (const [rootId, subs] of Object.entries(state.subagentsByRoot)) {
-      if (subs.some((s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating')) {
-        ids.add(rootId);
-      }
-    }
-    for (const [rootId, sides] of Object.entries(state.sideChatsByRoot)) {
-      if (sides.some((s) => Boolean(state.liveStreamsByChat[s.id]) || s.status === 'generating')) {
-        ids.add(rootId);
-      }
-    }
-    return Array.from(ids).sort().join('\0');
-  }, [state.liveStreamsByChat, state.chats, state.subagentsByRoot, state.sideChatsByRoot]);
-
-  const liveChatIds = useMemo(
-    () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : new Set<string>()),
-    [liveChatIdsKey],
-  );
-
-  const activeTerminals = useMemo(() => {
-    if (!state.activeChatId) return state.terminals;
-    const validIds = new Set<string>([state.activeChatId]);
-    for (const s of activeSubagents) {
-      validIds.add(s.id);
-    }
-    for (const sc of activeSideChats) {
-      validIds.add(sc.id);
-    }
-    return state.terminals.filter((t) => validIds.has(t.chat_id));
-  }, [state.terminals, state.activeChatId, activeSubagents, activeSideChats]);
-
-  const draftKey = state.activeChatId ?? '';
-  const draft = state.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS;
-  const draftImages = state.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES;
-  const draftKeyRef = useRef(draftKey);
-  const composerRef = useRef<ComposerHandle | null>(null);
   useEffect(() => {
-    draftKeyRef.current = draftKey;
-  }, [draftKey]);
+    let cancelled = false;
+    void getRemoteSession()
+      .then((session) => {
+        if (cancelled) return;
+        setRemoteSessionError(null);
+        setRemoteSession(session);
+        if (!session.is_tunnel || session.authenticated) {
+          void harnessActions.init();
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setRemoteSessionError(
+          err instanceof Error ? err.message : 'Failed to connect to server.',
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      harnessActions.stopGlobalEvents();
+      harnessActions.setSettingsOpen(false);
+      setShowRemoteProjectModal(false);
+      setRemoteSession({
+        is_tunnel: true,
+        authenticated: false,
+        retry_after_secs: 0,
+      });
+    };
+    window.addEventListener(REMOTE_UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => window.removeEventListener(REMOTE_UNAUTHORIZED_EVENT, handleUnauthorized);
+  }, []);
 
   const handleQuoteText = useCallback((text: string) => {
     composerRef.current?.insertQuote(text);
   }, []);
 
-  const handleAskBtwSelection = useCallback(
-    (text: string) => {
-      const initialDraft: ComposerSegment[] = [
-        { type: 'quote', id: createQuoteId(), text },
-        { type: 'text', text: ' ' },
-      ];
-      void harnessActions.createAndOpenSideChat({
-        sourceChatId: state.activeChatId,
-        initialDraft,
+  const handleFocusMainChat = useCallback(() => {
+    setFocusTrigger((n) => n + 1);
+  }, []);
+
+  const handleAskBtwSelection = useCallback((text: string) => {
+    const {
+      activeChatId: cid,
+      activeProjectId: pid,
+      selectedProviderId: provId,
+      selectedModel: model,
+      selectedReasoning: reasoning,
+    } = latestShellRef.current;
+    const initialDraft: ComposerSegment[] = [
+      { type: 'quote', id: createQuoteId(), text },
+      { type: 'text', text: ' ' },
+    ];
+    void harnessActions.createAndOpenSideChat({
+      sourceChatId: cid,
+      initialDraft,
+      config: {
+        provider_id: provId,
+        model,
+        reasoning,
+        project_id: pid,
+      },
+    });
+  }, []);
+
+  const handleCreateSideChat = useCallback(
+    async (sendSegs?: ComposerSegment[], sendImgs?: ComposerImage[]) => {
+      const {
+        activeChatId: cid,
+        activeProjectId: pid,
+        selectedProviderId: provId,
+        selectedModel: model,
+        selectedReasoning: reasoning,
+      } = latestShellRef.current;
+      const created = await harnessActions.createAndOpenSideChat({
+        sourceChatId: cid,
+        sendSegments: sendSegs,
+        sendImages: sendImgs,
         config: {
-          provider_id: selectedProviderId,
-          model: selectedModel,
-          reasoning: selectedReasoning,
-          project_id: state.activeProjectId,
+          provider_id: provId,
+          model,
+          reasoning,
+          project_id: pid,
         },
       });
+      return created !== null;
     },
-    [
-      state.activeChatId,
-      state.activeProjectId,
-      selectedProviderId,
-      selectedModel,
-      selectedReasoning,
-    ],
-  );
-
-  const handleOpenMainAgentByHandle = useCallback(
-    (handle: string) => {
-      const clean = handle.replace(/^@/, '').trim().toLowerCase();
-      const matchedSide = activeSideChats.find(
-        (s) => (s.agent_name?.trim().toLowerCase() ?? '') === clean,
-      );
-      if (matchedSide) {
-        void harnessActions.openRightPanelChatTab(matchedSide.id, 'side_chat');
-        return;
-      }
-      const matched = activeSubagents.find(
-        (s) =>
-          (s.agent_name?.trim().toLowerCase() ?? s.title.replace(/^@/, '').trim().toLowerCase()) ===
-          clean,
-      );
-      if (matched) {
-        void harnessActions.openSubagentSideChat(matched.id);
-      }
-    },
-    [activeSideChats, activeSubagents],
+    [],
   );
 
   const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
     if (files.length === 0) {
       if ((totalDroppedCount ?? 0) > 0) {
-        harnessActions.setError('Only image files can be attached');
+        harnessActions.setError(UNSUPPORTED_ATTACHMENT_ERROR);
       }
       return;
     }
 
-    const targetDraftKey = draftKeyRef.current;
-    void readImageFilesToComposerImages(files)
+    const targetDraftKey = latestShellRef.current.draftKey;
+    void readAttachmentFilesToComposerImages(files)
       .then((converted) => {
         harnessActions.addComposerImages(targetDraftKey, converted);
       })
       .catch((err: unknown) => {
         harnessActions.setError(
-          err instanceof Error ? err.message : 'Failed to read attached image',
+          err instanceof Error ? err.message : 'Failed to read attached file',
         );
       });
   }, []);
 
   useEffect(() => {
     const handleWindowPaste = (event: ClipboardEvent) => {
-      if (event.defaultPrevented || state.settingsOpen || lightbox !== null) {
+      if (event.defaultPrevented || settingsOpen || lightbox !== null) {
         return;
       }
       const target = event.target;
@@ -314,17 +1372,25 @@ export function App() {
         return;
       }
 
-      const { imageFiles } = extractImageFilesFromDataTransfer(event.clipboardData);
-      if (imageFiles.length === 0) return;
+      const { files, totalFileCount } = extractAttachmentFilesFromDataTransfer(
+        event.clipboardData,
+      );
+      if (files.length === 0) {
+        if (totalFileCount > 0) {
+          event.preventDefault();
+          handleAddFiles(files, totalFileCount);
+        }
+        return;
+      }
 
       event.preventDefault();
-      handleAddFiles(imageFiles);
+      handleAddFiles(files, totalFileCount);
       setFocusTrigger((n) => n + 1);
     };
 
     window.addEventListener('paste', handleWindowPaste);
     return () => window.removeEventListener('paste', handleWindowPaste);
-  }, [state.settingsOpen, lightbox, handleAddFiles]);
+  }, [settingsOpen, lightbox, handleAddFiles]);
 
   const handleCopy = useCallback((text: string) => {
     if (!navigator.clipboard) return;
@@ -335,13 +1401,19 @@ export function App() {
 
   const handleNewChat = useCallback(
     (projectId?: string | null) => {
-      const targetProjectId =
-        projectId !== undefined ? projectId : state.activeProjectId;
+      closeMobileSidebar();
+      const {
+        activeProjectId: pid,
+        selectedProviderId: provId,
+        selectedModel: model,
+        selectedReasoning: reasoning,
+      } = latestShellRef.current;
+      const targetProjectId = projectId !== undefined ? projectId : pid;
       void harnessActions
         .createNewChat({
-          provider_id: selectedProviderId,
-          model: selectedModel,
-          reasoning: selectedReasoning,
+          provider_id: provId,
+          model,
+          reasoning,
           project_id: targetProjectId,
         })
         .then((created) => {
@@ -350,151 +1422,18 @@ export function App() {
           }
         });
     },
-    [selectedProviderId, selectedModel, selectedReasoning, state.activeProjectId],
+    [closeMobileSidebar],
   );
 
-  const handleRewind = useCallback(
-    (seq: number) => {
-      if (!state.activeChatId) return;
-      void harnessActions.rewindToMessage(state.activeChatId, seq).then((ok) => {
-        if (ok) {
-          setFocusTrigger((n) => n + 1);
-        }
-      });
-    },
-    [state.activeChatId],
-  );
-
-  const handleSelectProvider = useCallback(
-    (providerId: string) => {
-      const targetProvider = state.providers.find((p) => p.id === providerId) ?? null;
-      const nextModel = targetProvider?.selected_models[0] ?? '';
-
-      if (activeChat) {
-        const keepCurrentModel =
-          targetProvider?.selected_models.includes(activeChat.model) ?? false;
-        void harnessActions.updateChatConfig(activeChat.id, {
-          provider_id: providerId,
-          model: keepCurrentModel ? activeChat.model : nextModel,
-        });
-      } else {
-        setPendingConfig((prev) => ({
-          ...prev,
-          providerId,
-          model: nextModel,
-        }));
+  const handleRewind = useCallback((seq: number) => {
+    const cid = latestShellRef.current.activeChatId;
+    if (!cid) return;
+    void harnessActions.rewindToMessage(cid, seq).then((ok) => {
+      if (ok) {
+        setFocusTrigger((n) => n + 1);
       }
-    },
-    [activeChat, state.providers],
-  );
-
-  const handleSelectModel = useCallback(
-    (model: string) => {
-      if (activeChat) {
-        void harnessActions.updateChatConfig(activeChat.id, { model });
-      } else {
-        setPendingConfig((prev) => ({ ...prev, model }));
-      }
-    },
-    [activeChat],
-  );
-
-  const handleSelectReasoning = useCallback(
-    (reasoning: ReasoningLevel) => {
-      if (activeChat) {
-        void harnessActions.updateChatConfig(activeChat.id, { reasoning });
-      } else {
-        setPendingConfig((prev) => ({ ...prev, reasoning }));
-      }
-    },
-    [activeChat],
-  );
-
-  const handleSend = useCallback(
-    (overrideSegments?: ComposerSegment[]) => {
-      const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : draft;
-      const imagesToSend = draftImages;
-    if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
-
-    const btw = extractBtwCommandSegments(contentSegments);
-    if (btw.matched) {
-      harnessActions.setComposerDraft(draftKey, EMPTY_COMPOSER_SEGMENTS);
-      harnessActions.setComposerImages(draftKey, []);
-      void harnessActions
-        .createAndOpenSideChat({
-          sourceChatId: state.activeChatId,
-          sendSegments: btw.remaining,
-          sendImages: imagesToSend,
-          config: {
-            provider_id: selectedProviderId,
-            model: selectedModel,
-            reasoning: selectedReasoning,
-            project_id: state.activeProjectId,
-          },
-        })
-        .then((created) => {
-          if (!created) {
-            harnessActions.restoreComposerDraftIfEmpty(
-              draftKey,
-              contentSegments,
-              imagesToSend,
-            );
-          }
-        });
-      return;
-    }
-
-    if (extractCompactCommandSegments(contentSegments).matched) {
-      if (!state.activeChatId) {
-        harnessActions.setError('Cannot compact an empty chat. Start a conversation first.');
-        return;
-      }
-      void harnessActions.sendMessage(state.activeChatId, contentSegments, imagesToSend);
-      return;
-    }
-
-    if (state.activeChatId) {
-      void harnessActions.sendMessage(state.activeChatId, contentSegments, imagesToSend);
-      return;
-    }
-
-    if (landingSendInFlightRef.current) return;
-    landingSendInFlightRef.current = true;
-    harnessActions.setComposerDraft('', EMPTY_COMPOSER_SEGMENTS);
-    harnessActions.setComposerImages('', []);
-
-    void (async () => {
-      try {
-        const created = await harnessActions.createNewChat({
-          provider_id: selectedProviderId,
-          model: selectedModel,
-          reasoning: selectedReasoning,
-          project_id: state.activeProjectId,
-        });
-        if (!created) {
-          harnessActions.restoreComposerDraftIfEmpty('', contentSegments, imagesToSend);
-          return;
-        }
-        await harnessActions.sendMessage(created.id, contentSegments, imagesToSend);
-      } finally {
-        landingSendInFlightRef.current = false;
-      }
-    })();
-  }, [
-    draft,
-    draftImages,
-    draftKey,
-    state.activeChatId,
-    state.activeProjectId,
-    selectedProviderId,
-    selectedModel,
-    selectedReasoning,
-  ]);
-
-  const handleStop = useCallback(() => {
-    if (!state.activeChatId) return;
-    void harnessActions.stopGeneration(state.activeChatId);
-  }, [state.activeChatId]);
+    });
+  }, []);
 
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((c) => !c);
@@ -504,81 +1443,42 @@ export function App() {
     setSidebarCollapsed(false);
   }, []);
 
-  const handleSelectChat = useCallback((id: string) => {
-    void harnessActions.selectChat(id);
-  }, []);
-
-  const handleRenameChat = useCallback((id: string, title: string) => {
-    void harnessActions.updateChatConfig(id, { title });
-  }, []);
-
-  const handleDeleteChat = useCallback((id: string) => {
-    void harnessActions.deleteChat(id);
-  }, []);
-
-  const handleSelectProject = useCallback((id: string | null) => {
-    harnessActions.selectProject(id);
-  }, []);
+  const handleSelectChat = useCallback(
+    (id: string) => {
+      closeMobileSidebar();
+      void harnessActions.selectChat(id);
+    },
+    [closeMobileSidebar],
+  );
 
   const handlePickProjectFolder = useCallback(async () => {
+    if (isRemote) {
+      closeMobileSidebar();
+      setShowRemoteProjectModal(true);
+      return;
+    }
     await harnessActions.pickAndCreateProject();
-  }, []);
+  }, [closeMobileSidebar, isRemote]);
 
-  const handleDeleteProject = useCallback((id: string) => {
-    void harnessActions.deleteProject(id);
-  }, []);
-
-  const handleKillTerminal = useCallback((id: string) => {
-    void harnessActions.killOrDismissTerminal(id);
-  }, []);
-
-  const handleSendStdin = useCallback((id: string, input: string) => {
-    void harnessActions.sendTerminalStdin(id, input);
+  const handleCloseRemoteProjectModal = useCallback(() => {
+    setShowRemoteProjectModal(false);
   }, []);
 
   const handleOpenSettings = useCallback(() => {
+    closeMobileSidebar();
     harnessActions.setSettingsOpen(true);
-  }, []);
+  }, [closeMobileSidebar]);
 
-  const handleCloseSettings = useCallback(() => {
+  const handleLockRemote = useCallback(() => {
+    harnessActions.stopGlobalEvents();
     harnessActions.setSettingsOpen(false);
+    setShowRemoteProjectModal(false);
+    setRemoteSession({
+      is_tunnel: true,
+      authenticated: false,
+      retry_after_secs: 0,
+    });
   }, []);
-
-  const handleProvidersChanged = useCallback(() => {
-    void harnessActions.refreshProviders();
-  }, []);
-
-  const handleDismissError = useCallback(() => {
-    harnessActions.clearError();
-  }, []);
-
-  const handleDraftChange = useCallback(
-    (segments: ComposerSegment[]) => {
-      harnessActions.setComposerDraft(draftKey, segments);
-    },
-    [draftKey],
-  );
-
-  const handleRemoveImage = useCallback(
-    (imageId: string) => {
-      harnessActions.removeComposerImage(draftKey, imageId);
-    },
-    [draftKey],
-  );
-
-  const handlePreviewComposerImage = useCallback(
-    (index: number) => {
-      if (draftImages.length === 0) return;
-      setLightbox({
-        images: draftImages.map((img) => ({
-          src: img.previewUrl,
-          alt: img.filename,
-        })),
-        index,
-      });
-    },
-    [draftImages],
-  );
 
   const handlePreviewHistoryImages = useCallback(
     (images: LightboxImage[], index: number) => {
@@ -592,6 +1492,20 @@ export function App() {
     setLightbox(null);
   }, []);
 
+  const handleShellDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (dataTransferHasFiles(event.dataTransfer)) {
+      event.preventDefault();
+    }
+  }, []);
+
+  const handleShellDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (dataTransferHasFiles(event.dataTransfer)) {
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDraggingFiles(false);
+    }
+  }, []);
+
   const handleMainDragEnter = useCallback((event: React.DragEvent<HTMLElement>) => {
     if (!dataTransferHasFiles(event.dataTransfer)) return;
     event.preventDefault();
@@ -599,17 +1513,12 @@ export function App() {
     setIsDraggingFiles(true);
   }, []);
 
-  const handleMainDragOver = useCallback(
-    (event: React.DragEvent<HTMLElement>) => {
-      if (!dataTransferHasFiles(event.dataTransfer)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'copy';
-      if (!isDraggingFiles) {
-        setIsDraggingFiles(true);
-      }
-    },
-    [isDraggingFiles],
-  );
+  const handleMainDragOver = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!dataTransferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    setIsDraggingFiles((prev) => (prev ? prev : true));
+  }, []);
 
   const handleMainDragLeave = useCallback((event: React.DragEvent<HTMLElement>) => {
     if (!dataTransferHasFiles(event.dataTransfer)) return;
@@ -626,47 +1535,66 @@ export function App() {
       event.preventDefault();
       dragDepthRef.current = 0;
       setIsDraggingFiles(false);
-      const { imageFiles, totalFileCount } = extractImageFilesFromDataTransfer(
+      const { files, totalFileCount } = extractAttachmentFilesFromDataTransfer(
         event.dataTransfer,
       );
-      handleAddFiles(imageFiles, totalFileCount);
+      handleAddFiles(files, totalFileCount);
       setFocusTrigger((n) => n + 1);
     },
     [handleAddFiles],
   );
 
+  if (remoteSession === null) {
+    return (
+      <div className="pin-lock-screen" role="status" aria-live="polite">
+        {remoteSessionError ? (
+          <div className="pin-lock-card">
+            <h1 className="pin-lock-title">Connection Error</h1>
+            <p className="pin-lock-subtitle">{remoteSessionError}</p>
+            <button
+              type="button"
+              className="btn btn-primary pin-lock-submit"
+              onClick={handleRetryRemoteSession}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <Loader2
+            size={28}
+            className="spin"
+            style={{ color: '#7aa2f7' }}
+            aria-label="Loading"
+          />
+        )}
+      </div>
+    );
+  }
+
+  if (remoteSession.is_tunnel && !remoteSession.authenticated) {
+    return (
+      <PinLockScreen
+        initialRetryAfterSecs={remoteSession.retry_after_secs}
+        onUnlocked={handleRemoteUnlocked}
+      />
+    );
+  }
+
   return (
     <div
       className="app-shell"
-      onDragOver={(event) => {
-        if (dataTransferHasFiles(event.dataTransfer)) {
-          event.preventDefault();
-        }
-      }}
-      onDrop={(event) => {
-        if (dataTransferHasFiles(event.dataTransfer)) {
-          event.preventDefault();
-          dragDepthRef.current = 0;
-          setIsDraggingFiles(false);
-        }
-      }}
+      onDragOver={handleShellDragOver}
+      onDrop={handleShellDrop}
     >
-      <Sidebar
-        projects={state.projects}
-        activeProjectId={state.activeProjectId}
-        chats={state.chats}
-        activeChatId={state.activeChatId}
-        liveChatIds={liveChatIds}
+      <ConnectedSidebar
         collapsed={sidebarCollapsed}
+        isRemote={isRemote}
         onToggleCollapse={handleToggleSidebar}
         onNewChat={handleNewChat}
         onSelectChat={handleSelectChat}
-        onSelectProject={handleSelectProject}
         onPickProjectFolder={handlePickProjectFolder}
-        onDeleteProject={handleDeleteProject}
-        onRenameChat={handleRenameChat}
-        onDeleteChat={handleDeleteChat}
         onOpenSettings={handleOpenSettings}
+        onSelectChatAfterMobile={closeMobileSidebar}
       />
 
       <main
@@ -679,11 +1607,19 @@ export function App() {
         {isDraggingFiles && (
           <div className="drop-overlay" aria-hidden="true">
             <div className="drop-overlay-card">
-              <ImagePlus size={24} aria-hidden="true" />
-              <span>Drop images to attach</span>
+              <FileUp size={24} aria-hidden="true" />
+              <span>Drop files to attach</span>
             </div>
           </div>
         )}
+
+        <div
+          className={`mobile-chat-header${!rightPanelOpen && subagentsCount > 0 ? ' has-subagents' : ''}`}
+        >
+          <span className="mobile-chat-title" title={activeChatTitle}>
+            {activeChatTitle}
+          </span>
+        </div>
 
         {sidebarCollapsed && (
           <button
@@ -697,13 +1633,13 @@ export function App() {
           </button>
         )}
 
-        {!state.rightPanelOpen && (
+        {!rightPanelOpen && (
           <div className="floating-right-controls">
-            {activeSubagents.length > 0 && (
+            {subagentsCount > 0 && (
               <button
                 type="button"
                 className={`floating-subagents-pill${runningSubagentsCount > 0 ? ' busy' : ''}`}
-                onClick={() => harnessActions.openSubagentsGraph()}
+                onClick={handleOpenSubagentsGraph}
                 title="Open Subagent Graph"
               >
                 {runningSubagentsCount > 0 ? (
@@ -713,15 +1649,15 @@ export function App() {
                 )}
                 <span className="tabular-nums">
                   {runningSubagentsCount > 0
-                    ? `${runningSubagentsCount}/${activeSubagents.length}`
-                    : activeSubagents.length}
+                    ? `${runningSubagentsCount}/${subagentsCount}`
+                    : subagentsCount}
                 </span>
               </button>
             )}
             <button
               type="button"
               className="floating-right-toggle"
-              onClick={() => harnessActions.toggleRightPanel()}
+              onClick={handleToggleRightPanel}
               title="Open side panel"
               aria-label="Open side panel"
             >
@@ -730,13 +1666,13 @@ export function App() {
           </div>
         )}
 
-        {state.error !== null && (
+        {error !== null && (
           <div className="error-banner" role="alert">
-            <span className="error-banner-text">{state.error}</span>
+            <span className="error-banner-text">{error}</span>
             <button
               type="button"
               className="error-banner-close"
-              onClick={handleDismissError}
+              onClick={handleDismissErrorAction}
               aria-label="Dismiss error"
               title="Dismiss"
             >
@@ -745,127 +1681,54 @@ export function App() {
           </div>
         )}
 
-        <MessageList
-          chatId={state.activeChatId}
-          messages={messages}
-          compactions={compactions}
-          queuedMessages={queuedMessages}
-          liveStream={liveStream}
-          isGenerating={Boolean(liveStream) || activeChat?.status === 'generating'}
-          disableRewind={runningSubagentsCount > 0}
-          loading={state.loadingMessages}
+        <MainChatPane
           onCopy={handleCopy}
           onRewind={handleRewind}
           onQuoteText={handleQuoteText}
           onAskBtw={handleAskBtwSelection}
           onPreviewImages={handlePreviewHistoryImages}
-          onOpenAgentByHandle={handleOpenMainAgentByHandle}
-          hasProviders={state.providers.length > 0}
           onOpenSettings={handleOpenSettings}
         />
 
-        <TerminalBar
-          terminals={activeTerminals}
-          onKillOrDismiss={handleKillTerminal}
-          onSendStdin={handleSendStdin}
-        />
+        <ConnectedTerminalBar />
 
-        <Composer
-          ref={composerRef}
-          draftKey={draftKey}
-          draft={draft}
-          images={draftImages}
+        <MainComposerPane
+          composerRef={composerRef}
           isDraggingFiles={isDraggingFiles}
-          onDraftChange={handleDraftChange}
-          onAddImages={handleAddFiles}
-          onRemoveImage={handleRemoveImage}
-          onPreviewImage={handlePreviewComposerImage}
-          onSend={handleSend}
-          onStop={handleStop}
-          isGenerating={isGenerating}
-          providers={state.providers}
-          selectedProviderId={selectedProviderId}
-          selectedModel={selectedModel}
-          selectedReasoning={selectedReasoning}
-          onSelectProvider={handleSelectProvider}
-          onSelectModel={handleSelectModel}
-          onSelectReasoning={handleSelectReasoning}
-          onOpenSettings={handleOpenSettings}
           focusTrigger={focusTrigger}
-          contextTokens={activeContextTokens}
+          isRemote={isRemote}
+          pendingConfig={pendingConfig}
+          onUpdatePendingConfig={setPendingConfig}
+          onAddImages={handleAddFiles}
+          onPreviewImages={handlePreviewHistoryImages}
+          onOpenSettings={handleOpenSettings}
         />
       </main>
 
-      <RightPanel
-        open={state.rightPanelOpen}
-        expanded={state.rightPanelExpanded}
-        rootChat={activeChat}
-        sideChats={activeSideChats}
-        subagents={activeSubagents}
-        agentMessages={activeAgentMessages}
-        tabs={activeRightTabs}
-        activeTabId={activeRightTabId}
-        focusSeq={state.sideChatFocusSeq}
-        activeTabMessages={subagentMessages}
-        activeTabCompactions={subagentCompactions}
-        activeTabContextTokens={subagentContextTokens}
-        activeTabQueuedMessages={subagentQueuedMessages}
-        activeTabLiveStream={subagentLiveStream}
-        loadingSubagentMessages={state.loadingSubagentMessages}
-        liveStreamsByChat={state.liveStreamsByChat}
-        providers={state.providers}
-        draft={subagentDraft}
-        draftImages={subagentDraftImages}
-        onClosePanel={() => harnessActions.setRightPanelOpen(false)}
-        onToggleExpand={() => harnessActions.toggleRightPanelExpanded()}
-        onOpenLauncher={() => harnessActions.openRightPanelLauncher()}
-        onSelectTab={(tabId) => harnessActions.selectRightPanelTab(tabId)}
-        onCloseTab={(tabId) => harnessActions.closeRightPanelTab(tabId)}
-        onCreateSideChat={async (sendSegs, sendImgs) => {
-          const created = await harnessActions.createAndOpenSideChat({
-            sourceChatId: state.activeChatId,
-            sendSegments: sendSegs,
-            sendImages: sendImgs,
-            config: {
-              provider_id: selectedProviderId,
-              model: selectedModel,
-              reasoning: selectedReasoning,
-              project_id: state.activeProjectId,
-            },
-          });
-          return created !== null;
-        }}
-        onOpenSideChat={(sideId) =>
-          void harnessActions.openRightPanelChatTab(sideId, 'side_chat')
-        }
-        onOpenSubagentGraph={() => harnessActions.openSubagentsGraph()}
-        onOpenSubagent={(subId) => void harnessActions.openSubagentSideChat(subId)}
+      <ConnectedRightPanel
+        isRemote={isRemote}
+        onCreateSideChat={handleCreateSideChat}
         onAskBtw={handleAskBtwSelection}
-        onFocusMainChat={() => setFocusTrigger((n) => n + 1)}
-        onDraftChange={(cid, segs) => harnessActions.setComposerDraft(cid, segs)}
-        onAddDraftImages={(cid, imgs) => harnessActions.addComposerImages(cid, imgs)}
-        onRemoveDraftImage={(cid, imgId) => harnessActions.removeComposerImage(cid, imgId)}
-        onRestoreDraftIfEmpty={(cid, segs, imgs) =>
-          harnessActions.restoreComposerDraftIfEmpty(cid, segs, imgs)
-        }
-        onSendMessage={(cid, segs, imgs) => void harnessActions.sendMessage(cid, segs, imgs)}
-        onStopChat={(cid) => void harnessActions.stopGeneration(cid)}
-        onRewindChat={(cid, seq) => harnessActions.rewindToMessage(cid, seq)}
-        onDeleteItem={(cid) => void harnessActions.deleteChat(cid)}
-        onUpdateChatConfig={(cid, patch) =>
-          void harnessActions.updateChatConfig(cid, patch)
-        }
+        onFocusMainChat={handleFocusMainChat}
         onCopy={handleCopy}
         onPreviewImages={handlePreviewHistoryImages}
         onOpenSettings={handleOpenSettings}
-        onError={(msg) => harnessActions.setError(msg)}
       />
 
-      {state.settingsOpen && (
+      {settingsOpen && (
         <SettingsModal
-          providers={state.providers}
-          onClose={handleCloseSettings}
-          onProvidersChanged={handleProvidersChanged}
+          providers={providers}
+          onClose={handleCloseSettingsAction}
+          onProvidersChanged={handleProvidersChangedAction}
+          isRemote={isRemote}
+          onLockRemote={handleLockRemote}
+        />
+      )}
+
+      {showRemoteProjectModal && (
+        <RemoteProjectModal
+          onClose={handleCloseRemoteProjectModal}
+          onSubmitPath={handleSubmitRemoteProjectPath}
         />
       )}
 

@@ -1,0 +1,20 @@
+{
+  "name": "harness2000",
+  "main": "src/index.js",
+  "compatibility_date": "2025-03-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TUNNEL_HUB",
+        "class_name": "TunnelHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TunnelHub"]
+    }
+  ]
+}

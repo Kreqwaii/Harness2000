@@ -363,6 +363,7 @@ pub fn slice_message_blocks_from(mut msg: MessageDto, start_block_idx: usize) ->
                     kept_image_ids.insert(img.id.as_str());
                 }
             }
+            TurnBlock::Wakeup { .. } => {}
         }
     }
 

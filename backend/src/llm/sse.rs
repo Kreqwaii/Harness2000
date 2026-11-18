@@ -22,6 +22,7 @@ pub struct StreamDelta {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
     pub usage: Option<TokenUsage>,
+    pub finish_reason: Option<String>,
 }
 
 /// Byte-buffered SSE frame extractor that preserves multi-byte UTF-8 sequences across chunk boundaries.
@@ -158,6 +159,7 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
     }
 
     result.usage = usage;
+    result.finish_reason = non_empty_str(choice.get("finish_reason"));
 
     Ok(Some(result))
 }
@@ -236,6 +238,7 @@ fn extract_delta_fields(obj: &Value) -> StreamDelta {
         content,
         tool_calls,
         usage: None,
+        finish_reason: None,
     }
 }
 
@@ -364,5 +367,16 @@ mod tests {
                 total_tokens: 4550,
             })
         );
+    }
+
+    #[test]
+    fn finish_reason_extracted_when_present() {
+        let stop_chunk = r#"{"choices":[{"delta":{},"finish_reason":"MALFORMED_FUNCTION_CALL"}]}"#;
+        let delta = parse_openai_chunk(stop_chunk).unwrap().unwrap();
+        assert_eq!(delta.finish_reason.as_deref(), Some("MALFORMED_FUNCTION_CALL"));
+
+        let null_chunk = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let delta2 = parse_openai_chunk(null_chunk).unwrap().unwrap();
+        assert_eq!(delta2.finish_reason, None);
     }
 }
