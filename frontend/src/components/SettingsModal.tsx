@@ -1180,10 +1180,10 @@ export function SettingsModal({
         <div className="settings-system-row">
           <div className="settings-system-row-text">
             <span className="settings-system-row-title">
-              Авто-обновление бэкенда при паузе
+              Auto-update backend on idle
             </span>
             <span className="settings-system-row-desc">
-              Применять собранный бэкенд автоматически, когда все чаты свободны
+              Automatically apply staged backend builds when all chats are idle
             </span>
           </div>
           <label className="settings-system-toggle">

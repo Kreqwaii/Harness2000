@@ -96,8 +96,7 @@ interface ChatItemRowProps {
   chat: ChatSummary;
   isActive: boolean;
   isGenerating: boolean;
-  activityBadgeKind: 'queued' | 'stale' | null;
-  activityBadgeLabel: string | null;
+  isQueued: boolean;
   isEditing: boolean;
   collapsed: boolean;
   nowMs: number;
@@ -116,8 +115,7 @@ const ChatItemRow = memo(function ChatItemRow({
   chat,
   isActive,
   isGenerating,
-  activityBadgeKind,
-  activityBadgeLabel,
+  isQueued,
   isEditing,
   collapsed,
   nowMs,
@@ -188,9 +186,9 @@ const ChatItemRow = memo(function ChatItemRow({
       <div className="chat-item-meta">
         {isGenerating ? (
           <>
-            {activityBadgeKind && activityBadgeLabel && (
-              <span className={`activity-tag ${activityBadgeKind}`}>
-                {activityBadgeLabel}
+            {isQueued && (
+              <span className="activity-tag queued" title="Queued for execution">
+                Queued
               </span>
             )}
             <Loader2
@@ -413,23 +411,6 @@ export const Sidebar = memo(function Sidebar({
   const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
   const backendRestarting = useStoreSelector((s) => s.backendRestarting);
 
-  const hasGeneratingChats = useMemo(
-    () => chats.some((c) => liveChatIds.has(c.id) || c.status === 'generating'),
-    [chats, liveChatIds],
-  );
-  const [activityNowMs, setActivityNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasGeneratingChats) return;
-    setActivityNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setActivityNowMs(Date.now());
-    }, 10_000);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [hasGeneratingChats]);
-
   const showUpdateCard = Boolean(
     backendRestarting ||
       systemUpdateStatus?.restart_pending ||
@@ -438,24 +419,7 @@ export const Sidebar = memo(function Sidebar({
 
   const renderChatRow = (chat: ChatSummary) => {
     const isGenerating = liveChatIds.has(chat.id) || chat.status === 'generating';
-    let activityBadgeKind: 'queued' | 'stale' | null = null;
-    let activityBadgeLabel: string | null = null;
-
-    if (isGenerating) {
-      const activity = agentActivityByChat[chat.id];
-      if (activity?.queued) {
-        activityBadgeKind = 'queued';
-        activityBadgeLabel = 'очередь';
-      } else if (activity) {
-        const silentSecs = Math.floor(
-          Math.max(0, activityNowMs - activity.lastActivityAtMs) / 1000,
-        );
-        if (silentSecs >= 120) {
-          activityBadgeKind = 'stale';
-          activityBadgeLabel = `молчит ${Math.floor(silentSecs / 60)}м`;
-        }
-      }
-    }
+    const isQueued = isGenerating && Boolean(agentActivityByChat[chat.id]?.queued);
 
     return (
       <ChatItemRow
@@ -463,8 +427,7 @@ export const Sidebar = memo(function Sidebar({
         chat={chat}
         isActive={chat.id === activeChatId}
         isGenerating={isGenerating}
-        activityBadgeKind={activityBadgeKind}
-        activityBadgeLabel={activityBadgeLabel}
+        isQueued={isQueued}
         isEditing={!collapsed && editingChatId === chat.id}
         collapsed={collapsed}
         nowMs={nowMs}
@@ -642,13 +605,13 @@ export const Sidebar = memo(function Sidebar({
             {backendRestarting ? (
               <div className="sidebar-update-status">
                 <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                <span>Перезапуск бэкенда…</span>
+                <span>Restarting backend…</span>
               </div>
             ) : systemUpdateStatus?.restart_pending ? (
               <>
                 <div className="sidebar-update-status">
                   <span>
-                    Ждёт паузы ({systemUpdateStatus.active_generating_chats} акт.)
+                    Waiting for idle ({systemUpdateStatus.active_generating_chats} active)
                   </span>
                 </div>
                 <div className="sidebar-update-actions">
@@ -658,7 +621,7 @@ export const Sidebar = memo(function Sidebar({
                     onClick={() => void harnessActions.requestBackendRestart('cancel')}
                     tabIndex={collapsed ? -1 : undefined}
                   >
-                    Отмена
+                    Cancel
                   </button>
                   <button
                     type="button"
@@ -666,7 +629,7 @@ export const Sidebar = memo(function Sidebar({
                     onClick={() => void harnessActions.requestBackendRestart('now')}
                     tabIndex={collapsed ? -1 : undefined}
                   >
-                    Сейчас
+                    Restart Now
                   </button>
                 </div>
               </>
@@ -678,7 +641,7 @@ export const Sidebar = memo(function Sidebar({
                   onClick={() => void harnessActions.requestBackendRestart('when_idle')}
                   tabIndex={collapsed ? -1 : undefined}
                 >
-                  Обновить бэкенд
+                  Update Backend
                 </button>
                 <label className="sidebar-update-check">
                   <input
@@ -689,7 +652,7 @@ export const Sidebar = memo(function Sidebar({
                     }
                     tabIndex={collapsed ? -1 : undefined}
                   />
-                  <span>Авто при паузе</span>
+                  <span>Auto on idle</span>
                 </label>
               </>
             )}

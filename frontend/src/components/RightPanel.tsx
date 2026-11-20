@@ -262,46 +262,18 @@ export const RightPanel = memo(function RightPanel({
   );
 
   const agentActivityByChat = useStoreSelector((s) => s.agentActivityByChat);
-  const hasBusyActivityTargets = runningSubagentCount > 0 || runningSideChatCount > 0;
-  const [activityNowMs, setActivityNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!hasBusyActivityTargets) return;
-    setActivityNowMs(Date.now());
-    const timer = window.setInterval(() => {
-      setActivityNowMs(Date.now());
-    }, 10_000);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [hasBusyActivityTargets]);
-
   const getActivityBadge = (
     chatId: string,
     busy: boolean,
-  ): { kind: 'queued' | 'stale'; label: string; title: string } | null => {
+  ): { kind: 'queued'; label: string; title: string } | null => {
     if (!busy) return null;
     const activity = agentActivityByChat[chatId];
-    if (!activity) return null;
-    if (activity.queued) {
-      return {
-        kind: 'queued',
-        label: 'очередь',
-        title: 'Ожидает очереди на выполнение',
-      };
-    }
-    const silentSecs = Math.floor(
-      Math.max(0, activityNowMs - activity.lastActivityAtMs) / 1000,
-    );
-    if (silentSecs >= 120) {
-      const mins = Math.floor(silentSecs / 60);
-      return {
-        kind: 'stale',
-        label: `молчит ${mins}м`,
-        title: `Нет активности ${mins} мин`,
-      };
-    }
-    return null;
+    if (!activity?.queued) return null;
+    return {
+      kind: 'queued',
+      label: 'Queued',
+      title: 'Queued for execution',
+    };
   };
 
   const filteredSideChats = useMemo(() => {
