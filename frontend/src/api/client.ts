@@ -33,6 +33,9 @@ import type {
   SttStatusResponse,
   SttStopResponse,
   SubagentSwarmResponse,
+  SystemActivityResponse,
+  SystemRestartRequest,
+  SystemUpdateStatus,
   TerminalSummary,
   ToolCallDetailResponse,
   TurnBlock,
@@ -103,6 +106,13 @@ export interface GlobalEventHandlers {
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
+  onSystemUpdateChanged?: (status: SystemUpdateStatus) => void;
+  onAgentActivity?: (ev: {
+    chat_id: string;
+    last_activity_at_ms: number;
+    queued: boolean;
+  }) => void;
+  onConnect?: () => void;
   onDisconnect?: () => void;
 }
 
@@ -373,6 +383,26 @@ function dispatchGlobalEvent(
     case 'wakeup_turn_event': {
       if (!isObjectRecord(parsed)) return;
       handlers.onWakeupTurnEvent?.(parsed as unknown as SseWakeupTurnEventPayload);
+      return;
+    }
+    case 'system_update_changed': {
+      if (!isObjectRecord(parsed) || !isObjectRecord(parsed.status)) return;
+      handlers.onSystemUpdateChanged?.(parsed.status as unknown as SystemUpdateStatus);
+      return;
+    }
+    case 'agent_activity': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.last_activity_at_ms !== 'number'
+      ) {
+        return;
+      }
+      handlers.onAgentActivity?.({
+        chat_id: parsed.chat_id,
+        last_activity_at_ms: parsed.last_activity_at_ms,
+        queued: Boolean(parsed.queued),
+      });
       return;
     }
     default:
@@ -969,6 +999,21 @@ export const api = {
     );
   },
 
+  getSystemUpdateStatus(): Promise<SystemUpdateStatus> {
+    return request<SystemUpdateStatus>('/system/update-status');
+  },
+
+  requestSystemRestart(body: SystemRestartRequest): Promise<SystemUpdateStatus> {
+    return request<SystemUpdateStatus>('/system/restart', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  getSystemActivity(): Promise<SystemActivityResponse> {
+    return request<SystemActivityResponse>('/system/activity');
+  },
+
   async subscribeGlobalEvents(
     handlers: GlobalEventHandlers,
     signal?: AbortSignal,
@@ -1006,6 +1051,7 @@ export const api = {
 
         connected = true;
         backoffMs = 500;
+        handlers.onConnect?.();
         await readSseStream(
           response.body,
           (eventName, rawData) => dispatchGlobalEvent(eventName, rawData, handlers),

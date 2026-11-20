@@ -1277,14 +1277,16 @@ pub async fn generate_title(
     };
 
     let url = build_completions_url(&normalized);
-    let user_msg = if user_prompt.trim().is_empty() && !image_data_urls.is_empty() {
+    let sanitized_prompt = sanitize_title_input(user_prompt);
+    let has_user_text = !sanitize_title_input_inner(user_prompt).is_empty();
+    let user_msg = if !has_user_text && !image_data_urls.is_empty() {
         let preview_limit = image_data_urls.len().min(2);
         LlmMessage::user_with_images(
             "Generate a concise title describing the attached image(s).",
             &image_data_urls[..preview_limit],
         )
     } else {
-        LlmMessage::user(user_prompt)
+        LlmMessage::user(&sanitized_prompt)
     };
     let payload = serde_json::json!({
         "model": model,
@@ -1340,7 +1342,7 @@ pub async fn generate_title(
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let cleaned = sanitize_title(raw_title);
+    let cleaned = sanitize_generated_title(raw_title, user_prompt);
     if cleaned.is_empty() {
         tracing::warn!("Title generation returned empty content");
         None
@@ -1588,6 +1590,207 @@ async fn read_error_snippet(resp: reqwest::Response, limit: usize) -> String {
         "Empty error body".to_string()
     } else {
         text
+    }
+}
+
+fn is_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')
+}
+
+fn has_base64_run(text: &str, min_len: usize) -> bool {
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if is_base64_char(ch) {
+            current += 1;
+            if current >= min_len {
+                return true;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    false
+}
+
+fn contains_data_base64(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("data:") {
+        let after_data = offset + rel + 5;
+        if lower[after_data..].contains(";base64,") {
+            return true;
+        }
+        offset = after_data;
+    }
+    false
+}
+
+fn strip_markdown_data_images(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let Some(rel_start) = input[i..].find("![") else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        let img_start = i + rel_start;
+        let alt_start = img_start + 2;
+
+        let mut matched_end: Option<usize> = None;
+        if let Some(rel_close_bracket) = input[alt_start..].find(']') {
+            let alt = &input[alt_start..alt_start + rel_close_bracket];
+            let after_bracket = alt_start + rel_close_bracket + 1;
+            if !alt.contains('\n')
+                && !alt.contains('\r')
+                && input[after_bracket..].starts_with('(')
+            {
+                let url_start = after_bracket + 1;
+                let after_open = &input[url_start..];
+                let trimmed_url = after_open.trim_start_matches([' ', '\t', '<']);
+                if trimmed_url
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
+                    let candidate_end = after_open
+                        .find(')')
+                        .filter(|&pos| !after_open[..pos].contains('\n') && !after_open[..pos].contains('\r'));
+                    let (url_slice, end_pos) = match candidate_end {
+                        Some(pos) => (&after_open[..pos], url_start + pos + 1),
+                        None => {
+                            let ws_end = after_open
+                                .find(char::is_whitespace)
+                                .unwrap_or(after_open.len());
+                            (&after_open[..ws_end], url_start + ws_end)
+                        }
+                    };
+                    if url_slice.to_ascii_lowercase().contains(";base64,") {
+                        matched_end = Some(end_pos);
+                    }
+                }
+            }
+        }
+
+        if let Some(end_pos) = matched_end {
+            out.push_str(&input[i..img_start]);
+            out.push(' ');
+            i = end_pos;
+        } else {
+            out.push_str(&input[i..alt_start]);
+            i = alt_start;
+        }
+    }
+    out
+}
+
+fn strip_bare_data_uri(token: &str) -> String {
+    let mut current = token.to_string();
+    let mut stripped_any = false;
+
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let Some(data_pos) = lower.find("data:") else {
+            break;
+        };
+        let after_data = &lower[data_pos + 5..];
+        let Some(b64_rel) = after_data.find(";base64,") else {
+            break;
+        };
+        let mime = &after_data[..b64_rel];
+        if mime.is_empty()
+            || !mime.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'/' | b'+' | b'-' | b'.' | b'_' | b';' | b'=')
+            })
+        {
+            break;
+        }
+
+        let payload_start = data_pos + 5 + b64_rel + ";base64,".len();
+        let payload_len = current[payload_start..]
+            .bytes()
+            .take_while(|&b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'%')
+            })
+            .count();
+        let payload_end = payload_start + payload_len;
+
+        current.replace_range(data_pos..payload_end, "");
+        stripped_any = true;
+    }
+
+    if stripped_any
+        && current.chars().all(|c| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | ':'
+            )
+        })
+    {
+        return String::new();
+    }
+
+    current
+}
+
+fn sanitize_title_input_inner(raw: &str) -> String {
+    let without_md_images = strip_markdown_data_images(raw);
+    let mut kept: Vec<String> = Vec::new();
+
+    for token in without_md_images.split_whitespace() {
+        let cleaned = strip_bare_data_uri(token);
+        if cleaned.is_empty() || has_base64_run(&cleaned, 100) {
+            continue;
+        }
+        kept.push(cleaned);
+    }
+
+    kept.join(" ")
+}
+
+/// Strips inline base64 data-URI images, bare data-URI tokens, and long base64-like runs
+/// from user text before sending it to title generation.
+pub fn sanitize_title_input(raw: &str) -> String {
+    let cleaned = sanitize_title_input_inner(raw);
+    if cleaned.is_empty() {
+        "Media request".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Cleans an LLM-generated chat title and falls back to the first 4-5 sanitized words
+/// of the prompt (or `"Media Chat"`) if raw base64 / inline markdown image data leaked into it.
+pub fn sanitize_generated_title(raw_title: &str, fallback_prompt: &str) -> String {
+    let cleaned = sanitize_title(raw_title);
+    let trimmed_raw = raw_title
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .trim_matches(['"', '\'', '`', '“', '”', '«', '»']);
+
+    let leaked = contains_data_base64(raw_title)
+        || contains_data_base64(&cleaned)
+        || cleaned.starts_with("![")
+        || trimmed_raw.starts_with("![")
+        || has_base64_run(&cleaned, 40)
+        || has_base64_run(trimmed_raw, 40);
+
+    if leaked {
+        let fallback_clean = sanitize_title_input_inner(fallback_prompt);
+        let fallback_words: Vec<&str> = fallback_clean.split_whitespace().take(5).collect();
+        if fallback_words.is_empty() {
+            return "Media Chat".to_string();
+        }
+        let fallback_title = sanitize_title(&fallback_words.join(" "));
+        if fallback_title.is_empty() {
+            "Media Chat".to_string()
+        } else {
+            fallback_title
+        }
+    } else {
+        cleaned
     }
 }
 
@@ -3215,5 +3418,67 @@ mod tests {
             }
             other => panic!("expected mixed Parts after partial byte eviction, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sanitize_title_input_strips_markdown_data_uri_images_closed_and_unclosed() {
+        let payload = "ABCD".repeat(30);
+        let closed = format!("Fix this layout ![screen](data:image/png;base64,{payload}) please");
+        assert_eq!(sanitize_title_input(&closed), "Fix this layout please");
+
+        let unclosed = format!("Describe ![cut](data:image/jpeg;base64,{payload}");
+        assert_eq!(sanitize_title_input(&unclosed), "Describe");
+
+        let only_image = format!("![photo](data:image/webp;base64,{payload})");
+        assert_eq!(sanitize_title_input(&only_image), "Media request");
+    }
+
+    #[test]
+    fn sanitize_title_input_strips_bare_data_uri_and_long_base64_tokens() {
+        let payload = "QmFzZTY0".repeat(16); // 128 chars
+        let bare = format!("Check data:image/png;base64,{payload} now");
+        assert_eq!(sanitize_title_input(&bare), "Check now");
+
+        let raw_b64 = format!("Analyze {} error", "XyZ9876543".repeat(12)); // 120 chars
+        assert_eq!(sanitize_title_input(&raw_b64), "Analyze error");
+
+        let normal = "   Explain   Rust   ownership   rules  ";
+        assert_eq!(sanitize_title_input(normal), "Explain Rust ownership rules");
+    }
+
+    #[test]
+    fn sanitize_title_generated_replaces_leaked_base64_or_markdown_image_prefix() {
+        let b64_50 = "AbCdEfGhIj".repeat(5);
+
+        // Case 1: Leaked markdown image with data URI -> uses first 5 words of sanitized prompt
+        let leaked_md = format!("\"![img](data:image/png;base64,{b64_50})\"");
+        let prompt = format!(
+            "Help debug CSS grid alignment issue on mobile ![s](data:image/png;base64,{b64_50})"
+        );
+        assert_eq!(
+            sanitize_generated_title(&leaked_md, &prompt),
+            "Help debug CSS grid alignment"
+        );
+
+        // Case 2: Leaked bare data URI with image-only prompt -> "Media Chat"
+        let leaked_bare = format!("data:image/jpeg;base64,{b64_50}");
+        let empty_after_strip = format!("![pic](data:image/jpeg;base64,{b64_50})");
+        assert_eq!(
+            sanitize_generated_title(&leaked_bare, &empty_after_strip),
+            "Media Chat"
+        );
+
+        // Case 3: Leaked raw base64 token >= 40 chars
+        let leaked_token = format!("Image {b64_50}");
+        assert_eq!(
+            sanitize_generated_title(&leaked_token, "Fix login button color"),
+            "Fix login button color"
+        );
+
+        // Case 4: Clean title passes through with quotes/punctuation trimmed
+        assert_eq!(
+            sanitize_generated_title("\"Rust Async Stream Fix!\"", "some prompt"),
+            "Rust Async Stream Fix"
+        );
     }
 }

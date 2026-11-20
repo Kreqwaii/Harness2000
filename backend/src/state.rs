@@ -1,15 +1,15 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use tokio::{
-    sync::{broadcast, oneshot, watch},
+    sync::{broadcast, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore},
     task::AbortHandle,
 };
 
@@ -18,8 +18,8 @@ use crate::{
     error::AppError,
     mcp::McpManager,
     models::{
-        append_turn_text_block, GlobalEvent, LiveTurnSnapshot, MessageImageDto, StageName,
-        StageTiming, TurnBlock,
+        append_turn_text_block, AgentActivityEntry, GlobalEvent, LiveTurnSnapshot, MessageImageDto,
+        StageName, StageTiming, SystemUpdateStatus, TurnBlock,
     },
     snapshots::SnapshotManager,
     tools::{
@@ -35,6 +35,22 @@ const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
 const HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 const HTTP_POOL_IDLE_TIMEOUT_SECS: u64 = 90;
 const GLOBAL_EVENTS_CAPACITY: usize = 16384;
+
+/// Default maximum number of concurrently executing subagents before queueing.
+pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 8;
+const MIN_CONCURRENT_SUBAGENTS: usize = 1;
+const MAX_CONCURRENT_SUBAGENTS: usize = 64;
+const MAX_CONCURRENT_SUBAGENTS_ENV: &str = "HARNESS_MAX_CONCURRENT_SUBAGENTS";
+
+/// Process exit code signaling the supervisor launcher to swap staged binary and restart.
+pub const GRACEFUL_RESTART_EXIT_CODE: i32 = 42;
+const STAGED_EXE_FILENAME: &str = "harness2000_staged.exe";
+const STAGED_EXE_ENV: &str = "HARNESS_STAGED_EXE";
+
+const AGENT_ACTIVITY_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
+const LIVE_MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+const LIVE_MODELS_FETCH_TIMEOUT: Duration = Duration::from_millis(2500);
+const RESTART_NOTIFY_DELAY: Duration = Duration::from_millis(150);
 
 /// Result delivered to a caller awaiting a synchronous `Spawn_Subagent` or `Send_Agent_Message` reply.
 #[derive(Debug, Clone)]
@@ -94,9 +110,34 @@ pub struct ScheduledTimerEntry {
     pub chat_id: String,
     pub turn_seq: i64,
     pub delay_secs: u64,
+    pub fires_at: Instant,
     pub reason: String,
     pub cancel_tx: watch::Sender<bool>,
 }
+
+/// Public snapshot of an active scheduled wakeup timer for a chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledTimerInfo {
+    pub id: String,
+    pub remaining_secs: u64,
+    pub delay_secs: u64,
+    pub reason: Option<String>,
+}
+
+struct TurnActivity {
+    last_activity_instant: Instant,
+    last_activity_at_ms: i64,
+    last_broadcast_instant: Option<Instant>,
+}
+
+struct QueuedSubagentEntry {
+    id: u64,
+    cancel_tx: watch::Sender<bool>,
+    queued_since: Instant,
+    queued_at_ms: i64,
+}
+
+type UpdateStatusKey = (bool, Option<u64>, bool, bool, usize);
 
 /// Per-turn communication tracking for deduplicating sync/async replies and firing completion waiters.
 #[derive(Default)]
@@ -264,6 +305,18 @@ pub struct AppState {
     pub scheduled_timers: Arc<Mutex<HashMap<String, ScheduledTimerEntry>>>,
     pub manually_stopped_chats: Arc<Mutex<HashSet<String>>>,
     pub idle_task_wakeup_streaks: Arc<Mutex<HashMap<String, usize>>>,
+    pub task_waiting_chats: Arc<Mutex<HashMap<String, String>>>,
+    turn_activity: Arc<Mutex<HashMap<String, TurnActivity>>>,
+    pub chat_consecutive_failures: Arc<Mutex<HashMap<String, (u32, String)>>>,
+    pub subagent_semaphore: Arc<Semaphore>,
+    queued_subagents: Arc<Mutex<HashMap<String, QueuedSubagentEntry>>>,
+    queued_subagent_seq: Arc<AtomicU64>,
+    provider_live_models: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
+    pub restart_notify: Arc<Notify>,
+    restart_requested_exit: Arc<AtomicBool>,
+    restart_pending: Arc<AtomicBool>,
+    auto_restart_when_idle: Arc<AtomicBool>,
+    last_update_status_key: Arc<Mutex<Option<UpdateStatusKey>>>,
     pub active_turn_comms: Arc<Mutex<HashMap<String, TurnCommState>>>,
     pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
     pub snapshots: SnapshotManager,
@@ -287,6 +340,7 @@ pub struct ActiveTurnEntry {
 pub struct TurnPermit {
     chat_id: String,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnEntry>>>,
+    state: AppState,
     hard_rx: watch::Receiver<bool>,
     steer_rx: watch::Receiver<bool>,
     llm_rx: watch::Receiver<bool>,
@@ -355,6 +409,8 @@ impl AppState {
         let mcp = McpManager::new(db.clone(), http.clone());
         let remote = Arc::new(crate::remote::RemoteManager::disabled());
 
+        let max_concurrent_subagents = resolve_max_concurrent_subagents();
+
         let state = Self {
             db,
             http,
@@ -369,6 +425,18 @@ impl AppState {
             scheduled_timers: Arc::new(Mutex::new(HashMap::new())),
             manually_stopped_chats: Arc::new(Mutex::new(HashSet::new())),
             idle_task_wakeup_streaks: Arc::new(Mutex::new(HashMap::new())),
+            task_waiting_chats: Arc::new(Mutex::new(HashMap::new())),
+            turn_activity: Arc::new(Mutex::new(HashMap::new())),
+            chat_consecutive_failures: Arc::new(Mutex::new(HashMap::new())),
+            subagent_semaphore: Arc::new(Semaphore::new(max_concurrent_subagents)),
+            queued_subagents: Arc::new(Mutex::new(HashMap::new())),
+            queued_subagent_seq: Arc::new(AtomicU64::new(1)),
+            provider_live_models: Arc::new(Mutex::new(HashMap::new())),
+            restart_notify: Arc::new(Notify::new()),
+            restart_requested_exit: Arc::new(AtomicBool::new(false)),
+            restart_pending: Arc::new(AtomicBool::new(false)),
+            auto_restart_when_idle: Arc::new(AtomicBool::new(false)),
+            last_update_status_key: Arc::new(Mutex::new(None)),
             active_turn_comms: Arc::new(Mutex::new(HashMap::new())),
             agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
@@ -563,6 +631,8 @@ impl AppState {
 
         let global_event = build_global_turn_event(chat_id, run_id, seq, is_wakeup, event_name, data);
         let _ = self.events_tx.send(global_event);
+        drop(guard);
+        self.touch_turn_activity(chat_id);
         seq
     }
 
@@ -786,6 +856,7 @@ impl AppState {
     ) -> String {
         let timer_id = format!("tmr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let fires_at = Instant::now() + Duration::from_secs(delay_secs);
 
         {
             let mut guard = self
@@ -799,6 +870,7 @@ impl AppState {
                     chat_id: chat_id.to_string(),
                     turn_seq,
                     delay_secs,
+                    fires_at,
                     reason,
                     cancel_tx,
                 },
@@ -847,16 +919,83 @@ impl AppState {
         guard.values().filter(|e| e.chat_id == chat_id).count()
     }
 
-    /// Drops any queued wakeup items and cancels active scheduled timers for `chat_id` (e.g. when stopped or deleted).
-    pub fn clear_pending_wakeups(&self, chat_id: &str) {
-        {
-            let mut guard = self
-                .pending_wakeups
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(chat_id);
+    /// Lists active scheduled wakeup timers for `chat_id`, sorted by remaining seconds.
+    pub fn list_scheduled_wakeups(&self, chat_id: &str) -> Vec<ScheduledTimerInfo> {
+        let now = Instant::now();
+        let guard = self
+            .scheduled_timers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut timers: Vec<ScheduledTimerInfo> = guard
+            .values()
+            .filter(|entry| entry.chat_id == chat_id)
+            .map(|entry| {
+                let reason = if entry.reason.trim().is_empty() {
+                    None
+                } else {
+                    Some(entry.reason.clone())
+                };
+                ScheduledTimerInfo {
+                    id: entry.id.clone(),
+                    remaining_secs: entry.fires_at.saturating_duration_since(now).as_secs(),
+                    delay_secs: entry.delay_secs,
+                    reason,
+                }
+            })
+            .collect();
+        timers.sort_by(|a, b| a.remaining_secs.cmp(&b.remaining_secs).then_with(|| a.id.cmp(&b.id)));
+        timers
+    }
+
+    /// Cancels a scheduled wakeup timer for `chat_id` matching exact `timer_id` or a unique prefix.
+    pub fn cancel_scheduled_wakeup(&self, chat_id: &str, timer_id: &str) -> bool {
+        let needle = timer_id.trim();
+        if needle.is_empty() {
+            return false;
         }
 
+        let removed = {
+            let mut timers = self
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let exact_key = timers
+                .get(needle)
+                .filter(|entry| entry.chat_id == chat_id)
+                .map(|_| needle.to_string());
+
+            let target_key = exact_key.or_else(|| {
+                let mut matches: Vec<String> = timers
+                    .iter()
+                    .filter(|(id, entry)| {
+                        entry.chat_id == chat_id
+                            && (id.starts_with(needle)
+                                || id
+                                    .strip_prefix("tmr-")
+                                    .is_some_and(|hex| hex.starts_with(needle)))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if matches.len() == 1 {
+                    matches.pop()
+                } else {
+                    None
+                }
+            });
+
+            target_key.and_then(|key| timers.remove(&key))
+        };
+
+        if let Some(entry) = removed {
+            let _ = entry.cancel_tx.send(true);
+            return true;
+        }
+        false
+    }
+
+    /// Cancels all active scheduled wakeup timers for `chat_id` and returns the count cancelled.
+    pub fn cancel_all_scheduled_wakeups(&self, chat_id: &str) -> usize {
         let cancelled = {
             let mut timers = self
                 .scheduled_timers
@@ -876,9 +1015,54 @@ impl AppState {
             removed
         };
 
+        let count = cancelled.len();
         for entry in cancelled {
             let _ = entry.cancel_tx.send(true);
         }
+        count
+    }
+
+    /// Drops any queued wakeup items, clears task wait state, cancels queued subagent slots,
+    /// and cancels active scheduled timers for `chat_id` (e.g. when stopped or deleted).
+    pub fn clear_pending_wakeups(&self, chat_id: &str) {
+        {
+            let mut guard = self
+                .pending_wakeups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(chat_id);
+        }
+
+        self.clear_task_waiting(chat_id);
+        self.cancel_queued_subagent(chat_id);
+        let _ = self.cancel_all_scheduled_wakeups(chat_id);
+    }
+
+    /// Marks `chat_id` as intentionally waiting on external work so task-verification auto-wakeup stays paused.
+    pub fn set_task_waiting(&self, chat_id: &str, reason: String) {
+        let mut guard = self
+            .task_waiting_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(chat_id.to_string(), reason);
+    }
+
+    /// Clears task wait state for `chat_id`, returning true if it was previously set.
+    pub fn clear_task_waiting(&self, chat_id: &str) -> bool {
+        let mut guard = self
+            .task_waiting_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id).is_some()
+    }
+
+    /// Returns the active task wait reason for `chat_id`, if any.
+    pub fn task_waiting_reason(&self, chat_id: &str) -> Option<String> {
+        let guard = self
+            .task_waiting_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(chat_id).cloned()
     }
 
     /// Marks `chat_id` as manually stopped so post-turn task verification does not auto-wake it until resumed.
@@ -933,10 +1117,12 @@ impl AppState {
         }
     }
 
-    /// Cleans up in-memory manual-stop and task-wakeup tracking for a deleted chat.
+    /// Cleans up in-memory manual-stop, task-wakeup, wait, and failure tracking for a deleted chat.
     pub fn cleanup_chat_task_runtime(&self, chat_id: &str) {
         self.clear_chat_manually_stopped(chat_id);
         self.reset_task_wakeup_streak(chat_id);
+        self.clear_task_waiting(chat_id);
+        self.clear_chat_turn_failure(chat_id);
     }
 
     /// Returns true if `chat_id` already has an active timer, `wake_on_exit` terminal, or running async subagent that will wake it.
@@ -1251,44 +1437,51 @@ impl AppState {
 
     /// Registers an active turn for `chat_id`, returning `Conflict` if one is already running.
     pub fn try_begin_turn(&self, chat_id: &str) -> Result<TurnPermit, AppError> {
-        let mut guard = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let permit = {
+            let mut guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if guard.contains_key(chat_id) {
-            return Err(AppError::Conflict(format!(
-                "Chat {chat_id} is already generating a response"
-            )));
-        }
+            if guard.contains_key(chat_id) {
+                return Err(AppError::Conflict(format!(
+                    "Chat {chat_id} is already generating a response"
+                )));
+            }
 
-        let (hard_tx, hard_rx) = watch::channel(false);
-        let (steer_tx, steer_rx) = watch::channel(false);
-        let (llm_tx, llm_rx) = watch::channel(false);
-        guard.insert(
-            chat_id.to_string(),
-            ActiveTurnEntry {
-                hard_cancel_tx: hard_tx,
-                steer_interrupt_tx: steer_tx,
-                llm_cancel_tx: llm_tx,
-                waiters: VecDeque::new(),
-            },
-        );
+            let (hard_tx, hard_rx) = watch::channel(false);
+            let (steer_tx, steer_rx) = watch::channel(false);
+            let (llm_tx, llm_rx) = watch::channel(false);
+            guard.insert(
+                chat_id.to_string(),
+                ActiveTurnEntry {
+                    hard_cancel_tx: hard_tx,
+                    steer_interrupt_tx: steer_tx,
+                    llm_cancel_tx: llm_tx,
+                    waiters: VecDeque::new(),
+                },
+            );
 
-        Ok(TurnPermit {
-            chat_id: chat_id.to_string(),
-            active_turns: Arc::clone(&self.active_turns),
-            hard_rx,
-            steer_rx,
-            llm_rx,
-        })
+            TurnPermit {
+                chat_id: chat_id.to_string(),
+                active_turns: Arc::clone(&self.active_turns),
+                state: self.clone(),
+                hard_rx,
+                steer_rx,
+                llm_rx,
+            }
+        };
+
+        self.clear_turn_activity(chat_id);
+        self.touch_turn_activity(chat_id);
+        Ok(permit)
     }
 
     /// Acquires a turn permit for a user message: starts immediately if idle, or triggers a smart steer
     /// interrupt on the active turn (aborting LLM stream and subagent waits while letting active tools finish)
     /// and awaits direct FIFO permit handoff.
     pub async fn acquire_turn_with_steer(&self, chat_id: &str) -> Result<(TurnPermit, bool), AppError> {
-        let waiter_rx = {
+        let maybe_immediate = {
             let mut guard = self
                 .active_turns
                 .lock()
@@ -1299,7 +1492,7 @@ impl AppState {
                 let _ = entry.llm_cancel_tx.send(true);
                 let (tx, rx) = oneshot::channel();
                 entry.waiters.push_back(tx);
-                rx
+                Err(rx)
             } else {
                 let (hard_tx, hard_rx) = watch::channel(false);
                 let (steer_tx, steer_rx) = watch::channel(false);
@@ -1313,17 +1506,24 @@ impl AppState {
                         waiters: VecDeque::new(),
                     },
                 );
-                return Ok((
-                    TurnPermit {
-                        chat_id: chat_id.to_string(),
-                        active_turns: Arc::clone(&self.active_turns),
-                        hard_rx,
-                        steer_rx,
-                        llm_rx,
-                    },
-                    false,
-                ));
+                Ok(TurnPermit {
+                    chat_id: chat_id.to_string(),
+                    active_turns: Arc::clone(&self.active_turns),
+                    state: self.clone(),
+                    hard_rx,
+                    steer_rx,
+                    llm_rx,
+                })
             }
+        };
+
+        let waiter_rx = match maybe_immediate {
+            Ok(permit) => {
+                self.clear_turn_activity(chat_id);
+                self.touch_turn_activity(chat_id);
+                return Ok((permit, false));
+            }
+            Err(rx) => rx,
         };
 
         let permit = waiter_rx.await.map_err(|_| {
@@ -1332,23 +1532,583 @@ impl AppState {
         Ok((permit, true))
     }
 
-    /// Signals hard cancellation for an active turn on `chat_id` and drops queued steer handoffs.
+    /// Signals hard cancellation for an active turn or queued subagent on `chat_id` and drops queued steer handoffs.
     pub fn stop_turn(&self, chat_id: &str) -> bool {
         self.choices.cancel_chat(chat_id);
+        let cancelled_queued = self.cancel_queued_subagent(chat_id);
 
+        let stopped_active = {
+            let mut guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            if let Some(entry) = guard.get_mut(chat_id) {
+                let _ = entry.hard_cancel_tx.send(true);
+                let _ = entry.steer_interrupt_tx.send(true);
+                let _ = entry.llm_cancel_tx.send(true);
+                entry.waiters.clear();
+                true
+            } else {
+                false
+            }
+        };
+
+        stopped_active || cancelled_queued
+    }
+
+    /// Updates last activity timestamps for `chat_id` and emits a throttled `AgentActivity` SSE event (every ~5s or on first touch).
+    pub fn touch_turn_activity(&self, chat_id: &str) {
+        let now = Instant::now();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let should_broadcast = {
+            let mut guard = self
+                .turn_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = guard
+                .entry(chat_id.to_string())
+                .or_insert(TurnActivity {
+                    last_activity_instant: now,
+                    last_activity_at_ms: now_ms,
+                    last_broadcast_instant: None,
+                });
+            entry.last_activity_instant = now;
+            entry.last_activity_at_ms = now_ms;
+
+            let emit = entry
+                .last_broadcast_instant
+                .is_none_or(|prev| now.duration_since(prev) >= AGENT_ACTIVITY_BROADCAST_INTERVAL);
+            if emit {
+                entry.last_broadcast_instant = Some(now);
+            }
+            emit
+        };
+
+        if should_broadcast {
+            self.broadcast_event(GlobalEvent::AgentActivity {
+                chat_id: chat_id.to_string(),
+                last_activity_at_ms: now_ms,
+                queued: false,
+            });
+        }
+    }
+
+    /// Clears tracked turn activity for `chat_id` when its generation finishes.
+    pub fn clear_turn_activity(&self, chat_id: &str) {
         let mut guard = self
-            .active_turns
+            .turn_activity
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
 
-        if let Some(entry) = guard.get_mut(chat_id) {
-            let _ = entry.hard_cancel_tx.send(true);
-            let _ = entry.steer_interrupt_tx.send(true);
-            let _ = entry.llm_cancel_tx.send(true);
-            entry.waiters.clear();
+    /// Returns how many seconds have elapsed since the last recorded activity on `chat_id`.
+    pub fn turn_silent_secs(&self, chat_id: &str) -> Option<u64> {
+        let guard = self
+            .turn_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(chat_id)
+            .map(|entry| entry.last_activity_instant.elapsed().as_secs())
+    }
+
+    /// Lists activity/silence entries for all currently active and queued generating chats.
+    pub fn list_generating_activity(&self) -> Vec<AgentActivityEntry> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let active_ids: Vec<String> = {
+            let guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().cloned().collect()
+        };
+        let active_set: HashSet<String> = active_ids.iter().cloned().collect();
+
+        let active_timings: HashMap<String, (u64, i64)> = {
+            let guard = self
+                .turn_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active_ids
+                .iter()
+                .filter_map(|id| {
+                    guard.get(id).map(|entry| {
+                        (
+                            id.clone(),
+                            (
+                                entry.last_activity_instant.elapsed().as_secs(),
+                                entry.last_activity_at_ms,
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        };
+
+        let queued_entries: Vec<(String, u64, i64)> = {
+            let guard = self
+                .queued_subagents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .filter(|(id, _)| !active_set.contains(*id))
+                .map(|(id, entry)| {
+                    (
+                        id.clone(),
+                        entry.queued_since.elapsed().as_secs(),
+                        entry.queued_at_ms,
+                    )
+                })
+                .collect()
+        };
+
+        let mut entries = Vec::with_capacity(active_ids.len() + queued_entries.len());
+        for chat_id in active_ids {
+            let (silent_secs, last_activity_at_ms) = active_timings
+                .get(&chat_id)
+                .copied()
+                .unwrap_or((0, now_ms));
+            entries.push(AgentActivityEntry {
+                chat_id,
+                silent_secs,
+                last_activity_at_ms,
+                queued: false,
+            });
+        }
+        for (chat_id, silent_secs, last_activity_at_ms) in queued_entries {
+            entries.push(AgentActivityEntry {
+                chat_id,
+                silent_secs,
+                last_activity_at_ms,
+                queued: true,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            a.queued
+                .cmp(&b.queued)
+                .then_with(|| b.silent_secs.cmp(&a.silent_secs))
+                .then_with(|| a.chat_id.cmp(&b.chat_id))
+        });
+        entries
+    }
+
+    /// Increments and returns the consecutive turn failure count for `chat_id`, saving the latest error.
+    pub fn record_chat_turn_failure(&self, chat_id: &str, error: &str) -> u32 {
+        let mut guard = self
+            .chat_consecutive_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .entry(chat_id.to_string())
+            .or_insert_with(|| (0, String::new()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = error.to_string();
+        entry.0
+    }
+
+    /// Clears the consecutive turn failure counter for `chat_id` after a successful turn or reset.
+    pub fn clear_chat_turn_failure(&self, chat_id: &str) {
+        let mut guard = self
+            .chat_consecutive_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
+
+    /// Returns the consecutive failure count and last error message for `chat_id`, if any.
+    pub fn chat_consecutive_failures(&self, chat_id: &str) -> Option<(u32, String)> {
+        let guard = self
+            .chat_consecutive_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(chat_id).cloned()
+    }
+
+    /// Acquires a concurrency slot from `subagent_semaphore`, registering `chat_id` in the queue
+    /// while waiting so `stop_turn` / `cancel_queued_subagent` can cancel it immediately.
+    pub async fn acquire_subagent_slot(&self, chat_id: &str) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = self.subagent_semaphore.clone().try_acquire_owned() {
+            return Some(permit);
+        }
+
+        let entry_id = self.queued_subagent_seq.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+
+        let previous = {
+            let mut guard = self
+                .queued_subagents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(
+                chat_id.to_string(),
+                QueuedSubagentEntry {
+                    id: entry_id,
+                    cancel_tx,
+                    queued_since: now,
+                    queued_at_ms: now_ms,
+                },
+            )
+        };
+        if let Some(prev) = previous {
+            let _ = prev.cancel_tx.send(true);
+        }
+
+        self.broadcast_event(GlobalEvent::AgentActivity {
+            chat_id: chat_id.to_string(),
+            last_activity_at_ms: now_ms,
+            queued: true,
+        });
+
+        struct QueuedSlotCleanup {
+            state: AppState,
+            chat_id: String,
+            entry_id: u64,
+            armed: bool,
+        }
+
+        impl Drop for QueuedSlotCleanup {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let removed = self.state.remove_queued_subagent_if_id(&self.chat_id, self.entry_id);
+                if removed {
+                    self.state.broadcast_event(GlobalEvent::AgentActivity {
+                        chat_id: self.chat_id.clone(),
+                        last_activity_at_ms: chrono::Utc::now().timestamp_millis(),
+                        queued: false,
+                    });
+                    let _ = self.state.maybe_trigger_pending_restart();
+                }
+            }
+        }
+
+        let mut cleanup = QueuedSlotCleanup {
+            state: self.clone(),
+            chat_id: chat_id.to_string(),
+            entry_id,
+            armed: true,
+        };
+
+        let permit = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => None,
+            acquired = self.subagent_semaphore.clone().acquire_owned() => acquired.ok(),
+        };
+
+        cleanup.armed = false;
+        let removed = self.remove_queued_subagent_if_id(chat_id, entry_id);
+        if removed {
+            self.broadcast_event(GlobalEvent::AgentActivity {
+                chat_id: chat_id.to_string(),
+                last_activity_at_ms: chrono::Utc::now().timestamp_millis(),
+                queued: false,
+            });
+        }
+        if permit.is_none() {
+            let _ = self.maybe_trigger_pending_restart();
+        }
+
+        permit
+    }
+
+    fn remove_queued_subagent_if_id(&self, chat_id: &str, entry_id: u64) -> bool {
+        let mut guard = self
+            .queued_subagents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.get(chat_id).is_some_and(|e| e.id == entry_id) {
+            guard.remove(chat_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels a subagent waiting in the concurrency queue, waking its `acquire_subagent_slot` call with `None`.
+    pub fn cancel_queued_subagent(&self, chat_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .queued_subagents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(chat_id)
+        };
+
+        if let Some(entry) = removed {
+            let _ = entry.cancel_tx.send(true);
+            self.broadcast_event(GlobalEvent::AgentActivity {
+                chat_id: chat_id.to_string(),
+                last_activity_at_ms: chrono::Utc::now().timestamp_millis(),
+                queued: false,
+            });
+            let _ = self.maybe_trigger_pending_restart();
             return true;
         }
         false
+    }
+
+    /// Returns true if `chat_id` is currently waiting for a subagent concurrency slot.
+    pub fn is_subagent_queued(&self, chat_id: &str) -> bool {
+        let guard = self
+            .queued_subagents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains_key(chat_id)
+    }
+
+    /// Fetches and caches live model IDs from a provider endpoint (60s TTL, 2.5s timeout).
+    /// Returns stale cache or `None` on network errors or timeout without failing the caller.
+    pub async fn get_live_provider_models(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        api_key: &str,
+    ) -> Option<Vec<String>> {
+        let cached = {
+            let guard = self
+                .provider_live_models
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(provider_id).cloned()
+        };
+
+        if let Some((fetched_at, models)) = &cached {
+            if fetched_at.elapsed() < LIVE_MODELS_CACHE_TTL {
+                return Some(models.clone());
+            }
+        }
+
+        match tokio::time::timeout(
+            LIVE_MODELS_FETCH_TIMEOUT,
+            crate::llm::client::fetch_models(&self.http, base_url, api_key),
+        )
+        .await
+        {
+            Ok(Ok(models)) => {
+                let mut guard = self
+                    .provider_live_models
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.insert(provider_id.to_string(), (Instant::now(), models.clone()));
+                Some(models)
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    provider_id,
+                    error = %err,
+                    "Live provider model refresh failed; falling back to cache"
+                );
+                cached.map(|(_, models)| models)
+            }
+            Err(_) => {
+                tracing::debug!(
+                    provider_id,
+                    timeout_ms = LIVE_MODELS_FETCH_TIMEOUT.as_millis() as u64,
+                    "Live provider model refresh timed out; falling back to cache"
+                );
+                cached.map(|(_, models)| models)
+            }
+        }
+    }
+
+    /// Returns true when graceful shutdown was triggered for a launcher-managed restart (exit code 42).
+    pub fn should_exit_for_restart(&self) -> bool {
+        self.restart_requested_exit.load(Ordering::SeqCst)
+    }
+
+    /// Counts distinct chats currently generating or queued in the subagent concurrency pool.
+    pub fn active_generating_count(&self) -> usize {
+        let active_ids: HashSet<String> = {
+            let guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().cloned().collect()
+        };
+        let queued_extra = {
+            let guard = self
+                .queued_subagents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().filter(|id| !active_ids.contains(*id)).count()
+        };
+        active_ids.len() + queued_extra
+    }
+
+    fn compute_update_status_with_key(&self) -> (SystemUpdateStatus, UpdateStatusKey) {
+        let (staged_available, staged_mtime_secs, staged_modified_at) =
+            resolve_staged_exe_path().map_or((false, None, None), |p| file_modified_info(&p));
+        let (_, _, running_modified_at) = std::env::current_exe()
+            .ok()
+            .map_or((false, None, None), |p| file_modified_info(&p));
+        let active_generating_chats = self.active_generating_count();
+        let restart_pending = self.restart_pending.load(Ordering::SeqCst);
+        let auto_restart_when_idle = self.auto_restart_when_idle.load(Ordering::SeqCst);
+
+        let status = SystemUpdateStatus {
+            staged_available,
+            staged_modified_at,
+            running_modified_at,
+            active_generating_chats,
+            restart_pending,
+            auto_restart_when_idle,
+        };
+        let key = (
+            staged_available,
+            staged_mtime_secs,
+            restart_pending,
+            auto_restart_when_idle,
+            active_generating_chats,
+        );
+        (status, key)
+    }
+
+    fn record_status_key_and_broadcast(&self, status: &SystemUpdateStatus, key: UpdateStatusKey) {
+        {
+            let mut guard = self
+                .last_update_status_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(key);
+        }
+        self.broadcast_event(GlobalEvent::SystemUpdateChanged {
+            status: status.clone(),
+        });
+    }
+
+    /// Returns the current staged-binary and graceful-restart status snapshot.
+    pub fn system_update_status(&self) -> SystemUpdateStatus {
+        self.compute_update_status_with_key().0
+    }
+
+    /// Polls staged-binary status, broadcasts `SystemUpdateChanged` when state changes,
+    /// and triggers a pending/auto restart if all chats are idle.
+    pub fn poll_and_broadcast_update_status(&self) -> SystemUpdateStatus {
+        let (status, key) = self.compute_update_status_with_key();
+        let changed = {
+            let mut guard = self
+                .last_update_status_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_ref() != Some(&key) {
+                *guard = Some(key);
+                true
+            } else {
+                false
+            }
+        };
+
+        if changed {
+            self.broadcast_event(GlobalEvent::SystemUpdateChanged {
+                status: status.clone(),
+            });
+        }
+        let _ = self.maybe_trigger_pending_restart();
+        status
+    }
+
+    /// Applies a restart control mode (`"now"`, `"when_idle"`, or `"cancel"`) and broadcasts the updated status.
+    pub fn request_restart(&self, mode: &str) -> SystemUpdateStatus {
+        match mode {
+            "now" => {
+                self.restart_pending.store(true, Ordering::SeqCst);
+                let (status, key) = self.compute_update_status_with_key();
+                self.record_status_key_and_broadcast(&status, key);
+
+                if !self.restart_requested_exit.swap(true, Ordering::SeqCst) {
+                    let notify = Arc::clone(&self.restart_notify);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            tokio::time::sleep(RESTART_NOTIFY_DELAY).await;
+                            notify.notify_one();
+                        });
+                    } else {
+                        notify.notify_one();
+                    }
+                }
+                status
+            }
+            "when_idle" => {
+                self.restart_pending.store(true, Ordering::SeqCst);
+                let (status, key) = self.compute_update_status_with_key();
+                self.record_status_key_and_broadcast(&status, key);
+
+                if status.active_generating_chats == 0 {
+                    self.schedule_delayed_idle_restart_check();
+                }
+                status
+            }
+            "cancel" => {
+                self.restart_pending.store(false, Ordering::SeqCst);
+                let (status, key) = self.compute_update_status_with_key();
+                self.record_status_key_and_broadcast(&status, key);
+                status
+            }
+            _ => self.system_update_status(),
+        }
+    }
+
+    /// Updates the `auto_restart_when_idle` flag, broadcasts the updated status, and schedules a restart if already idle with a staged binary.
+    pub fn set_auto_restart_when_idle(&self, enabled: bool) -> SystemUpdateStatus {
+        self.auto_restart_when_idle.store(enabled, Ordering::SeqCst);
+        let (status, key) = self.compute_update_status_with_key();
+        self.record_status_key_and_broadcast(&status, key);
+
+        if enabled && status.staged_available && status.active_generating_chats == 0 {
+            self.schedule_delayed_idle_restart_check();
+        }
+        status
+    }
+
+    fn schedule_delayed_idle_restart_check(&self) {
+        let state = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(RESTART_NOTIFY_DELAY).await;
+                let _ = state.maybe_trigger_pending_restart();
+            });
+        } else {
+            let _ = self.maybe_trigger_pending_restart();
+        }
+    }
+
+    /// Triggers graceful restart exit (code 42) when no chats are generating/queued and either
+    /// `restart_pending` is set or `auto_restart_when_idle` is enabled with a staged binary present.
+    pub fn maybe_trigger_pending_restart(&self) -> bool {
+        let pending = self.restart_pending.load(Ordering::SeqCst);
+        let auto_when_idle = self.auto_restart_when_idle.load(Ordering::SeqCst);
+        if !pending && !auto_when_idle {
+            return false;
+        }
+        if self.active_generating_count() > 0 {
+            return false;
+        }
+        if !pending {
+            let staged_available =
+                resolve_staged_exe_path().is_some_and(|path| file_modified_info(&path).0);
+            if !staged_available {
+                return false;
+            }
+        }
+
+        if !self.restart_requested_exit.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                pending,
+                auto_when_idle,
+                "[System] All generating chats idle; triggering graceful restart"
+            );
+            self.restart_notify.notify_one();
+        }
+        true
     }
 
     /// Returns true when a generation turn is currently active for `chat_id`.
@@ -1570,39 +2330,93 @@ impl TurnPermit {
 
 impl Drop for TurnPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .active_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = guard.get_mut(&self.chat_id) else {
-            return;
+        let handed_off = {
+            let mut guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.get_mut(&self.chat_id) else {
+                return;
+            };
+
+            let mut sent = false;
+            while let Some(waiter_tx) = entry.waiters.pop_front() {
+                if waiter_tx.is_closed() {
+                    continue;
+                }
+                let has_more_waiters = entry.waiters.iter().any(|w| !w.is_closed());
+                let (hard_tx, hard_rx) = watch::channel(false);
+                let (steer_tx, steer_rx) = watch::channel(has_more_waiters);
+                let (llm_tx, llm_rx) = watch::channel(has_more_waiters);
+                entry.hard_cancel_tx = hard_tx;
+                entry.steer_interrupt_tx = steer_tx;
+                entry.llm_cancel_tx = llm_tx;
+                let next_permit = TurnPermit {
+                    chat_id: self.chat_id.clone(),
+                    active_turns: Arc::clone(&self.active_turns),
+                    state: self.state.clone(),
+                    hard_rx,
+                    steer_rx,
+                    llm_rx,
+                };
+                if waiter_tx.send(next_permit).is_ok() {
+                    sent = true;
+                    break;
+                }
+            }
+
+            if !sent {
+                guard.remove(&self.chat_id);
+            }
+            sent
         };
 
-        while let Some(waiter_tx) = entry.waiters.pop_front() {
-            if waiter_tx.is_closed() {
-                continue;
-            }
-            let has_more_waiters = entry.waiters.iter().any(|w| !w.is_closed());
-            let (hard_tx, hard_rx) = watch::channel(false);
-            let (steer_tx, steer_rx) = watch::channel(has_more_waiters);
-            let (llm_tx, llm_rx) = watch::channel(has_more_waiters);
-            entry.hard_cancel_tx = hard_tx;
-            entry.steer_interrupt_tx = steer_tx;
-            entry.llm_cancel_tx = llm_tx;
-            let next_permit = TurnPermit {
-                chat_id: self.chat_id.clone(),
-                active_turns: Arc::clone(&self.active_turns),
-                hard_rx,
-                steer_rx,
-                llm_rx,
-            };
-            if waiter_tx.send(next_permit).is_ok() {
-                return;
-            }
+        if handed_off {
+            self.state.clear_turn_activity(&self.chat_id);
+            self.state.touch_turn_activity(&self.chat_id);
+        } else {
+            self.state.clear_turn_activity(&self.chat_id);
+            let _ = self.state.maybe_trigger_pending_restart();
         }
-
-        guard.remove(&self.chat_id);
     }
+}
+
+fn resolve_max_concurrent_subagents() -> usize {
+    std::env::var(MAX_CONCURRENT_SUBAGENTS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|val| val.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS))
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+}
+
+fn resolve_staged_exe_path() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var(STAGED_EXE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    let current = std::env::current_exe().ok()?;
+    let parent = current.parent()?;
+    Some(parent.join(STAGED_EXE_FILENAME))
+}
+
+fn file_modified_info(path: &Path) -> (bool, Option<u64>, Option<String>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (false, None, None);
+    };
+    if !meta.is_file() {
+        return (false, None, None);
+    }
+    let modified = meta.modified().ok();
+    let unix_secs = modified
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let rfc3339 = modified.map(|t| {
+        let dt: chrono::DateTime<chrono::Utc> = t.into();
+        dt.to_rfc3339()
+    });
+    (true, unix_secs, rfc3339)
 }
 
 #[cfg(test)]
@@ -1997,5 +2811,155 @@ mod tests {
         assert!(state
             .update_subscriber_watch(&sub_id, HashSet::new())
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn task_waiting_and_failure_tracker_lifecycle() {
+        let state = test_state().await;
+
+        assert_eq!(state.task_waiting_reason("chat-1"), None);
+        state.set_task_waiting("chat-1", "Waiting on subagent".to_string());
+        assert_eq!(
+            state.task_waiting_reason("chat-1").as_deref(),
+            Some("Waiting on subagent")
+        );
+
+        state.clear_pending_wakeups("chat-1");
+        assert_eq!(state.task_waiting_reason("chat-1"), None);
+        assert!(!state.clear_task_waiting("chat-1"));
+
+        assert_eq!(state.chat_consecutive_failures("chat-1"), None);
+        assert_eq!(state.record_chat_turn_failure("chat-1", "timeout"), 1);
+        assert_eq!(state.record_chat_turn_failure("chat-1", "429"), 2);
+        assert_eq!(
+            state.chat_consecutive_failures("chat-1"),
+            Some((2, "429".to_string()))
+        );
+        state.clear_chat_turn_failure("chat-1");
+        assert_eq!(state.chat_consecutive_failures("chat-1"), None);
+    }
+
+    #[tokio::test]
+    async fn scheduled_wakeup_list_and_cancel_by_exact_or_prefix() {
+        let state = test_state().await;
+        let t1 = state.schedule_wakeup("chat-1", 1, 120, "check build".to_string());
+        let t2 = state.schedule_wakeup("chat-1", 2, 300, "".to_string());
+        let t3 = state.schedule_wakeup("chat-2", 1, 60, "other chat".to_string());
+
+        let list = state.list_scheduled_wakeups("chat-1");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, t1);
+        assert_eq!(list[0].delay_secs, 120);
+        assert_eq!(list[0].reason.as_deref(), Some("check build"));
+        assert_eq!(list[1].id, t2);
+        assert_eq!(list[1].reason, None);
+
+        // Cannot cancel another chat's timer.
+        assert!(!state.cancel_scheduled_wakeup("chat-1", &t3));
+        // Cancel by short hex prefix (without tmr-).
+        let short_hex = t1.strip_prefix("tmr-").expect("tmr prefix");
+        assert!(state.cancel_scheduled_wakeup("chat-1", short_hex));
+        assert_eq!(state.list_scheduled_wakeups("chat-1").len(), 1);
+
+        // Cancel remaining timers on chat-1.
+        assert_eq!(state.cancel_all_scheduled_wakeups("chat-1"), 1);
+        assert!(state.list_scheduled_wakeups("chat-1").is_empty());
+        assert_eq!(state.list_scheduled_wakeups("chat-2").len(), 1);
+        assert_eq!(state.cancel_all_scheduled_wakeups("chat-2"), 1);
+    }
+
+    #[tokio::test]
+    async fn turn_activity_throttles_broadcasts_and_clears_on_permit_drop() {
+        let state = test_state().await;
+        let mut rx = state.events_tx.subscribe();
+
+        let permit = state.try_begin_turn("chat-act").expect("begin turn");
+        assert!(state.turn_silent_secs("chat-act").is_some());
+
+        // First touch on try_begin_turn emits one AgentActivity event.
+        let first = rx.try_recv().expect("initial agent_activity event");
+        assert!(matches!(
+            first,
+            GlobalEvent::AgentActivity {
+                ref chat_id,
+                queued: false,
+                ..
+            } if chat_id == "chat-act"
+        ));
+
+        // Immediate repeat touches within 5s should NOT spam SSE.
+        state.touch_turn_activity("chat-act");
+        state.touch_turn_activity("chat-act");
+        assert!(rx.try_recv().is_err());
+
+        let generating = state.list_generating_activity();
+        assert_eq!(generating.len(), 1);
+        assert_eq!(generating[0].chat_id, "chat-act");
+        assert!(!generating[0].queued);
+
+        drop(permit);
+        assert!(state.turn_silent_secs("chat-act").is_none());
+        assert!(state.list_generating_activity().is_empty());
+    }
+
+    #[tokio::test]
+    async fn subagent_slot_queues_and_cancels_cleanly() {
+        let state = test_state().await;
+        // Saturate all semaphore permits.
+        let mut held = Vec::new();
+        while let Ok(p) = state.subagent_semaphore.clone().try_acquire_owned() {
+            held.push(p);
+        }
+
+        let waiter_state = state.clone();
+        let handle = tokio::spawn(async move {
+            waiter_state.acquire_subagent_slot("sub-q1").await
+        });
+
+        // Wait briefly until registered in queue.
+        for _ in 0..40 {
+            if state.is_subagent_queued("sub-q1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.is_subagent_queued("sub-q1"));
+        assert_eq!(state.active_generating_count(), 1);
+        let activity = state.list_generating_activity();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].chat_id, "sub-q1");
+        assert!(activity[0].queued);
+
+        // stop_turn cancels queued subagent immediately.
+        assert!(state.stop_turn("sub-q1"));
+        let res = handle.await.expect("join waiter");
+        assert!(res.is_none());
+        assert!(!state.is_subagent_queued("sub-q1"));
+        assert_eq!(state.active_generating_count(), 0);
+
+        drop(held);
+        let slot = state.acquire_subagent_slot("sub-q2").await;
+        assert!(slot.is_some());
+        assert!(!state.is_subagent_queued("sub-q2"));
+    }
+
+    #[tokio::test]
+    async fn pending_restart_triggers_only_after_last_turn_finishes() {
+        let state = test_state().await;
+        let permit = state.try_begin_turn("chat-busy").expect("begin turn");
+
+        let status = state.request_restart("when_idle");
+        assert!(status.restart_pending);
+        assert_eq!(status.active_generating_chats, 1);
+        assert!(!state.should_exit_for_restart());
+
+        let notified = state.restart_notify.notified();
+        tokio::pin!(notified);
+
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("restart_notify should fire when last turn drops");
+        assert!(state.should_exit_for_restart());
     }
 }

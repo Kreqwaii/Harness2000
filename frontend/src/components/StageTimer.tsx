@@ -5,6 +5,7 @@ import type { LiveStreamState, StageName, StageTiming, TurnTimings } from '../ty
 export interface StageTimerProps {
   live?: LiveStreamState;
   timings?: TurnTimings | null;
+  lastActivityAtMs?: number;
 }
 
 type VisibleStageName = Exclude<StageName, 'building_prompt' | 'sending_request'>;
@@ -68,7 +69,11 @@ function aggregateVisibleStages(
   }));
 }
 
-export const StageTimer = memo(function StageTimer({ live, timings }: StageTimerProps) {
+export const StageTimer = memo(function StageTimer({
+  live,
+  timings,
+  lastActivityAtMs,
+}: StageTimerProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const isLiveRunning = Boolean(live && live.activeStage !== null);
 
@@ -138,6 +143,13 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
       ? Math.max(0, nowMs - live.stageStartedAtMs)
       : 0;
     const totalElapsedMs = Math.max(0, nowMs - live.totalStartedAtMs);
+    const effectiveLastActivityMs = lastActivityAtMs ?? live.stageStartedAtMs;
+    const silentSecs =
+      live.activeStage !== null
+        ? Math.floor(Math.max(0, nowMs - effectiveLastActivityMs) / 1000)
+        : 0;
+    const showSilent = silentSecs >= 60;
+    const silentMins = Math.floor(silentSecs / 60);
 
     return (
       <div className="timings-bar timings-bar-live" aria-live="polite">
@@ -158,6 +170,15 @@ export const StageTimer = memo(function StageTimer({ live, timings }: StageTimer
                 {formatSeconds(activeElapsedMs)}
               </span>
             </span>
+          </span>
+        )}
+        {showSilent && (
+          <span
+            className={`timings-silent${silentSecs >= 120 ? ' timings-silent-warn' : ''}`}
+            title={`Нет активности ${silentMins} мин`}
+          >
+            <span className="timings-sep" aria-hidden="true">·</span>
+            <span>молчит {silentMins}м</span>
           </span>
         )}
       </div>

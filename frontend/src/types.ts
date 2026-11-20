@@ -480,3 +480,28 @@ export interface SttStopResponse {
 export interface SttCancelResponse {
   cancelled: boolean;
 }
+
+export interface SystemUpdateStatus {
+  staged_available: boolean;
+  staged_modified_at: string | null;
+  running_modified_at: string | null;
+  active_generating_chats: number;
+  restart_pending: boolean;
+  auto_restart_when_idle: boolean;
+}
+
+export interface SystemRestartRequest {
+  mode?: 'when_idle' | 'now' | 'cancel';
+  auto_restart_when_idle?: boolean;
+}
+
+export interface AgentActivityEntry {
+  chat_id: string;
+  silent_secs: number;
+  last_activity_at_ms: number;
+  queued: boolean;
+}
+
+export interface SystemActivityResponse {
+  generating: AgentActivityEntry[];
+}

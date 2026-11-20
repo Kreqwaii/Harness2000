@@ -1047,6 +1047,179 @@ button:disabled {
   color: var(--border-strong);
 }
 
+.timings-silent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.timings-silent-warn {
+  color: var(--amber);
+}
+
+/* ============================================================================
+ * Agent Activity Tags, Sidebar Update Card & System Settings Row
+ * ============================================================================ */
+
+.activity-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
+}
+
+.activity-tag.queued {
+  color: var(--text-secondary);
+  background: rgba(192, 202, 245, 0.07);
+  border-color: rgba(192, 202, 245, 0.14);
+}
+
+.activity-tag.stale {
+  color: var(--amber);
+  background: var(--warning-soft);
+  border-color: rgba(224, 175, 104, 0.28);
+}
+
+.sidebar-update-card {
+  margin: 6px 8px 2px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.sidebar-update-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-update-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: center;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.sidebar-update-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-bright);
+}
+
+.sidebar-update-btn-primary {
+  background: var(--accent-soft);
+  border-color: rgba(122, 162, 247, 0.32);
+  color: var(--accent);
+}
+
+.sidebar-update-btn-primary:hover {
+  background: rgba(122, 162, 247, 0.22);
+  color: var(--text-bright);
+}
+
+.sidebar-update-btn-full {
+  width: 100%;
+  flex: none;
+}
+
+.sidebar-update-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.sidebar-update-check:hover {
+  color: var(--text-secondary);
+}
+
+.sidebar-update-check input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.settings-system-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 18px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(15, 16, 23, 0.35);
+  flex-shrink: 0;
+}
+
+.settings-system-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-system-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-system-row-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.settings-system-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.settings-system-toggle input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 /* ============================================================================
  * Markdown Body
  * ============================================================================ */

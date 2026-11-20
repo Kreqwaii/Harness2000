@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -11,6 +11,293 @@ use crate::{
 };
 
 const MAX_VIEW_IMAGE_BYTES: u64 = MAX_VIEW_MEDIA_RAW_BYTES;
+const VIDEO_TARGET_BUDGET_BYTES: f64 = 13_500_000.0;
+const VIDEO_CACHE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+const VIDEO_CACHE_MAX_FILES: usize = 30;
+const FFPROBE_TIMEOUT_SECS: u64 = 15;
+const FFMPEG_TIMEOUT_SECS: u64 = 120;
+const FALLBACK_DURATION_SECS: f64 = 120.0;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn is_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mov"))
+        .unwrap_or(false)
+}
+
+fn target_audio_kbps(duration_secs: f64) -> u32 {
+    if duration_secs.is_finite() && duration_secs > 600.0 {
+        48
+    } else {
+        64
+    }
+}
+
+fn compute_target_video_kbps(duration_secs: f64) -> (u32, u32) {
+    let safe_duration = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs
+    } else {
+        FALLBACK_DURATION_SECS
+    };
+    let target_bits = VIDEO_TARGET_BUDGET_BYTES * 8.0;
+    let audio_kbps = target_audio_kbps(safe_duration) as f64;
+    let video_kbps = ((target_bits / safe_duration) / 1000.0 - audio_kbps)
+        .clamp(120.0, 2400.0)
+        .round() as u32;
+    let max_width = if video_kbps < 350 {
+        640
+    } else if video_kbps < 900 {
+        854
+    } else {
+        1280
+    };
+    (video_kbps, max_width)
+}
+
+fn video_cache_key(canonical_path: &str, file_size: u64, modified_unix_secs: u64) -> String {
+    const FNV_OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const FNV_PRIME: u128 = 0x0000000001000000000000000000013B;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u128;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    feed(canonical_path.as_bytes());
+    feed(&[0xFF]);
+    feed(&file_size.to_le_bytes());
+    feed(&modified_unix_secs.to_le_bytes());
+
+    format!("{hash:032x}")
+}
+
+fn metadata_modified_unix_secs(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn cleanup_video_cache(cache_dir: &Path) {
+    let mut entries = match tokio::fs::read_dir(cache_dir).await {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let age_secs = now
+            .duration_since(modified)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if age_secs > VIDEO_CACHE_MAX_AGE_SECS {
+            let _ = tokio::fs::remove_file(&path).await;
+        } else {
+            kept.push((path, modified));
+        }
+    }
+
+    if kept.len() > VIDEO_CACHE_MAX_FILES {
+        kept.sort_by_key(|(_, modified)| *modified);
+        let to_remove = kept.len() - VIDEO_CACHE_MAX_FILES;
+        for (path, _) in kept.into_iter().take(to_remove) {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+async fn probe_video_duration_secs(src_display_path: &str) -> f64 {
+    let mut cmd = tokio::process::Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        src_display_path,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(FFPROBE_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return FALLBACK_DURATION_SECS,
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    match text.trim().parse::<f64>() {
+        Ok(secs) if secs.is_finite() && secs > 0.0 => secs,
+        _ => FALLBACK_DURATION_SECS,
+    }
+}
+
+async fn compress_video_for_view_media(
+    src_path: &Path,
+    src_display_path: &str,
+    src_meta: &std::fs::Metadata,
+) -> Result<PathBuf, String> {
+    let cache_dir = std::env::temp_dir().join("h2k_media_cache");
+    tokio::fs::create_dir_all(&cache_dir)
+        .await
+        .map_err(|e| format!("failed to create media cache dir: {e}"))?;
+
+    cleanup_video_cache(&cache_dir).await;
+
+    let canonical_str = tokio::fs::canonicalize(src_path)
+        .await
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| src_display_path.to_string());
+    let modified_secs = metadata_modified_unix_secs(src_meta);
+    let key = video_cache_key(&canonical_str, src_meta.len(), modified_secs);
+
+    let final_path = cache_dir.join(format!("{key}.mp4"));
+    if let Ok(cached_meta) = tokio::fs::metadata(&final_path).await {
+        if cached_meta.is_file()
+            && cached_meta.len() > 0
+            && cached_meta.len() <= MAX_VIEW_IMAGE_BYTES
+            && estimate_data_url_bytes("video/mp4", cached_meta.len() as usize)
+                <= MAX_ACTIVE_MEDIA_BYTES
+        {
+            return Ok(final_path);
+        }
+    }
+
+    let duration_secs = probe_video_duration_secs(src_display_path).await;
+    let (video_kbps, max_width) = compute_target_video_kbps(duration_secs);
+    let audio_kbps = target_audio_kbps(duration_secs);
+
+    let tmp_path = cache_dir.join(format!("{key}.tmp.mp4"));
+    let tmp_display = strip_verbatim_prefix(&tmp_path);
+
+    let vf_arg = format!("scale='min({max_width},iw)':-2");
+    let bv_arg = format!("{video_kbps}k");
+    let bufsize_arg = format!("{}k", video_kbps.saturating_mul(2));
+    let ba_arg = format!("{audio_kbps}k");
+
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-i",
+        src_display_path,
+        "-vf",
+        &vf_arg,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-b:v",
+        &bv_arg,
+        "-maxrate",
+        &bv_arg,
+        "-bufsize",
+        &bufsize_arg,
+        "-c:a",
+        "aac",
+        "-b:a",
+        &ba_arg,
+        "-movflags",
+        "+faststart",
+        &tmp_display,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(FFMPEG_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("failed to run ffmpeg: {e}"));
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("ffmpeg timed out after {FFMPEG_TIMEOUT_SECS}s"));
+        }
+    };
+
+    if !output.status.success() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("unknown ffmpeg error")
+            .trim();
+        return Err(format!(
+            "ffmpeg exited with status {}: {tail}",
+            output.status
+        ));
+    }
+
+    let tmp_meta = match tokio::fs::metadata(&tmp_path).await {
+        Ok(m) if m.is_file() && m.len() > 0 => m,
+        Ok(_) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err("ffmpeg produced an empty output file".to_string());
+        }
+        Err(e) => {
+            return Err(format!("failed to inspect compressed output: {e}"));
+        }
+    };
+
+    if tmp_meta.len() > MAX_VIEW_IMAGE_BYTES
+        || estimate_data_url_bytes("video/mp4", tmp_meta.len() as usize) > MAX_ACTIVE_MEDIA_BYTES
+    {
+        let out_mib = (tmp_meta.len() as f64) / (1024.0 * 1024.0);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!(
+            "compressed output is still too large ({out_mib:.2} MiB)"
+        ));
+    }
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        if let Err(e2) = tokio::fs::rename(&tmp_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!(
+                "failed to finalize cached video ({e}; retry: {e2})"
+            ));
+        }
+    }
+
+    Ok(final_path)
+}
 
 fn format_view_media_size_error(display_path: &str, byte_len: u64) -> String {
     let size_mib = (byte_len as f64) / (1024.0 * 1024.0);
@@ -84,11 +371,31 @@ pub async fn exec_view_media(
     if meta.len() == 0 {
         return Err(format!("Cannot view '{display_path}': media file is empty"));
     }
-    if meta.len() > MAX_VIEW_IMAGE_BYTES {
-        return Err(format_view_media_size_error(&display_path, meta.len()));
+    let original_size = meta.len();
+    let is_video_ext = is_video_extension(&resolved);
+    let mut compressed_from_bytes: Option<u64> = None;
+    let mut read_path = resolved.clone();
+
+    if original_size > MAX_VIEW_IMAGE_BYTES {
+        if is_video_ext {
+            match compress_video_for_view_media(&resolved, &display_path, &meta).await {
+                Ok(cached_path) => {
+                    read_path = cached_path;
+                    compressed_from_bytes = Some(original_size);
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "{} Auto-compression failed: {reason}",
+                        format_view_media_size_error(&display_path, original_size)
+                    ));
+                }
+            }
+        } else {
+            return Err(format_view_media_size_error(&display_path, original_size));
+        }
     }
 
-    let bytes = tokio::fs::read(&resolved)
+    let mut bytes = tokio::fs::read(&read_path)
         .await
         .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
     if bytes.is_empty() {
@@ -101,16 +408,63 @@ pub async fn exec_view_media(
         ));
     }
 
-    let info = detect_media_format(&bytes, &resolved).ok_or_else(|| {
+    let mut info = detect_media_format(&bytes, &read_path).ok_or_else(|| {
         format!(
             "Unsupported media format for '{display_path}': supported formats are PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, and MOV"
         )
     })?;
 
-    let byte_len = bytes.len();
-    if estimate_data_url_bytes(info.mime_type, byte_len) > MAX_ACTIVE_MEDIA_BYTES {
-        return Err(format_view_media_size_error(&display_path, byte_len as u64));
+    if estimate_data_url_bytes(info.mime_type, bytes.len()) > MAX_ACTIVE_MEDIA_BYTES {
+        if is_video_ext && compressed_from_bytes.is_none() {
+            match compress_video_for_view_media(&resolved, &display_path, &meta).await {
+                Ok(cached_path) => {
+                    let compressed_bytes = tokio::fs::read(&cached_path)
+                        .await
+                        .map_err(|e| format!("Failed to read compressed '{display_path}': {e}"))?;
+                    if compressed_bytes.is_empty() {
+                        return Err(format!(
+                            "{} Auto-compression failed: compressed output is empty",
+                            format_view_media_size_error(&display_path, original_size)
+                        ));
+                    }
+                    let compressed_info =
+                        detect_media_format(&compressed_bytes, &cached_path).ok_or_else(|| {
+                            format!(
+                                "{} Auto-compression failed: unsupported compressed output format",
+                                format_view_media_size_error(&display_path, original_size)
+                            )
+                        })?;
+                    if (compressed_bytes.len() as u64) > MAX_VIEW_IMAGE_BYTES
+                        || estimate_data_url_bytes(
+                            compressed_info.mime_type,
+                            compressed_bytes.len(),
+                        ) > MAX_ACTIVE_MEDIA_BYTES
+                    {
+                        return Err(format!(
+                            "{} Auto-compression failed: compressed output still exceeds inline limit",
+                            format_view_media_size_error(&display_path, original_size)
+                        ));
+                    }
+                    bytes = compressed_bytes;
+                    info = compressed_info;
+                    compressed_from_bytes = Some(original_size);
+                }
+                Err(reason) => {
+                    return Err(format!(
+                        "{} Auto-compression failed: {reason}",
+                        format_view_media_size_error(&display_path, original_size)
+                    ));
+                }
+            }
+        } else {
+            return Err(format_view_media_size_error(
+                &display_path,
+                bytes.len() as u64,
+            ));
+        }
     }
+
+    let byte_len = bytes.len();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let data_url = format!("data:{};base64,{b64}", info.mime_type);
 
@@ -152,8 +506,16 @@ pub async fn exec_view_media(
             info.mime_type
         )
     } else {
+        let compression_note = match compressed_from_bytes {
+            Some(orig_bytes) => {
+                let orig_mib = (orig_bytes as f64) / (1024.0 * 1024.0);
+                let comp_mib = (byte_len as f64) / (1024.0 * 1024.0);
+                format!(" [Auto-compressed from {orig_mib:.1} MiB to {comp_mib:.1} MiB via ffmpeg]")
+            }
+            None => String::new(),
+        };
         format!(
-            "Loaded media: {display_path} ({}, {byte_len} bytes). Media content is attached below.",
+            "Loaded media: {display_path} ({}, {byte_len} bytes).{compression_note} Media content is attached below.",
             info.mime_type
         )
     };
@@ -739,5 +1101,57 @@ mod tests {
                 .unwrap_err();
         assert!(edge_err.contains("18 MiB raw"));
         assert!(edge_err.contains("24 MiB base64"));
+    }
+
+    #[test]
+    fn compute_target_video_kbps_scales_bitrate_and_resolution_by_duration() {
+        // Short clip (10s): clamps to max 2400 kbps, 720p (1280)
+        assert_eq!(compute_target_video_kbps(10.0), (2400, 1280));
+
+        // 100s clip: (13_500_000 * 8 / 100) / 1000 - 64 = 1080 - 64 = 1016 kbps >= 900 -> 1280
+        assert_eq!(compute_target_video_kbps(100.0), (1016, 1280));
+
+        // 200s clip: (108_000_000 / 200) / 1000 - 64 = 540 - 64 = 476 kbps (350..900) -> 854
+        assert_eq!(compute_target_video_kbps(200.0), (476, 854));
+
+        // 400s clip: (108_000_000 / 400) / 1000 - 64 = 270 - 64 = 206 kbps < 350 -> 640
+        assert_eq!(compute_target_video_kbps(400.0), (206, 640));
+
+        // Very long clip (>600s, audio=48 kbps): clamps to min 120 kbps, 640
+        assert_eq!(compute_target_video_kbps(3600.0), (120, 640));
+        assert_eq!(target_audio_kbps(600.0), 64);
+        assert_eq!(target_audio_kbps(601.0), 48);
+
+        // Invalid/zero/NaN duration falls back to 120s: (108_000_000 / 120) / 1000 - 64 = 836 -> 854
+        assert_eq!(compute_target_video_kbps(0.0), (836, 854));
+        assert_eq!(compute_target_video_kbps(-5.0), (836, 854));
+        assert_eq!(compute_target_video_kbps(f64::NAN), (836, 854));
+    }
+
+    #[test]
+    fn is_video_extension_detects_supported_video_extensions_case_insensitively() {
+        assert!(is_video_extension(Path::new("clip.mp4")));
+        assert!(is_video_extension(Path::new("CLIP.MP4")));
+        assert!(is_video_extension(Path::new("recording.webm")));
+        assert!(is_video_extension(Path::new("capture.MOV")));
+        assert!(!is_video_extension(Path::new("photo.png")));
+        assert!(!is_video_extension(Path::new("audio.m4a")));
+        assert!(!is_video_extension(Path::new("doc.pdf")));
+        assert!(!is_video_extension(Path::new("noext")));
+    }
+
+    #[test]
+    fn video_cache_key_is_deterministic_and_sensitive_to_inputs() {
+        let k1 = video_cache_key(r"C:\videos\demo.mp4", 25_000_000, 1_700_000_000);
+        let k2 = video_cache_key(r"C:\videos\demo.mp4", 25_000_000, 1_700_000_000);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 32);
+
+        let diff_path = video_cache_key(r"C:\videos\demo2.mp4", 25_000_000, 1_700_000_000);
+        let diff_size = video_cache_key(r"C:\videos\demo.mp4", 25_000_001, 1_700_000_000);
+        let diff_mtime = video_cache_key(r"C:\videos\demo.mp4", 25_000_000, 1_700_000_001);
+        assert_ne!(k1, diff_path);
+        assert_ne!(k1, diff_size);
+        assert_ne!(k1, diff_mtime);
     }
 }

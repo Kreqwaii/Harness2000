@@ -61,6 +61,106 @@ const STOPPED_TOOL_RESULT: &str = "[Stopped by user]";
 const INTERRUPTED_TOOL_RESULT: &str = "[Interrupted by incoming user message]";
 const ENDED_AFTER_TOOLS_FALLBACK: &str = "[Turn ended after tool execution]";
 const STREAM_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1000);
+const LOOP_GUARD_WARN_THRESHOLD: usize = 5;
+const LOOP_GUARD_STOP_THRESHOLD: usize = 8;
+const LOOP_GUARD_WINDOW_ITERS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopGuardDecision {
+    Allow,
+    Warn { count: usize },
+    Stop { count: usize },
+}
+
+#[derive(Debug, Default)]
+struct ToolLoopGuard {
+    iter_index: usize,
+    consecutive_tool_sig_counts: HashMap<String, usize>,
+    last_seen_iter: HashMap<String, usize>,
+}
+
+impl ToolLoopGuard {
+    fn is_exempt(tool_name: &str, arguments: &str) -> bool {
+        match tool_name {
+            "Schedule_Wakeup" | "Manage_Tasks" | "List_Agents" | "Read_Agent_Chat" => true,
+            "Manage_Terminal" => serde_json::from_str::<serde_json::Value>(arguments)
+                .ok()
+                .and_then(|v| {
+                    v.get("action")
+                        .and_then(|a| a.as_str())
+                        .map(|a| matches!(a, "read" | "list"))
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn canonical_signature(tool_name: &str, arguments: &str) -> String {
+        format!("{tool_name}:{}", arguments.trim())
+    }
+
+    fn evaluate_batch(&mut self, calls: &[RawToolCall]) -> Vec<LoopGuardDecision> {
+        self.iter_index = self.iter_index.saturating_add(1);
+        let current_iter = self.iter_index;
+
+        let mut decisions = Vec::with_capacity(calls.len());
+        for call in calls {
+            if Self::is_exempt(&call.name, &call.arguments) {
+                decisions.push(LoopGuardDecision::Allow);
+                continue;
+            }
+            let sig = Self::canonical_signature(&call.name, &call.arguments);
+            let count = {
+                let entry = self
+                    .consecutive_tool_sig_counts
+                    .entry(sig.clone())
+                    .or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            self.last_seen_iter.insert(sig, current_iter);
+
+            let decision = if count >= LOOP_GUARD_STOP_THRESHOLD {
+                LoopGuardDecision::Stop { count }
+            } else if count >= LOOP_GUARD_WARN_THRESHOLD {
+                LoopGuardDecision::Warn { count }
+            } else {
+                LoopGuardDecision::Allow
+            };
+            decisions.push(decision);
+        }
+
+        // Drop signatures absent from the last 2 iterations so single-call loops and A<->B ping-pong are both caught.
+        self.last_seen_iter
+            .retain(|_, &mut seen_at| current_iter.saturating_sub(seen_at) < LOOP_GUARD_WINDOW_ITERS);
+        self.consecutive_tool_sig_counts
+            .retain(|sig, _| self.last_seen_iter.contains_key(sig));
+
+        decisions
+    }
+}
+
+fn format_loop_guard_warning(tool_name: &str, count: usize) -> String {
+    format!(
+        "\n\n[LOOP GUARD WARNING] You have called {tool_name} with identical arguments {count} times in a row. Stop repeating it and change approach or report what is blocking you."
+    )
+}
+
+fn format_loop_guard_stop(tool_name: &str, count: usize) -> String {
+    format!(
+        "[LOOP GUARD STOPPED] Aborted repeated identical tool call ({tool_name}) after {count} consecutive identical invocations. Stop repeating the same call, change approach, or explain the blocker to the user."
+    )
+}
+
+async fn is_deleted_chat_failure(state: &AppState, chat_id: &str, error: &str) -> bool {
+    if error.to_ascii_lowercase().contains("not found") && error.contains(chat_id) {
+        return true;
+    }
+    matches!(
+        db::chats::get_chat(&state.db, chat_id).await,
+        Err(AppError::NotFound(_))
+    )
+}
 
 #[derive(Serialize)]
 struct StageEventPayload<'a> {
@@ -379,6 +479,8 @@ pub async fn send_message(
 
     let (permit, was_steered_handoff) = state.acquire_turn_with_steer(&chat_id).await?;
     state.clear_chat_manually_stopped(&chat_id);
+    state.clear_task_waiting(&chat_id);
+    state.clear_chat_turn_failure(&chat_id);
     state.reset_task_wakeup_streak(&chat_id);
     if was_steered_handoff {
         state.ensure_turn_comm(&chat_id);
@@ -850,12 +952,14 @@ async fn run_manual_compaction_stream(
 /// Runs an autonomous turn when a background terminal finishes with `wake_on_exit = true`.
 pub async fn handle_terminal_wakeup(state: AppState, notice: TerminalExitNotice) {
     let chat_id = notice.chat_id.clone();
+    state.clear_task_waiting(&chat_id);
     handle_wakeup_batch(state, chat_id, vec![WakeupNotice::Terminal(notice)]).await;
 }
 
 /// Runs an autonomous turn when a scheduled background timer (`Schedule_Wakeup`) fires.
 pub fn handle_timer_wakeup(state: AppState, notice: ScheduledWakeupNotice) {
     let chat_id = notice.chat_id.clone();
+    state.clear_task_waiting(&chat_id);
     tokio::spawn(handle_wakeup_batch(
         state,
         chat_id,
@@ -866,6 +970,7 @@ pub fn handle_timer_wakeup(state: AppState, notice: ScheduledWakeupNotice) {
 /// Delivers an incoming inter-agent message (`Spawn_Subagent` task or `Send_Agent_Message`), waking the recipient if idle.
 pub fn deliver_agent_wakeup(state: AppState, notice: AgentInboxNotice) {
     let chat_id = notice.recipient_chat_id.clone();
+    state.clear_task_waiting(&chat_id);
     tokio::spawn(handle_wakeup_batch(
         state,
         chat_id,
@@ -882,6 +987,12 @@ pub fn handle_wakeup_batch(
     Box::pin(async move {
         if notices.is_empty() {
             return;
+        }
+        if notices
+            .iter()
+            .any(|item| !matches!(item, WakeupNotice::TaskVerification(_)))
+        {
+            state.clear_task_waiting(&chat_id);
         }
 
         let permit = loop {
@@ -906,7 +1017,15 @@ pub fn handle_wakeup_batch(
             }
         };
 
-        if state.is_chat_manually_stopped(&chat_id) {
+        if notices
+            .iter()
+            .any(|item| !matches!(item, WakeupNotice::TaskVerification(_)))
+        {
+            state.clear_task_waiting(&chat_id);
+        }
+
+        if state.is_chat_manually_stopped(&chat_id) || state.task_waiting_reason(&chat_id).is_some()
+        {
             notices.retain(|item| !matches!(item, WakeupNotice::TaskVerification(_)));
         }
         if notices
@@ -2208,7 +2327,14 @@ async fn run_turn_stream(
     )
     .await;
 
-    if matches!(outcome, TurnRunResult::Failed { .. }) {
+    let deleted_chat_failure = match &outcome {
+        TurnRunResult::Failed { error, .. } => {
+            is_deleted_chat_failure(&state, &chat_id, error).await
+        }
+        TurnRunResult::Completed { .. } => false,
+    };
+
+    if matches!(outcome, TurnRunResult::Failed { .. }) && !deleted_chat_failure {
         state
             .snapshots
             .finalize_or_refresh_turn_snapshot(&chat_id, current_turn_seq)
@@ -2229,6 +2355,34 @@ async fn run_turn_stream(
         && chat.auto_delete_on_finish
         && chat.parent_chat_id.is_some()
         && !chat.is_side_chat;
+
+    match &outcome {
+        TurnRunResult::Completed { stopped: false, .. } => {
+            state.clear_chat_turn_failure(&chat_id);
+        }
+        TurnRunResult::Failed { error, .. }
+            if !deleted_chat_failure
+                && !should_auto_delete
+                && !permit.is_hard_stopped()
+                && !state.is_chat_manually_stopped(&chat_id) =>
+        {
+            state.record_chat_turn_failure(&chat_id, error);
+        }
+        _ => {}
+    }
+
+    if deleted_chat_failure {
+        let _ = state.take_turn_comm(&chat_id);
+        state.clear_chat_turn_failure(&chat_id);
+        sink.finish_and_emit("done", &json!({ "stopped": true }))
+            .await;
+        drop(permit);
+        tracing::info!(
+            chat_id = %chat_id,
+            "Silently exiting turn after chat/subagent was deleted"
+        );
+        return;
+    }
 
     if should_auto_delete {
         let comm = state.take_turn_comm(&chat_id);
@@ -2504,7 +2658,7 @@ async fn run_turn_stream(
         {
             if (chat.is_root_chat() || chat.is_side_chat)
                 && !state.is_chat_manually_stopped(&chat_id)
-                && !state.has_pending_autonomous_wake_sources(&chat_id)
+                && state.task_waiting_reason(&chat_id).is_none()
             {
                 if let Ok(incomplete) =
                     db::tasks::list_incomplete_chat_tasks(&state.db, &chat_id).await
@@ -2615,6 +2769,8 @@ async fn load_swarm_prompt_inputs(
     let configured_providers = db::providers::list_providers(&state.db)
         .await
         .unwrap_or_default();
+    let configured_providers =
+        crate::tools::enrich_providers_with_live_models(state, configured_providers).await;
     let since_1h = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
     let external_chats: Vec<ChatSummary> = list_recent_or_generating_chats(&state.db, &since_1h)
         .await
@@ -2741,6 +2897,7 @@ async fn emit_tool_call_result_sse(
     duration_ms: u64,
     tool_image_dto: Option<&MessageImageDto>,
 ) {
+    sink.state.touch_turn_activity(&sink.chat_id);
     let mut result_payload = json!({
         "id": call_id,
         "result": output,
@@ -2978,7 +3135,7 @@ async fn run_turn_stream_inner(
         }
     }
 
-    let mut needs_title = chat.parent_chat_id.is_none()
+    let mut needs_title = (chat.parent_chat_id.is_none() || chat.is_side_chat)
         && chat.title.trim().is_empty()
         && !state.is_generating_title(&chat_id);
     let mut title_rx: Option<watch::Receiver<Option<String>>> = None;
@@ -2995,6 +3152,7 @@ async fn run_turn_stream_inner(
     let mut thinking_buf = String::new();
     let mut content_buf = String::new();
     let mut needs_content_separator = false;
+    let mut loop_guard = ToolLoopGuard::default();
 
     loop {
         let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
@@ -3096,6 +3254,7 @@ async fn run_turn_stream_inner(
 
             match stream_event {
                 LlmStreamEvent::StageEntered(stage) => {
+                    state.touch_turn_activity(&chat_id);
                     if tracker.advance(stage) {
                         send_stage_event(sink, &tracker).await;
                     }
@@ -3136,6 +3295,7 @@ async fn run_turn_stream_inner(
                     }
                 }
                 LlmStreamEvent::ThinkingDelta(delta) => {
+                    state.touch_turn_activity(&chat_id);
                     thinking_buf.push_str(&delta);
                     iter_thinking.push_str(&delta);
                     append_turn_text_block(&mut blocks, true, &delta);
@@ -3170,6 +3330,7 @@ async fn run_turn_stream_inner(
                     }
                 }
                 LlmStreamEvent::ContentDelta(delta) => {
+                    state.touch_turn_activity(&chat_id);
                     let segments = inline_sanitizer.push(&delta);
                     let mut out_delta = String::new();
                     for seg in segments {
@@ -3209,6 +3370,7 @@ async fn run_turn_stream_inner(
                     .await;
                 }
                 LlmStreamEvent::GeneratedImage(raw_url) => {
+                    state.touch_turn_activity(&chat_id);
                     let tail = inline_sanitizer.flush();
                     emit_content_text_delta(
                         state,
@@ -3269,6 +3431,7 @@ async fn run_turn_stream_inner(
                     }
                 }
                 LlmStreamEvent::ToolCallsReady(calls) => {
+                    state.touch_turn_activity(&chat_id);
                     let tail = inline_sanitizer.flush();
                     emit_content_text_delta(
                         state,
@@ -3498,6 +3661,8 @@ async fn run_turn_stream_inner(
                     let mut step_images: Vec<(String, String, String)> = Vec::new();
 
                     if !normal_calls.is_empty() {
+                        let loop_decisions = loop_guard.evaluate_batch(&normal_calls);
+                        state.touch_turn_activity(&chat_id);
                         if tracker.advance(StageName::RunningTool) {
                             send_stage_event(sink, &tracker).await;
                         }
@@ -3568,7 +3733,44 @@ async fn run_turn_stream_inner(
                         let mut join_set = tokio::task::JoinSet::new();
                         let mut task_indices: HashMap<tokio::task::Id, usize> =
                             HashMap::with_capacity(normal_calls.len());
+                        let mut ordered_tool_outputs: Vec<Option<String>> =
+                            vec![None; normal_calls.len()];
+                        let mut ordered_tool_images: Vec<Option<(MessageImageDto, String, String)>> =
+                            (0..normal_calls.len()).map(|_| None).collect();
+                        let mut recorded_loop_stop = false;
+
                         for (idx, call) in normal_calls.iter().enumerate() {
+                            if let LoopGuardDecision::Stop { count } = loop_decisions[idx] {
+                                let stop_output = format_loop_guard_stop(&call.name, count);
+                                tracing::warn!(
+                                    chat_id = %chat_id,
+                                    tool_name = %call.name,
+                                    count,
+                                    "Loop guard aborted repeated identical tool call"
+                                );
+                                state.touch_turn_activity(&chat_id);
+                                record_tool_result_in_blocks(
+                                    &mut blocks,
+                                    &call.id,
+                                    stop_output.clone(),
+                                    true,
+                                    0,
+                                    None,
+                                );
+                                emit_tool_call_result_sse(
+                                    sink,
+                                    &call.id,
+                                    &stop_output,
+                                    true,
+                                    0,
+                                    None,
+                                )
+                                .await;
+                                ordered_tool_outputs[idx] = Some(stop_output);
+                                recorded_loop_stop = true;
+                                continue;
+                            }
+
                             let cancel_rx = cancel_rx.clone();
                             let steer_rx = steer_rx.clone();
                             let state_owned = state.clone();
@@ -3606,13 +3808,30 @@ async fn run_turn_stream_inner(
                             task_indices.insert(handle.id(), idx);
                         }
 
-                        let mut ordered_tool_outputs: Vec<Option<String>> =
-                            vec![None; normal_calls.len()];
-                        let mut ordered_tool_images: Vec<Option<(MessageImageDto, String, String)>> =
-                            (0..normal_calls.len()).map(|_| None).collect();
+                        if recorded_loop_stop
+                            && flush_assistant_checkpoint(
+                                state,
+                                &chat_id,
+                                &sink.run_id,
+                                &mut checkpoint_msg_id,
+                                &thinking_buf,
+                                &content_buf,
+                                &mut blocks,
+                                &turn_tool_attachments,
+                                &mut committed_attachment_count,
+                                None,
+                                false,
+                                None,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            checkpoint_dirty = false;
+                            last_checkpoint_at = std::time::Instant::now();
+                        }
 
                         while let Some(joined) = join_set.join_next_with_id().await {
-                            let (idx, outcome) = match joined {
+                            let (idx, mut outcome) = match joined {
                                 Ok((task_id, (idx, outcome))) => {
                                     task_indices.remove(&task_id);
                                     (idx, outcome)
@@ -3640,6 +3859,12 @@ async fn run_turn_stream_inner(
                                 }
                             };
                             let call = &normal_calls[idx];
+                            if let LoopGuardDecision::Warn { count } = loop_decisions[idx] {
+                                outcome
+                                    .output
+                                    .push_str(&format_loop_guard_warning(&call.name, count));
+                            }
+                            state.touch_turn_activity(&chat_id);
                             let tool_image_dto = outcome.image.map(|att| {
                                 let dto = att.dto.clone();
                                 let source_path = att
@@ -3720,6 +3945,7 @@ async fn run_turn_stream_inner(
                         stopped = true;
                         push_interrupted_tool_blocks(&mut blocks, &compact_calls, active_cwd);
                     } else if !compact_calls.is_empty() {
+                        state.touch_turn_activity(&chat_id);
                         if tracker.advance(StageName::Compacting) {
                             send_stage_event(sink, &tracker).await;
                         }
@@ -5807,5 +6033,111 @@ mod tests {
         assert!(serialized.contains("exceeds the 24 MiB base64 / 18 MiB raw inline limit"));
         assert!(serialized.contains("data:audio/wav;base64,WAV1DATA"));
         assert!(serialized.contains("data:audio/wav;base64,WAV2DATA"));
+    }
+
+    fn make_raw_tool_call(name: &str, arguments: &str) -> RawToolCall {
+        RawToolCall {
+            id: "call_1".to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+            extra_content: None,
+        }
+    }
+
+    #[test]
+    fn loop_guard_detects_single_file_repeat_and_ping_pong_and_resets_and_ignores_polling() {
+        // 1) Single-file consecutive loop: Allow 1..=4, Warn 5..=7, Stop >= 8.
+        let mut single = ToolLoopGuard::default();
+        let read_a = make_raw_tool_call("Read_File", r#"{"path":"foo.rs"}"#);
+        for iter in 1..=9 {
+            let dec = single.evaluate_batch(&[read_a.clone()]);
+            assert_eq!(dec.len(), 1);
+            match iter {
+                1..=4 => assert_eq!(dec[0], LoopGuardDecision::Allow),
+                5..=7 => assert_eq!(dec[0], LoopGuardDecision::Warn { count: iter }),
+                _ => assert_eq!(dec[0], LoopGuardDecision::Stop { count: iter }),
+            }
+        }
+
+        // 2) Two-file A <-> B ping-pong loop: caught via 2-iteration window.
+        let mut ping_pong = ToolLoopGuard::default();
+        let read_b = make_raw_tool_call("Read_File", r#"{"path":"bar.rs"}"#);
+        for round in 1..=8 {
+            let dec_a = ping_pong.evaluate_batch(&[read_a.clone()]);
+            let dec_b = ping_pong.evaluate_batch(&[read_b.clone()]);
+            match round {
+                1..=4 => {
+                    assert_eq!(dec_a[0], LoopGuardDecision::Allow);
+                    assert_eq!(dec_b[0], LoopGuardDecision::Allow);
+                }
+                5..=7 => {
+                    assert_eq!(dec_a[0], LoopGuardDecision::Warn { count: round });
+                    assert_eq!(dec_b[0], LoopGuardDecision::Warn { count: round });
+                }
+                _ => {
+                    assert_eq!(dec_a[0], LoopGuardDecision::Stop { count: round });
+                    assert_eq!(dec_b[0], LoopGuardDecision::Stop { count: round });
+                }
+            }
+        }
+
+        // 3) Changing arguments for 2 iterations resets prior signature count to 0.
+        let mut reset_guard = ToolLoopGuard::default();
+        let read_c = make_raw_tool_call("Read_File", r#"{"path":"baz.rs"}"#);
+        for _ in 0..4 {
+            assert_eq!(
+                reset_guard.evaluate_batch(&[read_a.clone()])[0],
+                LoopGuardDecision::Allow
+            );
+        }
+        assert_eq!(
+            reset_guard.evaluate_batch(&[read_b.clone()])[0],
+            LoopGuardDecision::Allow
+        );
+        assert_eq!(
+            reset_guard.evaluate_batch(&[read_c.clone()])[0],
+            LoopGuardDecision::Allow
+        );
+        // After 2 iterations without read_a, calling read_a starts cleanly at 1 (Allow, not Warn).
+        assert_eq!(
+            reset_guard.evaluate_batch(&[read_a.clone()])[0],
+            LoopGuardDecision::Allow
+        );
+
+        // 4) Polling tools are exempt, including Manage_Terminal(read/list), while stdin is tracked.
+        let mut poll_guard = ToolLoopGuard::default();
+        let term_read = make_raw_tool_call(
+            "Manage_Terminal",
+            r#"{"action":"read","terminal_id":"term-1"}"#,
+        );
+        let term_list = make_raw_tool_call("Manage_Terminal", r#"{"action":"list"}"#);
+        let term_stdin = make_raw_tool_call(
+            "Manage_Terminal",
+            r#"{"action":"stdin","terminal_id":"term-1","input":"y\n"}"#,
+        );
+        let wakeup = make_raw_tool_call("Schedule_Wakeup", r#"{"delay_secs":30}"#);
+        let tasks = make_raw_tool_call("Manage_Tasks", r#"{"action":"list"}"#);
+        let agents = make_raw_tool_call("List_Agents", r#"{}"#);
+        let read_chat = make_raw_tool_call("Read_Agent_Chat", r#"{"target":"@sub"}"#);
+        for _ in 0..10 {
+            let dec = poll_guard.evaluate_batch(&[
+                term_read.clone(),
+                term_list.clone(),
+                wakeup.clone(),
+                tasks.clone(),
+                agents.clone(),
+                read_chat.clone(),
+            ]);
+            assert!(dec.iter().all(|d| *d == LoopGuardDecision::Allow));
+        }
+        let mut stdin_guard = ToolLoopGuard::default();
+        for iter in 1..=8 {
+            let dec = stdin_guard.evaluate_batch(&[term_stdin.clone()])[0];
+            match iter {
+                1..=4 => assert_eq!(dec, LoopGuardDecision::Allow),
+                5..=7 => assert_eq!(dec, LoopGuardDecision::Warn { count: iter }),
+                _ => assert_eq!(dec, LoopGuardDecision::Stop { count: iter }),
+            }
+        }
     }
 }

@@ -6,26 +6,38 @@ use crate::{
     state::AppState,
 };
 
-fn format_tasks_checklist(header: &str, tasks: &[ChatTaskDto]) -> String {
-    if tasks.is_empty() {
-        return format!("{header}\n(0 tasks)");
+fn format_tasks_checklist(
+    header: &str,
+    tasks: &[ChatTaskDto],
+    waiting_reason: Option<&str>,
+) -> String {
+    let mut out = if tasks.is_empty() {
+        format!("{header}\n(0 tasks)")
+    } else {
+        let completed_count = tasks.iter().filter(|t| t.completed).count();
+        let mut s = format!(
+            "{header}\nProgress: {completed_count}/{} completed\n",
+            tasks.len()
+        );
+        for task in tasks {
+            let mark = if task.completed { "x" } else { " " };
+            let short_id = if task.id.len() >= 8 {
+                &task.id[..8]
+            } else {
+                task.id.as_str()
+            };
+            s.push_str(&format!("- [{mark}] [{short_id}] {}\n", task.content));
+        }
+        s.trim_end().to_string()
+    };
+
+    if let Some(reason) = waiting_reason.map(str::trim).filter(|r| !r.is_empty()) {
+        out.push_str(&format!(
+            "\nTask auto-wakeup paused (waiting: {reason}) — auto-resumes on next wakeup."
+        ));
     }
 
-    let completed_count = tasks.iter().filter(|t| t.completed).count();
-    let mut out = format!(
-        "{header}\nProgress: {completed_count}/{} completed\n",
-        tasks.len()
-    );
-    for task in tasks {
-        let mark = if task.completed { "x" } else { " " };
-        let short_id = if task.id.len() >= 8 {
-            &task.id[..8]
-        } else {
-            task.id.as_str()
-        };
-        out.push_str(&format!("- [{mark}] [{short_id}] {}\n", task.content));
-    }
-    out.trim_end().to_string()
+    out
 }
 
 fn collect_task_ids_arg(args: &Value) -> Result<Vec<String>, String> {
@@ -82,7 +94,7 @@ async fn refresh_and_broadcast(
     Ok(tasks)
 }
 
-/// Executes `Manage_Tasks` actions (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`).
+/// Executes `Manage_Tasks` actions (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `wait`, `resume`).
 pub async fn exec_manage_tasks(
     state: &AppState,
     chat_id: &str,
@@ -100,7 +112,53 @@ pub async fn exec_manage_tasks(
             let tasks = db::tasks::list_chat_tasks(&state.db, chat_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(format_tasks_checklist("Current chat tasks:", &tasks))
+            let waiting = state.task_waiting_reason(chat_id);
+            Ok(format_tasks_checklist(
+                "Current chat tasks:",
+                &tasks,
+                waiting.as_deref(),
+            ))
+        }
+        "wait" => {
+            let reason = match args.get("reason") {
+                None | Some(Value::Null) => "Waiting for external event".to_string(),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        "Waiting for external event".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                Some(_) => {
+                    return Err(
+                        "Optional parameter 'reason' for Manage_Tasks must be a string".to_string(),
+                    );
+                }
+            };
+            state.set_task_waiting(chat_id, reason.clone());
+            let tasks = db::tasks::list_chat_tasks(&state.db, chat_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(format_tasks_checklist(
+                &format!(
+                    "Paused task auto-wakeup (reason: {reason}). You may finish your turn now; task verification will auto-resume when a reply, timer, or message arrives."
+                ),
+                &tasks,
+                Some(reason.as_str()),
+            ))
+        }
+        "resume" => {
+            let was_paused = state.clear_task_waiting(chat_id);
+            let tasks = db::tasks::list_chat_tasks(&state.db, chat_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let header = if was_paused {
+                "Resumed task auto-wakeup (cleared waiting pause)."
+            } else {
+                "Task auto-wakeup is already active (was not paused)."
+            };
+            Ok(format_tasks_checklist(header, &tasks, None))
         }
         "add" => {
             let mut items: Vec<String> = Vec::new();
@@ -146,9 +204,11 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Added {} task(s).", created.len()),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "complete" => {
@@ -157,9 +217,11 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Marked {count} task(s) completed."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "reopen" => {
@@ -168,9 +230,11 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Reopened {count} task(s)."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "update" => {
@@ -214,9 +278,11 @@ pub async fn exec_manage_tasks(
             } else {
                 updated.id.as_str()
             };
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Updated task [{short_id}]."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "delete" => {
@@ -225,9 +291,11 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Deleted {deleted} task(s)."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "complete_all" => {
@@ -235,9 +303,11 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Marked all ({count}) task(s) completed."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         "clear_completed" => {
@@ -245,13 +315,15 @@ pub async fn exec_manage_tasks(
                 .await
                 .map_err(|e| e.to_string())?;
             let all = refresh_and_broadcast(state, chat_id).await?;
+            let waiting = state.task_waiting_reason(chat_id);
             Ok(format_tasks_checklist(
                 &format!("Cleared {removed} completed task(s)."),
                 &all,
+                waiting.as_deref(),
             ))
         }
         other => Err(format!(
-            "Unsupported Manage_Tasks action '{other}'. Expected one of: list, add, complete, reopen, update, delete, complete_all, clear_completed"
+            "Unsupported Manage_Tasks action '{other}'. Expected one of: list, add, complete, reopen, update, delete, complete_all, clear_completed, wait, resume"
         )),
     }
 }

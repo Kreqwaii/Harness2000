@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
+import { harnessActions, useStoreSelector } from '../state/store';
 import { TunnelSettingsPane } from './TunnelSettingsPane';
 import { ConfirmModal } from './ConfirmModal';
 import type {
@@ -894,6 +895,7 @@ export function SettingsModal({
   onLockRemote,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
+  const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
   const [selectedId, setSelectedId] = useState<string | null>(() => providers[0]?.id ?? null);
   const [isCreating, setIsCreating] = useState<boolean>(() => providers.length === 0);
   const [busy, setBusy] = useState(false);
@@ -1174,6 +1176,26 @@ export function SettingsModal({
             <TunnelSettingsPane isRemote={isRemote} onLockRemote={onLockRemote} />
           </div>
         )}
+
+        <div className="settings-system-row">
+          <div className="settings-system-row-text">
+            <span className="settings-system-row-title">
+              Авто-обновление бэкенда при паузе
+            </span>
+            <span className="settings-system-row-desc">
+              Применять собранный бэкенд автоматически, когда все чаты свободны
+            </span>
+          </div>
+          <label className="settings-system-toggle">
+            <input
+              type="checkbox"
+              checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
+              onChange={(e) =>
+                void harnessActions.setAutoRestartWhenIdle(e.target.checked)
+              }
+            />
+          </label>
+        </div>
       </div>
     </div>
   );

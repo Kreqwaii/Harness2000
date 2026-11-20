@@ -583,6 +583,21 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
                 "data": data,
             }),
         ),
+        GlobalEvent::SystemUpdateChanged { status } => {
+            build_sse_event("system_update_changed", &json!({ "status": status }))
+        }
+        GlobalEvent::AgentActivity {
+            chat_id,
+            last_activity_at_ms,
+            queued,
+        } => build_sse_event(
+            "agent_activity",
+            &json!({
+                "chat_id": chat_id,
+                "last_activity_at_ms": last_activity_at_ms,
+                "queued": queued,
+            }),
+        ),
     }
 }
 

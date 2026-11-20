@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Default context window limit in tokens for context usage and auto-compaction calculations.
 pub const CONTEXT_WINDOW_LIMIT_TOKENS: u64 = 256_000;
 /// Hard token ceiling where autonomous compaction is triggered automatically before overflowing.
-pub const AUTO_COMPACT_HARD_LIMIT_TOKENS: u64 = 312_000;
+pub const AUTO_COMPACT_HARD_LIMIT_TOKENS: u64 = 250_000;
 
 /// Reasoning effort level persisted on chats and forwarded to OpenAI-compatible backends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -781,6 +781,49 @@ pub enum GlobalEvent {
         event: String,
         data: serde_json::Value,
     },
+    SystemUpdateChanged {
+        status: SystemUpdateStatus,
+    },
+    AgentActivity {
+        chat_id: String,
+        last_activity_at_ms: i64,
+        queued: bool,
+    },
+}
+
+/// Status of staged backend update binary and graceful restart state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemUpdateStatus {
+    pub staged_available: bool,
+    pub staged_modified_at: Option<String>,
+    pub running_modified_at: Option<String>,
+    pub active_generating_chats: usize,
+    pub restart_pending: bool,
+    pub auto_restart_when_idle: bool,
+}
+
+/// Request payload for `POST /api/system/restart`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemRestartRequest {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub auto_restart_when_idle: Option<bool>,
+}
+
+/// Live activity entry for an active or queued generating chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivityEntry {
+    pub chat_id: String,
+    pub silent_secs: u64,
+    pub last_activity_at_ms: i64,
+    pub queued: bool,
+}
+
+/// Response payload for `GET /api/system/activity`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemActivityResponse {
+    pub generating: Vec<AgentActivityEntry>,
 }
 
 /// Request payload for updating watched chat IDs on a selective `/api/events` SSE subscription.

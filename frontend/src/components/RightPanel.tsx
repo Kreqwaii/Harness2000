@@ -261,6 +261,49 @@ export const RightPanel = memo(function RightPanel({
     [sideChats, busyIds],
   );
 
+  const agentActivityByChat = useStoreSelector((s) => s.agentActivityByChat);
+  const hasBusyActivityTargets = runningSubagentCount > 0 || runningSideChatCount > 0;
+  const [activityNowMs, setActivityNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasBusyActivityTargets) return;
+    setActivityNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setActivityNowMs(Date.now());
+    }, 10_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasBusyActivityTargets]);
+
+  const getActivityBadge = (
+    chatId: string,
+    busy: boolean,
+  ): { kind: 'queued' | 'stale'; label: string; title: string } | null => {
+    if (!busy) return null;
+    const activity = agentActivityByChat[chatId];
+    if (!activity) return null;
+    if (activity.queued) {
+      return {
+        kind: 'queued',
+        label: 'очередь',
+        title: 'Ожидает очереди на выполнение',
+      };
+    }
+    const silentSecs = Math.floor(
+      Math.max(0, activityNowMs - activity.lastActivityAtMs) / 1000,
+    );
+    if (silentSecs >= 120) {
+      const mins = Math.floor(silentSecs / 60);
+      return {
+        kind: 'stale',
+        label: `молчит ${mins}м`,
+        title: `Нет активности ${mins} мин`,
+      };
+    }
+    return null;
+  };
+
   const filteredSideChats = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return sideChats;
@@ -911,6 +954,7 @@ export const RightPanel = memo(function RightPanel({
                 {filteredSideChats.map((sc) => {
                   const busy = busyIds.has(sc.id) || sc.status === 'generating';
                   const displayTitle = getSideChatDisplayTitle(sc);
+                  const activityBadge = getActivityBadge(sc.id, busy);
                   return (
                     <div key={sc.id} className="right-panel-task-row">
                       <button
@@ -924,6 +968,14 @@ export const RightPanel = memo(function RightPanel({
                           <MessageSquare size={13} className="task-status-idle" />
                         )}
                         <span className="right-panel-task-name">{displayTitle}</span>
+                        {activityBadge && (
+                          <span
+                            className={`activity-tag ${activityBadge.kind}`}
+                            title={activityBadge.title}
+                          >
+                            {activityBadge.label}
+                          </span>
+                        )}
                         <span className="right-panel-task-model">{sc.model}</span>
                       </button>
                       <button
@@ -969,6 +1021,7 @@ export const RightPanel = memo(function RightPanel({
                 {filteredSubagents.map((sub) => {
                   const busy = busyIds.has(sub.id) || sub.status === 'generating';
                   const handle = getHandle(sub);
+                  const activityBadge = getActivityBadge(sub.id, busy);
                   return (
                     <div key={sub.id} className="right-panel-task-row">
                       <button
@@ -982,6 +1035,14 @@ export const RightPanel = memo(function RightPanel({
                           <Bot size={13} className="task-status-idle" />
                         )}
                         <span className="right-panel-task-name">@{handle}</span>
+                        {activityBadge && (
+                          <span
+                            className={`activity-tag ${activityBadge.kind}`}
+                            title={activityBadge.title}
+                          >
+                            {activityBadge.label}
+                          </span>
+                        )}
                         <span className="right-panel-task-model">{sub.model}</span>
                       </button>
                       <button
@@ -1181,6 +1242,7 @@ export const RightPanel = memo(function RightPanel({
               {subagents.map((sub) => {
                 const busy = busyIds.has(sub.id) || sub.status === 'generating';
                 const handle = getHandle(sub);
+                const activityBadge = getActivityBadge(sub.id, busy);
                 return (
                   <button
                     key={sub.id}
@@ -1191,6 +1253,14 @@ export const RightPanel = memo(function RightPanel({
                   >
                     {busy && <Loader2 size={10} className="spin" />}
                     <span>@{handle}</span>
+                    {activityBadge && (
+                      <span
+                        className={`activity-tag ${activityBadge.kind}`}
+                        title={activityBadge.title}
+                      >
+                        {activityBadge.label}
+                      </span>
+                    )}
                   </button>
                 );
               })}

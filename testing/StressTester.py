@@ -307,6 +307,13 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            title_reply = f'"{EXPECTED_AUTO_TITLE}"'
+            if "BTW_BASE64_SANITIZE_PROBE" in last_user:
+                if "data:image" in last_user or ";base64," in last_user:
+                    title_reply = '"UNSANITIZED_data:image_base64_LEAK"'
+                else:
+                    title_reply = '"Clean BTW Sanitized Title"'
+
             self._send_json(
                 200,
                 {
@@ -317,7 +324,7 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": f'"{EXPECTED_AUTO_TITLE}"',
+                                "content": title_reply,
                             },
                             "finish_reason": "stop",
                         }
@@ -405,7 +412,15 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             elif "[CASE:AUTO_COMPACT_312K]" in last_user:
                 self._stream_auto_compact_312k()
             elif last_user.startswith("[Task Verification]\n"):
-                self._stream_task_verification_wakeup(last_user, tool_msgs)
+                self._stream_task_verification_wakeup(last_user, tool_msgs, messages)
+            elif "[CASE:TASKS_WAIT_ESCAPE_HATCH]" in last_user:
+                self._stream_tasks_wait_escape_hatch(tool_msgs)
+            elif "[Scheduled Wakeup]" in last_user and "short_reset_wait_timer" in last_user:
+                self._stream_simple_text("SHORT_TIMER_FIRED_NO_COMPLETE")
+            elif "[CASE:SCHEDULE_WAKEUP_LIST_CANCEL]" in last_user:
+                self._stream_schedule_wakeup_list_and_cancel(tool_msgs)
+            elif "[CASE:LOOP_GUARD_8X]" in last_user:
+                self._stream_loop_guard_8x(last_user, tool_msgs)
             elif "[CASE:TASK_AUTO_VERIFY_LOOP]" in last_user:
                 self._stream_task_auto_verify_initial(tool_msgs)
             elif "[Scheduled Wakeup]" in last_user and "Bump FunPay lots" in last_user:
@@ -1168,11 +1183,82 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         self._write_flush(_sse_chunk_bytes({"content": "INITIAL_WORK_DONE"}))
         self._write_flush(b"data: [DONE]\n\n")
 
-    def _stream_task_verification_wakeup(self, last_user: str, tool_msgs: list[dict]) -> None:
+    def _stream_task_verification_wakeup(
+        self, last_user: str, tool_msgs: list[dict], messages: list[dict] | None = None
+    ) -> None:
         if "[TASK_SLOW_WAKEUP_STOP]" in last_user:
             for idx in range(30):
                 self._write_flush(_sse_chunk_bytes({"content": f"VERIFY_SLOW_{idx} "}))
                 time.sleep(0.08)
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[TASK_WAIT_ESCAPE_1]" in last_user:
+            saw_short_timer = any(
+                m.get("role") == "assistant"
+                and "SHORT_TIMER_FIRED_NO_COMPLETE" in str(m.get("content", ""))
+                for m in (messages or [])
+            )
+            if not saw_short_timer:
+                if len(tool_msgs) == 0:
+                    time.sleep(0.02)
+                    self._write_flush(
+                        _sse_tool_call_bytes(
+                            0,
+                            call_id="call_task_wait_escape",
+                            name="Manage_Tasks",
+                            arguments=json.dumps({"action": "wait", "reason": "waiting timer"}),
+                            finish_reason="tool_calls",
+                        )
+                    )
+                    self._write_flush(b"data: [DONE]\n\n")
+                    return
+                if len(tool_msgs) == 1:
+                    time.sleep(0.02)
+                    self._write_flush(
+                        _sse_tool_call_bytes(
+                            0,
+                            call_id="call_short_reset_timer",
+                            name="Schedule_Wakeup",
+                            arguments=json.dumps({"delay_secs": 2, "reason": "short_reset_wait_timer"}),
+                            finish_reason="tool_calls",
+                        )
+                    )
+                    self._write_flush(b"data: [DONE]\n\n")
+                    return
+                time.sleep(0.02)
+                self._write_flush(_sse_chunk_bytes({"content": "WAIT_ESCAPE_ARMED"}))
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+
+            if len(tool_msgs) == 0:
+                time.sleep(0.02)
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_task_wait_complete_all",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "complete_all"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            if len(tool_msgs) == 1:
+                time.sleep(0.02)
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_task_wait_cancel_timers",
+                        name="Schedule_Wakeup",
+                        arguments=json.dumps({"action": "cancel_all"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"content": "TASK_WAKEUP_RESUMED_AFTER_TIMER_OK"}))
             self._write_flush(b"data: [DONE]\n\n")
             return
 
@@ -1216,6 +1302,187 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         time.sleep(0.02)
         self._write_flush(_sse_chunk_bytes({"content": "ALL_TASKS_VERIFIED_DONE"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_tasks_wait_escape_hatch(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_tweh_add",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "add", "content": "[TASK_WAIT_ESCAPE_1]"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if len(tool_msgs) == 1:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_tweh_long_timer",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"delay_secs": 120, "reason": "long_timer_120s"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "INITIAL_TASK_AND_LONG_TIMER_SET"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_schedule_wakeup_list_and_cancel(self, tool_msgs: list[dict]) -> None:
+        n = len(tool_msgs)
+        if n == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_add_1",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"delay_secs": 120, "reason": "timer_alpha_120"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 1:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_add_2",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"delay_secs": 120, "reason": "timer_beta_120"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 2:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_list_1",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"action": "list"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 3:
+            list_out = str(tool_msgs[2].get("content", ""))
+            m = re.search(r"- \[([^\]]+)\]", list_out)
+            first_tid = m.group(1) if m else ""
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_cancel_1",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"action": "cancel", "timer_id": first_tid}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 4:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_list_2",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"action": "list"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 5:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_cancel_all",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"action": "cancel_all"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if n == 6:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_swlc_list_3",
+                    name="Schedule_Wakeup",
+                    arguments=json.dumps({"action": "list"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        list_1 = str(tool_msgs[2].get("content", ""))
+        cancel_1 = str(tool_msgs[3].get("content", ""))
+        list_2 = str(tool_msgs[4].get("content", ""))
+        cancel_all = str(tool_msgs[5].get("content", ""))
+        list_3 = str(tool_msgs[6].get("content", ""))
+        summary = {
+            "list_1_has_two": "Active scheduled wakeups (2):" in list_1
+            and "timer_alpha_120" in list_1
+            and "timer_beta_120" in list_1,
+            "cancel_1_ok": "Cancelled scheduled wakeup" in cancel_1,
+            "list_2_has_one": "Active scheduled wakeups (1):" in list_2,
+            "cancel_all_ok": "Cancelled 1 scheduled wakeup(s)" in cancel_all,
+            "list_3_empty": "No active scheduled wakeups" in list_3,
+        }
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_chunk_bytes({"content": f"SCHEDULE_LIST_CANCEL_RESULT:{json.dumps(summary)}"})
+        )
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_loop_guard_8x(self, last_user: str, tool_msgs: list[dict]) -> None:
+        params = _extract_case_json(last_user, "[CASE:LOOP_GUARD_8X]")
+        target_path = str(params.get("path", ""))
+        n = len(tool_msgs)
+        if n < 8:
+            time.sleep(0.015)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id=f"call_loop_guard_{n}",
+                    name="Read_File",
+                    arguments=json.dumps({"path": target_path}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        outputs = [str(m.get("content", "")) for m in tool_msgs[:8]]
+        summary = {
+            "count": n,
+            "no_warn_before_5": all("[LOOP GUARD" not in out for out in outputs[:4]),
+            "warn_at_5": "[LOOP GUARD WARNING]" in outputs[4],
+            "warn_at_6": "[LOOP GUARD WARNING]" in outputs[5],
+            "warn_at_7": "[LOOP GUARD WARNING]" in outputs[6],
+            "stop_at_8": "[LOOP GUARD STOPPED]" in outputs[7],
+        }
+        time.sleep(0.02)
+        self._write_flush(
+            _sse_chunk_bytes({"content": f"LOOP_GUARD_RESULT:{json.dumps(summary)}"})
+        )
         self._write_flush(b"data: [DONE]\n\n")
 
 
@@ -8128,6 +8395,355 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and tw_msg_count_after_stop == tw_msg_count_after_stop_2
                 and tw_resumed_ok,
                 f"ts_stop={ts_stop_code} ts_woke={ts_woke_unexpectedly} tw_entered={tw_entered_gen} tw_status={tw_status_after_stop} counts=({tw_msg_count_after_stop},{tw_msg_count_after_stop_2}) resumed={tw_resumed_ok}",
+            )
+
+            # =====================================================================
+            # Section J: Tasks Wait Escape Hatch, Wakeup List/Cancel, Loop Guard,
+            # System Update/Activity API & /btw Base64 Auto-Title Sanitization
+            # =====================================================================
+            logger.info(
+                "\n=== Section J: Tasks Wait Escape Hatch, Wakeup List/Cancel, Loop Guard, System API & /btw Base64 Sanitize ==="
+            )
+
+            # Test 1: tasks_independent_and_wait_escape_hatch
+            _, tweh_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            tweh_id = tweh_chat["id"]
+            tweh_code, _, tweh_err = http_sse(
+                base_url,
+                f"/api/chats/{tweh_id}/send",
+                {"content": "[CASE:TASKS_WAIT_ESCAPE_HATCH] Add task and set long timer"},
+                timeout=20.0,
+            )
+
+            # First: verify Tasks STILL wakes agent despite 120s timer, and agent arms Manage_Tasks(wait) + 2s timer
+            tweh_armed = False
+            tweh_armed_msg_count = 0
+            tweh_arm_deadline = time.perf_counter() + 6.0
+            while time.perf_counter() < tweh_arm_deadline:
+                _, tweh_det = http_json(base_url, "GET", f"/api/chats/{tweh_id}")
+                tweh_status = (
+                    str(tweh_det.get("chat", {}).get("status", ""))
+                    if isinstance(tweh_det, dict)
+                    else ""
+                )
+                tweh_msgs = tweh_det.get("messages", []) if isinstance(tweh_det, dict) else []
+                if tweh_status == "idle" and any(
+                    m.get("role") == "assistant"
+                    and "WAIT_ESCAPE_ARMED" in str(m.get("content", ""))
+                    for m in tweh_msgs
+                ):
+                    tweh_armed = True
+                    tweh_armed_msg_count = len(tweh_msgs)
+                    break
+                time.sleep(0.08)
+
+            # While wait is active (before the 2s timer fires), Tasks must NOT immediately re-wake
+            time.sleep(0.55)
+            _, tweh_mid_det = http_json(base_url, "GET", f"/api/chats/{tweh_id}")
+            tweh_mid_status = (
+                str(tweh_mid_det.get("chat", {}).get("status", ""))
+                if isinstance(tweh_mid_det, dict)
+                else ""
+            )
+            tweh_mid_msgs = (
+                tweh_mid_det.get("messages", []) if isinstance(tweh_mid_det, dict) else []
+            )
+            tweh_stayed_paused = (
+                tweh_armed
+                and tweh_mid_status == "idle"
+                and len(tweh_mid_msgs) == tweh_armed_msg_count
+            )
+
+            # Once the 2s timer fires, wait auto-resets and Tasks wakes again to complete the task
+            tweh_resumed = False
+            tweh_resume_deadline = time.perf_counter() + 8.0
+            tweh_final_msgs = []
+            while time.perf_counter() < tweh_resume_deadline:
+                _, tweh_det = http_json(base_url, "GET", f"/api/chats/{tweh_id}")
+                tweh_status = (
+                    str(tweh_det.get("chat", {}).get("status", ""))
+                    if isinstance(tweh_det, dict)
+                    else ""
+                )
+                tweh_final_msgs = tweh_det.get("messages", []) if isinstance(tweh_det, dict) else []
+                if tweh_status == "idle" and any(
+                    m.get("role") == "assistant"
+                    and "TASK_WAKEUP_RESUMED_AFTER_TIMER_OK" in str(m.get("content", ""))
+                    for m in tweh_final_msgs
+                ):
+                    tweh_resumed = True
+                    break
+                time.sleep(0.12)
+
+            _, tweh_tasks_final = http_json(base_url, "GET", f"/api/chats/{tweh_id}/tasks")
+            tweh_saw_short_timer = any(
+                m.get("role") == "assistant"
+                and "SHORT_TIMER_FIRED_NO_COMPLETE" in str(m.get("content", ""))
+                for m in tweh_final_msgs
+            )
+            logger.check(
+                "tasks_independent_and_wait_escape_hatch: open task wakes despite 120s timer, wait pauses wakeup, 2s timer auto-resets wait and resumes task wakeup",
+                tweh_code == 200
+                and tweh_err is None
+                and tweh_armed
+                and tweh_stayed_paused
+                and tweh_saw_short_timer
+                and tweh_resumed
+                and isinstance(tweh_tasks_final, list)
+                and len(tweh_tasks_final) == 1
+                and tweh_tasks_final[0].get("completed") is True,
+                f"armed={tweh_armed} stayed_paused={tweh_stayed_paused} (mid_status={tweh_mid_status} mid_msgs={len(tweh_mid_msgs)}/{tweh_armed_msg_count}) saw_short_timer={tweh_saw_short_timer} resumed={tweh_resumed} tasks={tweh_tasks_final}",
+            )
+
+            # Test 2: schedule_wakeup_list_and_cancel
+            _, swlc_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            swlc_id = swlc_chat["id"]
+            swlc_code, _, swlc_err = http_sse(
+                base_url,
+                f"/api/chats/{swlc_id}/send",
+                {"content": "[CASE:SCHEDULE_WAKEUP_LIST_CANCEL] Manage two 120s timers"},
+                timeout=20.0,
+            )
+            _, swlc_det = http_json(base_url, "GET", f"/api/chats/{swlc_id}")
+            swlc_msgs = swlc_det.get("messages", []) if isinstance(swlc_det, dict) else []
+            swlc_summary: dict = {}
+            for m in reversed(swlc_msgs):
+                if m.get("role") == "assistant":
+                    txt = str(m.get("content", ""))
+                    if "SCHEDULE_LIST_CANCEL_RESULT:" in txt:
+                        try:
+                            swlc_summary = json.loads(
+                                txt.split("SCHEDULE_LIST_CANCEL_RESULT:", 1)[1].strip()
+                            )
+                        except json.JSONDecodeError:
+                            swlc_summary = {}
+                        break
+            logger.check(
+                "schedule_wakeup_list_and_cancel: 2 timers listed, 1 cancelled by id, cancel_all empties list",
+                swlc_code == 200
+                and swlc_err is None
+                and swlc_summary.get("list_1_has_two") is True
+                and swlc_summary.get("cancel_1_ok") is True
+                and swlc_summary.get("list_2_has_one") is True
+                and swlc_summary.get("cancel_all_ok") is True
+                and swlc_summary.get("list_3_empty") is True,
+                f"code={swlc_code} err={swlc_err} summary={swlc_summary}",
+            )
+
+            # Test 3: loop_guard_warn_and_stop
+            lg_probe_path = os.path.join(dir_a, "loop_guard_probe.txt")
+            with open(lg_probe_path, "w", encoding="utf-8") as lg_f:
+                lg_f.write("LOOP_GUARD_FILE_CONTENT_OK\n")
+            _, lg_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {
+                    "provider_id": provider_id,
+                    "model": "mock-fast-v1",
+                    "reasoning": "low",
+                    "working_dir": dir_a,
+                },
+            )
+            lg_id = lg_chat["id"]
+            lg_prompt = f"[CASE:LOOP_GUARD_8X] {json.dumps({'path': lg_probe_path})}"
+            lg_code, _, lg_err = http_sse(
+                base_url,
+                f"/api/chats/{lg_id}/send",
+                {"content": lg_prompt},
+                timeout=20.0,
+            )
+            _, lg_det = http_json(base_url, "GET", f"/api/chats/{lg_id}")
+            lg_msgs = lg_det.get("messages", []) if isinstance(lg_det, dict) else []
+            lg_summary: dict = {}
+            for m in reversed(lg_msgs):
+                if m.get("role") == "assistant":
+                    txt = str(m.get("content", ""))
+                    if "LOOP_GUARD_RESULT:" in txt:
+                        try:
+                            lg_summary = json.loads(
+                                txt.split("LOOP_GUARD_RESULT:", 1)[1].strip()
+                            )
+                        except json.JSONDecodeError:
+                            lg_summary = {}
+                        break
+            logger.check(
+                "loop_guard_warn_and_stop: 8 identical Read_File calls warn on 5th and stop on 8th",
+                lg_code == 200
+                and lg_err is None
+                and lg_summary.get("count") == 8
+                and lg_summary.get("no_warn_before_5") is True
+                and lg_summary.get("warn_at_5") is True
+                and lg_summary.get("stop_at_8") is True,
+                f"code={lg_code} err={lg_err} summary={lg_summary}",
+            )
+
+            # Test 4: system_update_status_and_activity_api
+            # Start a slow generating chat so active_generating_chats >= 1 (also guarantees
+            # toggling auto_restart_when_idle=true cannot exit the test backend even if a staged exe exists).
+            _, sys_busy_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            sys_busy_id = sys_busy_chat["id"]
+            sys_busy_thread = threading.Thread(
+                target=http_sse,
+                args=(
+                    base_url,
+                    f"/api/chats/{sys_busy_id}/send",
+                    {"content": "[CASE:SLOW_STOP] Hold busy for system activity API check"},
+                ),
+                kwargs={"timeout": 15.0},
+                daemon=True,
+            )
+            sys_busy_thread.start()
+
+            sys_act_saw_busy = False
+            sys_act_entry: dict = {}
+            sys_act_code = 0
+            sys_act_deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < sys_act_deadline:
+                sys_act_code, sys_act_body = http_json(base_url, "GET", "/api/system/activity")
+                if sys_act_code == 200 and isinstance(sys_act_body, dict):
+                    gen_list = sys_act_body.get("generating", [])
+                    if isinstance(gen_list, list):
+                        for item in gen_list:
+                            if isinstance(item, dict) and item.get("chat_id") == sys_busy_id:
+                                sys_act_saw_busy = True
+                                sys_act_entry = item
+                                break
+                if sys_act_saw_busy:
+                    break
+                time.sleep(0.06)
+
+            upd_code, upd_body = http_json(base_url, "GET", "/api/system/update-status")
+            rst_on_code, rst_on_body = http_json(
+                base_url, "POST", "/api/system/restart", {"auto_restart_when_idle": True}
+            )
+            rst_off_code, rst_off_body = http_json(
+                base_url, "POST", "/api/system/restart", {"auto_restart_when_idle": False}
+            )
+            rst_cancel_code, rst_cancel_body = http_json(
+                base_url, "POST", "/api/system/restart", {"mode": "cancel"}
+            )
+            rst_bad_code, rst_bad_body = http_json(
+                base_url, "POST", "/api/system/restart", {"mode": "bogus_invalid_mode"}
+            )
+
+            # Stop the busy chat cleanly after resetting restart flags
+            http_json(base_url, "POST", f"/api/chats/{sys_busy_id}/stop", {})
+            sys_busy_thread.join(timeout=5.0)
+
+            logger.check(
+                "system_update_status_and_activity_api: update-status, restart auto_restart_when_idle true/false, cancel, invalid mode 400, and activity API work",
+                upd_code == 200
+                and isinstance(upd_body, dict)
+                and isinstance(upd_body.get("staged_available"), bool)
+                and isinstance(upd_body.get("active_generating_chats"), int)
+                and isinstance(upd_body.get("restart_pending"), bool)
+                and isinstance(upd_body.get("auto_restart_when_idle"), bool)
+                and rst_on_code == 200
+                and isinstance(rst_on_body, dict)
+                and rst_on_body.get("auto_restart_when_idle") is True
+                and rst_off_code == 200
+                and isinstance(rst_off_body, dict)
+                and rst_off_body.get("auto_restart_when_idle") is False
+                and rst_cancel_code == 200
+                and isinstance(rst_cancel_body, dict)
+                and rst_cancel_body.get("restart_pending") is False
+                and rst_cancel_body.get("auto_restart_when_idle") is False
+                and rst_bad_code == 400
+                and sys_act_code == 200
+                and sys_act_saw_busy
+                and isinstance(sys_act_entry.get("silent_secs"), int)
+                and isinstance(sys_act_entry.get("last_activity_at_ms"), int)
+                and sys_act_entry.get("queued") is False,
+                f"upd={upd_code}:{upd_body} on={rst_on_code}:{rst_on_body} off={rst_off_code}:{rst_off_body} cancel={rst_cancel_code}:{rst_cancel_body} bad={rst_bad_code}:{rst_bad_body} act={sys_act_code}:{sys_act_entry}",
+            )
+
+            # Test 5: btw_auto_title_and_base64_sanitize
+            _, btw_parent = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            btw_parent_id = btw_parent["id"]
+            btw_sc_code, btw_sc = http_json(
+                base_url, "POST", f"/api/chats/{btw_parent_id}/side-chats", {}
+            )
+            btw_sc_id = btw_sc.get("id", "") if isinstance(btw_sc, dict) else ""
+            btw_b64_payload = "A" * 160
+            btw_b64_prompt = (
+                f"BTW_BASE64_SANITIZE_PROBE Check screenshot "
+                f"![image](data:image/png;base64,{btw_b64_payload}) please"
+            )
+            btw_send_code, _, btw_send_err = http_sse(
+                base_url,
+                f"/api/chats/{btw_sc_id}/send",
+                {"content": btw_b64_prompt},
+                timeout=15.0,
+            )
+            btw_title = ""
+            btw_title_deadline = time.perf_counter() + 5.0
+            while time.perf_counter() < btw_title_deadline:
+                _, btw_det = http_json(base_url, "GET", f"/api/chats/{btw_sc_id}")
+                btw_title = (
+                    str(btw_det.get("chat", {}).get("title", "")).strip()
+                    if isinstance(btw_det, dict)
+                    else ""
+                )
+                if btw_title and btw_title != "New Chat":
+                    break
+                time.sleep(0.1)
+
+            # Inspect the actual non-SSE title request recorded by mock LLM
+            btw_title_req_user = ""
+            for req in reversed(mock_state.snapshot_chats()):
+                req_body = req.get("body", {})
+                if req_body.get("stream", False):
+                    continue
+                for msg in req_body.get("messages", []):
+                    if msg.get("role") == "user":
+                        raw_c = msg.get("content", "")
+                        if isinstance(raw_c, list):
+                            flat_c = "\n".join(
+                                str(p.get("text", ""))
+                                for p in raw_c
+                                if isinstance(p, dict) and p.get("type") == "text"
+                            )
+                        else:
+                            flat_c = str(raw_c or "")
+                        if "BTW_BASE64_SANITIZE_PROBE" in flat_c:
+                            btw_title_req_user = flat_c
+                            break
+                if btw_title_req_user:
+                    break
+
+            logger.check(
+                "btw_auto_title_and_base64_sanitize: /btw auto-title generated and strips data:image/;base64, from title input",
+                btw_sc_code == 201
+                and btw_send_code == 200
+                and btw_send_err is None
+                and btw_title == "Clean BTW Sanitized Title"
+                and "data:image" not in btw_title
+                and ";base64," not in btw_title
+                and bool(btw_title_req_user)
+                and "data:image" not in btw_title_req_user
+                and ";base64," not in btw_title_req_user,
+                f"sc={btw_sc_code} send={btw_send_code} title={btw_title!r} req_user={btw_title_req_user!r}",
             )
 
             # Delete provider leaves chat intact with null provider_id

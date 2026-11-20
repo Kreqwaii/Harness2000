@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use chrono::{Duration, Utc};
 use serde_json::Value;
@@ -15,10 +18,59 @@ use crate::{
         },
     },
     models::{ChatSummary, GlobalEvent, ProviderDto, ReasoningLevel, TurnBlock},
-    state::{AgentInboxNotice, AgentWaitOutcome, AppState},
+    state::{AgentInboxNotice, AgentWaitOutcome, AppState, WakeupNotice},
 };
 
 const RECENT_MESSAGES_LIMIT: usize = 15;
+const MAX_CONSECUTIVE_TARGET_FAILURES_FOR_PING: u32 = 3;
+
+fn format_agent_status_with_telemetry(state: &AppState, chat_id: &str) -> String {
+    if state.is_subagent_queued(chat_id) {
+        return "queued".to_string();
+    }
+    if state.is_generating(chat_id) {
+        let mut status = "generating".to_string();
+        if let Some(silent_secs) = state.turn_silent_secs(chat_id) {
+            if silent_secs >= 120 {
+                let mins = silent_secs / 60;
+                let secs = silent_secs % 60;
+                status.push_str(&format!(", silent: {mins}m {secs}s [STALE?]"));
+            } else if silent_secs >= 15 {
+                status.push_str(&format!(", silent: {silent_secs}s"));
+            }
+        }
+        return status;
+    }
+    "idle".to_string()
+}
+
+fn spawn_queued_subagent_turn(
+    state: AppState,
+    sub_chat_id: String,
+    notice: AgentInboxNotice,
+    cancelled_while_queued: Option<Arc<AtomicBool>>,
+) {
+    tokio::spawn(async move {
+        let Some(_slot_permit) = state.acquire_subagent_slot(&sub_chat_id).await else {
+            if let Some(flag) = cancelled_while_queued {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(reply_tx) = notice.reply_tx {
+                if let Ok(mut guard) = reply_tx.lock() {
+                    let _ = guard.take();
+                }
+            }
+            return;
+        };
+        crate::api::chat_stream::handle_wakeup_batch(
+            state,
+            sub_chat_id,
+            vec![WakeupNotice::Agent(notice)],
+        )
+        .await;
+        drop(_slot_permit);
+    });
+}
 
 async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     if *cancel_rx.borrow() {
@@ -312,7 +364,7 @@ pub async fn exec_spawn_subagent(
             notify_sender_on_finish: true,
             reply_tx: None,
         };
-        crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
+        spawn_queued_subagent_turn(state.clone(), subagent.id.clone(), notice, None);
         let delete_note = if auto_delete_on_finish {
             " (auto-deletes after reporting)"
         } else {
@@ -335,6 +387,7 @@ pub async fn exec_spawn_subagent(
 
     let (tx, mut rx) = oneshot::channel::<AgentWaitOutcome>();
     let shared_tx = Arc::new(Mutex::new(Some(tx)));
+    let cancelled_while_queued = Arc::new(AtomicBool::new(false));
     let notice = AgentInboxNotice {
         sender_chat_id: caller.id.clone(),
         sender_name: caller_handle.clone(),
@@ -345,12 +398,18 @@ pub async fn exec_spawn_subagent(
         notify_sender_on_finish: false,
         reply_tx: Some(Arc::clone(&shared_tx)),
     };
-    crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
+    spawn_queued_subagent_turn(
+        state.clone(),
+        subagent.id.clone(),
+        notice,
+        Some(Arc::clone(&cancelled_while_queued)),
+    );
 
     let outcome = tokio::select! {
         biased;
         _ = wait_cancelled(&mut cancel_rx) => {
             drop(wait_guard);
+            state.cancel_queued_subagent(&subagent.id);
             state.clear_pending_wakeups(&subagent.id);
             state.stop_turn(&subagent.id);
             return Err("[Stopped by user]".to_string());
@@ -358,6 +417,7 @@ pub async fn exec_spawn_subagent(
         _ = wait_cancelled(&mut steer_rx) => {
             drop(wait_guard);
             if *cancel_rx.borrow() {
+                state.cancel_queued_subagent(&subagent.id);
                 state.clear_pending_wakeups(&subagent.id);
                 state.stop_turn(&subagent.id);
                 return Err("[Stopped by user]".to_string());
@@ -395,6 +455,9 @@ pub async fn exec_spawn_subagent(
             match res {
                 Ok(out) => out,
                 Err(_) => {
+                    if cancelled_while_queued.load(Ordering::Acquire) {
+                        return Ok(("Subagent was cancelled while queued.".to_string(), true));
+                    }
                     return Ok((
                         format!(
                             "Subagent '@{sub_handle}' (id: {}) stopped before producing a reply.",
@@ -490,6 +553,17 @@ pub async fn exec_send_agent_message(
         return Err(format!(
             "Cannot send an agent message to yourself ('@{caller_handle}')"
         ));
+    }
+
+    if let Some((fail_count, last_err)) = state.chat_consecutive_failures(&recipient.id) {
+        if fail_count >= MAX_CONSECUTIVE_TARGET_FAILURES_FOR_PING {
+            return Err(format!(
+                "[ANTI-SPAM GUARD] Target chat '{}' failed on its last {} consecutive turns (last error: {}). Repeated wakeup pings are blocked to prevent spam. Inspect the target via Read_Agent_Chat or wait for user intervention.",
+                recipient.short_id(),
+                fail_count,
+                last_err
+            ));
+        }
     }
 
     let origin_root_seq = resolve_current_origin_root_seq(&state.db, &caller)
@@ -691,11 +765,7 @@ pub async fn exec_list_agents(
         handles_by_id.insert(peer.id.clone(), agent_handle_of(peer));
     }
 
-    let root_status = if state.is_generating(&root_chat.id) {
-        "generating"
-    } else {
-        "idle"
-    };
+    let root_status = format_agent_status_with_telemetry(state, &root_chat.id);
 
     let mut out = format!(
         "Current agent identity: @{caller_handle} (id: {}, short_id: {})\nActive session agents ({} total):\n",
@@ -720,11 +790,7 @@ pub async fn exec_list_agents(
 
     for peer in &peers {
         let handle = agent_handle_of(peer);
-        let status = if state.is_generating(&peer.id) {
-            "generating"
-        } else {
-            "idle"
-        };
+        let status = format_agent_status_with_telemetry(state, &peer.id);
         if peer.is_side_chat {
             let side_title = if peer.title.trim().is_empty() {
                 "(untitled)".to_string()
@@ -806,11 +872,7 @@ pub async fn exec_list_agents(
         };
         out.push_str(&heading);
         for ext in &external {
-            let live_status = if state.is_generating(&ext.id) {
-                "generating"
-            } else {
-                "idle"
-            };
+            let live_status = format_agent_status_with_telemetry(state, &ext.id);
             let kind = if ext.is_root_chat() {
                 "main chat".to_string()
             } else if ext.is_side_chat {
@@ -1059,8 +1121,10 @@ pub async fn exec_stop_subagent(
 
     let mut stopped_count = 0_usize;
     for cid in &ids_to_stop {
+        let was_queued = state.cancel_queued_subagent(cid);
         state.clear_pending_wakeups(cid);
-        if state.stop_turn(cid) {
+        let was_running = state.stop_turn(cid);
+        if was_queued || was_running {
             stopped_count += 1;
             state.cancel_title_generation(cid);
         }
@@ -1140,17 +1204,21 @@ pub async fn exec_delete_subagent(
         );
     }
 
-    if !cascade {
-        let subtree = list_subtree_chat_ids(&state.db, &target.id)
-            .await
-            .map_err(|e| e.to_string())?;
-        if subtree.len() > 1 {
-            return Err(format!(
-                "Subagent '@{}' has {} child subagent(s); pass cascade=true to delete its subtree",
-                agent_handle_of(&target),
-                subtree.len() - 1
-            ));
-        }
+    let subtree = list_subtree_chat_ids(&state.db, &target.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !cascade && subtree.len() > 1 {
+        return Err(format!(
+            "Subagent '@{}' has {} child subagent(s); pass cascade=true to delete its subtree",
+            agent_handle_of(&target),
+            subtree.len() - 1
+        ));
+    }
+
+    for cid in &subtree {
+        state.cancel_queued_subagent(cid);
+        state.clear_pending_wakeups(cid);
+        state.stop_turn(cid);
     }
 
     let handle = agent_handle_of(&target);

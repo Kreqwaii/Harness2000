@@ -31,6 +31,7 @@ import type {
   SseToolCallResultPayload,
   SseToolCallStartPayload,
   SseWakeupBlockPayload,
+  SystemUpdateStatus,
   TerminalSummary,
   TurnBlock,
 } from '../types';
@@ -66,6 +67,9 @@ export interface HarnessState {
   contextTokensByChat: Record<string, number>;
   queuedSteersByChat: Record<string, QueuedSteerMessage[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
+  agentActivityByChat: Record<string, { lastActivityAtMs: number; queued: boolean }>;
+  systemUpdateStatus: SystemUpdateStatus | null;
+  backendRestarting: boolean;
   composerDraftByChat: Record<string, ComposerSegment[]>;
   composerImagesByChat: Record<string, ComposerImage[]>;
   terminals: TerminalSummary[];
@@ -575,6 +579,9 @@ let state: HarnessState = {
   contextTokensByChat: {},
   queuedSteersByChat: {},
   liveStreamsByChat: {},
+  agentActivityByChat: {},
+  systemUpdateStatus: null,
+  backendRestarting: false,
   composerDraftByChat: initialComposerDrafts,
   composerImagesByChat: {},
   terminals: [],
@@ -1471,6 +1478,32 @@ function moveChatToTop(
   return updated ? [updated, ...rest] : chats;
 }
 
+function touchAgentActivity(
+  map: Record<string, { lastActivityAtMs: number; queued: boolean }>,
+  chatId: string,
+  nowMs: number,
+  queued = false,
+): Record<string, { lastActivityAtMs: number; queued: boolean }> {
+  const existing = map[chatId];
+  if (existing && existing.queued === queued && nowMs - existing.lastActivityAtMs < 1000) {
+    return map;
+  }
+  return {
+    ...map,
+    [chatId]: { lastActivityAtMs: nowMs, queued },
+  };
+}
+
+function clearAgentActivity(
+  map: Record<string, { lastActivityAtMs: number; queued: boolean }>,
+  chatId: string,
+): Record<string, { lastActivityAtMs: number; queued: boolean }> {
+  if (!(chatId in map)) return map;
+  const next = { ...map };
+  delete next[chatId];
+  return next;
+}
+
 function applyCompletedStream(
   prev: HarnessState,
   chatId: string,
@@ -1517,6 +1550,9 @@ function applyCompletedStream(
     sideChatsByRoot: nextSideChats,
     messagesByChat: nextMessagesByChat,
     liveStreamsByChat: nextLive,
+    agentActivityByChat: hasQueuedNextTurn
+      ? touchAgentActivity(prev.agentActivityByChat, chatId, Date.now(), false)
+      : clearAgentActivity(prev.agentActivityByChat, chatId),
   };
 }
 
@@ -2441,6 +2477,7 @@ function applyChatStreamEvent(
             : current.totalStartedAtMs;
         return {
           ...prev,
+          agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -2465,6 +2502,7 @@ function applyChatStreamEvent(
             : '';
       if (!delta) return;
       const isMobile = isMobileViewport();
+      const now = Date.now();
       let needAnim = false;
       setStateBatched((prev) => {
         const current = prev.liveStreamsByChat[chatId];
@@ -2474,6 +2512,7 @@ function applyChatStreamEvent(
         const nextTargetThinking = current.targetThinking + delta;
         return {
           ...prev,
+          agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -2500,6 +2539,7 @@ function applyChatStreamEvent(
             : '';
       if (!delta) return;
       const isMobile = isMobileViewport();
+      const now = Date.now();
       let needAnim = false;
       setStateBatched((prev) => {
         const current = prev.liveStreamsByChat[chatId];
@@ -2514,6 +2554,7 @@ function applyChatStreamEvent(
           : current.targetContent + delta;
         return {
           ...prev,
+          agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -2563,11 +2604,13 @@ function applyChatStreamEvent(
     case 'tool_call_start': {
       if (!isRecord(data)) return;
       const payload = data as unknown as SseToolCallStartPayload;
+      const now = Date.now();
       setStateBatched((prev) => {
         const current = prev.liveStreamsByChat[chatId];
         if (!current) return prev;
         return {
           ...prev,
+          agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -2583,11 +2626,13 @@ function applyChatStreamEvent(
     case 'tool_call_result': {
       if (!isRecord(data)) return;
       const payload = data as unknown as SseToolCallResultPayload;
+      const now = Date.now();
       setStateBatched((prev) => {
         const current = prev.liveStreamsByChat[chatId];
         if (!current) return prev;
         return {
           ...prev,
+          agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -3454,6 +3499,72 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
   }
 }
 
+let backendRestartFallbackTimer: number | null = null;
+
+function clearBackendRestartFallbackTimer(): void {
+  if (backendRestartFallbackTimer !== null) {
+    window.clearTimeout(backendRestartFallbackTimer);
+    backendRestartFallbackTimer = null;
+  }
+}
+
+function scheduleBackendRestartFallback(): void {
+  clearBackendRestartFallbackTimer();
+  backendRestartFallbackTimer = window.setTimeout(() => {
+    backendRestartFallbackTimer = null;
+    setState((prev) => (prev.backendRestarting ? { ...prev, backendRestarting: false } : prev));
+  }, 12_000);
+}
+
+function refreshSystemStatusAndActivity(): void {
+  if (typeof api.getSystemUpdateStatus === 'function') {
+    void api
+      .getSystemUpdateStatus()
+      .then((status) => {
+        clearBackendRestartFallbackTimer();
+        setState((prev) => ({
+          ...prev,
+          systemUpdateStatus: status,
+          backendRestarting: false,
+        }));
+      })
+      .catch(() => {});
+  }
+
+  if (typeof api.getSystemActivity === 'function') {
+    void api
+      .getSystemActivity()
+      .then((resp) => {
+        if (!resp || !Array.isArray(resp.generating)) return;
+        setState((prev) => {
+          const nextActivity: Record<string, { lastActivityAtMs: number; queued: boolean }> = {};
+          for (const entry of resp.generating) {
+            if (!entry?.chat_id) continue;
+            const prevEntry = prev.agentActivityByChat[entry.chat_id];
+            const lastActivityAtMs =
+              prevEntry && prevEntry.lastActivityAtMs > entry.last_activity_at_ms
+                ? prevEntry.lastActivityAtMs
+                : entry.last_activity_at_ms;
+            nextActivity[entry.chat_id] = {
+              lastActivityAtMs,
+              queued: Boolean(entry.queued),
+            };
+          }
+          for (const liveChatId of Object.keys(prev.liveStreamsByChat)) {
+            if (!nextActivity[liveChatId] && prev.agentActivityByChat[liveChatId]) {
+              nextActivity[liveChatId] = prev.agentActivityByChat[liveChatId];
+            }
+          }
+          return {
+            ...prev,
+            agentActivityByChat: nextActivity,
+          };
+        });
+      })
+      .catch(() => {});
+  }
+}
+
 function startGlobalEventSubscription(): void {
   if (globalEventsController || isHmrDisposed) return;
   const controller = new AbortController();
@@ -3540,11 +3651,16 @@ function startGlobalEventSubscription(): void {
                     [chat.id]: Math.max(0, Math.round(chat.context_tokens)),
                   }
                 : prev.contextTokensByChat;
+            const nextActivity =
+              synced.status !== 'generating' && !isStreaming
+                ? clearAgentActivity(prev.agentActivityByChat, chat.id)
+                : prev.agentActivityByChat;
             if (chat.is_side_chat) {
               return {
                 ...prev,
                 sideChatsByRoot: upsertSubagentInMap(prev.sideChatsByRoot, synced, isStreaming),
                 contextTokensByChat: nextContextTokens,
+                agentActivityByChat: nextActivity,
               };
             }
             if (chat.parent_chat_id) {
@@ -3552,6 +3668,7 @@ function startGlobalEventSubscription(): void {
                 ...prev,
                 subagentsByRoot: upsertSubagentInMap(prev.subagentsByRoot, synced, isStreaming),
                 contextTokensByChat: nextContextTokens,
+                agentActivityByChat: nextActivity,
               };
             }
             const exists = prev.chats.some((c) => c.id === chat.id);
@@ -3561,6 +3678,7 @@ function startGlobalEventSubscription(): void {
                 ? prev.chats.map((c) => (c.id === chat.id ? synced : c))
                 : [synced, ...prev.chats],
               contextTokensByChat: nextContextTokens,
+              agentActivityByChat: nextActivity,
             };
           });
         },
@@ -3594,6 +3712,7 @@ function startGlobalEventSubscription(): void {
             const nextContextTokens = { ...prev.contextTokensByChat };
             const nextQueued = { ...prev.queuedSteersByChat };
             const nextLive = { ...prev.liveStreamsByChat };
+            const nextActivity = { ...prev.agentActivityByChat };
             const nextDrafts = { ...prev.composerDraftByChat };
             const nextDraftImages = { ...prev.composerImagesByChat };
             const nextTasks = { ...prev.tasksByChat };
@@ -3603,6 +3722,7 @@ function startGlobalEventSubscription(): void {
               delete nextContextTokens[rid];
               delete nextQueued[rid];
               delete nextLive[rid];
+              delete nextActivity[rid];
               delete nextDrafts[rid];
               delete nextDraftImages[rid];
               delete nextTasks[rid];
@@ -3644,6 +3764,7 @@ function startGlobalEventSubscription(): void {
               contextTokensByChat: nextContextTokens,
               queuedSteersByChat: nextQueued,
               liveStreamsByChat: nextLive,
+              agentActivityByChat: nextActivity,
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
               errorsByChat: withoutChatErrors(prev.errorsByChat, fullRemoved),
@@ -3672,17 +3793,23 @@ function startGlobalEventSubscription(): void {
                     [subagent.id]: Math.max(0, Math.round(subagent.context_tokens)),
                   }
                 : prev.contextTokensByChat;
+            const nextActivity =
+              subagent.status !== 'generating' && !isStreaming
+                ? clearAgentActivity(prev.agentActivityByChat, subagent.id)
+                : prev.agentActivityByChat;
             if (subagent.is_side_chat) {
               return {
                 ...prev,
                 sideChatsByRoot: upsertSubagentInMap(prev.sideChatsByRoot, subagent, isStreaming),
                 contextTokensByChat: nextContextTokens,
+                agentActivityByChat: nextActivity,
               };
             }
             return {
               ...prev,
               subagentsByRoot: upsertSubagentInMap(prev.subagentsByRoot, subagent, isStreaming),
               contextTokensByChat: nextContextTokens,
+              agentActivityByChat: nextActivity,
             };
           });
         },
@@ -3843,6 +3970,29 @@ function startGlobalEventSubscription(): void {
         onWakeupTurnEvent: (payload) => {
           handleGlobalTurnEvent(payload);
         },
+        onSystemUpdateChanged: (status) => {
+          clearBackendRestartFallbackTimer();
+          setState((prev) => ({
+            ...prev,
+            systemUpdateStatus: status,
+            backendRestarting: false,
+          }));
+        },
+        onAgentActivity: (ev) => {
+          setStateBatched((prev) => ({
+            ...prev,
+            agentActivityByChat: {
+              ...prev.agentActivityByChat,
+              [ev.chat_id]: {
+                lastActivityAtMs: ev.last_activity_at_ms,
+                queued: ev.queued,
+              },
+            },
+          }));
+        },
+        onConnect: () => {
+          refreshSystemStatusAndActivity();
+        },
         onDisconnect: () => {
           activeEventsSubscriberId = null;
           lastSyncedWatchKey = '';
@@ -3879,6 +4029,7 @@ export const harnessActions = {
 
     const run = (async () => {
       startGlobalEventSubscription();
+      refreshSystemStatusAndActivity();
       const showInitialLoader = !hasInitialized && state.chats.length === 0;
       setState((prev) => ({
         ...prev,
@@ -6063,6 +6214,66 @@ export const harnessActions = {
       return next === prev.errorsByChat ? prev : { ...prev, errorsByChat: next };
     });
   },
+
+  async requestBackendRestart(mode: 'when_idle' | 'now' | 'cancel'): Promise<void> {
+    if (mode === 'now') {
+      setState((prev) => ({ ...prev, backendRestarting: true }));
+      scheduleBackendRestartFallback();
+    }
+    try {
+      const status = await api.requestSystemRestart({ mode });
+      const restartingNow =
+        mode === 'now' ||
+        (mode === 'when_idle' &&
+          !status.restart_pending &&
+          status.staged_available &&
+          status.active_generating_chats === 0);
+      if (restartingNow) {
+        scheduleBackendRestartFallback();
+      } else {
+        clearBackendRestartFallbackTimer();
+      }
+      setState((prev) => ({
+        ...prev,
+        systemUpdateStatus: status,
+        backendRestarting: mode === 'cancel' ? false : restartingNow,
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isNotFound = msg.includes('404') || msg.toLowerCase().includes('not found');
+      if (isNotFound || mode === 'cancel') {
+        clearBackendRestartFallbackTimer();
+        setState((prev) => (prev.backendRestarting ? { ...prev, backendRestarting: false } : prev));
+      } else if (mode === 'when_idle' || mode === 'now') {
+        // Backend may have already exited to apply the staged update.
+        scheduleBackendRestartFallback();
+        setState((prev) => ({ ...prev, backendRestarting: true }));
+      }
+    }
+  },
+
+  async setAutoRestartWhenIdle(enabled: boolean): Promise<void> {
+    setState((prev) =>
+      prev.systemUpdateStatus
+        ? {
+            ...prev,
+            systemUpdateStatus: {
+              ...prev.systemUpdateStatus,
+              auto_restart_when_idle: enabled,
+            },
+          }
+        : prev,
+    );
+    try {
+      const status = await api.requestSystemRestart({ auto_restart_when_idle: enabled });
+      setState((prev) => ({
+        ...prev,
+        systemUpdateStatus: status,
+      }));
+    } catch {
+      // Silently ignore (e.g. 404 on older backend binary).
+    }
+  },
 };
 
 export function shallowEqual<T>(a: T, b: T): boolean {
@@ -6279,6 +6490,9 @@ if (hmr) {
       contextTokensByChat: hotData.state.contextTokensByChat ?? {},
       composerDraftByChat: normalizedDrafts,
       errorsByChat: hotData.state.errorsByChat ?? {},
+      agentActivityByChat: hotData.state.agentActivityByChat ?? {},
+      systemUpdateStatus: hotData.state.systemUpdateStatus ?? null,
+      backendRestarting: false,
     };
     nextRunId = hotData.nextRunId ?? 1;
     hasInitialized = Boolean(hotData.hasInitialized);

@@ -57,13 +57,71 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if config.stt_preload {
         state.stt.spawn_preload();
     }
-    let app = api::router_with_dist(state, config.frontend_dist_dir.clone());
+    let app = api::router_with_dist(state.clone(), config.frontend_dist_dir.clone());
     tunnel::spawn_tunnel_worker(remote, app.clone());
+
+    let watcher_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let _ = watcher_state.poll_and_broadcast_update_status();
+        }
+    });
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Listening on http://{addr}");
 
-    axum::serve(listener, app).await?;
+    let shutdown_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let shutdown_started_signal = shutdown_started.clone();
+    let shutdown_state = state.clone();
+
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown_state.restart_notify.notified() => {
+                    tracing::info!("[System] Shutdown signal received from graceful restart");
+                }
+                ctrl_c = tokio::signal::ctrl_c() => {
+                    if let Err(err) = ctrl_c {
+                        tracing::warn!(error = %err, "Failed to listen for Ctrl+C signal");
+                    } else {
+                        tracing::info!("[System] Shutdown signal received from Ctrl+C");
+                    }
+                }
+            }
+            shutdown_started_signal.notify_one();
+        }),
+    );
+
+    tokio::pin!(server);
+
+    tokio::select! {
+        res = &mut server => {
+            res?;
+        }
+        _ = async {
+            shutdown_started.notified().await;
+            // Allow in-flight HTTP responses to finish without hanging indefinitely on long-lived SSE streams.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } => {
+            tracing::info!("[System] Graceful drain window elapsed; closing remaining streaming connections");
+        }
+    }
+
+    if state.should_exit_for_restart() {
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&state.db)
+            .await
+        {
+            tracing::warn!(error = %err, "[System] WAL checkpoint before restart failed");
+        }
+        state.db.close().await;
+        tracing::info!("[System] Graceful restart exit (code 42)");
+        std::process::exit(state::GRACEFUL_RESTART_EXIT_CODE);
+    }
+
     Ok(())
 }

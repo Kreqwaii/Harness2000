@@ -8,6 +8,7 @@ pub mod subagents;
 pub mod tasks;
 pub mod terminal;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -594,20 +595,29 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Schedule_Wakeup",
-            "Schedule a lightweight background timer that automatically wakes you after delay_secs seconds (even after your current turn finishes and you go idle). Available to any agent; automatically cancelled if the chat or subagent is stopped, rewound, or deleted. Prefer this over PowerShell Start-Sleep for periodic tasks, lot bumping, or delayed checks.",
+            "Schedule, list, or cancel lightweight background wakeup timers for this chat. By default (action='schedule'), schedules a timer that automatically wakes you after delay_secs seconds (even after your current turn finishes and you go idle). Use action='list' to inspect active timers, 'cancel' with timer_id to cancel one timer, or 'cancel_all' to cancel all active timers. Available to any agent; automatically cancelled if the chat or subagent is stopped, rewound, or deleted. Prefer this over PowerShell Start-Sleep for periodic tasks, lot bumping, or delayed checks.",
             json!({
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["schedule", "list", "cancel", "cancel_all"],
+                        "description": "Wakeup timer operation to execute (default: 'schedule')."
+                    },
                     "delay_secs": {
                         "type": "integer",
-                        "description": "Delay in seconds before waking up (range: 1..=86400)."
+                        "description": "Delay in seconds before waking up when action is 'schedule' (range: 1..=86400)."
                     },
                     "reason": {
                         "type": "string",
                         "description": "Optional reminder note delivered back to you when the timer fires (e.g. 'Bump FunPay lots')."
+                    },
+                    "timer_id": {
+                        "type": "string",
+                        "description": "Target timer ID (full ID or short prefix) when action is 'cancel'."
                     }
                 },
-                "required": ["delay_secs"]
+                "required": []
             }),
         ),
         tool_schema(
@@ -626,7 +636,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Manage_Tasks",
-            "View, add, update, complete, reopen, or delete checklist tasks for this chat (synced live with the Tasks tab in the right panel). Any incomplete tasks remaining when your turn finishes will automatically wake you to double-check and verify completion until all tasks are marked completed.",
+            "View, add, update, complete, reopen, delete, or pause/resume auto-wakeup for checklist tasks in this chat (synced live with the Tasks tab in the right panel). Incomplete tasks ALWAYS wake you when your turn finishes regardless of timers or subagents; if you intentionally need to wait for an async subagent, scheduled timer, or background terminal without immediate task auto-wakeup, call Manage_Tasks(action: 'wait', reason: '...') — waiting auto-resumes on the next reply, timer, or message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -640,7 +650,9 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                             "update",
                             "delete",
                             "complete_all",
-                            "clear_completed"
+                            "clear_completed",
+                            "wait",
+                            "resume"
                         ],
                         "description": "Task operation to execute."
                     },
@@ -665,6 +677,10 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     "completed": {
                         "type": "boolean",
                         "description": "Optional completion state when action is 'update'."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why you are pausing task auto-wakeup when action is 'wait' (e.g. 'Waiting for async subagent @worker' or 'Waiting for 30m timer')."
                     }
                 },
                 "required": ["action"]
@@ -844,8 +860,8 @@ pub fn build_agent_system_prompt(
          - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals; use `Delete_Terminal` (`terminal_id`) to permanently kill and purge unneeded terminals from memory and UI.\n\
-         - Timers & delayed wakeups: use `Schedule_Wakeup` (`delay_secs`, `reason`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
-         - Tasks: use `Manage_Tasks` (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`) to manage this chat's task checklist; if incomplete tasks exist when your turn ends, you will wake automatically to double-check your work and mark completed tasks.\n\
+         - Timers & delayed wakeups: use `Schedule_Wakeup` (`schedule` [default], `list`, `cancel`, `cancel_all`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
+         - Tasks: use `Manage_Tasks` (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `wait`, `resume`) to manage this chat's task checklist. Incomplete tasks ALWAYS wake you when your turn ends regardless of timers or subagents; if you intentionally need to wait for a background subagent, timer, or terminal without immediate task auto-wakeup, call `Manage_Tasks(action: \"wait\", reason: \"...\")` (auto-resumes on the next reply, timer, or message).\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
@@ -864,6 +880,99 @@ pub fn build_agent_system_prompt(
 
     append_agent_network_section(&mut prompt, agent_ctx);
     prompt
+}
+
+const LIVE_MODELS_NOISE_THRESHOLD: usize = 25;
+const LIVE_MODELS_MAX_PER_PROVIDER: usize = 40;
+
+/// Merges a provider's configured `selected_models` with live models fetched from its proxy endpoint.
+/// When `live_models` is present and non-empty, stale models absent from the proxy are pruned, valid
+/// `selected_models` are placed first, and remaining live models are appended (dropping `-tiered-`
+/// internal noise when there are more than 25 live models, capped at 40 models total).
+/// Falls back to `selected_models` unchanged when `live_models` is `None` or empty.
+pub fn merge_live_provider_models(
+    selected_models: &[String],
+    live_models: Option<&[String]>,
+) -> Vec<String> {
+    let Some(live) = live_models.filter(|m| !m.is_empty()) else {
+        return selected_models.to_vec();
+    };
+
+    let live_set: HashSet<&str> = live
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    if live_set.is_empty() {
+        return selected_models.to_vec();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for model in selected_models {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() && live_set.contains(trimmed) && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= LIVE_MODELS_MAX_PER_PROVIDER {
+                return out;
+            }
+        }
+    }
+
+    let filter_tiered = live.len() > LIVE_MODELS_NOISE_THRESHOLD;
+    for model in live {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if filter_tiered && trimmed.contains("-tiered-") {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= LIVE_MODELS_MAX_PER_PROVIDER {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+/// Refreshes each provider's `selected_models` against live `/v1/models` responses cached in `AppState`
+/// (with graceful fallback to stored `selected_models` if a provider endpoint is unreachable).
+pub async fn enrich_providers_with_live_models(
+    state: &AppState,
+    providers: Vec<ProviderDto>,
+) -> Vec<ProviderDto> {
+    if providers.is_empty() {
+        return providers;
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, mut prov) in providers.into_iter().enumerate() {
+        let state = state.clone();
+        join_set.spawn(async move {
+            if let Ok(rec) = crate::db::providers::get_provider_record(&state.db, &prov.id).await {
+                let live = state
+                    .get_live_provider_models(&prov.id, &rec.base_url, &rec.api_key)
+                    .await;
+                prov.selected_models =
+                    merge_live_provider_models(&prov.selected_models, live.as_deref());
+            }
+            (idx, prov)
+        });
+    }
+
+    let mut enriched: Vec<(usize, ProviderDto)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(item) = res {
+            enriched.push(item);
+        }
+    }
+    enriched.sort_by_key(|(idx, _)| *idx);
+    enriched.into_iter().map(|(_, p)| p).collect()
 }
 
 fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_>) {
@@ -1213,17 +1322,40 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
             truncate_chars(&focus, SUMMARY_MAX_CHARS)
         }
         "Schedule_Wakeup" => {
-            let delay = args.get("delay_secs").and_then(Value::as_u64);
-            let reason = args
-                .get("reason")
+            let action = args
+                .get("action")
                 .and_then(Value::as_str)
-                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|s| !s.is_empty());
-            match (delay, reason) {
-                (Some(s), Some(r)) => truncate_chars(&format!("in {s}s · {r}"), SUMMARY_MAX_CHARS),
-                (Some(s), None) => format!("in {s}s"),
-                (None, Some(r)) => truncate_chars(&r, SUMMARY_MAX_CHARS),
-                (None, None) => "schedule wakeup".to_string(),
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("schedule");
+            match action {
+                "list" => "list".to_string(),
+                "cancel_all" => "cancel all".to_string(),
+                "cancel" => match args
+                    .get("timer_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(id) => truncate_chars(&format!("cancel {id}"), SUMMARY_MAX_CHARS),
+                    None => "cancel".to_string(),
+                },
+                _ => {
+                    let delay = args.get("delay_secs").and_then(Value::as_u64);
+                    let reason = args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty());
+                    match (delay, reason) {
+                        (Some(s), Some(r)) => {
+                            truncate_chars(&format!("in {s}s · {r}"), SUMMARY_MAX_CHARS)
+                        }
+                        (Some(s), None) => format!("in {s}s"),
+                        (None, Some(r)) => truncate_chars(&r, SUMMARY_MAX_CHARS),
+                        (None, None) => "schedule wakeup".to_string(),
+                    }
+                }
             }
         }
         "Delete_Terminal" => args
@@ -1262,6 +1394,12 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                         .and_then(Value::as_array)
                         .filter(|a| !a.is_empty())
                         .map(|a| format!("{} task(s)", a.len()))
+                })
+                .or_else(|| {
+                    args.get("reason")
+                        .and_then(Value::as_str)
+                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty())
                 });
             match detail {
                 Some(d) => truncate_chars(&format!("{action} · {d}"), SUMMARY_MAX_CHARS),
@@ -1605,60 +1743,163 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             None => ("Subagent runtime state is unavailable".to_string(), true),
         },
         "Schedule_Wakeup" => {
-            let delay_secs = match args.get("delay_secs").and_then(Value::as_u64) {
-                Some(secs) if (1..=86_400).contains(&secs) => Ok(secs),
-                Some(_) => Err(
-                    "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
-                        .to_string(),
-                ),
-                None => match args.get("delay_secs").and_then(Value::as_i64) {
-                    Some(_) => Err(
-                        "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
-                            .to_string(),
-                    ),
-                    None => Err(
-                        "Missing required integer parameter 'delay_secs' for tool 'Schedule_Wakeup'"
-                            .to_string(),
-                    ),
-                },
-            };
-            let reason_res = match args.get("reason") {
-                None | Some(Value::Null) => Ok("Scheduled timer elapsed".to_string()),
+            let action_res = match args.get("action") {
+                None | Some(Value::Null) => Ok("schedule"),
                 Some(Value::String(s)) => {
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
-                        Ok("Scheduled timer elapsed".to_string())
+                        Ok("schedule")
                     } else {
-                        Ok(trimmed.to_string())
+                        Ok(trimmed)
                     }
                 }
                 Some(_) => Err(
-                    "Optional parameter 'reason' for tool 'Schedule_Wakeup' must be a string"
+                    "Optional parameter 'action' for tool 'Schedule_Wakeup' must be a string"
                         .to_string(),
                 ),
             };
-            match (delay_secs, reason_res) {
-                (Err(err), _) | (_, Err(err)) => (err, true),
-                (Ok(delay_secs), Ok(reason)) => match ctx.state {
+            match action_res {
+                Err(err) => (err, true),
+                Ok("list") => match ctx.state {
                     Some(state) => {
-                        let timer_id = state.schedule_wakeup(
-                            ctx.chat_id,
-                            ctx.turn_seq,
-                            delay_secs,
-                            reason.clone(),
-                        );
-                        (
-                            format!(
-                                "Scheduled wakeup '{timer_id}' in {delay_secs}s (reason: {reason}). You can finish your turn now; you will be woken automatically when the timer elapses."
-                            ),
-                            false,
-                        )
+                        let timers = state.list_scheduled_wakeups(ctx.chat_id);
+                        if timers.is_empty() {
+                            ("No active scheduled wakeups for this chat.".to_string(), false)
+                        } else {
+                            let mut out = format!("Active scheduled wakeups ({}):\n", timers.len());
+                            for timer in timers {
+                                let reason_str = timer
+                                    .reason
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|r| !r.is_empty())
+                                    .unwrap_or("Scheduled timer elapsed");
+                                out.push_str(&format!(
+                                    "- [{}] remaining: {}s (initial: {}s) — {}\n",
+                                    timer.id, timer.remaining_secs, timer.delay_secs, reason_str
+                                ));
+                            }
+                            (out.trim_end().to_string(), false)
+                        }
                     }
                     None => (
                         "AppState unavailable for Schedule_Wakeup".to_string(),
                         true,
                     ),
                 },
+                Ok("cancel") => {
+                    let timer_id = args
+                        .get("timer_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (timer_id, ctx.state) {
+                        (None, _) => (
+                            "Missing required string parameter 'timer_id' for Schedule_Wakeup action 'cancel'"
+                                .to_string(),
+                            true,
+                        ),
+                        (Some(_), None) => (
+                            "AppState unavailable for Schedule_Wakeup".to_string(),
+                            true,
+                        ),
+                        (Some(timer_id), Some(state)) => {
+                            if state.cancel_scheduled_wakeup(ctx.chat_id, timer_id) {
+                                (format!("Cancelled scheduled wakeup '{timer_id}'."), false)
+                            } else {
+                                (
+                                    format!(
+                                        "Scheduled wakeup '{timer_id}' not found for this chat."
+                                    ),
+                                    true,
+                                )
+                            }
+                        }
+                    }
+                }
+                Ok("cancel_all") => match ctx.state {
+                    Some(state) => {
+                        let count = state.cancel_all_scheduled_wakeups(ctx.chat_id);
+                        if count == 0 {
+                            (
+                                "No active scheduled wakeups to cancel for this chat.".to_string(),
+                                false,
+                            )
+                        } else {
+                            (
+                                format!("Cancelled {count} scheduled wakeup(s) for this chat."),
+                                false,
+                            )
+                        }
+                    }
+                    None => (
+                        "AppState unavailable for Schedule_Wakeup".to_string(),
+                        true,
+                    ),
+                },
+                Ok("schedule") => {
+                    let delay_secs = match args.get("delay_secs").and_then(Value::as_u64) {
+                        Some(secs) if (1..=86_400).contains(&secs) => Ok(secs),
+                        Some(_) => Err(
+                            "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
+                                .to_string(),
+                        ),
+                        None => match args.get("delay_secs").and_then(Value::as_i64) {
+                            Some(_) => Err(
+                                "Parameter 'delay_secs' for tool 'Schedule_Wakeup' must be between 1 and 86400 seconds"
+                                    .to_string(),
+                            ),
+                            None => Err(
+                                "Missing required integer parameter 'delay_secs' for tool 'Schedule_Wakeup'"
+                                    .to_string(),
+                            ),
+                        },
+                    };
+                    let reason_res = match args.get("reason") {
+                        None | Some(Value::Null) => Ok("Scheduled timer elapsed".to_string()),
+                        Some(Value::String(s)) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                Ok("Scheduled timer elapsed".to_string())
+                            } else {
+                                Ok(trimmed.to_string())
+                            }
+                        }
+                        Some(_) => Err(
+                            "Optional parameter 'reason' for tool 'Schedule_Wakeup' must be a string"
+                                .to_string(),
+                        ),
+                    };
+                    match (delay_secs, reason_res) {
+                        (Err(err), _) | (_, Err(err)) => (err, true),
+                        (Ok(delay_secs), Ok(reason)) => match ctx.state {
+                            Some(state) => {
+                                let timer_id = state.schedule_wakeup(
+                                    ctx.chat_id,
+                                    ctx.turn_seq,
+                                    delay_secs,
+                                    reason.clone(),
+                                );
+                                (
+                                    format!(
+                                        "Scheduled wakeup '{timer_id}' in {delay_secs}s (reason: {reason}). You can finish your turn now; you will be woken automatically when the timer elapses."
+                                    ),
+                                    false,
+                                )
+                            }
+                            None => (
+                                "AppState unavailable for Schedule_Wakeup".to_string(),
+                                true,
+                            ),
+                        },
+                    }
+                }
+                Ok(other) => (
+                    format!(
+                        "Unsupported Schedule_Wakeup action '{other}'. Expected one of: schedule, list, cancel, cancel_all"
+                    ),
+                    true,
+                ),
             }
         }
         "Manage_Tasks" => match ctx.state {
@@ -1868,7 +2109,11 @@ mod tests {
         );
         assert_eq!(
             defs[19]["function"]["parameters"]["required"],
-            json!(["delay_secs"])
+            json!([])
+        );
+        assert_eq!(
+            defs[19]["function"]["parameters"]["properties"]["action"]["enum"],
+            json!(["schedule", "list", "cancel", "cancel_all"])
         );
         assert_eq!(
             defs[19]["function"]["parameters"]["properties"]["delay_secs"]["type"],
@@ -1876,6 +2121,10 @@ mod tests {
         );
         assert_eq!(
             defs[19]["function"]["parameters"]["properties"]["reason"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            defs[19]["function"]["parameters"]["properties"]["timer_id"]["type"],
             json!("string")
         );
         assert_eq!(
@@ -2432,5 +2681,86 @@ mod tests {
         assert!(prompt_with.contains("<agent_network>"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_live_provider_models_prunes_dead_and_filters_tiered_noise() {
+        let selected = vec![
+            "dead-model".to_string(),
+            "model-b".to_string(),
+            "model-a".to_string(),
+        ];
+
+        // Fallback to selected_models when live list is unavailable or empty.
+        assert_eq!(merge_live_provider_models(&selected, None), selected);
+        assert_eq!(merge_live_provider_models(&selected, Some(&[])), selected);
+
+        // Small live list (<= 25): keeps valid selected first, appends remaining live (including -tiered-).
+        let small_live = vec![
+            "model-a".to_string(),
+            "model-c-tiered-1".to_string(),
+            "model-b".to_string(),
+        ];
+        assert_eq!(
+            merge_live_provider_models(&selected, Some(&small_live)),
+            vec!["model-b", "model-a", "model-c-tiered-1"]
+        );
+
+        // Large live list (> 25): drops -tiered- noise and caps at 40 models.
+        let mut large_live: Vec<String> = vec!["model-b".to_string(), "model-a".to_string()];
+        for i in 0..50 {
+            large_live.push(format!("live-{i:02}"));
+            large_live.push(format!("live-{i:02}-tiered-high"));
+        }
+        let merged = merge_live_provider_models(&selected, Some(&large_live));
+        assert_eq!(merged.len(), 40);
+        assert_eq!(merged[0], "model-b");
+        assert_eq!(merged[1], "model-a");
+        assert!(!merged.iter().any(|m| m == "dead-model"));
+        assert!(!merged.iter().any(|m| m.contains("-tiered-")));
+    }
+
+    #[tokio::test]
+    async fn schedule_wakeup_validates_list_cancel_and_cancel_all_actions() {
+        let terminals =
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+        let cwd = std::env::temp_dir();
+        let ctx = ToolContext {
+            chat_id: "chat-wakeup-actions",
+            tool_call_id: "call-wakeup-actions",
+            turn_seq: 1,
+            project_id: None,
+            project_path: None,
+            default_cwd: &cwd,
+            terminals: &terminals,
+            snapshots: None,
+            attachments: None,
+            state: None,
+            chat: None,
+            cancel_rx,
+            steer_rx,
+        };
+
+        let missing_timer_id =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"action": "cancel"}"#).await;
+        assert!(missing_timer_id.is_error);
+        assert!(missing_timer_id.output.contains("timer_id"));
+
+        let bad_action =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"action": "bogus"}"#).await;
+        assert!(bad_action.is_error);
+        assert!(bad_action.output.contains("Unsupported Schedule_Wakeup action"));
+
+        let list_no_state =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"action": "list"}"#).await;
+        assert!(list_no_state.is_error);
+        assert!(list_no_state.output.contains("AppState unavailable"));
+
+        let cancel_all_no_state =
+            execute_tool(&ctx, "Schedule_Wakeup", r#"{"action": "cancel_all"}"#).await;
+        assert!(cancel_all_no_state.is_error);
+        assert!(cancel_all_no_state.output.contains("AppState unavailable"));
     }
 }

@@ -7,6 +7,7 @@ pub mod projects;
 pub mod providers;
 pub mod remote;
 pub mod stt;
+pub mod system;
 pub mod tasks;
 pub mod terminals;
 
@@ -56,6 +57,9 @@ pub fn router_with_dist(state: AppState, frontend_dist_dir: PathBuf) -> Router {
 fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/system/update-status", get(system::get_update_status))
+        .route("/api/system/restart", post(system::post_restart))
+        .route("/api/system/activity", get(system::get_activity))
         .route("/api/remote/session", get(remote::get_session))
         .route("/api/remote/auth", post(remote::auth_pin))
         .route("/api/remote/logout", post(remote::logout))

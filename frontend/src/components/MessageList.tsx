@@ -47,7 +47,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { harnessActions } from '../state/store';
+import { harnessActions, useStoreSelector } from '../state/store';
 import type {
   Compaction,
   LightboxImage,
@@ -2598,6 +2598,9 @@ export const MessageList = memo(function MessageList({
   const virtualScrollRafRef = useRef<number | null>(null);
   const currentChatKey = chatId ?? '';
   const currentChatKeyRef = useRef<string>(currentChatKey);
+  const lastActivityAtMs = useStoreSelector((s) =>
+    chatId ? s.agentActivityByChat[chatId]?.lastActivityAtMs : undefined,
+  );
   const [selectionState, setSelectionState] = useState<{
     chatKey: string;
     popover: SelectionQuotePopoverState;
@@ -3206,7 +3209,7 @@ export const MessageList = memo(function MessageList({
                   ))}
                 </>
               )}
-              <StageTimer live={liveStream} />
+              <StageTimer live={liveStream} lastActivityAtMs={lastActivityAtMs} />
             </div>
           )}
 

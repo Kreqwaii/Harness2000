@@ -2,6 +2,12 @@ node_modules/
 dist/
 target/
 target_*/
+backend/target_stage/
+backend/target_*/
+*.staged.exe
+harness2000_staged.exe*
+harness2000.exe.bak
+.supervisor.pid
 Cargo.lock.orig
 *.log
 .env
