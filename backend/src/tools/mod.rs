@@ -5,6 +5,7 @@ pub mod job_object;
 pub mod powershell;
 pub mod search;
 pub mod subagents;
+pub mod tasks;
 pub mod terminal;
 
 use std::path::Path;
@@ -202,7 +203,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "View_Media",
-            "Inspect a local image, PDF document, audio clip, or video file (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV) by path and attach its contents to context.",
+            "Inspect a local image, PDF document, audio clip, or video file (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV; max 18 MiB raw / 24 MiB base64) by path and attach its contents to context. For larger videos/audio, compress, trim, or extract key frames under 18 MiB first.",
             json!({
                 "type": "object",
                 "properties": {
@@ -623,6 +624,52 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 "required": ["terminal_id"]
             }),
         ),
+        tool_schema(
+            "Manage_Tasks",
+            "View, add, update, complete, reopen, or delete checklist tasks for this chat (synced live with the Tasks tab in the right panel). Any incomplete tasks remaining when your turn finishes will automatically wake you to double-check and verify completion until all tasks are marked completed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list",
+                            "add",
+                            "complete",
+                            "reopen",
+                            "update",
+                            "delete",
+                            "complete_all",
+                            "clear_completed"
+                        ],
+                        "description": "Task operation to execute."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Task description when action is 'add' or updated text when action is 'update'."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of multiple task descriptions to add at once when action is 'add'."
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "Target task ID (full ID or short 8-char prefix) for 'complete', 'reopen', 'update', or 'delete'."
+                    },
+                    "task_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of task IDs (full or short prefix) for batch 'complete', 'reopen', or 'delete'."
+                    },
+                    "completed": {
+                        "type": "boolean",
+                        "description": "Optional completion state when action is 'update'."
+                    }
+                },
+                "required": ["action"]
+            }),
+        ),
     ]
 }
 
@@ -649,6 +696,10 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
     }
 
     if chat.parent_chat_id.is_some() && tool_name == "Ask_Choice" {
+        return false;
+    }
+
+    if chat.parent_chat_id.is_some() && !chat.is_side_chat && tool_name == "Manage_Tasks" {
         return false;
     }
 
@@ -788,12 +839,13 @@ pub fn build_agent_system_prompt(
          {workspace_line}\n\n\
          Tool guidance:\n\
          - Files: use `Read_File`, `Write_File`, `Edit_File`, `Move_File`, and `Delete_File`. Prefer `Edit_File` for targeted changes (use `edits` array for atomic multi-edit changes in one call) instead of rewriting large files.\n\
-         - Media: use `View_Media` to inspect local images, PDF documents, audio clips, or video files (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV) by path.\n\
+         - Media: use `View_Media` to inspect local images, PDF documents, audio clips, or video files (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV; max 18 MiB raw / 24 MiB base64 — compress, trim, or extract key frames first for larger files) by path.\n\
          - Search: use `Grep` for fast text/regex search and `Find_Files` to locate files by glob or filename (both respect `.gitignore` by default and skip binary files).\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals; use `Delete_Terminal` (`terminal_id`) to permanently kill and purge unneeded terminals from memory and UI.\n\
          - Timers & delayed wakeups: use `Schedule_Wakeup` (`delay_secs`, `reason`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
+         - Tasks: use `Manage_Tasks` (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`) to manage this chat's task checklist; if incomplete tasks exist when your turn ends, you will wake automatically to double-check your work and mark completed tasks.\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
@@ -1181,6 +1233,41 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
             .map(str::trim)
             .unwrap_or_default()
             .to_string(),
+        "Manage_Tasks" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("tasks");
+            let detail = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    args.get("tasks")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                        .map(|a| format!("{} item(s)", a.len()))
+                })
+                .or_else(|| {
+                    args.get("task_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .or_else(|| {
+                    args.get("task_ids")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                        .map(|a| format!("{} task(s)", a.len()))
+                });
+            match detail {
+                Some(d) => truncate_chars(&format!("{action} · {d}"), SUMMARY_MAX_CHARS),
+                None => action.to_string(),
+            }
+        }
         "Spawn_Subagent" => {
             let handle = args
                 .get("name")
@@ -1574,6 +1661,12 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 },
             }
         }
+        "Manage_Tasks" => match ctx.state {
+            Some(app_state) => {
+                result_to_outcome(tasks::exec_manage_tasks(app_state, ctx.chat_id, &args).await)
+            }
+            None => ("AppState unavailable for Manage_Tasks".to_string(), true),
+        },
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
             Some(app_state) => {
                 let permitted = ctx.chat.is_none_or(|chat| {
@@ -1674,7 +1767,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 22);
 
         let names: Vec<&str> = defs
             .iter()
@@ -1704,6 +1797,7 @@ mod tests {
                 "Compact",
                 "Schedule_Wakeup",
                 "Delete_Terminal",
+                "Manage_Tasks",
             ]
         );
 
@@ -1788,6 +1882,10 @@ mod tests {
             defs[20]["function"]["parameters"]["required"],
             json!(["terminal_id"])
         );
+        assert_eq!(
+            defs[21]["function"]["parameters"]["required"],
+            json!(["action"])
+        );
     }
 
     #[test]
@@ -1852,6 +1950,10 @@ mod tests {
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Move_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Delete_File"));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Ask_Choice"));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&restricted),
+            "Manage_Tasks"
+        ));
         assert!(!is_tool_permitted_for_chat(Some(&restricted), "Compact"));
         assert!(!is_tool_permitted_for_chat(
             Some(&restricted),

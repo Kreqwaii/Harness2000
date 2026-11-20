@@ -72,12 +72,20 @@ pub struct ScheduledWakeupNotice {
     pub reason: String,
 }
 
+/// Post-turn verification notice fired when a chat finishes a turn with incomplete tasks.
+#[derive(Debug, Clone)]
+pub struct TaskVerificationNotice {
+    pub notice_id: String,
+    pub tasks: Vec<(String, String)>,
+}
+
 /// Unified wakeup item queued when a chat is busy or idle.
 #[derive(Debug, Clone)]
 pub enum WakeupNotice {
     Terminal(TerminalExitNotice),
     Agent(AgentInboxNotice),
     Timer(ScheduledWakeupNotice),
+    TaskVerification(TaskVerificationNotice),
 }
 
 /// Active background timer entry tracked while counting down.
@@ -254,6 +262,8 @@ pub struct AppState {
     pub ps_pool: WarmPowershellPool,
     pub pending_wakeups: Arc<Mutex<HashMap<String, Vec<WakeupNotice>>>>,
     pub scheduled_timers: Arc<Mutex<HashMap<String, ScheduledTimerEntry>>>,
+    pub manually_stopped_chats: Arc<Mutex<HashSet<String>>>,
+    pub idle_task_wakeup_streaks: Arc<Mutex<HashMap<String, usize>>>,
     pub active_turn_comms: Arc<Mutex<HashMap<String, TurnCommState>>>,
     pub agent_wait_edges: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
     pub snapshots: SnapshotManager,
@@ -357,6 +367,8 @@ impl AppState {
             ps_pool,
             pending_wakeups: Arc::new(Mutex::new(HashMap::new())),
             scheduled_timers: Arc::new(Mutex::new(HashMap::new())),
+            manually_stopped_chats: Arc::new(Mutex::new(HashSet::new())),
+            idle_task_wakeup_streaks: Arc::new(Mutex::new(HashMap::new())),
             active_turn_comms: Arc::new(Mutex::new(HashMap::new())),
             agent_wait_edges: Arc::new(Mutex::new(HashMap::new())),
             snapshots,
@@ -869,6 +881,109 @@ impl AppState {
         }
     }
 
+    /// Marks `chat_id` as manually stopped so post-turn task verification does not auto-wake it until resumed.
+    pub fn mark_chat_manually_stopped(&self, chat_id: &str) {
+        let mut guard = self
+            .manually_stopped_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(chat_id.to_string());
+    }
+
+    /// Clears the manual-stop suppression flag on `chat_id` when the user starts a new turn.
+    pub fn clear_chat_manually_stopped(&self, chat_id: &str) {
+        let mut guard = self
+            .manually_stopped_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
+
+    /// Returns whether `chat_id` was manually stopped since the last user message.
+    pub fn is_chat_manually_stopped(&self, chat_id: &str) -> bool {
+        let guard = self
+            .manually_stopped_chats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains(chat_id)
+    }
+
+    /// Resets the consecutive zero-tool-call task verification counter for `chat_id`.
+    pub fn reset_task_wakeup_streak(&self, chat_id: &str) {
+        let mut guard = self
+            .idle_task_wakeup_streaks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
+
+    /// Updates and returns the consecutive zero-tool-call task verification streak for `chat_id`.
+    pub fn record_task_wakeup_turn_result(&self, chat_id: &str, used_tools: bool) -> usize {
+        let mut guard = self
+            .idle_task_wakeup_streaks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used_tools {
+            guard.remove(chat_id);
+            0
+        } else {
+            let entry = guard.entry(chat_id.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        }
+    }
+
+    /// Cleans up in-memory manual-stop and task-wakeup tracking for a deleted chat.
+    pub fn cleanup_chat_task_runtime(&self, chat_id: &str) {
+        self.clear_chat_manually_stopped(chat_id);
+        self.reset_task_wakeup_streak(chat_id);
+    }
+
+    /// Returns true if `chat_id` already has an active timer, `wake_on_exit` terminal, or running async subagent that will wake it.
+    pub fn has_pending_autonomous_wake_sources(&self, chat_id: &str) -> bool {
+        {
+            let timers = self
+                .scheduled_timers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if timers.values().any(|entry| entry.chat_id == chat_id) {
+                return true;
+            }
+        }
+
+        if self
+            .terminals
+            .list_summaries(Some(chat_id))
+            .iter()
+            .any(|t| t.status == crate::models::TerminalStatus::Running && t.wake_on_exit)
+        {
+            return true;
+        }
+
+        let notifying_peers: Vec<String> = {
+            let comms = self
+                .active_turn_comms
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            comms
+                .iter()
+                .filter(|(peer_id, comm)| {
+                    peer_id.as_str() != chat_id
+                        && !comm.sent_to.contains(chat_id)
+                        && comm
+                            .auto_notify_targets
+                            .iter()
+                            .any(|(target_id, _, _)| target_id == chat_id)
+                })
+                .map(|(peer_id, _)| peer_id.clone())
+                .collect()
+        };
+
+        notifying_peers
+            .iter()
+            .any(|peer_id| self.is_generating(peer_id))
+    }
+
     /// Removes any queued `WakeupNotice::Terminal` matching `terminal_id` across all chats.
     pub fn remove_pending_terminal_wakeup(&self, terminal_id: &str) {
         let mut guard = self
@@ -902,6 +1017,7 @@ impl AppState {
                         (Some(cutoff), Some(origin)) => origin < cutoff,
                         _ => false,
                     },
+                    WakeupNotice::TaskVerification(_) => false,
                 });
                 if list.is_empty() {
                     guard.remove(chat_id);

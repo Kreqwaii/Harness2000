@@ -9,9 +9,12 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
+  type TouchEvent as ReactTouchEvent,
   type UIEvent,
+  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  ArrowDown,
   ArrowRightLeft,
   Bot,
   Check,
@@ -86,8 +89,10 @@ export interface MessageListProps {
 }
 
 const COPY_FEEDBACK_MS = 1800;
-const AUTO_SCROLL_THRESHOLD_PX = 48;
-const DETACH_SCROLL_UP_PX = 4;
+const REATTACH_BOTTOM_THRESHOLD_PX = 20;
+const SCROLL_BOTTOM_BTN_THRESHOLD_PX = 180;
+const TOUCH_DETACH_DELTA_PX = 3;
+const SCROLL_DELTA_EPSILON_PX = 0.5;
 const VIRTUALIZATION_THRESHOLD = 24;
 const OVERSCAN_PX = 1000;
 const MAX_CACHED_CHATS = 16;
@@ -381,6 +386,7 @@ function renderToolIcon(name: string, isRunning: boolean) {
     case 'View_Image':
       return <ImageIcon size={13} aria-hidden="true" />;
     case 'Ask_Choice':
+    case 'Manage_Tasks':
       return <ListChecks size={13} aria-hidden="true" />;
     case 'Grep':
       return <Search size={13} aria-hidden="true" />;
@@ -504,6 +510,20 @@ function extractAgentWakeupParts(
   return { senderHandle, isAutoFinish, body, preview };
 }
 
+function extractTaskWakeupParts(content: string): { preview: string; body: string } {
+  const lines = content.split(/\r?\n/);
+  const cleanedLines =
+    lines[0]?.trim() === '[Task Verification]' ? lines.slice(1) : lines;
+  const body = cleanedLines.join('\n').trim();
+  const bulletLine = cleanedLines.find((line) => line.trim().startsWith('- ['));
+  const rawPreview = bulletLine
+    ? bulletLine.trim().replace(/^-\s*\[[^\]]+\]\s*/, '')
+    : 'Verify remaining tasks before finishing';
+  const preview =
+    rawPreview.length > 84 ? `${rawPreview.slice(0, 81)}...` : rawPreview;
+  return { preview, body: body || content.trim() };
+}
+
 function parseWakeupSummary(content: string): string {
   const lines = content
     .split(/\r?\n/)
@@ -600,6 +620,9 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
   const stickToBottomRef = useRef<boolean>(true);
   const prevScrollTopRef = useRef<number>(0);
   const autoScrollRafRef = useRef<number | null>(null);
+  const isTouchingRef = useRef<boolean>(false);
+  const touchMinYRef = useRef<number | null>(null);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
 
   const isOpen =
     manualOpen !== null
@@ -609,16 +632,107 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
         : defaultOpen;
   const shouldAutoScroll = autoScroll ?? isLiveThinking;
 
+  const applyProgrammaticBodyScroll = useCallback((el: HTMLDivElement, nextTop: number) => {
+    const prevTop = el.scrollTop;
+    isProgrammaticScrollRef.current = true;
+    el.scrollTop = nextTop;
+    const appliedTop = el.scrollTop;
+    prevScrollTopRef.current = appliedTop;
+    if (Math.abs(appliedTop - prevTop) < SCROLL_DELTA_EPSILON_PX) {
+      isProgrammaticScrollRef.current = false;
+    } else {
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    }
+  }, []);
+
+  const scheduleBodyScrollToBottom = useCallback(() => {
+    if (
+      !stickToBottomRef.current ||
+      isTouchingRef.current ||
+      autoScrollRafRef.current !== null
+    ) {
+      return;
+    }
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      const el = bodyRef.current;
+      if (!el || !stickToBottomRef.current || isTouchingRef.current) return;
+      applyProgrammaticBodyScroll(el, el.scrollHeight);
+    });
+  }, [applyProgrammaticBodyScroll]);
+
   const handleBodyScroll = () => {
     const el = bodyRef.current;
     if (!el) return;
+    if (isProgrammaticScrollRef.current) {
+      isProgrammaticScrollRef.current = false;
+      prevScrollTopRef.current = el.scrollTop;
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (el.scrollTop < prevScrollTopRef.current - 1) {
-      stickToBottomRef.current = distanceFromBottom <= DETACH_SCROLL_UP_PX;
-    } else if (distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX) {
+    const delta = el.scrollTop - prevScrollTopRef.current;
+    if (delta < -SCROLL_DELTA_EPSILON_PX && distanceFromBottom > 2) {
+      stickToBottomRef.current = false;
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    } else if (
+      delta > SCROLL_DELTA_EPSILON_PX &&
+      distanceFromBottom <= REATTACH_BOTTOM_THRESHOLD_PX
+    ) {
       stickToBottomRef.current = true;
     }
     prevScrollTopRef.current = el.scrollTop;
+  };
+
+  const handleBodyTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    isTouchingRef.current = true;
+    touchMinYRef.current = e.touches.length > 0 ? e.touches[0].clientY : null;
+  };
+
+  const handleBodyTouchMove = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 0) return;
+    const currentY = e.touches[0].clientY;
+    if (touchMinYRef.current === null) {
+      touchMinYRef.current = currentY;
+      return;
+    }
+    if (currentY < touchMinYRef.current) {
+      touchMinYRef.current = currentY;
+    } else if (currentY - touchMinYRef.current >= TOUCH_DETACH_DELTA_PX) {
+      stickToBottomRef.current = false;
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    }
+  };
+
+  const handleBodyTouchEnd = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length > 0) return;
+    isTouchingRef.current = false;
+    touchMinYRef.current = null;
+    if (stickToBottomRef.current && shouldAutoScroll && isOpen) {
+      scheduleBodyScrollToBottom();
+    }
+  };
+
+  const handleBodyTouchCancel = () => {
+    isTouchingRef.current = false;
+    touchMinYRef.current = null;
+  };
+
+  const handleBodyWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      stickToBottomRef.current = false;
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+    }
   };
 
   useEffect(() => {
@@ -629,15 +743,8 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
       }
       return;
     }
-    if (!stickToBottomRef.current || autoScrollRafRef.current !== null) return;
-    autoScrollRafRef.current = requestAnimationFrame(() => {
-      autoScrollRafRef.current = null;
-      const el = bodyRef.current;
-      if (!el || !stickToBottomRef.current) return;
-      el.scrollTop = el.scrollHeight;
-      prevScrollTopRef.current = el.scrollTop;
-    });
-  }, [thinking, isOpen, shouldAutoScroll]);
+    scheduleBodyScrollToBottom();
+  }, [thinking, isOpen, shouldAutoScroll, scheduleBodyScrollToBottom]);
 
   useEffect(() => {
     return () => {
@@ -673,7 +780,16 @@ const ThoughtsBlock = memo(function ThoughtsBlock({
         )}
       </button>
       {isOpen && (
-        <div className="thoughts-body" ref={bodyRef} onScroll={handleBodyScroll}>
+        <div
+          className="thoughts-body"
+          ref={bodyRef}
+          onScroll={handleBodyScroll}
+          onTouchStart={handleBodyTouchStart}
+          onTouchMove={handleBodyTouchMove}
+          onTouchEnd={handleBodyTouchEnd}
+          onTouchCancel={handleBodyTouchCancel}
+          onWheel={handleBodyWheel}
+        >
           {thinking}
         </div>
       )}
@@ -1039,6 +1155,38 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
       onToggleSpoiler(spoilerId, nextOpen);
     }
   };
+
+  if (wakeupSource.startsWith('tasks:')) {
+    const { preview, body } = extractTaskWakeupParts(content);
+    return (
+      <div className="wakeup-row agent-wakeup-row">
+        <div className="agent-wakeup-bar">
+          <button
+            type="button"
+            className="wakeup-header"
+            onClick={handleToggle}
+            aria-expanded={isOpen}
+          >
+            <ListChecks size={13} className="task-wakeup-icon" aria-hidden="true" />
+            <span className="task-wakeup-label">Tasks</span>
+            <span className="tool-summary" title={preview}>
+              {preview}
+            </span>
+            {isOpen ? (
+              <ChevronDown size={14} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={14} aria-hidden="true" />
+            )}
+          </button>
+        </div>
+        {isOpen && (
+          <div className="agent-wakeup-body">
+            <MarkdownRenderer content={body} />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (wakeupSource.startsWith('agent:')) {
     const { senderHandle, isAutoFinish, body, preview } = extractAgentWakeupParts(
@@ -1450,6 +1598,7 @@ function renderPersistedBlocks(
             <MarkdownRenderer
               key={`${msgId}-content-${idx}`}
               content={block.content}
+              onPreviewImages={onPreviewImages}
             />
           );
         }
@@ -1582,6 +1731,7 @@ function renderLiveBlocks(
               key={`${liveStream.totalStartedAtMs}-content-${idx}`}
               content={block.displayedContent}
               streaming={idx === lastContentIdx}
+              onPreviewImages={onPreviewImages}
             />
           );
         }
@@ -1651,6 +1801,37 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           .join('\n\n')
       : '');
   const fallbackThinkingSpoilerId = `thinking:${msg.id}:fallback`;
+  const extraImages = useMemo(() => {
+    if (!Array.isArray(msg.images) || msg.images.length === 0) return [];
+    const textParts: string[] = [msg.content];
+    if (Array.isArray(msg.blocks)) {
+      for (const block of msg.blocks) {
+        if (block.type === 'content' || block.type === 'thinking' || block.type === 'wakeup') {
+          textParts.push(block.content);
+        } else if (block.type === 'tool_call') {
+          if (block.result) textParts.push(block.result);
+          if (block.image?.url) textParts.push(block.image.url);
+        }
+      }
+    }
+    const corpus = textParts.join('\n');
+    return msg.images.filter(
+      (img) =>
+        img.mime_type.toLowerCase().startsWith('image/') &&
+        img.url.length > 0 &&
+        !corpus.includes(img.url),
+    );
+  }, [msg.images, msg.content, msg.blocks]);
+
+  const extraLightboxImages = useMemo<LightboxImage[]>(
+    () =>
+      extraImages.map((img) => ({
+        src: img.url,
+        alt: img.filename || 'Generated image',
+        mimeType: img.mime_type,
+      })),
+    [extraImages],
+  );
 
   return (
     <div className="message-assistant">
@@ -1693,7 +1874,9 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
               defaultOpen={false}
             />
           )}
-          {msg.content.length > 0 && <MarkdownRenderer content={msg.content} />}
+          {msg.content.length > 0 && (
+            <MarkdownRenderer content={msg.content} onPreviewImages={onPreviewImages} />
+          )}
           {midTurnCompactions
             ?.filter((c) => (c.after_block_idx ?? 0) > 0)
             .map((c) => {
@@ -1709,6 +1892,18 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
               );
             })}
         </>
+      )}
+      {extraImages.length > 0 && (
+        <div className="message-assistant-images">
+          {extraImages.map((media, idx) => (
+            <MediaAttachmentPreview
+              key={media.id || `${media.url}-${idx}`}
+              media={media}
+              variant="tool"
+              onOpenImage={() => onPreviewImages(extraLightboxImages, idx)}
+            />
+          ))}
+        </div>
       )}
       {msg.stopped && <span className="stopped-badge">Stopped</span>}
       <StageTimer timings={msg.timings} />
@@ -1873,7 +2068,7 @@ interface MessageHistoryProps {
   columnRef: RefObject<HTMLDivElement | null>;
   stickToBottomRef: RefObject<boolean>;
   viewport: VirtualViewportMetrics;
-  onSyncViewport: () => void;
+  onAnchorScrollBy: (delta: number) => void;
   isSpoilerOpen: (spoilerId: string) => boolean;
   onToggleSpoiler: (spoilerId: string, nextOpen: boolean) => void;
   onCopy: (text: string) => void;
@@ -1894,7 +2089,7 @@ const MessageHistory = memo(function MessageHistory({
   columnRef,
   stickToBottomRef,
   viewport,
-  onSyncViewport,
+  onAnchorScrollBy,
   isSpoilerOpen,
   onToggleSpoiler,
   onCopy,
@@ -1993,8 +2188,7 @@ const MessageHistory = memo(function MessageHistory({
       }
 
       if (anchorScrollDelta !== 0 && scrollEl && !stickToBottomRef.current) {
-        scrollEl.scrollTop += anchorScrollDelta;
-        onSyncViewport();
+        onAnchorScrollBy(anchorScrollDelta);
       }
 
       if (changed) {
@@ -2016,7 +2210,7 @@ const MessageHistory = memo(function MessageHistory({
         resizeObserverRef.current = null;
       }
     };
-  }, [isVirtualized, chatKey, scrollRef, columnRef, stickToBottomRef, onSyncViewport]);
+  }, [isVirtualized, chatKey, scrollRef, columnRef, stickToBottomRef, onAnchorScrollBy]);
 
   const registerInitialHeaderEl = useCallback((el: HTMLDivElement | null) => {
     const prev = initialHeaderRef.current;
@@ -2422,9 +2616,13 @@ export const MessageList = memo(function MessageList({
   const prevOuterScrollTopRef = useRef<number>(0);
   const prevChatIdRef = useRef<string | null | undefined>(chatId);
   const pendingInitialMessagesSnapRef = useRef<boolean>(messages.length === 0);
-  const prevMessageCountRef = useRef<number>(messages.length);
-  const prevQueuedCountRef = useRef<number>(queuedMessages?.length ?? 0);
-  const prevHasLiveRef = useRef<boolean>(Boolean(liveStream));
+  const prevLastMsgIdRef = useRef<string | null>(
+    messages.length > 0 ? messages[messages.length - 1].id : null,
+  );
+  const isTouchingRef = useRef<boolean>(false);
+  const touchMinYRef = useRef<number | null>(null);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState<boolean>(false);
   const effectiveGenerating = isGenerating ?? liveStream !== null;
 
   const isSpoilerOpen = useCallback(
@@ -2492,17 +2690,77 @@ export const MessageList = memo(function MessageList({
     });
   }, []);
 
+  const syncScrollBottomButton = useCallback((el?: HTMLDivElement | null) => {
+    const target = el ?? scrollRef.current;
+    if (!target) {
+      setShowScrollBottomBtn((prev) => (prev ? false : prev));
+      return;
+    }
+    const distanceFromBottom =
+      target.scrollHeight - target.scrollTop - target.clientHeight;
+    const nextShow =
+      !stickToBottomRef.current && distanceFromBottom > SCROLL_BOTTOM_BTN_THRESHOLD_PX;
+    setShowScrollBottomBtn((prev) => (prev === nextShow ? prev : nextShow));
+  }, []);
+
+  const applyProgrammaticScrollTop = useCallback(
+    (el: HTMLDivElement, nextTop: number) => {
+      const prevTop = el.scrollTop;
+      isProgrammaticScrollRef.current = true;
+      el.scrollTop = nextTop;
+      const appliedTop = el.scrollTop;
+      prevOuterScrollTopRef.current = appliedTop;
+      if (Math.abs(appliedTop - prevTop) < SCROLL_DELTA_EPSILON_PX) {
+        isProgrammaticScrollRef.current = false;
+      } else {
+        requestAnimationFrame(() => {
+          isProgrammaticScrollRef.current = false;
+        });
+      }
+      syncScrollBottomButton(el);
+    },
+    [syncScrollBottomButton],
+  );
+
+  const scheduleScrollToBottom = useCallback(() => {
+    if (
+      !stickToBottomRef.current ||
+      isTouchingRef.current ||
+      scrollBottomRafRef.current !== null
+    ) {
+      return;
+    }
+    scrollBottomRafRef.current = requestAnimationFrame(() => {
+      scrollBottomRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !stickToBottomRef.current || isTouchingRef.current) return;
+      applyProgrammaticScrollTop(el, el.scrollHeight);
+      syncViewportMetrics();
+    });
+  }, [applyProgrammaticScrollTop, syncViewportMetrics]);
+
+  const handleAnchorScrollBy = useCallback(
+    (delta: number) => {
+      const el = scrollRef.current;
+      if (!el || delta === 0) return;
+      applyProgrammaticScrollTop(el, el.scrollTop + delta);
+      syncViewportMetrics();
+    },
+    [applyProgrammaticScrollTop, syncViewportMetrics],
+  );
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       syncViewportMetrics();
+      syncScrollBottomButton(el);
     });
     observer.observe(el);
     return () => {
       observer.disconnect();
     };
-  }, [syncViewportMetrics]);
+  }, [syncViewportMetrics, syncScrollBottomButton]);
 
   const hasLiveStream = Boolean(liveStream);
   const compactionIndex = useMemo(
@@ -2622,13 +2880,32 @@ export const MessageList = memo(function MessageList({
     if (e.target !== e.currentTarget) return;
     const el = scrollRef.current;
     if (!el) return;
+
+    if (isProgrammaticScrollRef.current) {
+      isProgrammaticScrollRef.current = false;
+      prevOuterScrollTopRef.current = el.scrollTop;
+      syncScrollBottomButton(el);
+      return;
+    }
+
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (el.scrollTop < prevOuterScrollTopRef.current - 1) {
-      stickToBottomRef.current = distanceFromBottom <= DETACH_SCROLL_UP_PX;
-    } else if (distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX) {
+    const delta = el.scrollTop - prevOuterScrollTopRef.current;
+
+    if (delta < -SCROLL_DELTA_EPSILON_PX && distanceFromBottom > 2) {
+      stickToBottomRef.current = false;
+      if (scrollBottomRafRef.current !== null) {
+        cancelAnimationFrame(scrollBottomRafRef.current);
+        scrollBottomRafRef.current = null;
+      }
+    } else if (
+      delta > SCROLL_DELTA_EPSILON_PX &&
+      distanceFromBottom <= REATTACH_BOTTOM_THRESHOLD_PX
+    ) {
       stickToBottomRef.current = true;
     }
+
     prevOuterScrollTopRef.current = el.scrollTop;
+    syncScrollBottomButton(el);
 
     if (messages.length > VIRTUALIZATION_THRESHOLD && virtualScrollRafRef.current === null) {
       virtualScrollRafRef.current = requestAnimationFrame(() => {
@@ -2647,13 +2924,80 @@ export const MessageList = memo(function MessageList({
     }
   };
 
+  const handleTouchStart = (e: ReactTouchEvent<HTMLDivElement>) => {
+    isTouchingRef.current = true;
+    touchMinYRef.current = e.touches.length > 0 ? e.touches[0].clientY : null;
+  };
+
+  const handleTouchMove = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 0) return;
+    const currentY = e.touches[0].clientY;
+    if (touchMinYRef.current === null) {
+      touchMinYRef.current = currentY;
+      return;
+    }
+    if (currentY < touchMinYRef.current) {
+      touchMinYRef.current = currentY;
+    } else if (currentY - touchMinYRef.current >= TOUCH_DETACH_DELTA_PX) {
+      stickToBottomRef.current = false;
+      if (scrollBottomRafRef.current !== null) {
+        cancelAnimationFrame(scrollBottomRafRef.current);
+        scrollBottomRafRef.current = null;
+      }
+      syncScrollBottomButton();
+    }
+  };
+
+  const handleTouchEnd = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length > 0) return;
+    isTouchingRef.current = false;
+    touchMinYRef.current = null;
+    if (stickToBottomRef.current) {
+      scheduleScrollToBottom();
+    }
+  };
+
+  const handleTouchCancel = () => {
+    isTouchingRef.current = false;
+    touchMinYRef.current = null;
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      stickToBottomRef.current = false;
+      if (scrollBottomRafRef.current !== null) {
+        cancelAnimationFrame(scrollBottomRafRef.current);
+        scrollBottomRafRef.current = null;
+      }
+      syncScrollBottomButton();
+    }
+  };
+
+  const handleScrollToBottomClick = useCallback(() => {
+    stickToBottomRef.current = true;
+    if (scrollBottomRafRef.current !== null) {
+      cancelAnimationFrame(scrollBottomRafRef.current);
+      scrollBottomRafRef.current = null;
+    }
+    const el = scrollRef.current;
+    if (el) {
+      applyProgrammaticScrollTop(el, el.scrollHeight);
+      syncViewportMetrics();
+    } else {
+      setShowScrollBottomBtn(false);
+    }
+  }, [applyProgrammaticScrollTop, syncViewportMetrics]);
+
   // Synchronous scroll to bottom ONLY on chatId switch (and initial load of that chat's messages)
   // so opening a chat never flashes the top of the scroll container.
   useLayoutEffect(() => {
     const chatChanged = chatId !== prevChatIdRef.current;
     if (chatChanged) {
       stickToBottomRef.current = true;
+      isTouchingRef.current = false;
+      touchMinYRef.current = null;
       pendingInitialMessagesSnapRef.current = messages.length === 0;
+      setShowScrollBottomBtn(false);
     }
     const initialSnapReady =
       pendingInitialMessagesSnapRef.current &&
@@ -2661,9 +3005,8 @@ export const MessageList = memo(function MessageList({
     if (!chatChanged && !initialSnapReady) return;
 
     prevChatIdRef.current = chatId;
-    prevMessageCountRef.current = messages.length;
-    prevQueuedCountRef.current = queuedMessages?.length ?? 0;
-    prevHasLiveRef.current = Boolean(liveStream);
+    prevLastMsgIdRef.current =
+      messages.length > 0 ? messages[messages.length - 1].id : null;
     stickToBottomRef.current = true;
     if (messages.length > 0 || Boolean(liveStream) || (queuedMessages?.length ?? 0) > 0) {
       pendingInitialMessagesSnapRef.current = false;
@@ -2676,39 +3019,39 @@ export const MessageList = memo(function MessageList({
 
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
-      prevOuterScrollTopRef.current = el.scrollTop;
+      applyProgrammaticScrollTop(el, el.scrollHeight);
     }
-  }, [chatId, messages.length, queuedMessages?.length, liveStream]);
+  }, [
+    chatId,
+    messages,
+    queuedMessages?.length,
+    liveStream,
+    applyProgrammaticScrollTop,
+  ]);
 
   // Coalesce streaming / message-growth auto-scroll via a single requestAnimationFrame
   // to avoid synchronous layout thrashing on every token across multiple open panels.
   useEffect(() => {
-    const hasLive = Boolean(liveStream);
-    const queuedCount = queuedMessages?.length ?? 0;
-    const grewMessages = messages.length > prevMessageCountRef.current;
-    const grewQueued = queuedCount > prevQueuedCountRef.current;
-    const startedLive = hasLive && !prevHasLiveRef.current;
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const lastMsgId = lastMsg ? lastMsg.id : null;
+    const isNewHumanUserMsg = Boolean(
+      lastMsg &&
+        lastMsgId !== prevLastMsgIdRef.current &&
+        lastMsg.role === 'user' &&
+        !lastMsg.wakeup_source,
+    );
+    prevLastMsgIdRef.current = lastMsgId;
 
-    if (grewMessages || grewQueued || startedLive) {
+    if (isNewHumanUserMsg && !isTouchingRef.current) {
       stickToBottomRef.current = true;
     }
 
-    prevMessageCountRef.current = messages.length;
-    prevQueuedCountRef.current = queuedCount;
-    prevHasLiveRef.current = hasLive;
+    if (!stickToBottomRef.current) {
+      syncScrollBottomButton();
+      return;
+    }
 
-    if (!stickToBottomRef.current || scrollBottomRafRef.current !== null) return;
-
-    scrollBottomRafRef.current = requestAnimationFrame(() => {
-      scrollBottomRafRef.current = null;
-      const el = scrollRef.current;
-      if (el && stickToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-        prevOuterScrollTopRef.current = el.scrollTop;
-        syncViewportMetrics();
-      }
-    });
+    scheduleScrollToBottom();
   }, [
     messages,
     queuedMessages,
@@ -2718,7 +3061,8 @@ export const MessageList = memo(function MessageList({
     liveStream?.displayedThinking,
     liveStream?.activeStage,
     liveStream?.blocks,
-    syncViewportMetrics,
+    scheduleScrollToBottom,
+    syncScrollBottomButton,
   ]);
 
   useEffect(() => {
@@ -2789,68 +3133,82 @@ export const MessageList = memo(function MessageList({
           };
 
   return (
-    <div className="message-scroll" ref={scrollRef} onScroll={handleScroll}>
-      <div className="message-column" ref={messageColumnRef}>
-        <MessageHistory
-          chatKey={currentChatKey}
-          chatId={chatId}
-          messages={messages}
-          compactionIndex={compactionIndex}
-          hasLiveStream={hasLiveStream}
-          disabledRewind={effectiveGenerating || Boolean(disableRewind)}
-          hideRewind={hideRewind}
-          scrollRef={scrollRef}
-          columnRef={messageColumnRef}
-          stickToBottomRef={stickToBottomRef}
-          viewport={activeViewport}
-          onSyncViewport={syncViewportMetrics}
-          isSpoilerOpen={isSpoilerOpen}
-          onToggleSpoiler={handleToggleSpoiler}
-          onCopy={onCopy}
-          onRewind={onRewind}
-          onPreviewImages={onPreviewImages}
-          onOpenAgentByHandle={onOpenAgentByHandle}
-        />
+    <div className="message-scroll-wrap">
+      <div
+        className="message-scroll"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
+        onWheel={handleWheel}
+      >
+        <div className="message-column" ref={messageColumnRef}>
+          <MessageHistory
+            chatKey={currentChatKey}
+            chatId={chatId}
+            messages={messages}
+            compactionIndex={compactionIndex}
+            hasLiveStream={hasLiveStream}
+            disabledRewind={effectiveGenerating || Boolean(disableRewind)}
+            hideRewind={hideRewind}
+            scrollRef={scrollRef}
+            columnRef={messageColumnRef}
+            stickToBottomRef={stickToBottomRef}
+            viewport={activeViewport}
+            onAnchorScrollBy={handleAnchorScrollBy}
+            isSpoilerOpen={isSpoilerOpen}
+            onToggleSpoiler={handleToggleSpoiler}
+            onCopy={onCopy}
+            onRewind={onRewind}
+            onPreviewImages={onPreviewImages}
+            onOpenAgentByHandle={onOpenAgentByHandle}
+          />
 
-        {liveStream && (
-          <div className="message-assistant message-assistant-live">
-            {hasLiveBlocks ? (
-              renderLiveBlocks(
-                chatId,
-                liveStream,
-                liveStream.blocks,
-                onPreviewImages,
-                liveTurnCompactions,
-                onOpenAgentByHandle,
-              )
-            ) : (
-              <>
-                {liveStream.displayedThinking.length > 0 && (
-                  <ThoughtsBlock
-                    key={liveStream.totalStartedAtMs}
-                    thinking={liveStream.displayedThinking}
-                    isLiveThinking={liveStream.activeStage === 'thinking'}
-                    autoScroll={
-                      liveStream.activeStage === 'thinking' ||
-                      liveStream.displayedThinking.length < liveStream.targetThinking.length
-                    }
-                    defaultOpen={
-                      liveStream.activeStage === 'thinking' ||
-                      liveStream.displayedContent.length === 0
-                    }
-                  />
-                )}
-                {liveStream.displayedContent.length > 0 && (
-                  <MarkdownRenderer content={liveStream.displayedContent} streaming />
-                )}
-                {liveTurnCompactions.map((c) => (
-                  <CompactedDivider key={c.id} compaction={c} />
-                ))}
-              </>
-            )}
-            <StageTimer live={liveStream} />
-          </div>
-        )}
+          {liveStream && (
+            <div className="message-assistant message-assistant-live">
+              {hasLiveBlocks ? (
+                renderLiveBlocks(
+                  chatId,
+                  liveStream,
+                  liveStream.blocks,
+                  onPreviewImages,
+                  liveTurnCompactions,
+                  onOpenAgentByHandle,
+                )
+              ) : (
+                <>
+                  {liveStream.displayedThinking.length > 0 && (
+                    <ThoughtsBlock
+                      key={liveStream.totalStartedAtMs}
+                      thinking={liveStream.displayedThinking}
+                      isLiveThinking={liveStream.activeStage === 'thinking'}
+                      autoScroll={
+                        liveStream.activeStage === 'thinking' ||
+                        liveStream.displayedThinking.length < liveStream.targetThinking.length
+                      }
+                      defaultOpen={
+                        liveStream.activeStage === 'thinking' ||
+                        liveStream.displayedContent.length === 0
+                      }
+                    />
+                  )}
+                  {liveStream.displayedContent.length > 0 && (
+                    <MarkdownRenderer
+                      content={liveStream.displayedContent}
+                      streaming
+                      onPreviewImages={onPreviewImages}
+                    />
+                  )}
+                  {liveTurnCompactions.map((c) => (
+                    <CompactedDivider key={c.id} compaction={c} />
+                  ))}
+                </>
+              )}
+              <StageTimer live={liveStream} />
+            </div>
+          )}
 
         {queuedMessages &&
           queuedMessages.map((qm) => {
@@ -2958,6 +3316,18 @@ export const MessageList = memo(function MessageList({
             </>
           )}
         </div>
+      )}
+      </div>
+      {showScrollBottomBtn && (
+        <button
+          type="button"
+          className="scroll-to-bottom-btn"
+          onClick={handleScrollToBottomClick}
+          aria-label="Scroll to bottom"
+          title="Scroll to bottom"
+        >
+          <ArrowDown size={18} aria-hidden="true" />
+        </button>
       )}
     </div>
   );

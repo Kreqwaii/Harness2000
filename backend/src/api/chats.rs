@@ -305,6 +305,7 @@ pub async fn purge_chat_and_descendants(
     for cid in &delete_ids {
         state.choices.cancel_chat(cid);
         state.clear_pending_wakeups(cid);
+        state.cleanup_chat_task_runtime(cid);
         state.stop_turn(cid);
         state.cancel_title_generation(cid);
         if kill_terminals {
@@ -360,6 +361,8 @@ pub async fn stop_chat(
 
     let mut stopped_ids = Vec::new();
     for cid in &subtree_ids {
+        state.mark_chat_manually_stopped(cid);
+        state.reset_task_wakeup_streak(cid);
         state.clear_pending_wakeups(cid);
         if state.stop_turn(cid) {
             stopped_ids.push(cid.clone());

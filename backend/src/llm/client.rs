@@ -27,6 +27,17 @@ const EMPTY_DONE_ERROR_MSG: &str =
     "Model returned an empty response without text or tool calls";
 const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+/// Maximum number of inline image/media payloads kept in a single LLM request.
+/// Older attachments are replaced with text references containing their filesystem paths.
+pub const MAX_ACTIVE_MEDIA_ATTACHMENTS: usize = 10;
+/// Maximum combined byte size of inline base64 `data:` URLs kept in a single LLM request (24 MiB).
+/// Keeps requests safely below upstream 32 MiB HTTP body limits even with heavy audio/video files.
+pub const MAX_ACTIVE_MEDIA_BYTES: usize = 24 * 1024 * 1024;
+const MAX_ACTIVE_MEDIA_MIB: usize = MAX_ACTIVE_MEDIA_BYTES / (1024 * 1024);
+/// Maximum raw media file size accepted by `View_Media` (18 MiB raw -> 24 MiB base64).
+pub const MAX_VIEW_MEDIA_RAW_BYTES: u64 = 18 * 1024 * 1024;
+const MAX_VIEW_MEDIA_RAW_MIB: u64 = MAX_VIEW_MEDIA_RAW_BYTES / (1024 * 1024);
+pub const VIEW_MEDIA_ATTACHMENT_PREFIX: &str = "Attached media from View_Media:";
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers
@@ -85,8 +96,14 @@ pub struct LlmImageUrl {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LlmContentPart {
-    Text { text: String },
-    ImageUrl { image_url: LlmImageUrl },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: LlmImageUrl,
+        #[serde(skip)]
+        source_path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -143,19 +160,28 @@ impl LlmMessage {
     }
 
     pub fn user_with_images(text: &str, image_data_urls: &[String]) -> Self {
-        if image_data_urls.is_empty() {
+        let media: Vec<(String, Option<String>)> = image_data_urls
+            .iter()
+            .map(|url| (url.clone(), None))
+            .collect();
+        Self::user_with_media(text, &media)
+    }
+
+    pub fn user_with_media(text: &str, media: &[(String, Option<String>)]) -> Self {
+        if media.is_empty() {
             return Self::user(text);
         }
 
-        let mut parts = Vec::with_capacity(image_data_urls.len() + 1);
+        let mut parts = Vec::with_capacity(media.len() + 1);
         if !text.trim().is_empty() {
             parts.push(LlmContentPart::Text {
                 text: text.to_string(),
             });
         }
-        for url in image_data_urls {
+        for (url, source_path) in media {
             parts.push(LlmContentPart::ImageUrl {
                 image_url: LlmImageUrl { url: url.clone() },
+                source_path: source_path.clone(),
             });
         }
 
@@ -293,6 +319,178 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     (ascii_tokens + non_ascii_tokens).max(1)
 }
 
+/// Formats the inline text placeholder emitted when an older image/media payload is evicted.
+pub fn format_omitted_media_placeholder(source_path: Option<&str>) -> String {
+    match source_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => format!(
+            "[Older image/media omitted (only the latest {MAX_ACTIVE_MEDIA_ATTACHMENTS} / {MAX_ACTIVE_MEDIA_MIB} MB in base64 are kept inline): {path} — call View_Media with this path to inspect it again]"
+        ),
+        None => format!(
+            "[Older image/media omitted (only the latest {MAX_ACTIVE_MEDIA_ATTACHMENTS} / {MAX_ACTIVE_MEDIA_MIB} MB in base64 are kept inline)]"
+        ),
+    }
+}
+
+/// Formats the inline text placeholder emitted when a single media attachment individually
+/// exceeds the strict inline base64 budget (`MAX_ACTIVE_MEDIA_BYTES`).
+pub fn format_oversized_media_placeholder(source_path: Option<&str>) -> String {
+    match source_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => format!(
+            "[Media omitted (exceeds the {MAX_ACTIVE_MEDIA_MIB} MiB base64 / {MAX_VIEW_MEDIA_RAW_MIB} MiB raw inline limit): {path} — compress the file, trim a shorter clip, or extract key frames under {MAX_VIEW_MEDIA_RAW_MIB} MiB before calling View_Media]"
+        ),
+        None => format!(
+            "[Media omitted (exceeds the {MAX_ACTIVE_MEDIA_MIB} MiB base64 / {MAX_VIEW_MEDIA_RAW_MIB} MiB raw inline limit) — compress the file, trim a shorter clip, or extract key frames under {MAX_VIEW_MEDIA_RAW_MIB} MiB before calling View_Media]"
+        ),
+    }
+}
+
+/// Selects which media entries (chronological oldest..newest) stay inline within both
+/// strict `max_keep` count and `max_total_bytes` combined payload size.
+///
+/// - Never exceeds `max_total_bytes`, even for a single oversized file (no floor bypass).
+/// - Individually oversized entries (`size > max_total_bytes`) are skipped so a legacy oversized
+///   attachment in chat history cannot poison the request or evict smaller valid neighbors.
+/// - Among normal-sized entries (`size <= max_total_bytes`), evicts strictly oldest-first once
+///   adding an older entry would exceed `max_total_bytes` or `max_keep`.
+pub fn select_recent_media_to_keep(
+    sizes: &[usize],
+    max_keep: usize,
+    max_total_bytes: usize,
+) -> Vec<bool> {
+    let mut keep = vec![false; sizes.len()];
+    if max_keep == 0 || max_total_bytes == 0 || sizes.is_empty() {
+        return keep;
+    }
+    let mut kept_count = 0usize;
+    let mut total_bytes = 0usize;
+    for (idx, &size) in sizes.iter().enumerate().rev() {
+        if kept_count >= max_keep {
+            break;
+        }
+        if size > max_total_bytes {
+            continue;
+        }
+        let next_bytes = total_bytes.saturating_add(size);
+        if next_bytes > max_total_bytes {
+            break;
+        }
+        keep[idx] = true;
+        kept_count += 1;
+        total_bytes = next_bytes;
+    }
+    keep
+}
+
+/// Keeps only the newest inline `ImageUrl` parts across `messages` that fit within both
+/// strict `max_keep` count and `max_total_bytes` combined base64 data-URL size.
+/// Evicted `ImageUrl` parts are replaced in-place with text notes preserving their filesystem paths.
+pub fn prune_old_media_attachments(
+    messages: &mut [LlmMessage],
+    max_keep: usize,
+    max_total_bytes: usize,
+) -> usize {
+    let mut media_sizes: Vec<usize> = Vec::new();
+    for msg in messages.iter() {
+        if let Some(LlmContent::Parts(parts)) = &msg.content {
+            for part in parts {
+                if let LlmContentPart::ImageUrl { image_url, .. } = part {
+                    media_sizes.push(image_url.url.len());
+                }
+            }
+        }
+    }
+
+    let keep_mask = select_recent_media_to_keep(&media_sizes, max_keep, max_total_bytes);
+    if keep_mask.iter().all(|&keep| keep) {
+        return 0;
+    }
+    let mut dropped = 0usize;
+    let mut media_idx = 0usize;
+
+    for msg in messages.iter_mut() {
+        let Some(LlmContent::Parts(parts)) = &mut msg.content else {
+            continue;
+        };
+
+        let mut msg_dropped = 0usize;
+        let mut msg_remaining_images = 0usize;
+        let mut new_parts: Vec<LlmContentPart> = Vec::with_capacity(parts.len());
+
+        for part in std::mem::take(parts) {
+            match part {
+                LlmContentPart::ImageUrl {
+                    image_url,
+                    source_path,
+                } => {
+                    let keep = keep_mask.get(media_idx).copied().unwrap_or(false);
+                    media_idx += 1;
+                    if !keep {
+                        dropped += 1;
+                        msg_dropped += 1;
+                        let note = if image_url.url.len() > max_total_bytes {
+                            format_oversized_media_placeholder(source_path.as_deref())
+                        } else {
+                            format_omitted_media_placeholder(source_path.as_deref())
+                        };
+                        if let Some(LlmContentPart::Text { text }) = new_parts.last_mut() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&note);
+                        } else {
+                            new_parts.push(LlmContentPart::Text { text: note });
+                        }
+                    } else {
+                        msg_remaining_images += 1;
+                        new_parts.push(LlmContentPart::ImageUrl {
+                            image_url,
+                            source_path,
+                        });
+                    }
+                }
+                LlmContentPart::Text { text } => {
+                    if let Some(LlmContentPart::Text { text: prev }) = new_parts.last_mut() {
+                        if !prev.is_empty() && !text.is_empty() {
+                            prev.push('\n');
+                        }
+                        prev.push_str(&text);
+                    } else {
+                        new_parts.push(LlmContentPart::Text { text });
+                    }
+                }
+            }
+        }
+
+        if msg_dropped == 0 {
+            *parts = new_parts;
+            continue;
+        }
+
+        if msg_remaining_images == 0 {
+            let mut merged = String::new();
+            for part in new_parts {
+                if let LlmContentPart::Text { text } = part {
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with(VIEW_MEDIA_ATTACHMENT_PREFIX) {
+                            continue;
+                        }
+                        if !merged.is_empty() {
+                            merged.push('\n');
+                        }
+                        merged.push_str(line);
+                    }
+                }
+            }
+            msg.content = Some(LlmContent::Text(merged));
+        } else {
+            *parts = new_parts;
+        }
+    }
+
+    dropped
+}
+
 /// Estimates total prompt tokens across all assembled LLM messages and optional tool declarations.
 pub fn estimate_llm_context_tokens(messages: &[LlmMessage], tools: Option<&[Value]>) -> u64 {
     let mut total = 0_u64;
@@ -350,6 +548,7 @@ pub enum LlmStreamEvent {
     StageEntered(StageName),
     ThinkingDelta(String),
     ContentDelta(String),
+    GeneratedImage(String),
     ToolCallsReady(Vec<RawToolCall>),
     Usage(TokenUsage),
     RetryReset {
@@ -376,6 +575,7 @@ struct StreamProgress {
     emitted_any_payload: bool,
     emitted_thinking: bool,
     emitted_content: bool,
+    emitted_images: bool,
     last_finish_reason: Option<String>,
 }
 
@@ -387,6 +587,7 @@ enum DoneOutcome {
 
 fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
     let has_tool_calls = !progress.tool_builders.is_empty();
+    let has_output = progress.emitted_content || progress.emitted_images;
     if let Some(reason) = progress.last_finish_reason.as_deref() {
         let lower = reason.trim().to_ascii_lowercase();
         if !has_tool_calls && lower.contains("malformed_function_call") {
@@ -394,14 +595,14 @@ fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
                 "Upstream returned finish_reason={reason} without tool calls"
             ));
         }
-        if !progress.emitted_content && !has_tool_calls {
+        if !has_output && !has_tool_calls {
             return Some(if progress.emitted_thinking {
                 format!("{THINKING_ONLY_ERROR_MSG} (finish_reason: {reason})")
             } else {
                 format!("{EMPTY_DONE_ERROR_MSG} (finish_reason: {reason})")
             });
         }
-    } else if !progress.emitted_content && !has_tool_calls {
+    } else if !has_output && !has_tool_calls {
         return Some(if progress.emitted_thinking {
             THINKING_ONLY_ERROR_MSG.to_string()
         } else {
@@ -744,7 +945,7 @@ pub async fn stream_chat_with_tools_and_session(
     api_key: String,
     model: String,
     reasoning: ReasoningLevel,
-    messages: Vec<LlmMessage>,
+    mut messages: Vec<LlmMessage>,
     tools: Option<Vec<Value>>,
     session_id: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
@@ -753,6 +954,20 @@ pub async fn stream_chat_with_tools_and_session(
     if *cancel_rx.borrow() {
         let _ = tx.send(LlmStreamEvent::Finished { stopped: true }).await;
         return;
+    }
+
+    let pruned_media = prune_old_media_attachments(
+        &mut messages,
+        MAX_ACTIVE_MEDIA_ATTACHMENTS,
+        MAX_ACTIVE_MEDIA_BYTES,
+    );
+    if pruned_media > 0 {
+        tracing::info!(
+            pruned_media,
+            kept_limit = MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            kept_bytes_limit = MAX_ACTIVE_MEDIA_BYTES,
+            "Pruned older inline media attachments to path references before upstream request"
+        );
     }
 
     let normalized = match normalize_base_url(&base_url) {
@@ -1270,6 +1485,30 @@ async fn process_frame(
             .is_err()
         {
             return FrameOutcome::ReceiverClosed;
+        }
+    }
+
+    if !delta.images.is_empty() {
+        progress.emitted_images = true;
+        progress.emitted_any_payload = true;
+        if progress.active_stage != Some(StageName::Streaming) {
+            progress.active_stage = Some(StageName::Streaming);
+            if tx
+                .send(LlmStreamEvent::StageEntered(StageName::Streaming))
+                .await
+                .is_err()
+            {
+                return FrameOutcome::ReceiverClosed;
+            }
+        }
+        for image_url in delta.images {
+            if tx
+                .send(LlmStreamEvent::GeneratedImage(image_url))
+                .await
+                .is_err()
+            {
+                return FrameOutcome::ReceiverClosed;
+            }
         }
     }
 
@@ -2599,5 +2838,382 @@ mod tests {
         assert!(content.is_empty());
         assert_eq!(ready_tools.len(), 1);
         assert_eq!(ready_tools[0].name, "Read_File");
+    }
+
+    #[tokio::test]
+    async fn image_only_stream_is_treated_as_complete_without_retry() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut progress = StreamProgress::default();
+
+        let frame = r#"{"choices":[{"delta":{"images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0K"}}]},"finish_reason":"stop"}]}"#;
+        assert!(matches!(
+            process_frame(frame, &mut progress, &tx).await,
+            FrameOutcome::Continue
+        ));
+        assert_eq!(incomplete_step_reason(&progress), None);
+
+        let mut stages = Vec::new();
+        let mut images = Vec::new();
+        drop(tx);
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::StageEntered(stage) => stages.push(stage),
+                LlmStreamEvent::GeneratedImage(url) => images.push(url),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(stages, vec![StageName::Streaming]);
+        assert_eq!(images, vec!["data:image/png;base64,iVBORw0K"]);
+    }
+
+    #[test]
+    fn prune_old_media_attachments_keeps_last_ten_and_preserves_paths() {
+        let mut msgs = Vec::new();
+        // 3 single-image user messages
+        for i in 1..=3 {
+            msgs.push(LlmMessage::user_with_media(
+                &format!("User shot {i}"),
+                &[(
+                    format!("data:image/png;base64,IMG{i}"),
+                    Some(format!("C:\\shots\\user_{i}.png")),
+                )],
+            ));
+        }
+        // 1 View_Media batch with 4 images (images 4, 5, 6, 7 — 4 & 5 drop, 6 & 7 stay)
+        msgs.push(LlmMessage::user_with_media(
+            "Attached media from View_Media: m4.png, m5.png, m6.png, m7.png",
+            &(4..=7)
+                .map(|i| {
+                    (
+                        format!("data:image/png;base64,IMG{i}"),
+                        Some(format!("C:\\proj\\m{i}.png")),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ));
+        // 8 more single View_Media messages (images 8..=15 — all stay)
+        for i in 8..=15 {
+            msgs.push(LlmMessage::user_with_media(
+                &format!("Attached media from View_Media: m{i}.png"),
+                &[(
+                    format!("data:image/png;base64,IMG{i}"),
+                    Some(format!("C:\\proj\\m{i}.png")),
+                )],
+            ));
+        }
+
+        let dropped = prune_old_media_attachments(
+            &mut msgs,
+            MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(dropped, 5);
+
+        // First 3 user messages collapsed to plain text containing original prompt + path
+        for i in 1..=3 {
+            match &msgs[i - 1].content {
+                Some(LlmContent::Text(text)) => {
+                    assert!(text.contains(&format!("User shot {i}")));
+                    assert!(text.contains(&format!("C:\\shots\\user_{i}.png")));
+                }
+                other => panic!("expected collapsed text for msg {i}, got {other:?}"),
+            }
+        }
+
+        // Batch message #4 dropped m4 & m5, kept m6 & m7 inline
+        match &msgs[3].content {
+            Some(LlmContent::Parts(parts)) => {
+                let urls: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        LlmContentPart::ImageUrl { image_url, .. } => Some(image_url.url.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(urls, vec!["data:image/png;base64,IMG6", "data:image/png;base64,IMG7"]);
+                let text = msgs[3].text_content().unwrap_or_default();
+                assert!(text.contains("C:\\proj\\m4.png"));
+                assert!(text.contains("C:\\proj\\m5.png"));
+            }
+            other => panic!("expected mixed Parts for batch msg, got {other:?}"),
+        }
+
+        // Total remaining inline ImageUrl parts across entire conversation == 10
+        let remaining: usize = msgs
+            .iter()
+            .filter_map(|m| match &m.content {
+                Some(LlmContent::Parts(parts)) => Some(
+                    parts
+                        .iter()
+                        .filter(|p| matches!(p, LlmContentPart::ImageUrl { .. }))
+                        .count(),
+                ),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(remaining, MAX_ACTIVE_MEDIA_ATTACHMENTS);
+
+        // Calling again is a no-op
+        assert_eq!(
+            prune_old_media_attachments(
+                &mut msgs,
+                MAX_ACTIVE_MEDIA_ATTACHMENTS,
+                MAX_ACTIVE_MEDIA_BYTES,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn prune_old_media_attachments_strips_stale_view_media_prefix_when_batch_fully_evicted() {
+        let mut msgs = vec![LlmMessage::user_with_media(
+            "Attached media from View_Media: old1.png, old2.png",
+            &[
+                (
+                    "data:image/png;base64,OLD1".to_string(),
+                    Some("C:\\proj\\old1.png".to_string()),
+                ),
+                (
+                    "data:image/png;base64,OLD2".to_string(),
+                    Some("C:\\proj\\old2.png".to_string()),
+                ),
+            ],
+        )];
+        for i in 1..=10 {
+            msgs.push(LlmMessage::user_with_media(
+                &format!("Attached media from View_Media: new{i}.png"),
+                &[(
+                    format!("data:image/png;base64,NEW{i}"),
+                    Some(format!("C:\\proj\\new{i}.png")),
+                )],
+            ));
+        }
+
+        let dropped = prune_old_media_attachments(
+            &mut msgs,
+            MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(dropped, 2);
+        match &msgs[0].content {
+            Some(LlmContent::Text(text)) => {
+                assert!(!text.contains(VIEW_MEDIA_ATTACHMENT_PREFIX));
+                assert!(text.contains("C:\\proj\\old1.png"));
+                assert!(text.contains("C:\\proj\\old2.png"));
+            }
+            other => panic!("expected collapsed text without stale prefix, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prune_old_media_attachments_enforces_24mib_base64_budget_evicting_oldest_first() {
+        let make_url = |mime: &str, total_len: usize, tag: &str| {
+            let prefix = format!("data:{mime};base64,{tag}");
+            let pad = total_len.saturating_sub(prefix.len());
+            format!("{prefix}{}", "A".repeat(pad))
+        };
+
+        // Reproduces live failure: 3 media files (<= 10) totaling ~33.9 MiB in base64.
+        let mut msgs = vec![
+            LlmMessage::user_with_media(
+                "Attached media from View_Media: forest_showcase_voiced.mp4",
+                &[(
+                    make_url("video/mp4", 17_033_086, "MP4_"),
+                    Some("C:\\proj\\forest_showcase_voiced.mp4".to_string()),
+                )],
+            ),
+            LlmMessage::user_with_media(
+                "Attached media from View_Media: audio_svg_master.wav",
+                &[(
+                    make_url("audio/wav", 10_692_394, "WAV1"),
+                    Some("C:\\proj\\audio_svg_master.wav".to_string()),
+                )],
+            ),
+            LlmMessage::user_with_media(
+                "Attached media from View_Media: audio_3d_master.wav",
+                &[(
+                    make_url("audio/wav", 7_787_646, "WAV2"),
+                    Some("C:\\proj\\audio_3d_master.wav".to_string()),
+                )],
+            ),
+        ];
+
+        let dropped = prune_old_media_attachments(
+            &mut msgs,
+            MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(dropped, 1);
+
+        // Oldest heavy MP4 is evicted to a text link preserving its path.
+        match &msgs[0].content {
+            Some(LlmContent::Text(text)) => {
+                assert!(!text.contains(VIEW_MEDIA_ATTACHMENT_PREFIX));
+                assert!(text.contains("C:\\proj\\forest_showcase_voiced.mp4"));
+                assert!(text.contains("24 MB in base64"));
+            }
+            other => panic!("expected collapsed text for evicted MP4, got {other:?}"),
+        }
+
+        // Both newer WAVs (~17.6 MiB total) stay inline under the 24 MiB cap.
+        let mut remaining_urls = Vec::new();
+        for msg in &msgs {
+            if let Some(LlmContent::Parts(parts)) = &msg.content {
+                for part in parts {
+                    if let LlmContentPart::ImageUrl { image_url, .. } = part {
+                        remaining_urls.push(image_url.url.as_str());
+                    }
+                }
+            }
+        }
+        assert_eq!(remaining_urls.len(), 2);
+        assert!(remaining_urls[0].starts_with("data:audio/wav;base64,WAV1"));
+        assert!(remaining_urls[1].starts_with("data:audio/wav;base64,WAV2"));
+        let total_kept_bytes: usize = remaining_urls.iter().map(|u| u.len()).sum();
+        assert!(total_kept_bytes <= MAX_ACTIVE_MEDIA_BYTES);
+
+        // Idempotent on second call.
+        assert_eq!(
+            prune_old_media_attachments(
+                &mut msgs,
+                MAX_ACTIVE_MEDIA_ATTACHMENTS,
+                MAX_ACTIVE_MEDIA_BYTES,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn select_recent_media_to_keep_strictly_caps_24mib_without_single_file_bypass() {
+        const MIB: usize = 1024 * 1024;
+        // Strict oldest-first eviction for normal-sized files: 10 MiB fits, +18 MiB exceeds 24 MiB -> keep only newest.
+        assert_eq!(
+            select_recent_media_to_keep(&[MIB, 18 * MIB, 10 * MIB], 10, 24 * MIB),
+            vec![false, false, true]
+        );
+        // Exact boundary keeps both; +1 byte evicts oldest.
+        assert_eq!(
+            select_recent_media_to_keep(&[12 * MIB, 12 * MIB], 10, 24 * MIB),
+            vec![true, true]
+        );
+        assert_eq!(
+            select_recent_media_to_keep(&[12 * MIB, 12 * MIB + 1], 10, 24 * MIB),
+            vec![false, true]
+        );
+        assert_eq!(
+            select_recent_media_to_keep(&[24 * MIB], 10, 24 * MIB),
+            vec![true]
+        );
+        assert_eq!(
+            select_recent_media_to_keep(&[24 * MIB + 1], 10, 24 * MIB),
+            vec![false]
+        );
+        // No single-file floor bypass: individually oversized newest file is omitted without poisoning smaller neighbors.
+        assert_eq!(
+            select_recent_media_to_keep(&[5 * MIB, 46 * MIB], 10, 24 * MIB),
+            vec![true, false]
+        );
+        assert_eq!(
+            select_recent_media_to_keep(&[46 * MIB], 10, 24 * MIB),
+            vec![false]
+        );
+        // Zero limits drop everything.
+        assert_eq!(
+            select_recent_media_to_keep(&[MIB, MIB], 0, 24 * MIB),
+            vec![false, false]
+        );
+        assert_eq!(
+            select_recent_media_to_keep(&[MIB, MIB], 10, 0),
+            vec![false, false]
+        );
+    }
+
+    #[test]
+    fn prune_old_media_attachments_strictly_omits_single_oversized_mp4_and_keeps_valid_neighbors() {
+        let make_url = |mime: &str, total_len: usize, tag: &str| {
+            let prefix = format!("data:{mime};base64,{tag}");
+            let pad = total_len.saturating_sub(prefix.len());
+            format!("{prefix}{}", "A".repeat(pad))
+        };
+
+        // Reproduces live stuck chat: valid PNG followed by a single 46.3 MiB base64 MP4.
+        let mut msgs = vec![
+            LlmMessage::user_with_media(
+                "Attached media from View_Media: kf_05.png",
+                &[(
+                    make_url("image/png", 3_000_000, "PNG5"),
+                    Some("C:\\proj\\kf_05.png".to_string()),
+                )],
+            ),
+            LlmMessage::user_with_media(
+                "Attached media from View_Media: tiktok_3d_mariana.mp4",
+                &[(
+                    make_url("video/mp4", 48_512_598, "BIGM"),
+                    Some("C:\\proj\\tiktok_3d_mariana.mp4".to_string()),
+                )],
+            ),
+        ];
+
+        let dropped = prune_old_media_attachments(
+            &mut msgs,
+            MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(dropped, 1);
+
+        // Smaller PNG stays inline.
+        assert!(matches!(&msgs[0].content, Some(LlmContent::Parts(_))));
+        // Oversized MP4 is strictly dropped to a compression/frames guidance note preserving its path.
+        match &msgs[1].content {
+            Some(LlmContent::Text(text)) => {
+                assert!(!text.contains(VIEW_MEDIA_ATTACHMENT_PREFIX));
+                assert!(text.contains("C:\\proj\\tiktok_3d_mariana.mp4"));
+                assert!(text.contains("exceeds the 24 MiB base64 / 18 MiB raw inline limit"));
+                assert!(text.contains("compress"));
+            }
+            other => panic!("expected collapsed text for oversized MP4, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prune_old_media_attachments_byte_budget_partially_evicts_mixed_batch() {
+        let mut msgs = vec![LlmMessage::user_with_media(
+            "Attached media from View_Media: a.wav, b.wav, c.wav",
+            &[
+                (
+                    format!("data:audio/wav;base64,A{}", "x".repeat(120)),
+                    Some("C:\\proj\\a.wav".to_string()),
+                ),
+                (
+                    format!("data:audio/wav;base64,B{}", "y".repeat(80)),
+                    Some("C:\\proj\\b.wav".to_string()),
+                ),
+                (
+                    format!("data:audio/wav;base64,C{}", "z".repeat(80)),
+                    Some("C:\\proj\\c.wav".to_string()),
+                ),
+            ],
+        )];
+
+        // Budget of 220 bytes fits b.wav (103 B) + c.wav (103 B) = 206 B, evicting a.wav (143 B).
+        let dropped = prune_old_media_attachments(&mut msgs, 10, 220);
+        assert_eq!(dropped, 1);
+        match &msgs[0].content {
+            Some(LlmContent::Parts(parts)) => {
+                let urls: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        LlmContentPart::ImageUrl { image_url, .. } => Some(image_url.url.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(urls.len(), 2);
+                assert!(urls[0].starts_with("data:audio/wav;base64,B"));
+                assert!(urls[1].starts_with("data:audio/wav;base64,C"));
+                let text = msgs[0].text_content().unwrap_or_default();
+                assert!(text.contains("C:\\proj\\a.wav"));
+            }
+            other => panic!("expected mixed Parts after partial byte eviction, got {other:?}"),
+        }
     }
 }

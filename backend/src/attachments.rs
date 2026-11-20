@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::{
     error::AppError,
     models::{RestoredImageDto, SendMessageImageRequest},
+    tools::job_object::strip_verbatim_prefix,
 };
 
 /// Maximum allowed decoded size for a single attachment (50 MiB).
@@ -40,6 +41,27 @@ struct ChatAttachmentDataRow {
     id: String,
     mime_type: String,
     storage_rel_path: String,
+}
+
+/// Lightweight SQL-only metadata for a stored attachment (resolved path + exact base64 data-URL size).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentMediaMeta {
+    pub disk_path: String,
+    pub estimated_data_url_bytes: usize,
+}
+
+/// Exact byte length of `data:{mime_type};base64,{b64}` for a raw payload of `raw_bytes`.
+pub fn estimate_data_url_bytes(mime_type: &str, raw_bytes: usize) -> usize {
+    let b64_len = raw_bytes.div_ceil(3).saturating_mul(4);
+    "data:".len() + mime_type.len() + ";base64,".len() + b64_len
+}
+
+#[derive(sqlx::FromRow)]
+struct ChatAttachmentMetaRow {
+    id: String,
+    mime_type: String,
+    storage_rel_path: String,
+    byte_size: i64,
 }
 
 #[derive(Clone)]
@@ -72,6 +94,12 @@ impl AttachmentStore {
         format!("/api/attachments/{id}")
     }
 
+    /// Resolves a stored attachment relative path to a clean absolute filesystem path.
+    pub fn resolve_disk_path(&self, storage_rel_path: &str) -> Result<String, AppError> {
+        let full_path = resolve_safe_rel_path(&self.attachments_dir, storage_rel_path)?;
+        Ok(strip_verbatim_prefix(&full_path))
+    }
+
     /// Creates a validated `PreparedImage` for an image already read from disk.
     pub fn create_disk_prepared_image(
         chat_id: &str,
@@ -91,6 +119,39 @@ impl AttachmentStore {
             storage_rel_path,
             bytes,
         })
+    }
+
+    /// Parses and decodes a `data:image/<png|jpeg|jpg|webp|gif>;base64,...` URL into a `PreparedImage`.
+    pub fn prepare_data_url_image(
+        chat_id: &str,
+        data_url: &str,
+        index: usize,
+    ) -> Result<PreparedImage, AppError> {
+        prepare_data_url_image(chat_id, data_url, index)
+    }
+
+    /// Decodes a `data:image/...;base64,...` URL, writes it to disk, registers it as pending,
+    /// and returns `(PreparedImage, "/api/attachments/<id>")`.
+    pub async fn save_data_url_image(
+        &self,
+        chat_id: &str,
+        data_url: &str,
+        index: usize,
+    ) -> Result<(PreparedImage, String), AppError> {
+        validate_single_segment(chat_id, "chat_id")?;
+        let chat_id_owned = chat_id.to_string();
+        let data_url_owned = data_url.to_string();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_data_url_image(&chat_id_owned, &data_url_owned, index)
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("Generated image decode task panicked: {err}")))??;
+
+        self.write_prepared_images(std::slice::from_ref(&prepared))
+            .await?;
+        self.register_pending_images(std::slice::from_ref(&prepared));
+        let url = Self::attachment_url(&prepared.id);
+        Ok((prepared, url))
     }
 
     /// Registers in-flight tool attachments so `/api/attachments/:id` serves them before the turn finishes.
@@ -227,6 +288,76 @@ impl AttachmentStore {
         Ok((row.mime_type, row.filename, bytes))
     }
 
+    /// Loads filesystem paths and exact estimated base64 `data:` URL byte sizes for all
+    /// attachments in `chat_id` keyed by attachment ID (SQL-only, zero file I/O).
+    pub async fn load_chat_attachment_meta(
+        &self,
+        chat_id: &str,
+    ) -> Result<HashMap<String, AttachmentMediaMeta>, AppError> {
+        let rows = sqlx::query_as::<_, ChatAttachmentMetaRow>(
+            "SELECT id, mime_type, storage_rel_path, byte_size
+             FROM message_attachments
+             WHERE chat_id = ?
+             ORDER BY message_seq ASC, sort_order ASC",
+        )
+        .bind(chat_id)
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(disk_path) = self.resolve_disk_path(&row.storage_rel_path) {
+                let raw_bytes = usize::try_from(row.byte_size).unwrap_or(0);
+                let estimated_data_url_bytes = estimate_data_url_bytes(&row.mime_type, raw_bytes);
+                out.insert(
+                    row.id,
+                    AttachmentMediaMeta {
+                        disk_path,
+                        estimated_data_url_bytes,
+                    },
+                );
+            } else {
+                tracing::warn!(
+                    attachment_id = %row.id,
+                    rel_path = %row.storage_rel_path,
+                    "Skipping attachment with unsafe relative path"
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads only the requested attachment IDs for `chat_id` encoded as `data:<mime>;base64,...` URLs.
+    pub async fn load_chat_image_data_urls_for_ids(
+        &self,
+        chat_id: &str,
+        allowed_ids: &HashSet<String>,
+    ) -> Result<HashMap<String, String>, AppError> {
+        if allowed_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let rows = sqlx::query_as::<_, ChatAttachmentDataRow>(
+            "SELECT id, mime_type, storage_rel_path
+             FROM message_attachments
+             WHERE chat_id = ?
+             ORDER BY message_seq ASC, sort_order ASC",
+        )
+        .bind(chat_id)
+        .fetch_all(&self.db)
+        .await?;
+
+        let filtered: Vec<ChatAttachmentDataRow> = rows
+            .into_iter()
+            .filter(|row| allowed_ids.contains(&row.id))
+            .collect();
+        if filtered.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        self.encode_attachment_rows(filtered).await
+    }
+
     /// Loads all attachments for `chat_id` encoded as `data:<mime>;base64,...` URLs keyed by attachment ID.
     pub async fn load_chat_image_data_urls(
         &self,
@@ -246,6 +377,13 @@ impl AttachmentStore {
             return Ok(HashMap::new());
         }
 
+        self.encode_attachment_rows(rows).await
+    }
+
+    async fn encode_attachment_rows(
+        &self,
+        rows: Vec<ChatAttachmentDataRow>,
+    ) -> Result<HashMap<String, String>, AppError> {
         let root = self.attachments_dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut out = HashMap::with_capacity(rows.len());
@@ -402,6 +540,61 @@ fn prepare_incoming_images_sync(
     }
 
     Ok(prepared)
+}
+
+/// Parses a `data:image/<png|jpeg|jpg|webp|gif>;base64,<b64>` data URL into a `PreparedImage`.
+pub fn prepare_data_url_image(
+    chat_id: &str,
+    data_url: &str,
+    index: usize,
+) -> Result<PreparedImage, AppError> {
+    validate_single_segment(chat_id, "chat_id")?;
+    let trimmed = data_url.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+        return Err(AppError::BadRequest(format!(
+            "Generated image #{} must start with 'data:'",
+            index + 1
+        )));
+    }
+
+    let rest = &trimmed[5..];
+    let lower_rest = rest.to_ascii_lowercase();
+    let Some(marker_pos) = lower_rest.find(";base64,") else {
+        return Err(AppError::BadRequest(format!(
+            "Generated image #{} has malformed data URL (expected ';base64,')",
+            index + 1
+        )));
+    };
+
+    let raw_mime = &rest[..marker_pos];
+    let b64_payload = &rest[marker_pos + ";base64,".len()..];
+    let (mime_type, ext) = normalize_generated_image_mime(raw_mime)?;
+    let bytes = decode_image_base64(b64_payload, index)?;
+    let id = Uuid::new_v4().to_string();
+    let filename = format!("generated_{}.{ext}", index + 1);
+    let storage_rel_path = format!("{chat_id}/{id}.{ext}");
+
+    Ok(PreparedImage {
+        id,
+        filename,
+        mime_type: mime_type.to_string(),
+        storage_rel_path,
+        bytes,
+    })
+}
+
+fn normalize_generated_image_mime(raw: &str) -> Result<(&'static str, &'static str), AppError> {
+    let base = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Ok(("image/png", "png")),
+        "image/jpeg" | "image/jpg" => Ok(("image/jpeg", "jpg")),
+        "image/webp" => Ok(("image/webp", "webp")),
+        "image/gif" => Ok(("image/gif", "gif")),
+        _ => Err(AppError::BadRequest(format!(
+            "Unsupported generated image MIME type '{}'; expected PNG, JPEG, WEBP, or GIF",
+            raw.trim()
+        ))),
+    }
 }
 
 fn write_prepared_images_sync(
@@ -772,10 +965,80 @@ mod tests {
             Some("data:image/png;base64,cG5nLWJ5dGVz")
         );
 
+        let meta = store
+            .load_chat_attachment_meta(&chat.id)
+            .await
+            .expect("load meta");
+        let entry = meta.get(att_id).expect("resolved meta");
+        assert!(entry.disk_path.ends_with(&format!("{att_id}.png")));
+        assert!(Path::new(&entry.disk_path).exists());
+        assert_eq!(
+            entry.estimated_data_url_bytes,
+            "data:image/png;base64,cG5nLWJ5dGVz".len()
+        );
+        assert_eq!(estimate_data_url_bytes("video/mp4", 12_774_797), 17_033_086);
+        assert_eq!(estimate_data_url_bytes("audio/wav", 0), "data:audio/wav;base64,".len());
+        assert_eq!(estimate_data_url_bytes("audio/wav", 1), "data:audio/wav;base64,".len() + 4);
+        assert_eq!(estimate_data_url_bytes("audio/wav", 3), "data:audio/wav;base64,".len() + 4);
+        assert_eq!(estimate_data_url_bytes("audio/wav", 4), "data:audio/wav;base64,".len() + 8);
+
+        let subset = store
+            .load_chat_image_data_urls_for_ids(&chat.id, &HashSet::from(["nonexistent".to_string()]))
+            .await
+            .expect("load empty subset");
+        assert!(subset.is_empty());
+
+        let exact = store
+            .load_chat_image_data_urls_for_ids(&chat.id, &HashSet::from([att_id.clone()]))
+            .await
+            .expect("load exact subset");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(
+            exact.get(att_id).map(String::as_str),
+            Some("data:image/png;base64,cG5nLWJ5dGVz")
+        );
+
         store.cleanup_chat_dir(&chat.id).await;
         assert!(!att_dir.join(&chat.id).exists());
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_data_url_image_parses_supported_types_and_rejects_invalid() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"fake-img");
+        for (mime, expected_mime, expected_ext) in [
+            ("image/png", "image/png", "png"),
+            ("image/jpeg", "image/jpeg", "jpg"),
+            ("image/jpg", "image/jpeg", "jpg"),
+            ("image/webp", "image/webp", "webp"),
+            ("image/gif", "image/gif", "gif"),
+        ] {
+            let url = format!("data:{mime};base64,{b64}");
+            let prepared = prepare_data_url_image("chat-gen", &url, 2).expect("should parse");
+            assert_eq!(prepared.mime_type, expected_mime);
+            assert_eq!(prepared.filename, format!("generated_3.{expected_ext}"));
+            assert!(prepared
+                .storage_rel_path
+                .starts_with(&format!("chat-gen/{}", prepared.id)));
+            assert!(prepared
+                .storage_rel_path
+                .ends_with(&format!(".{expected_ext}")));
+            assert_eq!(prepared.bytes, b"fake-img");
+        }
+
+        // Reject non-image data URL
+        let pdf_url = format!("data:application/pdf;base64,{b64}");
+        assert!(matches!(
+            prepare_data_url_image("chat-gen", &pdf_url, 0),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Reject missing base64 marker
+        assert!(matches!(
+            prepare_data_url_image("chat-gen", "data:image/png,abc", 0),
+            Err(AppError::BadRequest(_))
+        ));
     }
 }

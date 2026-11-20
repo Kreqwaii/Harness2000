@@ -439,7 +439,7 @@ pub async fn generate_compaction_handoff(
                     tokens_before = usage.prompt_tokens;
                 }
             }
-            LlmStreamEvent::ToolCallsReady(_) => {}
+            LlmStreamEvent::ToolCallsReady(_) | LlmStreamEvent::GeneratedImage(_) => {}
             LlmStreamEvent::RetryReset { .. } => {
                 raw_summary.clear();
                 thinking.clear();

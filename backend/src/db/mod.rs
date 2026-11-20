@@ -3,6 +3,7 @@ pub mod mcp;
 pub mod projects;
 pub mod providers;
 pub mod subagents;
+pub mod tasks;
 
 use std::path::Path;
 use std::time::Duration;

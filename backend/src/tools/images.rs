@@ -4,12 +4,22 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use crate::{
-    attachments::{AttachmentStore, PreparedImage},
+    attachments::{estimate_data_url_bytes, AttachmentStore, PreparedImage},
+    llm::client::{MAX_ACTIVE_MEDIA_BYTES, MAX_VIEW_MEDIA_RAW_BYTES},
     models::MessageImageDto,
     tools::job_object::{resolve_tool_path, strip_verbatim_prefix},
 };
 
-const MAX_VIEW_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_VIEW_IMAGE_BYTES: u64 = MAX_VIEW_MEDIA_RAW_BYTES;
+
+fn format_view_media_size_error(display_path: &str, byte_len: u64) -> String {
+    let size_mib = (byte_len as f64) / (1024.0 * 1024.0);
+    let raw_limit_mib = MAX_VIEW_IMAGE_BYTES / (1024 * 1024);
+    let b64_limit_mib = MAX_ACTIVE_MEDIA_BYTES / (1024 * 1024);
+    format!(
+        "Cannot view '{display_path}': media size ({byte_len} bytes, {size_mib:.2} MiB) exceeds the {raw_limit_mib} MiB raw ({b64_limit_mib} MiB base64) inline limit. Compress or downscale the file (e.g. ffmpeg lower resolution/bitrate), trim a shorter clip, or extract key frames under {raw_limit_mib} MiB before calling View_Media."
+    )
+}
 
 /// Attachment payload and inline data URL produced by a successful `View_Image` / `View_Media` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +27,7 @@ pub struct ToolImageAttachment {
     pub prepared: PreparedImage,
     pub dto: MessageImageDto,
     pub data_url: String,
+    pub source_path: Option<String>,
 }
 
 /// Complete outcome returned by `exec_view_media` / `exec_view_image` to the tool dispatcher and stream loop.
@@ -74,10 +85,7 @@ pub async fn exec_view_media(
         return Err(format!("Cannot view '{display_path}': media file is empty"));
     }
     if meta.len() > MAX_VIEW_IMAGE_BYTES {
-        return Err(format!(
-            "Cannot view '{display_path}': media size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
-            meta.len()
-        ));
+        return Err(format_view_media_size_error(&display_path, meta.len()));
     }
 
     let bytes = tokio::fs::read(&resolved)
@@ -87,9 +95,9 @@ pub async fn exec_view_media(
         return Err(format!("Cannot view '{display_path}': media file is empty"));
     }
     if (bytes.len() as u64) > MAX_VIEW_IMAGE_BYTES {
-        return Err(format!(
-            "Cannot view '{display_path}': media size ({} bytes) exceeds {MAX_VIEW_IMAGE_BYTES}-byte limit",
-            bytes.len()
+        return Err(format_view_media_size_error(
+            &display_path,
+            bytes.len() as u64,
         ));
     }
 
@@ -100,6 +108,9 @@ pub async fn exec_view_media(
     })?;
 
     let byte_len = bytes.len();
+    if estimate_data_url_bytes(info.mime_type, byte_len) > MAX_ACTIVE_MEDIA_BYTES {
+        return Err(format_view_media_size_error(&display_path, byte_len as u64));
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let data_url = format!("data:{};base64,{b64}", info.mime_type);
 
@@ -153,6 +164,7 @@ pub async fn exec_view_media(
             prepared,
             dto,
             data_url,
+            source_path: Some(display_path),
         },
     })
 }
@@ -693,5 +705,39 @@ mod tests {
             .is_err());
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn view_media_rejects_oversized_file_over_18mib_with_compression_hint() {
+        let dir = TempDir::new();
+
+        // > 18 MiB raw rejected immediately on metadata before reading into memory.
+        let huge_path = dir.path.join("huge.mp4");
+        let file = std::fs::File::create(&huge_path).unwrap();
+        file.set_len(MAX_VIEW_IMAGE_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = exec_view_media(&dir.path, &json!({ "path": "huge.mp4" }), "chat-1", None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("18 MiB raw"));
+        assert!(err.contains("24 MiB base64"));
+        assert!(err.to_lowercase().contains("compress"));
+        assert!(err.to_lowercase().contains("frame"));
+
+        // Exact 18 MiB raw whose data:<mime>;base64, prefix pushes total over 24 MiB is also rejected
+        // so View_Media can never accept a file that prune_old_media_attachments would immediately drop.
+        let edge_path = dir.path.join("edge_18m.mp4");
+        let mut edge_bytes = vec![0u8; MAX_VIEW_IMAGE_BYTES as usize];
+        let mp4_hdr = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        edge_bytes[..mp4_hdr.len()].copy_from_slice(mp4_hdr);
+        tokio::fs::write(&edge_path, &edge_bytes).await.unwrap();
+
+        let edge_err =
+            exec_view_media(&dir.path, &json!({ "path": "edge_18m.mp4" }), "chat-1", None)
+                .await
+                .unwrap_err();
+        assert!(edge_err.contains("18 MiB raw"));
+        assert!(edge_err.contains("24 MiB base64"));
     }
 }

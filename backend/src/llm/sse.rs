@@ -20,6 +20,7 @@ pub struct TokenUsage {
 pub struct StreamDelta {
     pub thinking: Option<String>,
     pub content: Option<String>,
+    pub images: Vec<String>,
     pub tool_calls: Vec<ToolCallDelta>,
     pub usage: Option<TokenUsage>,
     pub finish_reason: Option<String>,
@@ -152,7 +153,11 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
     let mut result = delta_obj.map(extract_delta_fields).unwrap_or_default();
 
     // Fall back to `choices[0].message` if the provider emits non-delta fields on a final frame.
-    if result.thinking.is_none() && result.content.is_none() && result.tool_calls.is_empty() {
+    if result.thinking.is_none()
+        && result.content.is_none()
+        && result.images.is_empty()
+        && result.tool_calls.is_empty()
+    {
         if let Some(msg) = msg_obj {
             result = extract_delta_fields(msg);
         }
@@ -200,7 +205,79 @@ fn extract_token_usage(usage_obj: &Value) -> Option<TokenUsage> {
 fn extract_delta_fields(obj: &Value) -> StreamDelta {
     let thinking =
         non_empty_str(obj.get("reasoning_content")).or_else(|| non_empty_str(obj.get("reasoning")));
-    let content = non_empty_str(obj.get("content"));
+
+    let mut content_buf = String::new();
+    let mut raw_images: Vec<String> = Vec::new();
+
+    match obj.get("content") {
+        Some(Value::String(s)) if !s.is_empty() => {
+            content_buf.push_str(s);
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                let part_type = part.get("type").and_then(Value::as_str);
+                match part_type {
+                    Some("text") => {
+                        if let Some(text) = non_empty_str(part.get("text")) {
+                            content_buf.push_str(&text);
+                        }
+                    }
+                    Some("image_url") => {
+                        if let Some(url) = extract_image_entry_url(part) {
+                            raw_images.push(url);
+                        }
+                    }
+                    Some("inline_data") | Some("inlineData") => {
+                        if let Some(url) = extract_inline_data_url(
+                            part.get("inline_data")
+                                .or_else(|| part.get("inlineData"))
+                                .unwrap_or(part),
+                        ) {
+                            raw_images.push(url);
+                        }
+                    }
+                    _ => {
+                        if let Some(inline) =
+                            part.get("inline_data").or_else(|| part.get("inlineData"))
+                        {
+                            if let Some(url) = extract_inline_data_url(inline) {
+                                raw_images.push(url);
+                            }
+                        } else if let Some(url) = extract_image_entry_url(part) {
+                            raw_images.push(url);
+                        } else if part_type.is_none() {
+                            if let Some(text) = non_empty_str(part.get("text")) {
+                                content_buf.push_str(&text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(images_arr) = obj.get("images").and_then(Value::as_array) {
+        for item in images_arr {
+            if let Some(url) = extract_image_entry_url(item) {
+                raw_images.push(url);
+            }
+        }
+    }
+
+    let content = (!content_buf.is_empty()).then_some(content_buf);
+
+    // Deduplicate images within the chunk and avoid re-emitting URLs already embedded in `content`.
+    let mut images: Vec<String> = Vec::new();
+    for url in raw_images {
+        if content.as_deref().is_some_and(|text| text.contains(&url)) {
+            continue;
+        }
+        if !images.contains(&url) {
+            images.push(url);
+        }
+    }
+
     let tool_calls = obj
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -233,13 +310,54 @@ fn extract_delta_fields(obj: &Value) -> StreamDelta {
                 .collect()
         })
         .unwrap_or_default();
-        StreamDelta {
+
+    StreamDelta {
         thinking,
         content,
+        images,
         tool_calls,
         usage: None,
         finish_reason: None,
     }
+}
+
+fn extract_image_entry_url(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let obj = val.as_object()?;
+    if let Some(inline) = obj.get("inline_data").or_else(|| obj.get("inlineData")) {
+        if let Some(url) = extract_inline_data_url(inline) {
+            return Some(url);
+        }
+    }
+    if let Some(iu) = obj.get("image_url") {
+        if let Some(url) = non_empty_str(iu.get("url")) {
+            return Some(url);
+        }
+        if let Some(url) = non_empty_str(Some(iu)) {
+            return Some(url);
+        }
+    }
+    if let Some(url) = non_empty_str(obj.get("url")) {
+        return Some(url);
+    }
+    if let Some(b64) = non_empty_str(obj.get("b64_json")) {
+        let mime = non_empty_str(obj.get("mime_type"))
+            .or_else(|| non_empty_str(obj.get("mimeType")))
+            .unwrap_or_else(|| "image/png".to_string());
+        return Some(format!("data:{mime};base64,{b64}"));
+    }
+    None
+}
+
+fn extract_inline_data_url(val: &Value) -> Option<String> {
+    let data = non_empty_str(val.get("data"))?;
+    let mime = non_empty_str(val.get("mime_type"))
+        .or_else(|| non_empty_str(val.get("mimeType")))
+        .unwrap_or_else(|| "image/png".to_string());
+    Some(format!("data:{mime};base64,{data}"))
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -378,5 +496,48 @@ mod tests {
         let null_chunk = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#;
         let delta2 = parse_openai_chunk(null_chunk).unwrap().unwrap();
         assert_eq!(delta2.finish_reason, None);
+    }
+
+    #[test]
+    fn delta_and_message_images_parsed_and_deduplicated_against_content() {
+        // 1. delta.images with image_url.url, url, and b64_json
+        let chunk = r#"{"choices":[{"delta":{"images":[{"type":"image_url","image_url":{"url":"https://cdn.example.com/a.png"}},{"url":"data:image/jpeg;base64,/9j/4AA="},{"b64_json":"iVBORw0K","mime_type":"image/png"}]}}]}"#;
+        let d = parse_openai_chunk(chunk).unwrap().unwrap();
+        assert_eq!(d.content, None);
+        assert_eq!(
+            d.images,
+            vec![
+                "https://cdn.example.com/a.png",
+                "data:image/jpeg;base64,/9j/4AA=",
+                "data:image/png;base64,iVBORw0K",
+            ]
+        );
+
+        // 2. Deduplication when delta.content already contains the same image URL
+        let agy_chunk = r#"{"choices":[{"delta":{"content":"Here it is:\n![image](data:image/png;base64,iVBORw0K)","images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0K"}},{"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRg=="}}]}}]}"#;
+        let d_dedup = parse_openai_chunk(agy_chunk).unwrap().unwrap();
+        assert_eq!(
+            d_dedup.content.as_deref(),
+            Some("Here it is:\n![image](data:image/png;base64,iVBORw0K)")
+        );
+        assert_eq!(d_dedup.images, vec!["data:image/webp;base64,UklGRg=="]);
+
+        // 3. Multimodal content parts array (text + image_url + inline_data/inlineData)
+        let parts_chunk = r#"{"choices":[{"delta":{"content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"},{"type":"image_url","image_url":{"url":"https://img.test/1.png"}},{"inlineData":{"mimeType":"image/webp","data":"UklGRg=="}},{"type":"inline_data","inline_data":{"mime_type":"image/gif","data":"R0lGOD=="}}]}}]}"#;
+        let d_parts = parse_openai_chunk(parts_chunk).unwrap().unwrap();
+        assert_eq!(d_parts.content.as_deref(), Some("Hello world"));
+        assert_eq!(
+            d_parts.images,
+            vec![
+                "https://img.test/1.png",
+                "data:image/webp;base64,UklGRg==",
+                "data:image/gif;base64,R0lGOD==",
+            ]
+        );
+
+        // 4. Fallback to choices[0].message.images when delta is empty
+        let msg_chunk = r#"{"choices":[{"delta":{},"message":{"images":[{"image_url":{"url":"data:image/png;base64,QUJD"}}] }}]}"#;
+        let d_msg = parse_openai_chunk(msg_chunk).unwrap().unwrap();
+        assert_eq!(d_msg.images, vec!["data:image/png;base64,QUJD"]);
     }
 }

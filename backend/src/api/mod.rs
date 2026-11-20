@@ -7,6 +7,7 @@ pub mod projects;
 pub mod providers;
 pub mod remote;
 pub mod stt;
+pub mod tasks;
 pub mod terminals;
 
 use std::path::{Path, PathBuf};
@@ -126,6 +127,18 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/api/chats/:id/subagents", get(chats::get_chat_subagents))
         .route("/api/chats/:id/side-chats", post(chats::create_side_chat))
+        .route(
+            "/api/chats/:id/tasks",
+            get(tasks::list_tasks).post(tasks::create_task),
+        )
+        .route(
+            "/api/chats/:id/tasks/clear-completed",
+            post(tasks::clear_completed_tasks),
+        )
+        .route(
+            "/api/chats/:id/tasks/:task_id",
+            patch(tasks::update_task).delete(tasks::delete_task),
+        )
         .route("/api/chats/:id/stop", post(chats::stop_chat))
         .route("/api/chats/:id/compact", post(chat_stream::compact_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))

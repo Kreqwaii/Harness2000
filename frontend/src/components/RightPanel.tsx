@@ -1,13 +1,16 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
+  Check,
   ChevronRight,
   FileUp,
   GitFork,
+  ListChecks,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
   PanelRightClose,
+  Pencil,
   Plus,
   Search,
   Square,
@@ -17,6 +20,7 @@ import {
 import type {
   AgentMessage,
   ChatSummary,
+  ChatTask,
   Compaction,
   ComposerImage,
   ComposerSegment,
@@ -36,6 +40,7 @@ import {
   UNSUPPORTED_ATTACHMENT_ERROR,
 } from '../utils/images';
 import { extractBtwCommandSegments, hasSendableDraftContent } from '../utils/segments';
+import { harnessActions, useStoreSelector } from '../state/store';
 import { Composer, type ComposerHandle } from './Composer';
 import { MessageList } from './MessageList';
 import { SubagentGraph } from './SubagentGraph';
@@ -47,6 +52,7 @@ export interface RightPanelProps {
   sideChats: ChatSummary[];
   subagents: ChatSummary[];
   agentMessages: AgentMessage[];
+  tasks: ChatTask[];
   tabs: RightPanelTab[];
   activeTabId: string | null;
   focusSeq: number;
@@ -71,7 +77,16 @@ export interface RightPanelProps {
   ) => Promise<boolean>;
   onOpenSideChat: (sideChatId: string) => void;
   onOpenSubagentGraph: () => void;
+  onOpenTasks: () => void;
   onOpenSubagent: (subagentId: string) => void;
+  onCreateTask: (content: string) => Promise<boolean>;
+  onUpdateTask: (
+    chatId: string,
+    taskId: string,
+    patch: { content?: string; completed?: boolean },
+  ) => void;
+  onDeleteTask: (chatId: string, taskId: string) => void;
+  onClearCompletedTasks: (chatId: string) => void;
   onAskBtw: (text: string) => void;
   onFocusMainChat: () => void;
   onDraftChange: (chatId: string, segments: ComposerSegment[]) => void;
@@ -97,7 +112,6 @@ export interface RightPanelProps {
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenSettings: () => void;
-  onError: (msg: string) => void;
   isRemote?: boolean;
 }
 
@@ -135,6 +149,7 @@ export const RightPanel = memo(function RightPanel({
   sideChats,
   subagents,
   agentMessages,
+  tasks,
   tabs,
   activeTabId,
   focusSeq,
@@ -156,7 +171,12 @@ export const RightPanel = memo(function RightPanel({
   onCreateSideChat,
   onOpenSideChat,
   onOpenSubagentGraph,
+  onOpenTasks,
   onOpenSubagent,
+  onCreateTask,
+  onUpdateTask,
+  onDeleteTask,
+  onClearCompletedTasks,
   onAskBtw,
   onFocusMainChat,
   onDraftChange,
@@ -171,7 +191,6 @@ export const RightPanel = memo(function RightPanel({
   onCopy,
   onPreviewImages,
   onOpenSettings,
-  onError,
   isRemote = false,
 }: RightPanelProps) {
   const [customWidth, setCustomWidth] = useState<number>(readSavedWidth);
@@ -197,12 +216,33 @@ export const RightPanel = memo(function RightPanel({
   );
 
   const activeChatItem = useMemo(() => {
-    if (!activeTab || activeTab.kind === 'graph') return null;
+    if (!activeTab || activeTab.kind === 'graph' || activeTab.kind === 'tasks') return null;
     if (activeTab.kind === 'side_chat') {
       return sideChats.find((s) => s.id === activeTab.chatId) ?? null;
     }
     return subagents.find((s) => s.id === activeTab.chatId) ?? null;
   }, [activeTab, sideChats, subagents]);
+
+  const activeChatId = activeChatItem?.id ?? null;
+  const activeChatError = useStoreSelector((s) =>
+    activeChatId ? (s.errorsByChat?.[activeChatId] ?? null) : null,
+  );
+  const rootChatId = rootChat?.id ?? null;
+  const rootChatError = useStoreSelector((s) =>
+    rootChatId ? (s.errorsByChat?.[rootChatId] ?? null) : null,
+  );
+
+  const [newTaskInput, setNewTaskInput] = useState('');
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [editingTaskDraft, setEditingTaskDraft] = useState('');
+  const [confirmClearCompleted, setConfirmClearCompleted] = useState(false);
+
+  const completedTaskCount = useMemo(
+    () => tasks.filter((t) => t.completed).length,
+    [tasks],
+  );
+  const openTaskCount = tasks.length - completedTaskCount;
 
   const busyIds = useMemo(
     () => (busyIdsKey ? new Set(busyIdsKey.split('\0')) : EMPTY_STRING_SET),
@@ -254,6 +294,63 @@ export const RightPanel = memo(function RightPanel({
     if (!q) return true;
     return 'subagents'.includes(q) || 'graph'.includes(q) || 'agents'.includes(q);
   }, [searchQuery]);
+
+  const showTasksLauncherItem = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      'tasks'.includes(q) ||
+      'todo'.includes(q) ||
+      'checklist'.includes(q) ||
+      tasks.some((t) => t.content.toLowerCase().includes(q))
+    );
+  }, [searchQuery, tasks]);
+
+  useEffect(() => {
+    setEditingTaskId(null);
+    setEditingTaskDraft('');
+    setConfirmClearCompleted(false);
+  }, [rootChatId]);
+
+  const handleAddTaskSubmit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const trimmed = newTaskInput.trim();
+      if (!trimmed || creatingTask) return;
+      setCreatingTask(true);
+      try {
+        const ok = await onCreateTask(trimmed);
+        if (ok) {
+          setNewTaskInput('');
+        }
+      } finally {
+        setCreatingTask(false);
+      }
+    },
+    [newTaskInput, creatingTask, onCreateTask],
+  );
+
+  const handleStartEditTask = useCallback((task: ChatTask) => {
+    setEditingTaskId(task.id);
+    setEditingTaskDraft(task.content);
+  }, []);
+
+  const handleCommitEditTask = useCallback(
+    (task: ChatTask) => {
+      if (editingTaskId !== task.id) return;
+      const trimmed = editingTaskDraft.trim();
+      setEditingTaskId(null);
+      setEditingTaskDraft('');
+      if (!rootChatId || !trimmed || trimmed === task.content) return;
+      onUpdateTask(rootChatId, task.id, { content: trimmed });
+    },
+    [editingTaskId, editingTaskDraft, rootChatId, onUpdateTask],
+  );
+
+  const handleCancelEditTask = useCallback(() => {
+    setEditingTaskId(null);
+    setEditingTaskDraft('');
+  }, []);
 
   useEffect(() => {
     if (activeChatItem?.id) {
@@ -334,7 +431,6 @@ export const RightPanel = memo(function RightPanel({
     onRewindChat,
     onUpdateChatConfig,
     onPreviewImages,
-    onError,
   });
   useLayoutEffect(() => {
     latestSideRef.current = {
@@ -357,7 +453,6 @@ export const RightPanel = memo(function RightPanel({
       onRewindChat,
       onUpdateChatConfig,
       onPreviewImages,
-      onError,
     };
   });
 
@@ -394,24 +489,33 @@ export const RightPanel = memo(function RightPanel({
       const {
         activeChatItem: currentItem,
         onAddDraftImages: addImages,
-        onError: reportError,
       } = latestSideRef.current;
       if (!currentItem) return;
+      const cid = currentItem.id;
       if (files.length === 0) {
         if ((totalDroppedCount ?? 0) > 0) {
-          reportError(UNSUPPORTED_ATTACHMENT_ERROR);
+          harnessActions.setChatError(cid, UNSUPPORTED_ATTACHMENT_ERROR);
         }
         return;
       }
-      const cid = currentItem.id;
       void readAttachmentFilesToComposerImages(files)
         .then((converted) => addImages(cid, converted))
         .catch((err: unknown) =>
-          reportError(err instanceof Error ? err.message : 'Failed to read attached file'),
+          harnessActions.setChatError(
+            cid,
+            err instanceof Error ? err.message : 'Failed to read attached file',
+          ),
         );
     },
     [],
   );
+
+  const handleDismissSideChatError = useCallback(() => {
+    const cid = latestSideRef.current.activeChatItem?.id;
+    if (cid) {
+      harnessActions.clearChatError(cid);
+    }
+  }, []);
 
   const [isDraggingSideFiles, setIsDraggingSideFiles] = useState(false);
   const sideDragDepthRef = useRef(0);
@@ -621,6 +725,12 @@ export const RightPanel = memo(function RightPanel({
               if (tab.kind === 'graph') {
                 busy = runningSubagentCount > 0;
                 label = subagents.length > 0 ? `Subagents (${subagents.length})` : 'Subagents';
+              } else if (tab.kind === 'tasks') {
+                label =
+                  tasks.length > 0
+                    ? `Tasks (${completedTaskCount}/${tasks.length})`
+                    : 'Tasks';
+                kindIcon = <ListChecks size={12} className="right-panel-tab-icon" />;
               } else if (tab.kind === 'side_chat') {
                 const sc = sideChats.find((s) => s.id === tab.chatId);
                 label = sc ? getSideChatDisplayTitle(sc) : 'Side Chat';
@@ -651,7 +761,7 @@ export const RightPanel = memo(function RightPanel({
                     ) : (
                       kindIcon
                     )}
-                    <span className="right-panel-tab-label">{label}</span>
+                    <span className="right-panel-tab-label tabular-nums">{label}</span>
                   </button>
                   <button
                     type="button"
@@ -713,9 +823,9 @@ export const RightPanel = memo(function RightPanel({
             <input
               type="text"
               name="right-panel-search"
-              aria-label="Search side chats or subagents"
+              aria-label="Search workspace"
               className="right-panel-search-input"
-              placeholder="Search side chats or subagents..."
+              placeholder="Search tasks, side chats, or subagents..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -735,6 +845,25 @@ export const RightPanel = memo(function RightPanel({
                     {runningSideChatCount > 0
                       ? `${runningSideChatCount} active`
                       : sideChats.length}
+                  </span>
+                )}
+                <ChevronRight size={14} className="right-panel-menu-chevron" />
+              </button>
+            )}
+
+            {showTasksLauncherItem && (
+              <button
+                type="button"
+                className="right-panel-menu-item"
+                onClick={onOpenTasks}
+              >
+                <ListChecks size={15} className="right-panel-menu-icon" />
+                <span className="right-panel-menu-label">Tasks</span>
+                {tasks.length > 0 && (
+                  <span className="right-panel-count-pill tabular-nums">
+                    {openTaskCount > 0
+                      ? `${openTaskCount} open`
+                      : `${completedTaskCount} done`}
                   </span>
                 )}
                 <ChevronRight size={14} className="right-panel-menu-chevron" />
@@ -879,6 +1008,172 @@ export const RightPanel = memo(function RightPanel({
         </div>
       )}
 
+      {!showLauncher && activeTab?.kind === 'tasks' && (
+        <div className="right-panel-tasks-view">
+          {rootChatError !== null && rootChatId !== null && (
+            <div className="error-banner" role="alert">
+              <span className="error-banner-text">{rootChatError}</span>
+              <button
+                type="button"
+                className="error-banner-close"
+                onClick={() => harnessActions.clearChatError(rootChatId)}
+                aria-label="Dismiss error"
+                title="Dismiss"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          <form className="chat-tasks-add-form" onSubmit={(e) => void handleAddTaskSubmit(e)}>
+            <input
+              type="text"
+              name="new-chat-task"
+              aria-label="Add task"
+              className="chat-tasks-add-input"
+              placeholder="Add a task to verify before finishing..."
+              value={newTaskInput}
+              onChange={(e) => setNewTaskInput(e.target.value)}
+              disabled={creatingTask}
+            />
+            <button
+              type="submit"
+              className="chat-tasks-add-btn"
+              disabled={!newTaskInput.trim() || creatingTask}
+              title="Add task"
+              aria-label="Add task"
+            >
+              <Plus size={15} aria-hidden="true" />
+            </button>
+          </form>
+
+          {tasks.length > 0 && (
+            <div className="chat-tasks-summary-bar">
+              <div className="chat-tasks-summary-meta">
+                <span className="chat-tasks-summary-text tabular-nums">
+                  {`${completedTaskCount} / ${tasks.length} completed`}
+                </span>
+                {completedTaskCount > 0 && rootChatId !== null && (
+                  <button
+                    type="button"
+                    className="chat-tasks-clear-btn"
+                    onClick={() => setConfirmClearCompleted(true)}
+                  >
+                    Clear completed
+                  </button>
+                )}
+              </div>
+              <div className="chat-tasks-progress-track" aria-hidden="true">
+                <div
+                  className="chat-tasks-progress-fill"
+                  style={{
+                    transform: `scaleX(${tasks.length > 0 ? completedTaskCount / tasks.length : 0})`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {tasks.length === 0 ? (
+            <div className="chat-tasks-empty">
+              <div className="chat-tasks-empty-icon" aria-hidden="true">
+                <ListChecks size={18} />
+              </div>
+              <div className="chat-tasks-empty-title">No tasks in this chat</div>
+              <div className="chat-tasks-empty-subtitle">
+                Add items here or ask the agent to track tasks. Open tasks wake the agent to verify its work before finishing.
+              </div>
+            </div>
+          ) : (
+            <div className="chat-tasks-list" role="list">
+              {tasks.map((task) => {
+                const isEditing = editingTaskId === task.id;
+                return (
+                  <div
+                    key={task.id}
+                    role="listitem"
+                    className={`chat-task-item${task.completed ? ' completed' : ''}${isEditing ? ' editing' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={task.completed}
+                      aria-label={
+                        task.completed
+                          ? `Mark "${task.content}" incomplete`
+                          : `Mark "${task.content}" completed`
+                      }
+                      className={`chat-task-check-btn${task.completed ? ' checked' : ''}`}
+                      onClick={() => {
+                        if (!rootChatId) return;
+                        onUpdateTask(rootChatId, task.id, { completed: !task.completed });
+                      }}
+                    >
+                      <span className="chat-task-check-box" aria-hidden="true">
+                        {task.completed && <Check size={12} strokeWidth={2.4} />}
+                      </span>
+                    </button>
+
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        name="edit-chat-task"
+                        className="chat-task-edit-input"
+                        aria-label="Edit task"
+                        value={editingTaskDraft}
+                        autoFocus
+                        onChange={(e) => setEditingTaskDraft(e.target.value)}
+                        onBlur={() => handleCommitEditTask(task)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleCommitEditTask(task);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            handleCancelEditTask();
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span
+                        className="chat-task-content"
+                        onDoubleClick={() => handleStartEditTask(task)}
+                        title="Double-click to edit"
+                      >
+                        {task.content}
+                      </span>
+                    )}
+
+                    {!isEditing && rootChatId !== null && (
+                      <div className="chat-task-actions">
+                        <button
+                          type="button"
+                          className="chat-task-action-btn"
+                          onClick={() => handleStartEditTask(task)}
+                          title="Edit task"
+                          aria-label={`Edit "${task.content}"`}
+                        >
+                          <Pencil size={12} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="chat-task-action-btn danger"
+                          onClick={() => onDeleteTask(rootChatId, task.id)}
+                          title="Delete task"
+                          aria-label={`Delete "${task.content}"`}
+                        >
+                          <Trash2 size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {!showLauncher && activeTab?.kind === 'graph' && (
         <div className="right-panel-graph-container">
           {subagents.length > 0 && (
@@ -935,6 +1230,21 @@ export const RightPanel = memo(function RightPanel({
           {!activeChatItem.is_side_chat && activeChatItem.agent_role && (
             <div className="sidechat-role-banner" title={activeChatItem.agent_role}>
               {activeChatItem.agent_role}
+            </div>
+          )}
+
+          {activeChatError !== null && (
+            <div className="error-banner" role="alert">
+              <span className="error-banner-text">{activeChatError}</span>
+              <button
+                type="button"
+                className="error-banner-close"
+                onClick={handleDismissSideChatError}
+                aria-label="Dismiss error"
+                title="Dismiss"
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
             </div>
           )}
 
@@ -1009,13 +1319,26 @@ export const RightPanel = memo(function RightPanel({
         }
         confirmLabel="Delete"
         onCancel={() => setPendingDelete(null)}
-        onConfirm={() => {
-          if (!pendingDelete) return;
-          const id = pendingDelete.id;
-          setPendingDelete(null);
-          onDeleteItem(id);
-        }}
-      />
-    </aside>
+          onConfirm={() => {
+            if (!pendingDelete) return;
+            const id = pendingDelete.id;
+            setPendingDelete(null);
+            onDeleteItem(id);
+          }}
+        />
+        <ConfirmModal
+          open={confirmClearCompleted}
+          title="Clear completed tasks"
+          description="Completed tasks will be permanently removed from this chat."
+          confirmLabel="Clear"
+          onCancel={() => setConfirmClearCompleted(false)}
+          onConfirm={() => {
+            setConfirmClearCompleted(false);
+            if (rootChatId) {
+              onClearCompletedTasks(rootChatId);
+            }
+          }}
+        />
+      </aside>
   );
 });

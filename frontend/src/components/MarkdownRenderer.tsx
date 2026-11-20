@@ -1,15 +1,28 @@
-import { isValidElement, memo, useEffect, useId, useRef, useState } from 'react';
+import {
+  createContext,
+  isValidElement,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import type { ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, ZoomIn } from 'lucide-react';
+import type { LightboxImage } from '../types';
 
 export interface MarkdownRendererProps {
   content: string;
   streaming?: boolean;
+  onPreviewImages?: (images: LightboxImage[], index: number) => void;
 }
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
@@ -86,6 +99,76 @@ function CodeBlock({ language, code }: CodeBlockProps) {
   );
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif)(?:[;,]|$)/i;
+
+function safeMarkdownUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+
+  const colon = trimmed.indexOf(':');
+  if (colon === -1) return trimmed;
+
+  const firstDelimiter = trimmed.search(/[/?#]/);
+  if (firstDelimiter !== -1 && colon > firstDelimiter) {
+    return trimmed;
+  }
+
+  const scheme = trimmed.slice(0, colon + 1).toLowerCase();
+  if (scheme === 'http:' || scheme === 'https:' || scheme === 'mailto:') {
+    return trimmed;
+  }
+  if (scheme === 'data:' && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
+
+type MarkdownImageClickHandler = (
+  src: string,
+  alt: string,
+  cardEl: HTMLElement,
+) => void;
+
+const MarkdownImagePreviewContext = createContext<MarkdownImageClickHandler | null>(null);
+
+interface MarkdownImageProps {
+  src?: string;
+  alt?: string;
+}
+
+function MarkdownImage({ src, alt }: MarkdownImageProps) {
+  const onImageClick = useContext(MarkdownImagePreviewContext);
+  if (typeof src !== 'string' || src.trim().length === 0) {
+    return null;
+  }
+
+  const resolvedAlt =
+    typeof alt === 'string' && alt.trim().length > 0 ? alt : 'Generated image';
+
+  if (!onImageClick) {
+    return (
+      <span className="markdown-image-card markdown-image-card-static">
+        <img src={src} alt={resolvedAlt} loading="lazy" decoding="async" />
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="markdown-image-card"
+      onClick={(event) => onImageClick(src, resolvedAlt, event.currentTarget)}
+      aria-label={`Preview ${resolvedAlt}`}
+      title={resolvedAlt}
+    >
+      <img src={src} alt={resolvedAlt} loading="lazy" decoding="async" />
+      <span className="markdown-image-zoom-badge" aria-hidden="true">
+        <ZoomIn size={15} />
+      </span>
+    </button>
+  );
+}
+
 const MARKDOWN_COMPONENTS: Components = {
   pre({ children }) {
     if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
@@ -110,6 +193,9 @@ const MARKDOWN_COMPONENTS: Components = {
         {children}
       </a>
     );
+  },
+  img({ src, alt }) {
+    return <MarkdownImage src={src} alt={alt} />;
   },
   table({ node: _node, children, ...rest }) {
     return (
@@ -323,6 +409,7 @@ const MarkdownChunk = memo(function MarkdownChunk({ content }: { content: string
       remarkPlugins={REMARK_PLUGINS}
       rehypePlugins={REHYPE_PLUGINS}
       components={MARKDOWN_COMPONENTS}
+      urlTransform={safeMarkdownUrlTransform}
     >
       {content}
     </ReactMarkdown>
@@ -332,8 +419,47 @@ const MarkdownChunk = memo(function MarkdownChunk({ content }: { content: string
 export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   streaming = false,
+  onPreviewImages,
 }: MarkdownRendererProps) {
   const instanceId = useId();
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const onPreviewImagesRef = useRef(onPreviewImages);
+  useLayoutEffect(() => {
+    onPreviewImagesRef.current = onPreviewImages;
+  }, [onPreviewImages]);
+
+  const handleImageClick = useCallback(
+    (src: string, alt: string, cardEl: HTMLElement) => {
+      const preview = onPreviewImagesRef.current;
+      if (!preview) return;
+      const bodyEl = bodyRef.current;
+      if (bodyEl) {
+        const clickedImg = cardEl.querySelector('img');
+        const allImgs = Array.from(
+          bodyEl.querySelectorAll<HTMLImageElement>('.markdown-image-card img'),
+        );
+        const gallery: LightboxImage[] = [];
+        let clickedIndex = -1;
+        for (const imgEl of allImgs) {
+          const imgSrc = imgEl.getAttribute('src') || imgEl.src;
+          if (!imgSrc) continue;
+          if (imgEl === clickedImg) {
+            clickedIndex = gallery.length;
+          }
+          gallery.push({
+            src: imgSrc,
+            alt: imgEl.alt || 'Generated image',
+          });
+        }
+        if (gallery.length > 0 && clickedIndex >= 0) {
+          preview(gallery, clickedIndex);
+          return;
+        }
+      }
+      preview([{ src, alt: alt || 'Generated image' }], 0);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!streaming) {
@@ -347,22 +473,28 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     };
   }, [instanceId]);
 
+  const previewContextValue = onPreviewImages ? handleImageClick : null;
+
   if (!streaming) {
     return (
-      <div className="markdown-body">
-        <MarkdownChunk content={content} />
-      </div>
+      <MarkdownImagePreviewContext.Provider value={previewContextValue}>
+        <div className="markdown-body" ref={bodyRef}>
+          <MarkdownChunk content={content} />
+        </div>
+      </MarkdownImagePreviewContext.Provider>
     );
   }
 
   const { frozen, tail } = resolveStreamingMarkdownChunks(instanceId, content);
 
   return (
-    <div className="markdown-body">
-      {frozen.map((block, idx) => (
-        <MarkdownChunk key={idx} content={block} />
-      ))}
-      {tail.length > 0 && <MarkdownChunk content={tail} />}
-    </div>
+    <MarkdownImagePreviewContext.Provider value={previewContextValue}>
+      <div className="markdown-body" ref={bodyRef}>
+        {frozen.map((block, idx) => (
+          <MarkdownChunk key={idx} content={block} />
+        ))}
+        {tail.length > 0 && <MarkdownChunk content={tail} />}
+      </div>
+    </MarkdownImagePreviewContext.Provider>
   );
 });

@@ -34,6 +34,37 @@ export interface SidebarProps {
 }
 
 const AGE_REFRESH_INTERVAL_MS = 30_000;
+const EXPANDED_PROJECTS_STORAGE_KEY = 'harness2000.expandedProjects';
+
+function readPersistedExpandedProjects(): Record<string, boolean> {
+  const result: Record<string, boolean> = {};
+  try {
+    if (typeof window === 'undefined') return result;
+    const raw = window.localStorage.getItem(EXPANDED_PROJECTS_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return result;
+    }
+    for (const [id, value] of Object.entries(parsed)) {
+      if (id && typeof value === 'boolean') {
+        result[id] = value;
+      }
+    }
+  } catch {
+    // Ignore malformed or unavailable storage
+  }
+  return result;
+}
+
+function persistExpandedProjects(expanded: Record<string, boolean>): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(EXPANDED_PROJECTS_STORAGE_KEY, JSON.stringify(expanded));
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   const parsedMs = Date.parse(isoTimestamp);
@@ -206,7 +237,9 @@ export const Sidebar = memo(function Sidebar({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
-  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(
+    readPersistedExpandedProjects,
+  );
   const [pickingProject, setPickingProject] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<{
     kind: 'project' | 'chat';
@@ -236,6 +269,9 @@ export const Sidebar = memo(function Sidebar({
 
   useEffect(() => {
     if (knownProjectIdsRef.current === null) {
+      if (projects.length === 0) {
+        return;
+      }
       knownProjectIdsRef.current = new Set(projects.map((p) => p.id));
       return;
     }
@@ -250,10 +286,16 @@ export const Sidebar = memo(function Sidebar({
 
     if (addedIds.length > 0) {
       setExpandedProjects((prev) => {
+        let changed = false;
         const next = { ...prev };
         for (const id of addedIds) {
-          next[id] = true;
+          if (!(id in next)) {
+            next[id] = true;
+            changed = true;
+          }
         }
+        if (!changed) return prev;
+        persistExpandedProjects(next);
         return next;
       });
     }
@@ -332,7 +374,9 @@ export const Sidebar = memo(function Sidebar({
   const handleToggleProject = (project: Project, hasChats: boolean) => {
     setExpandedProjects((prev) => {
       const current = prev[project.id] ?? (project.id === activeProjectId || hasChats);
-      return { ...prev, [project.id]: !current };
+      const next = { ...prev, [project.id]: !current };
+      persistExpandedProjects(next);
+      return next;
     });
     onSelectProject(project.id);
   };
@@ -467,7 +511,12 @@ export const Sidebar = memo(function Sidebar({
                       tabIndex={collapsed ? -1 : undefined}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setExpandedProjects((prev) => ({ ...prev, [project.id]: true }));
+                        setExpandedProjects((prev) => {
+                          if (prev[project.id] === true) return prev;
+                          const next = { ...prev, [project.id]: true };
+                          persistExpandedProjects(next);
+                          return next;
+                        });
                         handleNewChat(project.id);
                       }}
                     >
@@ -570,6 +619,13 @@ export const Sidebar = memo(function Sidebar({
           const item = pendingDelete;
           setPendingDelete(null);
           if (item.kind === 'project') {
+            setExpandedProjects((prev) => {
+              if (!(item.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[item.id];
+              persistExpandedProjects(next);
+              return next;
+            });
             onDeleteProject(item.id);
           } else {
             onDeleteChat(item.id);

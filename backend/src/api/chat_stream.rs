@@ -27,7 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::{
-    attachments::{AttachmentStore, PreparedImage},
+    attachments::{AttachmentMediaMeta, AttachmentStore, PreparedImage},
     compaction::{self, CompactionRunParams},
     db::{
         self,
@@ -317,6 +317,7 @@ enum StepOutcome {
 enum TurnRunResult {
     Completed {
         stopped: bool,
+        had_tool_calls: bool,
         content: String,
         terminal_payload: serde_json::Value,
     },
@@ -325,6 +326,8 @@ enum TurnRunResult {
         terminal_payload: serde_json::Value,
     },
 }
+
+const MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS: usize = 8;
 
 fn resolve_incoming_prompt(req: &SendMessageRequest) -> (String, String, Option<Vec<MessageSegment>>) {
     let normalized_segments = normalize_message_segments(&req.segments);
@@ -375,6 +378,8 @@ pub async fn send_message(
     let prepared_images = AttachmentStore::prepare_incoming_images(&chat_id, &req.images).await?;
 
     let (permit, was_steered_handoff) = state.acquire_turn_with_steer(&chat_id).await?;
+    state.clear_chat_manually_stopped(&chat_id);
+    state.reset_task_wakeup_streak(&chat_id);
     if was_steered_handoff {
         state.ensure_turn_comm(&chat_id);
     } else {
@@ -442,7 +447,9 @@ pub async fn send_message(
             .iter()
             .filter_map(|item| match item {
                 WakeupNotice::Agent(a) => Some(a.clone()),
-                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
+                WakeupNotice::Terminal(_)
+                | WakeupNotice::Timer(_)
+                | WakeupNotice::TaskVerification(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &agent_notices);
@@ -476,6 +483,7 @@ pub async fn send_message(
                     notice.timer_id,
                     None,
                 ),
+                WakeupNotice::TaskVerification(_) => continue,
             };
             if let Ok(wakeup_msg) = db::chats::insert_message_with_origin(
                 &state.db,
@@ -638,18 +646,16 @@ async fn run_manual_compaction_stream(
     let (project_path, active_cwd) =
         resolve_chat_workspace(&state.db, chat.project_id.as_deref()).await;
     let root_id = root_id_of(&chat);
-    let mut image_data_urls = state
-        .attachments
-        .load_chat_image_data_urls(&chat_id)
-        .await
-        .unwrap_or_default();
-    if chat.is_side_chat {
-        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
-            for (k, v) in root_imgs {
-                image_data_urls.entry(k).or_insert(v);
-            }
-        }
-    }
+    let (image_data_urls, attachment_paths) = load_chat_media_maps(
+        &state,
+        &chat,
+        root_id,
+        &history,
+        latest_compaction.as_ref(),
+        false,
+    )
+    .await
+    .unwrap_or_default();
 
     let (configured_providers, swarm_roster, external_chats, parent_handle_owned) =
         load_swarm_prompt_inputs(&state, &chat, root_id).await;
@@ -670,8 +676,10 @@ async fn run_manual_compaction_stream(
         project_path.as_deref(),
         &active_cwd,
         &image_data_urls,
+        &attachment_paths,
         &agent_prompt_ctx,
         Some(tools_schema.as_slice()),
+        false,
         false,
     );
 
@@ -898,12 +906,59 @@ pub fn handle_wakeup_batch(
             }
         };
 
+        if state.is_chat_manually_stopped(&chat_id) {
+            notices.retain(|item| !matches!(item, WakeupNotice::TaskVerification(_)));
+        }
+        if notices
+            .iter()
+            .any(|item| matches!(item, WakeupNotice::TaskVerification(_)))
+        {
+            let fresh_incomplete: Vec<(String, String)> =
+                match db::tasks::list_incomplete_chat_tasks(&state.db, &chat_id).await {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .map(|t| {
+                            let short = if t.id.len() >= 8 {
+                                t.id[..8].to_string()
+                            } else {
+                                t.id
+                            };
+                            (short, t.content)
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+            if fresh_incomplete.is_empty() {
+                notices.retain(|item| !matches!(item, WakeupNotice::TaskVerification(_)));
+            } else {
+                let mut seen_task_notice = false;
+                notices.retain_mut(|item| match item {
+                    WakeupNotice::TaskVerification(n) => {
+                        if seen_task_notice {
+                            false
+                        } else {
+                            seen_task_notice = true;
+                            n.tasks = fresh_incomplete.clone();
+                            true
+                        }
+                    }
+                    _ => true,
+                });
+            }
+        }
+        if notices.is_empty() {
+            drop(permit);
+            return;
+        }
+
         state.reset_turn_comm(&chat_id);
         let initial_agent_notices: Vec<AgentInboxNotice> = notices
             .iter()
             .filter_map(|item| match item {
                 WakeupNotice::Agent(a) => Some(a.clone()),
-                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
+                WakeupNotice::Terminal(_)
+                | WakeupNotice::Timer(_)
+                | WakeupNotice::TaskVerification(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &initial_agent_notices);
@@ -1013,6 +1068,11 @@ pub fn handle_wakeup_batch(
                 WakeupNotice::Timer(notice) => (
                     format_timer_wakeup_text(&notice),
                     notice.timer_id,
+                    None,
+                ),
+                WakeupNotice::TaskVerification(notice) => (
+                    format_task_verification_wakeup_text(&notice),
+                    format!("tasks:{}", notice.notice_id),
                     None,
                 ),
             };
@@ -1181,6 +1241,26 @@ fn format_timer_wakeup_text(notice: &ScheduledWakeupNotice) -> String {
     )
 }
 
+fn format_task_verification_wakeup_text(
+    notice: &crate::state::TaskVerificationNotice,
+) -> String {
+    if notice.tasks.len() == 1 {
+        let (short_id, content) = &notice.tasks[0];
+        format!(
+            "[Task Verification]\nMake sure you have truly finished the work and completed this task:\n- [{short_id}] {content}\n\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident it is complete. Fix anything unfinished or broken, then mark the task completed with `Manage_Tasks` (`action: \"complete\"`, `task_id: \"{short_id}\"`)."
+        )
+    } else {
+        let mut list = String::new();
+        for (short_id, content) in &notice.tasks {
+            list.push_str(&format!("- [{short_id}] {content}\n"));
+        }
+        format!(
+            "[Task Verification]\nMake sure you have truly finished the work and completed all remaining tasks:\n{}\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident every item is complete. Fix anything unfinished or broken, then mark completed tasks with `Manage_Tasks` (`action: \"complete\"` or `action: \"complete_all\"`).",
+            list.trim_end()
+        )
+    }
+}
+
 #[cfg(test)]
 fn build_llm_messages(
     history: Vec<MessageDto>,
@@ -1196,8 +1276,10 @@ fn build_llm_messages(
         project_path,
         active_cwd,
         image_data_urls,
+        &HashMap::new(),
         &AgentPromptContext::default(),
         None,
+        false,
         false,
     )
     .0
@@ -1232,9 +1314,358 @@ fn filter_history_after_compaction(
     filtered
 }
 
+const ATTACHMENT_URL_PREFIX: &str = "/api/attachments/";
+const MAX_INLINE_ALT_BYTES: usize = 512;
+const MAX_INLINE_DATA_URL_BYTES: usize = 70 * 1024 * 1024;
+
+fn is_image_generation_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("image")
+}
+
+fn expand_attachment_urls_to_data_urls(
+    text: &str,
+    image_data_urls: &HashMap<String, String>,
+) -> String {
+    if image_data_urls.is_empty() || !text.contains(ATTACHMENT_URL_PREFIX) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(ATTACHMENT_URL_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + ATTACHMENT_URL_PREFIX.len()..];
+        let id_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        let id = &after_prefix[..id_len];
+        if !id.is_empty() {
+            if let Some(data_url) = image_data_urls.get(id) {
+                out.push_str(data_url);
+                rest = &after_prefix[id_len..];
+                continue;
+            }
+        }
+        out.push_str(ATTACHMENT_URL_PREFIX);
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SanitizedSegment {
+    Text(String),
+    DataImage { alt: String, data_url: String },
+}
+
+#[derive(Default)]
+struct InlineImageSanitizer {
+    buf: String,
+}
+
+impl InlineImageSanitizer {
+    fn push(&mut self, delta: &str) -> Vec<SanitizedSegment> {
+        self.buf.push_str(delta);
+        let mut segments: Vec<SanitizedSegment> = Vec::new();
+        let mut text_acc = String::new();
+
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+            let Some(bang_idx) = self.buf.find('!') else {
+                text_acc.push_str(&self.buf);
+                self.buf.clear();
+                break;
+            };
+            if bang_idx > 0 {
+                text_acc.push_str(&self.buf[..bang_idx]);
+                self.buf.drain(..bang_idx);
+            }
+
+            if self.buf.len() == 1 {
+                break;
+            }
+            if self.buf.as_bytes()[1] != b'[' {
+                text_acc.push('!');
+                self.buf.drain(..1);
+                continue;
+            }
+
+            let after_open = &self.buf[2..];
+            if let Some(inner_bang) = after_open.find("![") {
+                if !after_open[..inner_bang].contains(']') {
+                    let cut = 2 + inner_bang;
+                    text_acc.push_str(&self.buf[..cut]);
+                    self.buf.drain(..cut);
+                    continue;
+                }
+            }
+
+            let Some(close_bracket_rel) = after_open.find(']') else {
+                if after_open.contains('\n') || after_open.len() > MAX_INLINE_ALT_BYTES {
+                    text_acc.push_str("![");
+                    self.buf.drain(..2);
+                    continue;
+                }
+                break;
+            };
+            let close_bracket_idx = 2 + close_bracket_rel;
+            let after_bracket = close_bracket_idx + 1;
+            if after_bracket == self.buf.len() {
+                break;
+            }
+            if self.buf.as_bytes()[after_bracket] != b'(' {
+                text_acc.push_str(&self.buf[..after_bracket]);
+                self.buf.drain(..after_bracket);
+                continue;
+            }
+
+            let url_start = after_bracket + 1;
+            let after_paren = &self.buf[url_start..];
+            let data_prefix = "data:image/";
+            let cmp_len = after_paren.len().min(data_prefix.len());
+            if !after_paren[..cmp_len].eq_ignore_ascii_case(&data_prefix[..cmp_len]) {
+                text_acc.push_str(&self.buf[..url_start]);
+                self.buf.drain(..url_start);
+                continue;
+            }
+            if after_paren.len() < data_prefix.len() {
+                break;
+            }
+
+            let Some(close_paren_rel) = after_paren.find(')') else {
+                if after_paren.contains("\n\n") || after_paren.len() > MAX_INLINE_DATA_URL_BYTES {
+                    text_acc.push_str(&self.buf[..url_start]);
+                    self.buf.drain(..url_start);
+                    continue;
+                }
+                break;
+            };
+
+            if !text_acc.is_empty() {
+                segments.push(SanitizedSegment::Text(std::mem::take(&mut text_acc)));
+            }
+            let alt = self.buf[2..close_bracket_idx].to_string();
+            let data_url = after_paren[..close_paren_rel].to_string();
+            let close_paren_idx = url_start + close_paren_rel;
+            self.buf.drain(..=close_paren_idx);
+            segments.push(SanitizedSegment::DataImage { alt, data_url });
+        }
+
+        if !text_acc.is_empty() {
+            segments.push(SanitizedSegment::Text(text_acc));
+        }
+        segments
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
+fn extract_attachment_ids_from_markdown(text: &str, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(pos) = rest.find(ATTACHMENT_URL_PREFIX) {
+        let after = &rest[pos + ATTACHMENT_URL_PREFIX.len()..];
+        let id_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            .count();
+        if id_len > 0 {
+            out.push(after[..id_len].to_string());
+            rest = &after[id_len..];
+        } else {
+            rest = after;
+        }
+    }
+}
+
+fn format_lazy_omitted_media_note(
+    attachment_id: &str,
+    path: &str,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
+) -> String {
+    let is_oversized = attachment_meta
+        .get(attachment_id)
+        .is_some_and(|meta| meta.estimated_data_url_bytes > client::MAX_ACTIVE_MEDIA_BYTES);
+    if is_oversized {
+        client::format_oversized_media_placeholder(Some(path))
+    } else {
+        client::format_omitted_media_placeholder(Some(path))
+    }
+}
+
+fn collect_recent_active_attachment_ids(
+    history: &[MessageDto],
+    latest_compaction: Option<&CompactionDto>,
+    expand_generated_images: bool,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
+    max_keep: usize,
+    max_total_bytes: usize,
+) -> HashSet<String> {
+    let filtered = match latest_compaction {
+        Some(comp) => filter_history_after_compaction(history.to_vec(), comp),
+        None => history.to_vec(),
+    };
+
+    let mut inline_ids: Vec<String> = Vec::new();
+
+    for msg in &filtered {
+        match msg.role.as_str() {
+            "user" => {
+                for img in &msg.images {
+                    inline_ids.push(img.id.clone());
+                }
+            }
+            "assistant" => {
+                let has_structured_blocks = msg.blocks.iter().any(|block| {
+                    matches!(block, TurnBlock::ToolCall { .. } | TurnBlock::Wakeup { .. })
+                });
+                if !has_structured_blocks {
+                    if expand_generated_images {
+                        extract_attachment_ids_from_markdown(&msg.content, &mut inline_ids);
+                    }
+                    continue;
+                }
+                for block in &msg.blocks {
+                    match block {
+                        TurnBlock::ToolCall {
+                            image: Some(img), ..
+                        } => {
+                            inline_ids.push(img.id.clone());
+                        }
+                        TurnBlock::Content { content } if expand_generated_images => {
+                            extract_attachment_ids_from_markdown(content, &mut inline_ids);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let sizes: Vec<usize> = inline_ids
+        .iter()
+        .map(|id| {
+            attachment_meta
+                .get(id)
+                .map_or(0, |meta| meta.estimated_data_url_bytes)
+        })
+        .collect();
+    let keep_mask = client::select_recent_media_to_keep(&sizes, max_keep, max_total_bytes);
+
+    let mut active = HashSet::new();
+    for (id, keep) in inline_ids.into_iter().zip(keep_mask) {
+        if keep {
+            active.insert(id);
+        }
+    }
+    active
+}
+
+async fn load_chat_media_maps(
+    state: &AppState,
+    chat: &ChatSummary,
+    root_id: &str,
+    history: &[MessageDto],
+    latest_compaction: Option<&CompactionDto>,
+    expand_generated_images: bool,
+) -> Result<(HashMap<String, String>, HashMap<String, AttachmentMediaMeta>), AppError> {
+    let mut attachment_meta = state
+        .attachments
+        .load_chat_attachment_meta(&chat.id)
+        .await?;
+
+    if chat.is_side_chat {
+        if let Ok(root_meta) = state.attachments.load_chat_attachment_meta(root_id).await {
+            for (k, v) in root_meta {
+                attachment_meta.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let active_ids = collect_recent_active_attachment_ids(
+        history,
+        latest_compaction,
+        expand_generated_images,
+        &attachment_meta,
+        client::MAX_ACTIVE_MEDIA_ATTACHMENTS,
+        client::MAX_ACTIVE_MEDIA_BYTES,
+    );
+
+    let mut image_data_urls = state
+        .attachments
+        .load_chat_image_data_urls_for_ids(&chat.id, &active_ids)
+        .await?;
+
+    if chat.is_side_chat && !active_ids.is_empty() {
+        if let Ok(root_imgs) = state
+            .attachments
+            .load_chat_image_data_urls_for_ids(root_id, &active_ids)
+            .await
+        {
+            for (k, v) in root_imgs {
+                image_data_urls.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    Ok((image_data_urls, attachment_meta))
+}
+
+fn extract_loaded_media_path(result: &str, mime_type: &str) -> Option<String> {
+    let rest = result
+        .strip_prefix("Loaded image: ")
+        .or_else(|| result.strip_prefix("Loaded media: "))?;
+    let marker = format!(" ({mime_type}, ");
+    let raw = if let Some((path, _)) = rest.rsplit_once(&marker) {
+        path
+    } else if let Some((path, _)) = rest.split_once(" (") {
+        path
+    } else {
+        rest.lines().next().unwrap_or(rest)
+    };
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn resolve_tool_media_path(
+    call: &RawToolCall,
+    result: &str,
+    img: &MessageImageDto,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
+) -> String {
+    if let Some(path) = extract_loaded_media_path(result, &img.mime_type) {
+        return path;
+    }
+    if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
+        if let Some(path) = args
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            return path.to_string();
+        }
+    }
+    if let Some(meta) = attachment_meta.get(&img.id) {
+        return meta.disk_path.clone();
+    }
+    img.filename.clone()
+}
+
 fn build_assistant_turn_llm_messages(
     msg: MessageDto,
     image_data_urls: &HashMap<String, String>,
+    attachment_paths: &HashMap<String, AttachmentMediaMeta>,
+    expand_generated_images: bool,
 ) -> Vec<LlmMessage> {
     let has_structured_blocks = msg
         .blocks
@@ -1243,7 +1674,12 @@ fn build_assistant_turn_llm_messages(
 
     if !has_structured_blocks {
         if !msg.content.is_empty() {
-            return vec![LlmMessage::assistant(msg.content)];
+            let content = if expand_generated_images {
+                expand_attachment_urls_to_data_urls(&msg.content, image_data_urls)
+            } else {
+                msg.content
+            };
+            return vec![LlmMessage::assistant(content)];
         }
         if (msg.stopped || msg.timings.is_none()) && !msg.thinking.is_empty() {
             return vec![LlmMessage::assistant(STOPPED_TOOL_RESULT)];
@@ -1264,6 +1700,7 @@ fn build_assistant_turn_llm_messages(
                         &mut pending_text,
                         &mut pending_calls,
                         image_data_urls,
+                        attachment_paths,
                     );
                 }
             }
@@ -1274,13 +1711,21 @@ fn build_assistant_turn_llm_messages(
                         &mut pending_text,
                         &mut pending_calls,
                         image_data_urls,
+                        attachment_paths,
                     );
                 }
                 if !content.is_empty() {
                     if !pending_text.is_empty() {
                         pending_text.push_str("\n\n");
                     }
-                    pending_text.push_str(&content);
+                    if expand_generated_images {
+                        pending_text.push_str(&expand_attachment_urls_to_data_urls(
+                            &content,
+                            image_data_urls,
+                        ));
+                    } else {
+                        pending_text.push_str(&content);
+                    }
                 }
             }
             TurnBlock::ToolCall {
@@ -1310,6 +1755,7 @@ fn build_assistant_turn_llm_messages(
                         &mut pending_text,
                         &mut pending_calls,
                         image_data_urls,
+                        attachment_paths,
                     );
                 } else if !pending_text.is_empty() {
                     out.push(LlmMessage::assistant(std::mem::take(&mut pending_text)));
@@ -1330,6 +1776,7 @@ fn build_assistant_turn_llm_messages(
             &mut pending_text,
             &mut pending_calls,
             image_data_urls,
+            attachment_paths,
         );
     }
     if !pending_text.is_empty() {
@@ -1364,9 +1811,11 @@ fn build_llm_messages_with_context(
     project_path: Option<&Path>,
     active_cwd: &Path,
     image_data_urls: &HashMap<String, String>,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
     agent_ctx: &AgentPromptContext<'_>,
     tools_schema: Option<&[serde_json::Value]>,
     append_context_window: bool,
+    expand_generated_images: bool,
 ) -> (Vec<LlmMessage>, u64) {
     let mut out = vec![LlmMessage::system(tools::build_agent_system_prompt(
         config_dir,
@@ -1387,17 +1836,35 @@ fn build_llm_messages_with_context(
     for msg in filtered_history {
         match msg.role.as_str() {
             "user" => {
-                let msg_images: Vec<String> = msg
-                    .images
-                    .iter()
-                    .filter_map(|img| image_data_urls.get(&img.id).cloned())
-                    .collect();
-                let user_text = if has_quote_segments(&msg.segments) {
+                let mut msg_media: Vec<(String, Option<String>)> = Vec::new();
+                let mut omitted_notes: Vec<String> = Vec::new();
+                for img in &msg.images {
+                    let disk_path = attachment_meta
+                        .get(&img.id)
+                        .map(|m| m.disk_path.clone())
+                        .unwrap_or_else(|| img.filename.clone());
+                    if let Some(data_url) = image_data_urls.get(&img.id) {
+                        msg_media.push((data_url.clone(), Some(disk_path)));
+                    } else {
+                        omitted_notes.push(format_lazy_omitted_media_note(
+                            &img.id,
+                            &disk_path,
+                            attachment_meta,
+                        ));
+                    }
+                }
+                let mut user_text = if has_quote_segments(&msg.segments) {
                     format_segments_for_llm(&msg.segments)
                 } else {
                     msg.content
                 };
-                if msg_images.is_empty() && user_text.trim().is_empty() {
+                if !omitted_notes.is_empty() {
+                    if !user_text.trim().is_empty() {
+                        user_text.push('\n');
+                    }
+                    user_text.push_str(&omitted_notes.join("\n"));
+                }
+                if msg_media.is_empty() && user_text.trim().is_empty() {
                     continue;
                 }
                 if latest_compaction.is_some()
@@ -1407,8 +1874,8 @@ fn build_llm_messages_with_context(
                         compaction::COMPACT_HANDOFF_ACK.to_string(),
                     ));
                 }
-                if !msg_images.is_empty() {
-                    out.push(LlmMessage::user_with_images(&user_text, &msg_images));
+                if !msg_media.is_empty() {
+                    out.push(LlmMessage::user_with_media(&user_text, &msg_media));
                 } else {
                     out.push(LlmMessage::user(user_text));
                 }
@@ -1419,7 +1886,12 @@ fn build_llm_messages_with_context(
                         && last.tool_calls.is_none()
                         && last.text_content() == Some(compaction::COMPACT_HANDOFF_ACK)
                 });
-                let assistant_msgs = build_assistant_turn_llm_messages(msg, image_data_urls);
+                let assistant_msgs = build_assistant_turn_llm_messages(
+                    msg,
+                    image_data_urls,
+                    attachment_meta,
+                    expand_generated_images,
+                );
                 if !assistant_msgs.is_empty() {
                     if prev_is_synthetic_ack {
                         out.pop();
@@ -1430,6 +1902,12 @@ fn build_llm_messages_with_context(
             _ => {}
         }
     }
+
+    client::prune_old_media_attachments(
+        &mut out,
+        client::MAX_ACTIVE_MEDIA_ATTACHMENTS,
+        client::MAX_ACTIVE_MEDIA_BYTES,
+    );
 
     if let Some(active_tail) = tools::format_active_agents_tail(agent_ctx) {
         append_or_push_user_tail(&mut out, &active_tail);
@@ -1444,14 +1922,36 @@ fn build_llm_messages_with_context(
     (out, estimated_tokens)
 }
 
-fn push_tool_images_message(out: &mut Vec<LlmMessage>, images: &[(String, String)]) {
-    if images.is_empty() {
+fn push_tool_images_message(
+    out: &mut Vec<LlmMessage>,
+    images: &[(String, String, String)],
+    omitted_notes: &[String],
+) {
+    if images.is_empty() && omitted_notes.is_empty() {
         return;
     }
-    let names: Vec<&str> = images.iter().map(|(name, _)| name.as_str()).collect();
-    let label = format!("Attached media from View_Media: {}", names.join(", "));
-    let urls: Vec<String> = images.iter().map(|(_, url)| url.clone()).collect();
-    out.push(LlmMessage::user_with_images(&label, &urls));
+
+    if images.is_empty() {
+        out.push(LlmMessage::user(omitted_notes.join("\n")));
+        return;
+    }
+
+    let names: Vec<&str> = images.iter().map(|(name, _, _)| name.as_str()).collect();
+    let mut label = format!("{} {}", client::VIEW_MEDIA_ATTACHMENT_PREFIX, names.join(", "));
+    if !omitted_notes.is_empty() {
+        label.push('\n');
+        label.push_str(&omitted_notes.join("\n"));
+    }
+    let media: Vec<(String, Option<String>)> = images
+        .iter()
+        .map(|(_, url, path)| (url.clone(), Some(path.clone())))
+        .collect();
+    out.push(LlmMessage::user_with_media(&label, &media));
+    client::prune_old_media_attachments(
+        out,
+        client::MAX_ACTIVE_MEDIA_ATTACHMENTS,
+        client::MAX_ACTIVE_MEDIA_BYTES,
+    );
 }
 
 fn flush_tool_run(
@@ -1459,22 +1959,31 @@ fn flush_tool_run(
     pending_text: &mut String,
     pending_calls: &mut Vec<(RawToolCall, String, Option<Box<MessageImageDto>>)>,
     image_data_urls: &HashMap<String, String>,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
 ) {
     let text = std::mem::take(pending_text);
     let content_opt = (!text.is_empty()).then_some(text);
     let raw_calls: Vec<RawToolCall> = pending_calls.iter().map(|(c, _, _)| c.clone()).collect();
     out.push(LlmMessage::assistant_with_tools(content_opt, &raw_calls));
 
-    let mut step_images: Vec<(String, String)> = Vec::new();
+    let mut step_images: Vec<(String, String, String)> = Vec::new();
+    let mut omitted_notes: Vec<String> = Vec::new();
     for (call, result, image) in pending_calls.drain(..) {
-        out.push(LlmMessage::tool(call.id, result));
         if let Some(img) = image {
+            let resolved_path = resolve_tool_media_path(&call, &result, &img, attachment_meta);
             if let Some(data_url) = image_data_urls.get(&img.id) {
-                step_images.push((img.filename, data_url.clone()));
+                step_images.push((img.filename, data_url.clone(), resolved_path));
+            } else {
+                omitted_notes.push(format_lazy_omitted_media_note(
+                    &img.id,
+                    &resolved_path,
+                    attachment_meta,
+                ));
             }
         }
+        out.push(LlmMessage::tool(call.id, result));
     }
-    push_tool_images_message(out, &step_images);
+    push_tool_images_message(out, &step_images, &omitted_notes);
 }
 
 fn push_stopped_tool_blocks(blocks: &mut Vec<TurnBlock>, calls: &[RawToolCall], cwd: &Path) {
@@ -1505,6 +2014,99 @@ fn push_cancelled_tool_blocks(
             image: None,
             truncated: None,
         });
+    }
+}
+
+async fn materialize_generated_image_url(
+    state: &AppState,
+    chat_id: &str,
+    raw_url: &str,
+    generated_image_idx: &mut usize,
+    materialized_data_urls: &mut HashMap<String, String>,
+    image_data_urls: &mut HashMap<String, String>,
+    turn_tool_attachments: &mut Vec<PreparedImage>,
+) -> String {
+    if let Some(existing) = materialized_data_urls.get(raw_url) {
+        return existing.clone();
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("data:image/") {
+        let idx = *generated_image_idx;
+        *generated_image_idx += 1;
+        match state.attachments.save_data_url_image(chat_id, trimmed, idx).await {
+            Ok((prepared, attachment_url)) => {
+                image_data_urls.insert(prepared.id.clone(), trimmed.to_string());
+                materialized_data_urls.insert(raw_url.to_string(), attachment_url.clone());
+                turn_tool_attachments.push(prepared);
+                return attachment_url;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    error = %err,
+                    "Failed to persist generated image data URL; keeping original URL"
+                );
+            }
+        }
+    }
+    raw_url.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_content_text_delta(
+    state: &AppState,
+    sink: &SseSink,
+    chat_id: &str,
+    delta: &str,
+    needs_content_separator: &mut bool,
+    content_buf: &mut String,
+    iter_content: &mut String,
+    blocks: &mut Vec<TurnBlock>,
+    turn_tool_attachments: &[PreparedImage],
+    committed_attachment_count: &mut usize,
+    checkpoint_msg_id: &mut Option<String>,
+    thinking_buf: &str,
+    checkpoint_dirty: &mut bool,
+    last_checkpoint_at: &mut std::time::Instant,
+) {
+    if delta.is_empty() {
+        return;
+    }
+    if *needs_content_separator && !content_buf.is_empty() {
+        content_buf.push_str("\n\n");
+        *needs_content_separator = false;
+    }
+    content_buf.push_str(delta);
+    iter_content.push_str(delta);
+    append_turn_text_block(blocks, false, delta);
+    *checkpoint_dirty = true;
+    sink.emit_event(
+        "content",
+        &json!({ "delta": delta }),
+        LiveTurnPatch::Content { delta },
+    )
+    .await;
+    if (checkpoint_msg_id.is_none()
+        || last_checkpoint_at.elapsed() >= STREAM_CHECKPOINT_INTERVAL)
+        && flush_assistant_checkpoint(
+            state,
+            chat_id,
+            &sink.run_id,
+            checkpoint_msg_id,
+            thinking_buf,
+            content_buf,
+            blocks,
+            turn_tool_attachments,
+            committed_attachment_count,
+            None,
+            false,
+            None,
+        )
+        .await
+        .is_ok()
+    {
+        *checkpoint_dirty = false;
+        *last_checkpoint_at = std::time::Instant::now();
     }
 }
 
@@ -1733,6 +2335,9 @@ async fn run_turn_stream(
         return;
     }
 
+    let is_task_verification_turn =
+        sink.is_wakeup && user_prompt.starts_with("[Task Verification]\n");
+    let was_hard_stopped = permit.is_hard_stopped();
     let pending_comm = (!handing_off_to_steer).then(|| state.take_turn_comm(&chat_id));
     sink.finish_and_emit(terminal_event_name, &terminal_payload)
         .await;
@@ -1879,6 +2484,7 @@ async fn run_turn_stream(
     }
 
     if !state.is_generating(&chat_id)
+        && !was_hard_stopped
         && matches!(
             outcome,
             TurnRunResult::Completed { stopped: false, .. } | TurnRunResult::Failed { .. }
@@ -1887,6 +2493,66 @@ async fn run_turn_stream(
         let queued = state.take_pending_wakeups(&chat_id);
         if !queued.is_empty() {
             tokio::spawn(handle_wakeup_batch(state, chat_id, queued));
+            return;
+        }
+
+        if let TurnRunResult::Completed {
+            stopped: false,
+            had_tool_calls,
+            ..
+        } = outcome
+        {
+            if (chat.is_root_chat() || chat.is_side_chat)
+                && !state.is_chat_manually_stopped(&chat_id)
+                && !state.has_pending_autonomous_wake_sources(&chat_id)
+            {
+                if let Ok(incomplete) =
+                    db::tasks::list_incomplete_chat_tasks(&state.db, &chat_id).await
+                {
+                    if incomplete.is_empty() {
+                        state.reset_task_wakeup_streak(&chat_id);
+                    } else {
+                        let idle_streak = if is_task_verification_turn {
+                            state.record_task_wakeup_turn_result(&chat_id, had_tool_calls)
+                        } else {
+                            state.reset_task_wakeup_streak(&chat_id);
+                            0
+                        };
+
+                        if idle_streak < MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS
+                            && !state.is_chat_manually_stopped(&chat_id)
+                        {
+                            let tasks_payload: Vec<(String, String)> = incomplete
+                                .into_iter()
+                                .map(|t| {
+                                    let short = if t.id.len() >= 8 {
+                                        t.id[..8].to_string()
+                                    } else {
+                                        t.id
+                                    };
+                                    (short, t.content)
+                                })
+                                .collect();
+                            let notice = WakeupNotice::TaskVerification(
+                                crate::state::TaskVerificationNotice {
+                                    notice_id: format!(
+                                        "tsk-{}",
+                                        &Uuid::new_v4().simple().to_string()[..8]
+                                    ),
+                                    tasks: tasks_payload,
+                                },
+                            );
+                            tokio::spawn(handle_wakeup_batch(state, chat_id, vec![notice]));
+                        } else if idle_streak >= MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS {
+                            tracing::warn!(
+                                chat_id = %chat_id,
+                                idle_streak,
+                                "Pausing automatic task verification wakeups after repeated tool-free turns"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2143,8 +2809,18 @@ async fn run_turn_stream_inner(
     let history =
         build_effective_chat_history(state, chat, own_history, latest_compaction.is_some()).await;
 
-    let mut image_data_urls = match state.attachments.load_chat_image_data_urls(&chat_id).await {
-        Ok(map) => map,
+    let expand_generated_images = is_image_generation_model(model);
+    let (mut image_data_urls, attachment_paths) = match load_chat_media_maps(
+        state,
+        chat,
+        root_id,
+        &history,
+        latest_compaction.as_ref(),
+        expand_generated_images,
+    )
+    .await
+    {
+        Ok(maps) => maps,
         Err(err) => {
             let timings = tracker.finish();
             let _ = db::chats::set_chat_status(&state.db, &chat_id, "idle").await;
@@ -2156,13 +2832,6 @@ async fn run_turn_stream_inner(
             };
         }
     };
-    if chat.is_side_chat {
-        if let Ok(root_imgs) = state.attachments.load_chat_image_data_urls(root_id).await {
-            for (k, v) in root_imgs {
-                image_data_urls.entry(k).or_insert(v);
-            }
-        }
-    }
 
     let (configured_providers, swarm_roster, external_chats, parent_handle_owned) =
         load_swarm_prompt_inputs(state, chat, root_id).await;
@@ -2184,9 +2853,11 @@ async fn run_turn_stream_inner(
         project_path,
         active_cwd,
         &image_data_urls,
+        &attachment_paths,
         &agent_prompt_ctx,
         Some(tools_schema.as_slice()),
         true,
+        expand_generated_images,
     );
     persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
 
@@ -2202,8 +2873,10 @@ async fn run_turn_stream_inner(
             project_path,
             active_cwd,
             &image_data_urls,
+            &attachment_paths,
             &agent_prompt_ctx,
             Some(tools_schema.as_slice()),
+            false,
             false,
         );
         if active_for_compaction.iter().any(|m| m.role != "system") {
@@ -2251,9 +2924,11 @@ async fn run_turn_stream_inner(
                                 project_path,
                                 active_cwd,
                                 &image_data_urls,
+                                &attachment_paths,
                                 &agent_prompt_ctx,
                                 Some(tools_schema.as_slice()),
                                 true,
+                                expand_generated_images,
                             );
                             llm_messages = rebuilt_msgs;
                             current_context_tokens = rebuilt_tokens;
@@ -2344,10 +3019,14 @@ async fn run_turn_stream_inner(
         let step_base_content_len = content_buf.len();
         let step_base_blocks = blocks.clone();
         let step_base_needs_sep = needs_content_separator;
+        let step_base_attachment_len = turn_tool_attachments.len();
         let mut iter_thinking = String::new();
         let mut iter_content = String::new();
         let mut pending_calls: Option<Vec<RawToolCall>> = None;
         let mut step_usage_total: Option<u64> = None;
+        let mut inline_sanitizer = InlineImageSanitizer::default();
+        let mut generated_image_idx: usize = turn_tool_attachments.len();
+        let mut materialized_data_urls: HashMap<String, String> = HashMap::new();
 
         let step_outcome = loop {
             let event = tokio::select! {
@@ -2369,6 +3048,15 @@ async fn run_turn_stream_inner(
             };
 
             let Some(stream_event) = event else {
+                let tail = inline_sanitizer.flush();
+                if !tail.is_empty() {
+                    if needs_content_separator && !content_buf.is_empty() {
+                        content_buf.push_str("\n\n");
+                    }
+                    content_buf.push_str(&tail);
+                    iter_content.push_str(&tail);
+                    append_turn_text_block(&mut blocks, false, &tail);
+                }
                 state.cancel_title_generation(&chat_id);
                 let timings = tracker.finish();
                 let msg_err = "Stream terminated unexpectedly".to_string();
@@ -2482,44 +3170,123 @@ async fn run_turn_stream_inner(
                     }
                 }
                 LlmStreamEvent::ContentDelta(delta) => {
-                    if needs_content_separator && !content_buf.is_empty() && !delta.is_empty() {
-                        content_buf.push_str("\n\n");
-                        needs_content_separator = false;
+                    let segments = inline_sanitizer.push(&delta);
+                    let mut out_delta = String::new();
+                    for seg in segments {
+                        match seg {
+                            SanitizedSegment::Text(text) => out_delta.push_str(&text),
+                            SanitizedSegment::DataImage { alt, data_url } => {
+                                let url = materialize_generated_image_url(
+                                    state,
+                                    &chat_id,
+                                    &data_url,
+                                    &mut generated_image_idx,
+                                    &mut materialized_data_urls,
+                                    &mut image_data_urls,
+                                    &mut turn_tool_attachments,
+                                )
+                                .await;
+                                out_delta.push_str(&format!("![{alt}]({url})"));
+                            }
+                        }
                     }
-                    content_buf.push_str(&delta);
-                    iter_content.push_str(&delta);
-                    append_turn_text_block(&mut blocks, false, &delta);
-                    checkpoint_dirty = true;
-                    sink.emit_event(
-                        "content",
-                        &json!({ "delta": delta }),
-                        LiveTurnPatch::Content { delta: &delta },
+                    emit_content_text_delta(
+                        state,
+                        sink,
+                        &chat_id,
+                        &out_delta,
+                        &mut needs_content_separator,
+                        &mut content_buf,
+                        &mut iter_content,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &mut checkpoint_dirty,
+                        &mut last_checkpoint_at,
                     )
                     .await;
-                    if (checkpoint_msg_id.is_none()
-                        || last_checkpoint_at.elapsed() >= STREAM_CHECKPOINT_INTERVAL)
-                        && flush_assistant_checkpoint(
+                }
+                LlmStreamEvent::GeneratedImage(raw_url) => {
+                    let tail = inline_sanitizer.flush();
+                    emit_content_text_delta(
+                        state,
+                        sink,
+                        &chat_id,
+                        &tail,
+                        &mut needs_content_separator,
+                        &mut content_buf,
+                        &mut iter_content,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &mut checkpoint_dirty,
+                        &mut last_checkpoint_at,
+                    )
+                    .await;
+                    if !materialized_data_urls.contains_key(&raw_url) {
+                        let url = materialize_generated_image_url(
                             state,
                             &chat_id,
-                            &sink.run_id,
-                            &mut checkpoint_msg_id,
-                            &thinking_buf,
-                            &content_buf,
+                            &raw_url,
+                            &mut generated_image_idx,
+                            &mut materialized_data_urls,
+                            &mut image_data_urls,
+                            &mut turn_tool_attachments,
+                        )
+                        .await;
+                        let prefix = if content_buf.is_empty()
+                            || needs_content_separator
+                            || content_buf.ends_with("\n\n")
+                        {
+                            ""
+                        } else if content_buf.ends_with('\n') {
+                            "\n"
+                        } else {
+                            "\n\n"
+                        };
+                        let md = format!("{prefix}![Generated image]({url})");
+                        emit_content_text_delta(
+                            state,
+                            sink,
+                            &chat_id,
+                            &md,
+                            &mut needs_content_separator,
+                            &mut content_buf,
+                            &mut iter_content,
                             &mut blocks,
                             &turn_tool_attachments,
                             &mut committed_attachment_count,
-                            None,
-                            false,
-                            None,
+                            &mut checkpoint_msg_id,
+                            &thinking_buf,
+                            &mut checkpoint_dirty,
+                            &mut last_checkpoint_at,
                         )
-                        .await
-                        .is_ok()
-                    {
-                        checkpoint_dirty = false;
-                        last_checkpoint_at = std::time::Instant::now();
+                        .await;
                     }
                 }
                 LlmStreamEvent::ToolCallsReady(calls) => {
+                    let tail = inline_sanitizer.flush();
+                    emit_content_text_delta(
+                        state,
+                        sink,
+                        &chat_id,
+                        &tail,
+                        &mut needs_content_separator,
+                        &mut content_buf,
+                        &mut iter_content,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &mut checkpoint_dirty,
+                        &mut last_checkpoint_at,
+                    )
+                    .await;
                     pending_calls = Some(calls);
                 }
                 LlmStreamEvent::Usage(usage) => {
@@ -2537,6 +3304,17 @@ async fn run_turn_stream_inner(
                     delay_ms,
                     reason,
                 } => {
+                    inline_sanitizer.clear();
+                    materialized_data_urls.clear();
+                    let rollback_from = step_base_attachment_len.max(committed_attachment_count);
+                    if turn_tool_attachments.len() > rollback_from {
+                        let discarded: Vec<PreparedImage> =
+                            turn_tool_attachments.drain(rollback_from..).collect();
+                        for item in &discarded {
+                            image_data_urls.remove(&item.id);
+                        }
+                        state.attachments.cleanup_pending_and_files(&discarded).await;
+                    }
                     thinking_buf.truncate(step_base_thinking_len);
                     content_buf.truncate(step_base_content_len);
                     blocks = step_base_blocks.clone();
@@ -2587,9 +3365,36 @@ async fn run_turn_stream_inner(
                     }
                 }
                 LlmStreamEvent::Finished { stopped } => {
+                    let tail = inline_sanitizer.flush();
+                    emit_content_text_delta(
+                        state,
+                        sink,
+                        &chat_id,
+                        &tail,
+                        &mut needs_content_separator,
+                        &mut content_buf,
+                        &mut iter_content,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &mut checkpoint_dirty,
+                        &mut last_checkpoint_at,
+                    )
+                    .await;
                     break StepOutcome::Finished { stopped };
                 }
                 LlmStreamEvent::Failed(err_msg) => {
+                    let tail = inline_sanitizer.flush();
+                    if !tail.is_empty() {
+                        if needs_content_separator && !content_buf.is_empty() {
+                            content_buf.push_str("\n\n");
+                        }
+                        content_buf.push_str(&tail);
+                        iter_content.push_str(&tail);
+                        append_turn_text_block(&mut blocks, false, &tail);
+                    }
                     state.cancel_title_generation(&chat_id);
                     let timings = tracker.finish();
                     let saved_message = flush_assistant_checkpoint(
@@ -2655,7 +3460,13 @@ async fn run_turn_stream_inner(
                     persist_and_emit_context_usage(state, sink, chat, current_context_tokens).await;
                 }
 
-                let iter_content_opt = (!iter_content.is_empty()).then_some(iter_content.clone());
+                let iter_content_opt = (!iter_content.is_empty()).then(|| {
+                    if expand_generated_images {
+                        expand_attachment_urls_to_data_urls(&iter_content, &image_data_urls)
+                    } else {
+                        iter_content.clone()
+                    }
+                });
                 let iter_thinking_opt = (!provider.base_url.contains("://api.openai.com")
                     && !iter_thinking.is_empty())
                 .then_some(iter_thinking);
@@ -2684,7 +3495,7 @@ async fn run_turn_stream_inner(
                     stopped = true;
                     push_interrupted_tool_blocks(&mut blocks, &calls, active_cwd);
                 } else {
-                    let mut step_images: Vec<(String, String)> = Vec::new();
+                    let mut step_images: Vec<(String, String, String)> = Vec::new();
 
                     if !normal_calls.is_empty() {
                         if tracker.advance(StageName::RunningTool) {
@@ -2797,7 +3608,7 @@ async fn run_turn_stream_inner(
 
                         let mut ordered_tool_outputs: Vec<Option<String>> =
                             vec![None; normal_calls.len()];
-                        let mut ordered_tool_images: Vec<Option<(MessageImageDto, String)>> =
+                        let mut ordered_tool_images: Vec<Option<(MessageImageDto, String, String)>> =
                             (0..normal_calls.len()).map(|_| None).collect();
 
                         while let Some(joined) = join_set.join_next_with_id().await {
@@ -2831,7 +3642,17 @@ async fn run_turn_stream_inner(
                             let call = &normal_calls[idx];
                             let tool_image_dto = outcome.image.map(|att| {
                                 let dto = att.dto.clone();
-                                ordered_tool_images[idx] = Some((att.dto, att.data_url));
+                                let source_path = att
+                                    .source_path
+                                    .or_else(|| {
+                                        state
+                                            .attachments
+                                            .resolve_disk_path(&att.prepared.storage_rel_path)
+                                            .ok()
+                                    })
+                                    .unwrap_or_else(|| att.dto.filename.clone());
+                                ordered_tool_images[idx] =
+                                    Some((att.dto, att.data_url, source_path));
                                 turn_tool_attachments.push(att.prepared);
                                 dto
                             });
@@ -2879,14 +3700,16 @@ async fn run_turn_stream_inner(
                         }
 
                         for (idx, call) in normal_calls.iter().enumerate() {
-                            if let Some((dto, data_url)) = ordered_tool_images[idx].take() {
-                                step_images.push((dto.filename, data_url));
+                            if let Some((dto, data_url, source_path)) =
+                                ordered_tool_images[idx].take()
+                            {
+                                step_images.push((dto.filename, data_url, source_path));
                             }
                             let output = ordered_tool_outputs[idx].take().unwrap_or_default();
                             llm_messages.push(LlmMessage::tool(call.id.clone(), output));
                         }
                         if compact_calls.is_empty() {
-                            push_tool_images_message(&mut llm_messages, &step_images);
+                            push_tool_images_message(&mut llm_messages, &step_images, &[]);
                         }
                     }
 
@@ -3000,7 +3823,7 @@ async fn run_turn_stream_inner(
                                         .await;
                                     llm_messages.push(LlmMessage::tool(c.id.clone(), arg_err.clone()));
                                 }
-                                push_tool_images_message(&mut llm_messages, &step_images);
+                                push_tool_images_message(&mut llm_messages, &step_images, &[]);
                                 let _ = flush_assistant_checkpoint(
                                     state,
                                     &chat_id,
@@ -3026,7 +3849,7 @@ async fn run_turn_stream_inner(
                                             .to_string(),
                                     ));
                                 }
-                                push_tool_images_message(&mut active_for_compaction, &step_images);
+                                push_tool_images_message(&mut active_for_compaction, &step_images, &[]);
 
                                 let compact_started = Instant::now();
                                 let comp_result = compaction::generate_compaction_handoff(
@@ -3078,7 +3901,7 @@ async fn run_turn_stream_inner(
                                                 reason.to_string(),
                                             ));
                                         }
-                                        push_tool_images_message(&mut llm_messages, &step_images);
+                                        push_tool_images_message(&mut llm_messages, &step_images, &[]);
                                     }
                                     Err(err_msg) => {
                                         let fail_text =
@@ -3106,7 +3929,7 @@ async fn run_turn_stream_inner(
                                                 fail_text.clone(),
                                             ));
                                         }
-                                        push_tool_images_message(&mut llm_messages, &step_images);
+                                        push_tool_images_message(&mut llm_messages, &step_images, &[]);
                                         let _ = flush_assistant_checkpoint(
                                             state,
                                             &chat_id,
@@ -3274,6 +4097,7 @@ async fn run_turn_stream_inner(
                                                 push_tool_images_message(
                                                     &mut llm_messages,
                                                     &step_images,
+                                                    &[],
                                                 );
                                             }
                                         }
@@ -3298,7 +4122,9 @@ async fn run_turn_stream_inner(
                             .iter()
                             .filter_map(|item| match item {
                                 WakeupNotice::Agent(a) => Some(a.clone()),
-                                WakeupNotice::Terminal(_) | WakeupNotice::Timer(_) => None,
+                                WakeupNotice::Terminal(_)
+                                | WakeupNotice::Timer(_)
+                                | WakeupNotice::TaskVerification(_) => None,
                             })
                             .collect();
                         state.attach_agent_notices_to_turn(&chat_id, &mid_agent_notices);
@@ -3335,6 +4161,11 @@ async fn run_turn_stream_inner(
                                 WakeupNotice::Timer(notice) => (
                                     format_timer_wakeup_text(&notice),
                                     notice.timer_id,
+                                    None,
+                                ),
+                                WakeupNotice::TaskVerification(notice) => (
+                                    format_task_verification_wakeup_text(&notice),
+                                    format!("tasks:{}", notice.notice_id),
                                     None,
                                 ),
                             };
@@ -3690,6 +4521,9 @@ async fn run_turn_stream_inner(
         let timings = tracker.finish();
 
         let _ = checkpoint_dirty;
+        let had_tool_calls = blocks
+            .iter()
+            .any(|b| matches!(b, TurnBlock::ToolCall { .. }));
         let saved_message =
             if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
                 match flush_assistant_checkpoint(
@@ -3787,12 +4621,13 @@ async fn run_turn_stream_inner(
         );
 
         return TurnRunResult::Completed {
-            stopped,
+            stopped: stopped || hard_stopped,
+            had_tool_calls,
             content: content_buf,
             terminal_payload: json!({
                 "message": saved_message,
                 "timings": timings,
-                "stopped": stopped,
+                "stopped": stopped || hard_stopped,
                 "title_pending": title_pending,
             }),
         };
@@ -4324,9 +5159,11 @@ mod tests {
             Some(cwd),
             cwd,
             &HashMap::new(),
+            &HashMap::new(),
             &agent_ctx,
             None,
             true,
+            false,
         );
 
         assert!(estimated_tokens > 0);
@@ -4390,9 +5227,11 @@ mod tests {
             Some(cwd),
             cwd,
             &HashMap::new(),
+            &HashMap::new(),
             &AgentPromptContext::default(),
             None,
             true,
+            false,
         );
 
         assert!(estimated_tokens > 0);
@@ -4494,8 +5333,10 @@ mod tests {
             Some(cwd),
             cwd,
             &HashMap::new(),
+            &HashMap::new(),
             &AgentPromptContext::default(),
             None,
+            false,
             false,
         );
 
@@ -4530,8 +5371,10 @@ mod tests {
             Some(cwd),
             cwd,
             &HashMap::new(),
+            &HashMap::new(),
             &AgentPromptContext::default(),
             None,
+            false,
             false,
         );
         assert_eq!(out_end.len(), 4);
@@ -4588,7 +5431,7 @@ mod tests {
             created_at: String::new(),
         };
 
-        let out = build_assistant_turn_llm_messages(msg, &HashMap::new());
+        let out = build_assistant_turn_llm_messages(msg, &HashMap::new(), &HashMap::new(), false);
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].role, "assistant");
         assert!(out[0].tool_calls.is_some());
@@ -4600,5 +5443,369 @@ mod tests {
             .contains("@worker"));
         assert_eq!(out[3].role, "assistant");
         assert_eq!(out[3].text_content(), Some("Final reply after wakeup"));
+    }
+
+    #[tokio::test]
+    async fn inline_image_sanitizer_replaces_single_and_multi_chunk_data_urls() {
+        use base64::Engine as _;
+
+        let root = std::env::temp_dir().join(format!("h2k_inline_img_test_{}", uuid::Uuid::new_v4()));
+        let db_path = root.join("test.db");
+        let att_dir = root.join("attachments");
+        let pool = crate::db::init_pool(&db_path).await.expect("init pool");
+        let store = crate::attachments::AttachmentStore::new(pool.clone(), att_dir.clone());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"png-image-payload");
+
+        async fn run_chunks(
+            store: &crate::attachments::AttachmentStore,
+            chat_id: &str,
+            chunks: &[&str],
+        ) -> (String, Vec<PreparedImage>) {
+            let mut sanitizer = InlineImageSanitizer::default();
+            let mut out = String::new();
+            let mut saved = Vec::new();
+            for chunk in chunks {
+                for seg in sanitizer.push(chunk) {
+                    match seg {
+                        SanitizedSegment::Text(t) => out.push_str(&t),
+                        SanitizedSegment::DataImage { alt, data_url } => {
+                            let (prep, url) = store
+                                .save_data_url_image(chat_id, &data_url, saved.len())
+                                .await
+                                .expect("save data url image");
+                            saved.push(prep);
+                            out.push_str(&format!("![{alt}]({url})"));
+                        }
+                    }
+                }
+            }
+            out.push_str(&sanitizer.flush());
+            (out, saved)
+        }
+
+        // Single-chunk inline markdown data URL (like AGYtoAPI)
+        let single_chunk = format!("Look:\n![image](data:image/png;base64,{b64})\nDone!");
+        let (single_out, single_saved) = run_chunks(&store, "chat-single", &[&single_chunk]).await;
+        assert_eq!(single_saved.len(), 1);
+        let expected_single_url =
+            crate::attachments::AttachmentStore::attachment_url(&single_saved[0].id);
+        assert_eq!(
+            single_out,
+            format!("Look:\n![image]({expected_single_url})\nDone!")
+        );
+
+        // Multi-chunk split across ![alt](data:image/png;base64,...) boundaries
+        let mid = b64.len() / 2;
+        let c1 = "Here is ![gen";
+        let c2 = " pic](data:ima";
+        let c3 = format!("ge/png;base64,{}", &b64[..mid]);
+        let c4 = format!("{}) and ![ok](https://example.com/a.png)!", &b64[mid..]);
+        let (multi_out, multi_saved) =
+            run_chunks(&store, "chat-multi", &[c1, c2, &c3, &c4]).await;
+        assert_eq!(multi_saved.len(), 1);
+        let expected_multi_url =
+            crate::attachments::AttachmentStore::attachment_url(&multi_saved[0].id);
+        assert_eq!(
+            multi_out,
+            format!("Here is ![gen pic]({expected_multi_url}) and ![ok](https://example.com/a.png)!")
+        );
+
+        store.cleanup_pending_and_files(&single_saved).await;
+        store.cleanup_pending_and_files(&multi_saved).await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_assistant_turn_llm_messages_expands_attachment_urls_only_for_image_models() {
+        let mut image_data_urls = HashMap::new();
+        image_data_urls.insert(
+            "att-123".to_string(),
+            "data:image/png;base64,QUJD".to_string(),
+        );
+
+        let message = msg(
+            "assistant",
+            "Here is the render:\n![Generated image](/api/attachments/att-123)",
+            Vec::new(),
+        );
+
+        // Regular model keeps compact /api/attachments/<id>
+        let regular_out = build_assistant_turn_llm_messages(
+            message.clone(),
+            &image_data_urls,
+            &HashMap::new(),
+            is_image_generation_model("gemini-4-hydrogen-xhigh"),
+        );
+        assert_eq!(regular_out.len(), 1);
+        assert_eq!(
+            regular_out[0].text_content(),
+            Some("Here is the render:\n![Generated image](/api/attachments/att-123)")
+        );
+
+        // Image generation model expands /api/attachments/<id> back to data:image/...
+        let image_gen_out = build_assistant_turn_llm_messages(
+            message,
+            &image_data_urls,
+            &HashMap::new(),
+            is_image_generation_model("gemini-3.1-flash-image"),
+        );
+        assert_eq!(image_gen_out.len(), 1);
+        assert_eq!(
+            image_gen_out[0].text_content(),
+            Some("Here is the render:\n![Generated image](data:image/png;base64,QUJD)")
+        );
+    }
+
+    #[test]
+    fn build_llm_messages_caps_inline_media_to_last_ten_and_keeps_paths_for_older_ones() {
+        let cwd = Path::new("C:\\work\\proj");
+        let mut history = Vec::new();
+        let mut attachment_meta = HashMap::new();
+        let mut all_data_urls = HashMap::new();
+
+        // 2 old user uploads (seq 1, 2)
+        for i in 1..=2 {
+            let id = format!("user-att-{i}");
+            let disk_path = format!("C:\\data\\attachments\\chat\\{id}.png");
+            let url = format!("data:image/png;base64,USER{i}");
+            attachment_meta.insert(
+                id.clone(),
+                AttachmentMediaMeta {
+                    disk_path,
+                    estimated_data_url_bytes: url.len(),
+                },
+            );
+            all_data_urls.insert(id.clone(), url);
+            let mut u = msg("user", &format!("Upload {i}"), Vec::new());
+            u.seq = i as i64;
+            u.images = vec![MessageImageDto {
+                id,
+                filename: format!("upload_{i}.png"),
+                mime_type: "image/png".to_string(),
+                url: format!("/api/attachments/user-att-{i}"),
+            }];
+            history.push(u);
+        }
+
+        // 12 View_Media calls across assistant turn (seq 3): first 2 should become path refs, last 10 stay inline
+        let mut blocks = Vec::new();
+        for i in 1..=12 {
+            let id = format!("tool-att-{i}");
+            let orig_path = format!("C:\\work\\proj\\renders\\shot_{i}.png");
+            let url = format!("data:image/png;base64,TOOL{i}");
+            attachment_meta.insert(
+                id.clone(),
+                AttachmentMediaMeta {
+                    disk_path: format!("C:\\data\\attachments\\chat\\{id}.png"),
+                    estimated_data_url_bytes: url.len(),
+                },
+            );
+            all_data_urls.insert(id.clone(), url);
+            blocks.push(TurnBlock::ToolCall {
+                id: format!("call_{i}"),
+                name: "View_Media".to_string(),
+                summary: format!("shot_{i}.png"),
+                arguments: format!(r#"{{"path":"{}"}}"#, orig_path.replace('\\', "\\\\")),
+                extra_content: None,
+                result: Some(format!(
+                    "Loaded image: {orig_path} (image/png, 1920x1080, 500000 bytes). Visual content is attached below."
+                )),
+                is_error: false,
+                duration_ms: Some(4),
+                image: Some(Box::new(MessageImageDto {
+                    id,
+                    filename: format!("shot_{i}.png"),
+                    mime_type: "image/png".to_string(),
+                    url: format!("/api/attachments/tool-att-{i}"),
+                })),
+                truncated: None,
+            });
+        }
+        blocks.push(TurnBlock::Content {
+            content: "Reviewed all 12 shots.".to_string(),
+        });
+        let mut assistant = msg("assistant", "Reviewed all 12 shots.", blocks);
+        assistant.seq = 3;
+        history.push(assistant);
+
+        let active_ids = collect_recent_active_attachment_ids(
+            &history,
+            None,
+            false,
+            &attachment_meta,
+            client::MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            client::MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(active_ids.len(), 10);
+        assert!(!active_ids.contains("user-att-1"));
+        assert!(!active_ids.contains("user-att-2"));
+        assert!(!active_ids.contains("tool-att-1"));
+        assert!(!active_ids.contains("tool-att-2"));
+        for i in 3..=12 {
+            assert!(active_ids.contains(&format!("tool-att-{i}")));
+        }
+
+        let lazy_data_urls: HashMap<String, String> = all_data_urls
+            .into_iter()
+            .filter(|(k, _)| active_ids.contains(k))
+            .collect();
+
+        let (out, _) = build_llm_messages_with_context(
+            history,
+            None,
+            None,
+            Some(cwd),
+            cwd,
+            &lazy_data_urls,
+            &attachment_meta,
+            &AgentPromptContext::default(),
+            None,
+            false,
+            false,
+        );
+
+        let serialized = serde_json::to_string(&out).expect("serialize messages");
+        let inline_count = serialized.matches(r#""type":"image_url""#).count();
+        assert_eq!(inline_count, 10);
+
+        // Old user uploads replaced with disk paths
+        assert!(serialized.contains("user-att-1.png"));
+        assert!(serialized.contains("user-att-2.png"));
+        assert!(!serialized.contains("data:image/png;base64,USER1"));
+        assert!(!serialized.contains("data:image/png;base64,USER2"));
+
+        // Old View_Media calls replaced with their original project file paths
+        assert!(serialized.contains("shot_1.png"));
+        assert!(serialized.contains("shot_2.png"));
+        assert!(!serialized.contains("data:image/png;base64,TOOL1\""));
+        assert!(!serialized.contains("data:image/png;base64,TOOL2\""));
+
+        // Latest 10 View_Media calls kept inline
+        for i in 3..=12 {
+            assert!(serialized.contains(&format!("data:image/png;base64,TOOL{i}\"")));
+        }
+    }
+
+    #[test]
+    fn collect_recent_active_attachment_ids_and_builder_enforce_24mib_base64_budget() {
+        let cwd = Path::new("C:\\proj");
+        let mut history = Vec::new();
+        let mut attachment_meta = HashMap::new();
+        let mut all_data_urls = HashMap::new();
+
+        let items = [
+            (
+                "att-mp4",
+                "forest_showcase_voiced.mp4",
+                "video/mp4",
+                "C:\\proj\\forest_showcase_voiced.mp4",
+                17_033_086_usize,
+                "data:video/mp4;base64,MP4DATA",
+            ),
+            (
+                "att-wav1",
+                "audio_svg_master.wav",
+                "audio/wav",
+                "C:\\proj\\audio_svg_master.wav",
+                10_692_394_usize,
+                "data:audio/wav;base64,WAV1DATA",
+            ),
+            (
+                "att-wav2",
+                "audio_3d_master.wav",
+                "audio/wav",
+                "C:\\proj\\audio_3d_master.wav",
+                7_787_646_usize,
+                "data:audio/wav;base64,WAV2DATA",
+            ),
+            (
+                "att-huge",
+                "tiktok_3d_mariana.mp4",
+                "video/mp4",
+                "C:\\proj\\tiktok_3d_mariana.mp4",
+                48_512_598_usize,
+                "data:video/mp4;base64,HUGEMP4",
+            ),
+        ];
+
+        for (idx, (id, fname, mime, orig_path, est_size, sample_url)) in items.iter().enumerate() {
+            attachment_meta.insert(
+                (*id).to_string(),
+                AttachmentMediaMeta {
+                    disk_path: format!("C:\\data\\attachments\\{id}.bin"),
+                    estimated_data_url_bytes: *est_size,
+                },
+            );
+            all_data_urls.insert((*id).to_string(), (*sample_url).to_string());
+
+            let block = TurnBlock::ToolCall {
+                id: format!("call_{idx}"),
+                name: "View_Media".to_string(),
+                summary: (*fname).to_string(),
+                arguments: format!(r#"{{"path":"{}"}}"#, orig_path.replace('\\', "\\\\")),
+                extra_content: None,
+                result: Some(format!(
+                    "Loaded media: {orig_path} ({mime}, 1000 bytes). Media content is attached below."
+                )),
+                is_error: false,
+                duration_ms: Some(5),
+                image: Some(Box::new(MessageImageDto {
+                    id: (*id).to_string(),
+                    filename: (*fname).to_string(),
+                    mime_type: (*mime).to_string(),
+                    url: format!("/api/attachments/{id}"),
+                })),
+                truncated: None,
+            };
+            let mut assistant = msg("assistant", "Checked media.", vec![block]);
+            assistant.seq = (idx as i64) + 1;
+            history.push(assistant);
+        }
+
+        // Lazy SQL-metadata filter omits both the 46.3 MiB legacy MP4 (individually > 24 MiB)
+        // AND the oldest 16.2 MiB MP4 (budget exceeded), keeping only the 2 WAVs (~17.6 MiB).
+        let active_ids = collect_recent_active_attachment_ids(
+            &history,
+            None,
+            false,
+            &attachment_meta,
+            client::MAX_ACTIVE_MEDIA_ATTACHMENTS,
+            client::MAX_ACTIVE_MEDIA_BYTES,
+        );
+        assert_eq!(active_ids.len(), 2);
+        assert!(!active_ids.contains("att-mp4"));
+        assert!(!active_ids.contains("att-huge"));
+        assert!(active_ids.contains("att-wav1"));
+        assert!(active_ids.contains("att-wav2"));
+
+        let lazy_data_urls: HashMap<String, String> = all_data_urls
+            .into_iter()
+            .filter(|(k, _)| active_ids.contains(k))
+            .collect();
+
+        let (out, _) = build_llm_messages_with_context(
+            history,
+            None,
+            None,
+            Some(cwd),
+            cwd,
+            &lazy_data_urls,
+            &attachment_meta,
+            &AgentPromptContext::default(),
+            None,
+            false,
+            false,
+        );
+
+        let serialized = serde_json::to_string(&out).expect("serialize messages");
+        assert_eq!(serialized.matches(r#""type":"image_url""#).count(), 2);
+        assert!(!serialized.contains("data:video/mp4;base64,MP4DATA"));
+        assert!(!serialized.contains("data:video/mp4;base64,HUGEMP4"));
+        assert!(serialized.contains("forest_showcase_voiced.mp4"));
+        assert!(serialized.contains("tiktok_3d_mariana.mp4"));
+        assert!(serialized.contains("exceeds the 24 MiB base64 / 18 MiB raw inline limit"));
+        assert!(serialized.contains("data:audio/wav;base64,WAV1DATA"));
+        assert!(serialized.contains("data:audio/wav;base64,WAV2DATA"));
     }
 }

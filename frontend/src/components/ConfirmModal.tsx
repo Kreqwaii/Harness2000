@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Trash2 } from 'lucide-react';
 import './ConfirmModal.css';
 
 export interface ConfirmModalProps {
@@ -94,19 +93,14 @@ function ConfirmDialog({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="confirm-header">
-          <div className="confirm-icon-badge" aria-hidden="true">
-            <Trash2 size={15} strokeWidth={1.85} />
-          </div>
-          <div className="confirm-title-wrap">
-            <h2 id={titleId} className="confirm-title">
-              {title}
-            </h2>
-            {targetName && (
-              <div className="confirm-target" title={targetName}>
-                {targetName}
-              </div>
-            )}
-          </div>
+          <h2 id={titleId} className="confirm-title">
+            {title}
+          </h2>
+          {targetName && (
+            <div className="confirm-target" title={targetName}>
+              {targetName}
+            </div>
+          )}
         </div>
 
         {description && (

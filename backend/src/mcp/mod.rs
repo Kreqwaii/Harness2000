@@ -1521,11 +1521,15 @@ async fn parse_tool_call_result(
                                         mime_type: prepared.mime_type.clone(),
                                         url: AttachmentStore::attachment_url(&prepared.id),
                                     };
+                                    let source_path = attachments.and_then(|store| {
+                                        store.resolve_disk_path(&prepared.storage_rel_path).ok()
+                                    });
                                     let data_url = format!("data:{mime_type};base64,{clean_b64}");
                                     image_attachment = Some(ToolImageAttachment {
                                         prepared,
                                         dto,
                                         data_url,
+                                        source_path,
                                     });
                                 }
                                 text_parts.push(format!("[Image attached: {mime_type}]"));

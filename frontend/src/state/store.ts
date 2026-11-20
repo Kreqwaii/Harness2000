@@ -4,6 +4,7 @@ import type {
   AgentMessage,
   ChatDetailResponse,
   ChatSummary,
+  ChatTask,
   Compaction,
   ComposerImage,
   ComposerSegment,
@@ -52,6 +53,7 @@ export interface HarnessState {
   subagentsByRoot: Record<string, ChatSummary[]>;
   sideChatsByRoot: Record<string, ChatSummary[]>;
   agentMessagesByRoot: Record<string, AgentMessage[]>;
+  tasksByChat: Record<string, ChatTask[]>;
   rightPanelOpen: boolean;
   rightPanelView: RightPanelView;
   rightPanelTabsByRoot: Record<string, RightPanelTab[]>;
@@ -71,6 +73,7 @@ export interface HarnessState {
   loadingMessages: boolean;
   settingsOpen: boolean;
   error: string | null;
+  errorsByChat: Record<string, string>;
 }
 
 export interface ChatConfigPatch {
@@ -99,8 +102,13 @@ const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
 const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
 const RIGHT_PANEL_TABS_STORAGE_KEY = 'harness2000.rightPanelTabs';
 const ACTIVE_RIGHT_TAB_STORAGE_KEY = 'harness2000.activeRightTab';
+const LANDING_RIGHT_PANEL_KEY = '__landing__';
 const COMPOSER_DRAFT_STORAGE_PREFIX = 'harness2000.composerDraft:';
 const COMPOSER_DRAFT_DEBOUNCE_MS = 120;
+
+function isChatRightTabId(tabId: string | null | undefined): tabId is string {
+  return Boolean(tabId && tabId !== 'graph' && tabId !== 'tasks');
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -163,6 +171,9 @@ function readPersistedRightPanelTabsByRoot(): Record<string, RightPanelTab[]> {
         if (item.kind === 'graph' && item.id === 'graph') {
           seen.add('graph');
           tabs.push({ id: 'graph', kind: 'graph' });
+        } else if (item.kind === 'tasks' && item.id === 'tasks') {
+          seen.add('tasks');
+          tabs.push({ id: 'tasks', kind: 'tasks' });
         } else if (
           (item.kind === 'side_chat' || item.kind === 'subagent') &&
           typeof item.chatId === 'string' &&
@@ -360,9 +371,175 @@ function flushPendingComposerDrafts(): void {
   pendingDraftWrites.clear();
 }
 
+const STREAM_DROP_RETRY_DELAYS_MS = [0, 400, 1000, 2000, 3500, 5000] as const;
+const TRANSIENT_STREAM_OFFLINE_MSG =
+  'Connection interrupted — syncing automatically when back online';
+const VISIBILITY_RESYNC_MIN_HIDDEN_MS = 2500;
+
+type StreamDropReconcileOutcome = 'running' | 'settled' | 'unreachable';
+
+const pendingStreamResyncChatIds = new Set<string>();
+const transientStreamErrorByChat = new Map<string, string>();
+let lastHiddenAtMs: number | null = null;
+let resumeResyncInFlight = false;
+
+function isTransientStreamDropError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  const msg = toErrorMessage(err).toLowerCase();
+  return (
+    msg.includes('error in input stream') ||
+    msg.includes('network error') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('load failed') ||
+    msg.includes('network connection was lost') ||
+    msg.includes('connection reset') ||
+    msg.includes('err_network') ||
+    msg.includes('body stream') ||
+    msg.includes('incomplete chunked') ||
+    msg.includes('premature close')
+  );
+}
+
+function waitForRetryOrNetworkResume(delayMs: number, isCancelled: () => boolean): Promise<void> {
+  if (delayMs <= 0 || isCancelled()) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+      resolve();
+    };
+    const onOnline = (): void => finish();
+    const onVisibility = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, delayMs);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+  });
+}
+
+function clearTransientStreamError(chatId: string): void {
+  const recorded = transientStreamErrorByChat.get(chatId);
+  if (recorded === undefined) return;
+  transientStreamErrorByChat.delete(chatId);
+  setState((prev) => {
+    if (prev.errorsByChat[chatId] !== recorded) return prev;
+    return {
+      ...prev,
+      errorsByChat: withChatError(prev.errorsByChat, chatId, null),
+    };
+  });
+}
+
+function recordTransientStreamError(
+  errorsByChat: Record<string, string> | undefined,
+  chatId: string,
+  message: string,
+): Record<string, string> {
+  transientStreamErrorByChat.set(chatId, message);
+  return withChatError(errorsByChat, chatId, message);
+}
+
+async function resyncChatsAfterNetworkOrVisibilityResume(forceActiveRefresh: boolean): Promise<void> {
+  if (isHmrDisposed || resumeResyncInFlight) return;
+  const targets = new Set<string>();
+  for (const id of pendingStreamResyncChatIds) {
+    if (!deletedChatIds.has(id)) targets.add(id);
+  }
+  for (const id of transientStreamErrorByChat.keys()) {
+    if (!deletedChatIds.has(id)) targets.add(id);
+  }
+  if (forceActiveRefresh) {
+    for (const id of getViewedChatIds(state)) {
+      if (!deletedChatIds.has(id)) targets.add(id);
+    }
+  } else {
+    for (const id of Object.keys(state.liveStreamsByChat)) {
+      if (!deletedChatIds.has(id) && !hasStreamControllers(id)) targets.add(id);
+    }
+  }
+  if (targets.size === 0) return;
+
+  resumeResyncInFlight = true;
+  try {
+    await Promise.all(
+      Array.from(targets).map(async (chatId) => {
+        if (isHmrDisposed || deletedChatIds.has(chatId)) {
+          pendingStreamResyncChatIds.delete(chatId);
+          transientStreamErrorByChat.delete(chatId);
+          return;
+        }
+        const preFetchMessageIds = new Set((state.messagesByChat[chatId] ?? []).map((m) => m.id));
+        const preFetchCompactionIds = new Set(
+          (state.compactionsByChat[chatId] ?? []).map((c) => c.id),
+        );
+        try {
+          const detail = await api.getChat(chatId);
+          if (isHmrDisposed || deletedChatIds.has(chatId)) return;
+          applyFetchedChatDetail(chatId, detail, {
+            requireExistingChat: true,
+            preFetchMessageIds,
+            preFetchCompactionIds,
+          });
+          pendingStreamResyncChatIds.delete(chatId);
+          clearTransientStreamError(chatId);
+        } catch {
+          // Keep queued in pendingStreamResyncChatIds for the next online/visibility event
+        }
+      }),
+    );
+  } finally {
+    resumeResyncInFlight = false;
+  }
+}
+
+function handleWindowOnline(): void {
+  if (isHmrDisposed) return;
+  void resyncChatsAfterNetworkOrVisibilityResume(true);
+}
+
+function handleDocumentVisibilityChange(): void {
+  if (isHmrDisposed || typeof document === 'undefined') return;
+  if (document.visibilityState === 'hidden') {
+    lastHiddenAtMs = Date.now();
+    return;
+  }
+  if (document.visibilityState === 'visible') {
+    const hiddenMs = lastHiddenAtMs !== null ? Date.now() - lastHiddenAtMs : 0;
+    lastHiddenAtMs = null;
+    const forceActive =
+      hiddenMs >= VISIBILITY_RESYNC_MIN_HIDDEN_MS ||
+      pendingStreamResyncChatIds.size > 0 ||
+      transientStreamErrorByChat.size > 0;
+    if (forceActive) {
+      void resyncChatsAfterNetworkOrVisibilityResume(true);
+    }
+  }
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', flushPendingComposerDrafts);
   window.addEventListener('pagehide', flushPendingComposerDrafts);
+  window.addEventListener('online', handleWindowOnline);
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', handleDocumentVisibilityChange);
 }
 
 const initialStoredSelection = readPersistedActiveChatSelection();
@@ -372,7 +549,7 @@ const initialActiveRightTabIdByRoot = readPersistedActiveRightTabByRoot(
 );
 const initialActiveSubagentIdByRoot: Record<string, string | null> = {};
 for (const [rootId, tabId] of Object.entries(initialActiveRightTabIdByRoot)) {
-  initialActiveSubagentIdByRoot[rootId] = tabId && tabId !== 'graph' ? tabId : null;
+  initialActiveSubagentIdByRoot[rootId] = isChatRightTabId(tabId) ? tabId : null;
 }
 const initialComposerDrafts = readPersistedComposerDrafts();
 
@@ -385,6 +562,7 @@ let state: HarnessState = {
   subagentsByRoot: {},
   sideChatsByRoot: {},
   agentMessagesByRoot: {},
+  tasksByChat: {},
   rightPanelOpen: readPersistedRightPanelOpen(),
   rightPanelView: 'home',
   rightPanelTabsByRoot: initialRightPanelTabsByRoot,
@@ -404,6 +582,7 @@ let state: HarnessState = {
   loadingMessages: Boolean(initialStoredSelection),
   settingsOpen: false,
   error: null,
+  errorsByChat: {},
 };
 
 const listeners = new Set<() => void>();
@@ -507,14 +686,14 @@ function getViewedChatIds(s: HarnessState): string[] {
     const tabs = s.rightPanelTabsByRoot[rootId];
     const activeTabId = s.activeRightTabIdByRoot[rootId];
     let rightChatId: string | null = null;
-    if (activeTabId && activeTabId !== 'graph') {
+    if (isChatRightTabId(activeTabId)) {
       const matchedTab = tabs?.find((t) => t.id === activeTabId);
       if (!matchedTab || matchedTab.kind === 'side_chat' || matchedTab.kind === 'subagent') {
         rightChatId = matchedTab ? matchedTab.chatId : activeTabId;
       }
     } else if (activeTabId === undefined) {
       const fallbackSubId = s.activeSubagentIdByRoot[rootId];
-      if (fallbackSubId && fallbackSubId !== 'graph') {
+      if (isChatRightTabId(fallbackSubId)) {
         rightChatId = fallbackSubId;
       }
     }
@@ -552,16 +731,16 @@ function getProtectedCachedChatIds(s: HarnessState): Set<string> {
   if (rootId) {
     protectedIds.add(rootId);
     for (const tab of s.rightPanelTabsByRoot[rootId] ?? []) {
-      if (tab.kind !== 'graph' && tab.chatId) {
+      if ((tab.kind === 'side_chat' || tab.kind === 'subagent') && tab.chatId) {
         protectedIds.add(tab.chatId);
       }
     }
     const activeTabId = s.activeRightTabIdByRoot[rootId];
-    if (activeTabId && activeTabId !== 'graph') {
+    if (isChatRightTabId(activeTabId)) {
       protectedIds.add(activeTabId);
     }
     const activeSubId = s.activeSubagentIdByRoot[rootId];
-    if (activeSubId && activeSubId !== 'graph') {
+    if (isChatRightTabId(activeSubId)) {
       protectedIds.add(activeSubId);
     }
   }
@@ -888,6 +1067,38 @@ function toErrorMessage(err: unknown): string {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
+}
+
+function withChatError(
+  errorsByChat: Record<string, string> | undefined,
+  chatId: string | null | undefined,
+  error: string | null,
+): Record<string, string> {
+  const current = errorsByChat ?? {};
+  if (!chatId) return current;
+  if (error === null || error === '') {
+    if (!(chatId in current)) return current;
+    const next = { ...current };
+    delete next[chatId];
+    return next;
+  }
+  if (current[chatId] === error) return current;
+  return { ...current, [chatId]: error };
+}
+
+function withoutChatErrors(
+  errorsByChat: Record<string, string> | undefined,
+  chatIds: Iterable<string>,
+): Record<string, string> {
+  const current = errorsByChat ?? {};
+  let next: Record<string, string> | null = null;
+  for (const id of chatIds) {
+    if (id in current) {
+      if (!next) next = { ...current };
+      delete next[id];
+    }
+  }
+  return next ?? current;
 }
 
 function withRestoredComposerDraftIfEmpty(
@@ -2064,6 +2275,14 @@ function applyFetchedChatDetail(
       }
     }
 
+    const transientMsg = transientStreamErrorByChat.get(chatId);
+    let nextErrors = prev.errorsByChat;
+    if (transientMsg !== undefined && prev.errorsByChat[chatId] === transientMsg) {
+      transientStreamErrorByChat.delete(chatId);
+      pendingStreamResyncChatIds.delete(chatId);
+      nextErrors = withChatError(prev.errorsByChat, chatId, null);
+    }
+
     return {
       ...prev,
       activeProjectId: options.updateActiveProject
@@ -2082,6 +2301,7 @@ function applyFetchedChatDetail(
       },
       contextTokensByChat: nextContextTokens,
       liveStreamsByChat: nextLive,
+      errorsByChat: nextErrors,
       loadingMessages: clearLoading ? false : prev.loadingMessages,
       loadingSubagentMessages: clearSubLoading ? false : prev.loadingSubagentMessages,
     };
@@ -2126,21 +2346,37 @@ async function refreshChatQuietly(chatId: string): Promise<boolean> {
 async function reconcileChatAfterStreamDrop(
   chatId: string,
   isCurrentRun: () => boolean,
-): Promise<boolean> {
-  const preFetchMessageIds = new Set((state.messagesByChat[chatId] ?? []).map((m) => m.id));
-  const preFetchCompactionIds = new Set((state.compactionsByChat[chatId] ?? []).map((c) => c.id));
-  try {
-    const detail = await api.getChat(chatId);
-    if (!isCurrentRun() || deletedChatIds.has(chatId)) {
-      return true;
+): Promise<StreamDropReconcileOutcome> {
+  const isCancelled = (): boolean => isHmrDisposed || deletedChatIds.has(chatId) || !isCurrentRun();
+
+  for (const delayMs of STREAM_DROP_RETRY_DELAYS_MS) {
+    await waitForRetryOrNetworkResume(delayMs, isCancelled);
+    if (isCancelled()) {
+      return 'settled';
     }
-    return applyFetchedChatDetail(chatId, detail, {
-      preFetchMessageIds,
-      preFetchCompactionIds,
-    });
-  } catch {
-    return false;
+    const preFetchMessageIds = new Set((state.messagesByChat[chatId] ?? []).map((m) => m.id));
+    const preFetchCompactionIds = new Set((state.compactionsByChat[chatId] ?? []).map((c) => c.id));
+    try {
+      const detail = await api.getChat(chatId);
+      if (isCancelled()) {
+        return 'settled';
+      }
+      const liveActive = applyFetchedChatDetail(chatId, detail, {
+        preFetchMessageIds,
+        preFetchCompactionIds,
+      });
+      pendingStreamResyncChatIds.delete(chatId);
+      clearTransientStreamError(chatId);
+      return liveActive ? 'running' : 'settled';
+    } catch {
+      // Transient mobile/network drop — retry with backoff or immediately on online/visibility resume
+    }
   }
+
+  if (!isHmrDisposed && !deletedChatIds.has(chatId)) {
+    pendingStreamResyncChatIds.add(chatId);
+  }
+  return 'unreachable';
 }
 
 function applyChatStreamEvent(
@@ -2162,18 +2398,22 @@ function applyChatStreamEvent(
       if (!userMsg || typeof userMsg.id !== 'string') return;
       const backfill = { needed: false };
       setState((prev) => {
+        const nextErrors = withChatError(prev.errorsByChat, chatId, null);
         if (
           prev.messagesByChat[chatId] === undefined &&
           prev.activeChatId !== chatId &&
           !isSubagentViewed(prev, chatId)
         ) {
-          return prev;
+          return nextErrors === prev.errorsByChat
+            ? prev
+            : { ...prev, errorsByChat: nextErrors };
         }
         if (prev.messagesByChat[chatId] === undefined && userMsg.seq > 1) {
           backfill.needed = true;
         }
         return {
           ...prev,
+          errorsByChat: nextErrors,
           messagesByChat: {
             ...prev.messagesByChat,
             [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], userMsg),
@@ -2502,22 +2742,46 @@ function applyChatStreamEvent(
           ? (data.saved_message as unknown as Message)
           : null;
       pendingDoneByChat.delete(chatId);
-      const backfill = { needed: false };
+      let shouldRefresh = false;
       setState((prev) => {
-        if (
+        const viewed = isChatViewed(prev, chatId);
+        const needsBackfill = Boolean(
           savedMessage &&
-          savedMessage.seq > 1 &&
-          prev.messagesByChat[chatId] === undefined &&
-          (prev.activeChatId === chatId || isSubagentViewed(prev, chatId))
-        ) {
-          backfill.needed = true;
+            savedMessage.seq > 1 &&
+            prev.messagesByChat[chatId] === undefined &&
+            viewed,
+        );
+        if (viewed && (!savedMessage || needsBackfill)) {
+          shouldRefresh = true;
+        }
+        const completed = applyCompletedStream(prev, chatId, savedMessage);
+        const shouldEvictCache =
+          !viewed &&
+          !savedMessage &&
+          (completed.messagesByChat[chatId] !== undefined ||
+            completed.compactionsByChat[chatId] !== undefined);
+        const nextMessages = shouldEvictCache
+          ? { ...completed.messagesByChat }
+          : completed.messagesByChat;
+        const nextCompactions = shouldEvictCache
+          ? { ...completed.compactionsByChat }
+          : completed.compactionsByChat;
+        if (shouldEvictCache) {
+          delete nextMessages[chatId];
+          delete nextCompactions[chatId];
         }
         return {
-          ...applyCompletedStream(prev, chatId, savedMessage),
-          error: message || 'Generation failed',
+          ...completed,
+          messagesByChat: nextMessages,
+          compactionsByChat: nextCompactions,
+          errorsByChat: withChatError(
+            completed.errorsByChat,
+            chatId,
+            message || 'Generation failed',
+          ),
         };
       });
-      if (!savedMessage || backfill.needed) {
+      if (shouldRefresh) {
         void refreshChatQuietly(chatId);
       }
       return;
@@ -2584,6 +2848,7 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
           messagesByChat: nextMessages,
           compactionsByChat: nextCompactions,
           liveStreamsByChat: nextLive,
+          errorsByChat: withChatError(prev.errorsByChat, chatId, null),
         };
       });
       if (shouldRefreshViewed) {
@@ -2640,6 +2905,62 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
           messagesByChat: nextMessages,
           compactionsByChat: nextCompactions,
           liveStreamsByChat: nextLive,
+        };
+      });
+      if (shouldRefreshViewed) {
+        void refreshChatQuietly(chatId);
+      }
+      return;
+    }
+
+    if (event === 'error') {
+      markRunCompleted(serverRunId);
+      clearServerRunTracking(chatId, serverRunId);
+      pendingDoneByChat.delete(chatId);
+      unwatchedStubChatIds.delete(chatId);
+      const errMessage =
+        typeof data === 'string'
+          ? data
+          : isRecord(data) && typeof data.message === 'string' && data.message.trim().length > 0
+            ? data.message
+            : 'Generation failed';
+      let shouldRefreshViewed = false;
+      setState((prev) => {
+        const viewed = isChatViewed(prev, chatId);
+        if (viewed) {
+          shouldRefreshViewed = true;
+        }
+        const nextLive = prev.liveStreamsByChat[chatId]
+          ? { ...prev.liveStreamsByChat }
+          : prev.liveStreamsByChat;
+        if (prev.liveStreamsByChat[chatId]) {
+          delete nextLive[chatId];
+        }
+        const shouldEvictCache =
+          !viewed &&
+          (prev.messagesByChat[chatId] !== undefined ||
+            prev.compactionsByChat[chatId] !== undefined);
+        const nextMessages = shouldEvictCache ? { ...prev.messagesByChat } : prev.messagesByChat;
+        const nextCompactions = shouldEvictCache
+          ? { ...prev.compactionsByChat }
+          : prev.compactionsByChat;
+        if (shouldEvictCache) {
+          delete nextMessages[chatId];
+          delete nextCompactions[chatId];
+        }
+        const currentChat = prev.chats.find((c) => c.id === chatId);
+        const nextChats = currentChat
+          ? prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' as const } : c))
+          : prev.chats;
+        return {
+          ...prev,
+          chats: nextChats,
+          subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
+          sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle'),
+          messagesByChat: nextMessages,
+          compactionsByChat: nextCompactions,
+          liveStreamsByChat: nextLive,
+          errorsByChat: withChatError(prev.errorsByChat, chatId, errMessage),
         };
       });
       if (shouldRefreshViewed) {
@@ -3275,6 +3596,7 @@ function startGlobalEventSubscription(): void {
             const nextLive = { ...prev.liveStreamsByChat };
             const nextDrafts = { ...prev.composerDraftByChat };
             const nextDraftImages = { ...prev.composerImagesByChat };
+            const nextTasks = { ...prev.tasksByChat };
             for (const rid of fullRemoved) {
               delete nextMessages[rid];
               delete nextCompactions[rid];
@@ -3283,6 +3605,7 @@ function startGlobalEventSubscription(): void {
               delete nextLive[rid];
               delete nextDrafts[rid];
               delete nextDraftImages[rid];
+              delete nextTasks[rid];
             }
 
             const nextSubsByRoot = { ...prev.subagentsByRoot };
@@ -3312,6 +3635,7 @@ function startGlobalEventSubscription(): void {
               subagentsByRoot: nextSubsByRoot,
               sideChatsByRoot: nextSideByRoot,
               agentMessagesByRoot: nextAgentMsgs,
+              tasksByChat: nextTasks,
               activeSubagentIdByRoot: nextActiveSub,
               rightPanelTabsByRoot: nextTabsByRoot,
               activeRightTabIdByRoot: nextActiveTabByRoot,
@@ -3322,6 +3646,7 @@ function startGlobalEventSubscription(): void {
               liveStreamsByChat: nextLive,
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
+              errorsByChat: withoutChatErrors(prev.errorsByChat, fullRemoved),
             };
           });
 
@@ -3410,8 +3735,7 @@ function startGlobalEventSubscription(): void {
               removedSet,
             );
 
-            const nextActiveSubId =
-              nextActiveTabId && nextActiveTabId !== 'graph' ? nextActiveTabId : null;
+            const nextActiveSubId = isChatRightTabId(nextActiveTabId) ? nextActiveTabId : null;
             const nextActiveSubByRoot =
               (prev.activeSubagentIdByRoot[rootId] ?? null) !== nextActiveSubId
                 ? { ...prev.activeSubagentIdByRoot, [rootId]: nextActiveSubId }
@@ -3419,8 +3743,7 @@ function startGlobalEventSubscription(): void {
 
             if (
               rootId === prev.activeChatId &&
-              nextActiveTabId &&
-              nextActiveTabId !== 'graph' &&
+              isChatRightTabId(nextActiveTabId) &&
               nextMessages[nextActiveTabId] === undefined
             ) {
               const nextTab = nextTabs.find((t) => t.id === nextActiveTabId);
@@ -3453,6 +3776,7 @@ function startGlobalEventSubscription(): void {
               liveStreamsByChat: nextLive,
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
+              errorsByChat: withoutChatErrors(prev.errorsByChat, removedIds),
             };
           });
 
@@ -3497,6 +3821,16 @@ function startGlobalEventSubscription(): void {
                 prev.agentMessagesByRoot[edge.root_chat_id],
                 edge,
               ),
+            },
+          }));
+        },
+        onChatTasksUpdated: ({ chat_id, tasks }) => {
+          if (!chat_id || deletedChatIds.has(chat_id)) return;
+          setState((prev) => ({
+            ...prev,
+            tasksByChat: {
+              ...prev.tasksByChat,
+              [chat_id]: tasks,
             },
           }));
         },
@@ -3633,10 +3967,11 @@ export const harnessActions = {
             await Promise.all([
               refreshChatQuietly(chatToOpen),
               harnessActions.loadChatSubagents(chatToOpen),
+              harnessActions.loadChatTasks(chatToOpen),
             ]);
             if (state.activeChatId === chatToOpen) {
               const openTabId = state.activeRightTabIdByRoot[chatToOpen];
-              if (openTabId && openTabId !== 'graph' && !deletedChatIds.has(openTabId)) {
+              if (isChatRightTabId(openTabId) && !deletedChatIds.has(openTabId)) {
                 if (state.messagesByChat[openTabId] === undefined) {
                   if (!inFlightRightTabLoads.has(openTabId)) {
                     const existingTab = (state.rightPanelTabsByRoot[chatToOpen] ?? []).find(
@@ -3704,7 +4039,7 @@ export const harnessActions = {
         if (existingTabs && existingTabs.length > 0) {
           let tabsChanged = false;
           const reconciledTabs = existingTabs.map((tab) => {
-            if (tab.kind === 'graph') return tab;
+            if (tab.kind === 'graph' || tab.kind === 'tasks') return tab;
             const resolvedKind: 'side_chat' | 'subagent' = sideIds.has(tab.chatId)
               ? 'side_chat'
               : subIds.has(tab.chatId)
@@ -3755,8 +4090,7 @@ export const harnessActions = {
       if (state.activeChatId === swarm.root_chat_id) {
         const openTabId = state.activeRightTabIdByRoot[swarm.root_chat_id];
         if (
-          openTabId &&
-          openTabId !== 'graph' &&
+          isChatRightTabId(openTabId) &&
           state.messagesByChat[openTabId] === undefined &&
           !inFlightRightTabLoads.has(openTabId) &&
           (sideIds.has(openTabId) || subIds.has(openTabId))
@@ -3787,25 +4121,20 @@ export const harnessActions = {
 
   openRightPanelLauncher(): void {
     setState((prev) => {
-      const rootId = prev.activeChatId;
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
       return {
         ...prev,
         rightPanelOpen: true,
         rightPanelView: 'home',
-        activeRightTabIdByRoot: rootId
-          ? { ...prev.activeRightTabIdByRoot, [rootId]: null }
-          : prev.activeRightTabIdByRoot,
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: null },
       };
     });
   },
 
   openSubagentsGraph(): void {
     setState((prev) => {
-      const rootId = prev.activeChatId;
-      if (!rootId) {
-        return { ...prev, rightPanelOpen: true, rightPanelView: 'subagents' };
-      }
-      const existingTabs = prev.rightPanelTabsByRoot[rootId] ?? [];
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+      const existingTabs = prev.rightPanelTabsByRoot[rootKey] ?? [];
       const hasGraph = existingTabs.some((t) => t.id === 'graph');
       const nextTabs: RightPanelTab[] = hasGraph
         ? existingTabs
@@ -3814,11 +4143,180 @@ export const harnessActions = {
         ...prev,
         rightPanelOpen: true,
         rightPanelView: 'subagents',
-        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootId]: nextTabs },
-        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootId]: 'graph' },
-        activeSubagentIdByRoot: { ...prev.activeSubagentIdByRoot, [rootId]: null },
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: 'graph' },
+        activeSubagentIdByRoot: prev.activeChatId
+          ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+          : prev.activeSubagentIdByRoot,
       };
     });
+  },
+
+  openTasksTab(): void {
+    const activeId = state.activeChatId;
+    setState((prev) => {
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+      const existingTabs = prev.rightPanelTabsByRoot[rootKey] ?? [];
+      const hasTasks = existingTabs.some((t) => t.id === 'tasks');
+      const nextTabs: RightPanelTab[] = hasTasks
+        ? existingTabs
+        : [...existingTabs, { id: 'tasks', kind: 'tasks' }];
+      return {
+        ...prev,
+        rightPanelOpen: true,
+        rightPanelView: 'subagents',
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: 'tasks' },
+        activeSubagentIdByRoot: prev.activeChatId
+          ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+          : prev.activeSubagentIdByRoot,
+      };
+    });
+    if (activeId) {
+      void harnessActions.loadChatTasks(activeId);
+    }
+  },
+
+  async loadChatTasks(chatId: string): Promise<void> {
+    if (!chatId || deletedChatIds.has(chatId)) return;
+    try {
+      const tasks = await api.listChatTasks(chatId);
+      if (deletedChatIds.has(chatId)) return;
+      setState((prev) => ({
+        ...prev,
+        tasksByChat: { ...prev.tasksByChat, [chatId]: tasks },
+      }));
+    } catch {
+      // Ignore transient load errors
+    }
+  },
+
+  async createTaskInChat(chatId: string, content: string): Promise<ChatTask | null> {
+    const trimmed = content.trim();
+    if (!chatId || !trimmed || deletedChatIds.has(chatId)) return null;
+    try {
+      const created = await api.createChatTask(chatId, trimmed);
+      if (deletedChatIds.has(chatId)) return created;
+      setState((prev) => {
+        const existing = prev.tasksByChat[chatId] ?? [];
+        const hasExisting = existing.some((t) => t.id === created.id);
+        const nextList = hasExisting
+          ? existing.map((t) => (t.id === created.id ? created : t))
+          : [...existing, created];
+        return {
+          ...prev,
+          tasksByChat: { ...prev.tasksByChat, [chatId]: nextList },
+        };
+      });
+      return created;
+    } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
+      return null;
+    }
+  },
+
+  async updateTaskInChat(
+    chatId: string,
+    taskId: string,
+    patch: { content?: string; completed?: boolean },
+  ): Promise<void> {
+    if (!chatId || !taskId || deletedChatIds.has(chatId)) return;
+    const prevTasks = state.tasksByChat[chatId] ?? [];
+    setState((prev) => {
+      const list = prev.tasksByChat[chatId];
+      if (!list) return prev;
+      return {
+        ...prev,
+        tasksByChat: {
+          ...prev.tasksByChat,
+          [chatId]: list.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  ...(patch.content !== undefined ? { content: patch.content } : {}),
+                  ...(patch.completed !== undefined ? { completed: patch.completed } : {}),
+                }
+              : t,
+          ),
+        },
+      };
+    });
+    try {
+      const updated = await api.updateChatTask(chatId, taskId, patch);
+      if (deletedChatIds.has(chatId)) return;
+      setState((prev) => {
+        const list = prev.tasksByChat[chatId] ?? [];
+        return {
+          ...prev,
+          tasksByChat: {
+            ...prev.tasksByChat,
+            [chatId]: list.map((t) => (t.id === taskId ? updated : t)),
+          },
+        };
+      });
+    } catch (err) {
+      if (deletedChatIds.has(chatId)) return;
+      setState((prev) => ({
+        ...prev,
+        tasksByChat: { ...prev.tasksByChat, [chatId]: prevTasks },
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
+    }
+  },
+
+  async deleteTaskInChat(chatId: string, taskId: string): Promise<void> {
+    if (!chatId || !taskId || deletedChatIds.has(chatId)) return;
+    const prevTasks = state.tasksByChat[chatId] ?? [];
+    setState((prev) => {
+      const list = prev.tasksByChat[chatId];
+      if (!list) return prev;
+      return {
+        ...prev,
+        tasksByChat: {
+          ...prev.tasksByChat,
+          [chatId]: list.filter((t) => t.id !== taskId),
+        },
+      };
+    });
+    try {
+      await api.deleteChatTask(chatId, taskId);
+    } catch (err) {
+      if (deletedChatIds.has(chatId)) return;
+      setState((prev) => ({
+        ...prev,
+        tasksByChat: { ...prev.tasksByChat, [chatId]: prevTasks },
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
+    }
+  },
+
+  async clearCompletedTasksInChat(chatId: string): Promise<void> {
+    if (!chatId || deletedChatIds.has(chatId)) return;
+    const prevTasks = state.tasksByChat[chatId] ?? [];
+    setState((prev) => {
+      const list = prev.tasksByChat[chatId];
+      if (!list) return prev;
+      return {
+        ...prev,
+        tasksByChat: {
+          ...prev.tasksByChat,
+          [chatId]: list.filter((t) => !t.completed),
+        },
+      };
+    });
+    try {
+      await api.clearCompletedChatTasks(chatId);
+    } catch (err) {
+      if (deletedChatIds.has(chatId)) return;
+      setState((prev) => ({
+        ...prev,
+        tasksByChat: { ...prev.tasksByChat, [chatId]: prevTasks },
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
+    }
   },
 
   async openRightPanelChatTab(
@@ -3863,7 +4361,6 @@ export const harnessActions = {
             : reqSeq === subagentSelectReqSeq
               ? false
               : prev.loadingSubagentMessages,
-        error: null,
       };
     });
 
@@ -3886,7 +4383,9 @@ export const harnessActions = {
         ...prev,
         loadingSubagentMessages:
           reqSeq === subagentSelectReqSeq ? false : prev.loadingSubagentMessages,
-        error: deletedChatIds.has(targetChatId) ? prev.error : toErrorMessage(err),
+        errorsByChat: deletedChatIds.has(targetChatId)
+          ? prev.errorsByChat
+          : withChatError(prev.errorsByChat, targetChatId, toErrorMessage(err)),
       }));
     } finally {
       if (inFlightRightTabLoads.get(targetChatId) === reqSeq) {
@@ -3912,12 +4411,15 @@ export const harnessActions = {
   },
 
   selectRightPanelTab(tabId: string): void {
-    const rootId = state.activeChatId;
-    if (!rootId) return;
-    const tab = (state.rightPanelTabsByRoot[rootId] ?? []).find((t) => t.id === tabId);
+    const rootKey = state.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+    const tab = (state.rightPanelTabsByRoot[rootKey] ?? []).find((t) => t.id === tabId);
     if (!tab) return;
     if (tab.kind === 'graph') {
       harnessActions.openSubagentsGraph();
+      return;
+    }
+    if (tab.kind === 'tasks') {
+      harnessActions.openTasksTab();
       return;
     }
     void harnessActions.openRightPanelChatTab(tab.chatId, tab.kind);
@@ -3929,16 +4431,16 @@ export const harnessActions = {
     } = { value: null };
     setState((prev) => {
       const rootId = prev.activeChatId;
-      if (!rootId) return prev;
+      const rootKey = rootId ?? LANDING_RIGHT_PANEL_KEY;
       const removedSet = new Set([tabId]);
       const { nextTabs, nextActiveTabId } = removeTabsAndPickActive(
-        prev.rightPanelTabsByRoot[rootId],
-        prev.activeRightTabIdByRoot[rootId],
+        prev.rightPanelTabsByRoot[rootKey],
+        prev.activeRightTabIdByRoot[rootKey],
         removedSet,
       );
       if (
-        nextActiveTabId &&
-        nextActiveTabId !== 'graph' &&
+        rootId &&
+        isChatRightTabId(nextActiveTabId) &&
         prev.messagesByChat[nextActiveTabId] === undefined
       ) {
         const nextTab = nextTabs.find((t) => t.id === nextActiveTabId);
@@ -3954,12 +4456,14 @@ export const harnessActions = {
       }
       return {
         ...prev,
-        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootId]: nextTabs },
-        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootId]: nextActiveTabId },
-        activeSubagentIdByRoot: {
-          ...prev.activeSubagentIdByRoot,
-          [rootId]: nextActiveTabId && nextActiveTabId !== 'graph' ? nextActiveTabId : null,
-        },
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: nextActiveTabId },
+        activeSubagentIdByRoot: rootId
+          ? {
+              ...prev.activeSubagentIdByRoot,
+              [rootId]: isChatRightTabId(nextActiveTabId) ? nextActiveTabId : null,
+            }
+          : prev.activeSubagentIdByRoot,
       };
     });
     const tabToLoad = tabToLoadRef.value;
@@ -4026,7 +4530,7 @@ export const harnessActions = {
           composerDraftByChat: nextDrafts,
           sideChatFocusSeq: prev.sideChatFocusSeq + 1,
           loadingSubagentMessages: false,
-          error: null,
+          errorsByChat: withChatError(prev.errorsByChat, sourceId, null),
         };
       });
 
@@ -4038,7 +4542,10 @@ export const harnessActions = {
 
       return sideChat;
     } catch (err) {
-      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+      setState((prev) => ({
+        ...prev,
+        errorsByChat: withChatError(prev.errorsByChat, sourceId, toErrorMessage(err)),
+      }));
       return null;
     }
   },
@@ -4258,40 +4765,65 @@ export const harnessActions = {
       const created = await api.createChat(req);
       deletedChatIds.delete(created.id);
       touchViewedChat(created.id);
-      setState((prev) => ({
-        ...prev,
-        chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
-        activeChatId: created.id,
-        activeProjectId: created.project_id ?? null,
-        subagentsByRoot: {
-          ...prev.subagentsByRoot,
-          [created.id]: [],
-        },
-        sideChatsByRoot: {
-          ...prev.sideChatsByRoot,
-          [created.id]: [],
-        },
-        agentMessagesByRoot: {
-          ...prev.agentMessagesByRoot,
-          [created.id]: [],
-        },
-        messagesByChat: {
-          ...prev.messagesByChat,
-          [created.id]: prev.messagesByChat[created.id] ?? [],
-        },
-        compactionsByChat: {
-          ...prev.compactionsByChat,
-          [created.id]: prev.compactionsByChat[created.id] ?? [],
-        },
-        contextTokensByChat: {
-          ...prev.contextTokensByChat,
-          [created.id]:
-            typeof created.context_tokens === 'number' && Number.isFinite(created.context_tokens)
-              ? Math.max(0, Math.round(created.context_tokens))
-              : 0,
-        },
-        loadingMessages: false,
-      }));
+      setState((prev) => {
+        const landingTabs =
+          prev.activeChatId === null ? prev.rightPanelTabsByRoot[LANDING_RIGHT_PANEL_KEY] : undefined;
+        const landingActiveTab =
+          prev.activeChatId === null
+            ? prev.activeRightTabIdByRoot[LANDING_RIGHT_PANEL_KEY]
+            : undefined;
+        let nextTabsByRoot = prev.rightPanelTabsByRoot;
+        let nextActiveTabByRoot = prev.activeRightTabIdByRoot;
+        if (landingTabs && landingTabs.length > 0) {
+          nextTabsByRoot = { ...prev.rightPanelTabsByRoot, [created.id]: landingTabs };
+          delete nextTabsByRoot[LANDING_RIGHT_PANEL_KEY];
+          nextActiveTabByRoot = {
+            ...prev.activeRightTabIdByRoot,
+            [created.id]: landingActiveTab ?? landingTabs[0].id,
+          };
+          delete nextActiveTabByRoot[LANDING_RIGHT_PANEL_KEY];
+        }
+        return {
+          ...prev,
+          chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
+          activeChatId: created.id,
+          activeProjectId: created.project_id ?? null,
+          subagentsByRoot: {
+            ...prev.subagentsByRoot,
+            [created.id]: [],
+          },
+          sideChatsByRoot: {
+            ...prev.sideChatsByRoot,
+            [created.id]: [],
+          },
+          agentMessagesByRoot: {
+            ...prev.agentMessagesByRoot,
+            [created.id]: [],
+          },
+          tasksByChat: {
+            ...prev.tasksByChat,
+            [created.id]: prev.tasksByChat[created.id] ?? [],
+          },
+          rightPanelTabsByRoot: nextTabsByRoot,
+          activeRightTabIdByRoot: nextActiveTabByRoot,
+          messagesByChat: {
+            ...prev.messagesByChat,
+            [created.id]: prev.messagesByChat[created.id] ?? [],
+          },
+          compactionsByChat: {
+            ...prev.compactionsByChat,
+            [created.id]: prev.compactionsByChat[created.id] ?? [],
+          },
+          contextTokensByChat: {
+            ...prev.contextTokensByChat,
+            [created.id]:
+              typeof created.context_tokens === 'number' && Number.isFinite(created.context_tokens)
+                ? Math.max(0, Math.round(created.context_tokens))
+                : 0,
+          },
+          loadingMessages: false,
+        };
+      });
       return created;
     } catch (err) {
       setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
@@ -4313,6 +4845,7 @@ export const harnessActions = {
     }));
 
     void harnessActions.loadChatSubagents(id);
+    void harnessActions.loadChatTasks(id);
 
     const preFetchMessageIds = new Set((state.messagesByChat[id] ?? []).map((m) => m.id));
     const preFetchCompactionIds = new Set((state.compactionsByChat[id] ?? []).map((c) => c.id));
@@ -4329,7 +4862,7 @@ export const harnessActions = {
       if (!isCurrentSelect) return;
 
       const openTabId = state.activeRightTabIdByRoot[id];
-      if (openTabId && openTabId !== 'graph' && !deletedChatIds.has(openTabId)) {
+      if (isChatRightTabId(openTabId) && !deletedChatIds.has(openTabId)) {
         if (state.messagesByChat[openTabId] === undefined) {
           if (!inFlightRightTabLoads.has(openTabId)) {
             const existingTab = (state.rightPanelTabsByRoot[id] ?? []).find(
@@ -4353,7 +4886,10 @@ export const harnessActions = {
       setState((prev) => ({
         ...prev,
         loadingMessages: reqSeq === selectRequestSeq ? false : prev.loadingMessages,
-        error: reqSeq === selectRequestSeq ? toErrorMessage(err) : prev.error,
+        errorsByChat:
+          reqSeq === selectRequestSeq
+            ? withChatError(prev.errorsByChat, id, toErrorMessage(err))
+            : prev.errorsByChat,
       }));
     }
   },
@@ -4389,6 +4925,7 @@ export const harnessActions = {
         const nextLive = { ...prev.liveStreamsByChat };
         const nextDrafts = { ...prev.composerDraftByChat };
         const nextDraftImages = { ...prev.composerImagesByChat };
+        const nextTasks = { ...prev.tasksByChat };
         for (const rid of allRemoved) {
           delete nextMessages[rid];
           delete nextCompactions[rid];
@@ -4397,6 +4934,7 @@ export const harnessActions = {
           delete nextLive[rid];
           delete nextDrafts[rid];
           delete nextDraftImages[rid];
+          delete nextTasks[rid];
         }
         const nextSubsByRoot = { ...prev.subagentsByRoot };
         const nextSideByRoot = { ...prev.sideChatsByRoot };
@@ -4442,6 +4980,7 @@ export const harnessActions = {
           subagentsByRoot: nextSubsByRoot,
           sideChatsByRoot: nextSideByRoot,
           agentMessagesByRoot: nextAgentMsgs,
+          tasksByChat: nextTasks,
           activeSubagentIdByRoot: nextActiveSub,
           rightPanelTabsByRoot: nextTabsByRoot,
           activeRightTabIdByRoot: nextActiveTabByRoot,
@@ -4452,6 +4991,7 @@ export const harnessActions = {
           liveStreamsByChat: nextLive,
           composerDraftByChat: nextDrafts,
           composerImagesByChat: nextDraftImages,
+          errorsByChat: withoutChatErrors(prev.errorsByChat, allRemoved),
         };
       });
 
@@ -4561,7 +5101,7 @@ export const harnessActions = {
               Boolean(prev.liveStreamsByChat[chatId]),
             )
           : prev.sideChatsByRoot,
-        error: toErrorMessage(err),
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
       }));
     }
   },
@@ -4581,7 +5121,11 @@ export const harnessActions = {
       if (restoreDraft) {
         setState((prev) => ({
           ...prev,
-          error: 'Cannot compact while a response is generating.',
+          errorsByChat: withChatError(
+            prev.errorsByChat,
+            chatId,
+            'Cannot compact while a response is generating.',
+          ),
           ...withRestoredComposerDraftIfEmpty(
             prev,
             chatId,
@@ -4607,7 +5151,8 @@ export const harnessActions = {
 
     setState((prev) => ({
       ...prev,
-      error: null,
+      error: prev.activeChatId === chatId ? null : prev.error,
+      errorsByChat: withChatError(prev.errorsByChat, chatId, null),
       chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'generating' } : c)),
       subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'generating'),
       sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'generating'),
@@ -4650,6 +5195,7 @@ export const harnessActions = {
       }
     };
 
+    let compactStreamOpened = false;
     try {
       await api.compactChat(
         chatId,
@@ -4661,13 +5207,33 @@ export const harnessActions = {
           applyDirectEvent(ev.event, ev.data, meta);
         },
         controller.signal,
+        () => {
+          compactStreamOpened = true;
+        },
       );
     } catch (err) {
+      if (compactControllers.get(chatId) === controller) {
+        compactControllers.delete(chatId);
+      }
+      removeStreamController(chatId, controller);
       if (!isAbortError(err) && !deletedChatIds.has(chatId)) {
+        const shouldReconcile =
+          (compactedReceived || compactStreamOpened) && isTransientStreamDropError(err);
+        if (shouldReconcile) {
+          const outcome = await reconcileChatAfterStreamDrop(
+            chatId,
+            () => !isHmrDisposed && !deletedChatIds.has(chatId),
+          );
+          if (outcome !== 'unreachable') {
+            return;
+          }
+        }
         setState((prev) => ({
           ...prev,
-          error: toErrorMessage(err),
-          ...(!compactedReceived && restoreDraft
+          errorsByChat: shouldReconcile
+            ? recordTransientStreamError(prev.errorsByChat, chatId, TRANSIENT_STREAM_OFFLINE_MSG)
+            : withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+          ...(!compactedReceived && !compactStreamOpened && restoreDraft
             ? withRestoredComposerDraftIfEmpty(
                 prev,
                 chatId,
@@ -4723,7 +5289,11 @@ export const harnessActions = {
       if (wasAlreadyGenerating) {
         setState((prev) => ({
           ...prev,
-          error: 'Cannot compact while a response is generating.',
+          errorsByChat: withChatError(
+            prev.errorsByChat,
+            targetChatId,
+            'Cannot compact while a response is generating.',
+          ),
         }));
         return;
       }
@@ -4826,7 +5396,8 @@ export const harnessActions = {
 
       return {
         ...prev,
-        error: null,
+        error: prev.activeChatId === resolvedChatId ? null : prev.error,
+        errorsByChat: withChatError(prev.errorsByChat, resolvedChatId, null),
         chats: prev.chats.map((c) =>
           c.id === resolvedChatId ? { ...c, status: 'generating' } : c,
         ),
@@ -4854,6 +5425,7 @@ export const harnessActions = {
 
     const isCurrentRun = (): boolean =>
       activeLocalRunId !== null && streamRunIds.get(resolvedChatId) === activeLocalRunId;
+    let streamOpened = false;
     let userSavedReceived = false;
     let terminalEventReceived = false;
     let directServerRunId: string | undefined;
@@ -4906,6 +5478,9 @@ export const harnessActions = {
           reasoning: targetChat?.reasoning,
         },
         {
+          onStreamOpen: () => {
+            streamOpened = true;
+          },
           onUserSaved: (message, meta) => {
             userSavedReceived = true;
             removeQueuedSteer();
@@ -4939,6 +5514,7 @@ export const harnessActions = {
         controller.signal,
       );
 
+      removeStreamController(resolvedChatId, controller);
       const hasQueuedSteer =
         hasStreamControllers(resolvedChatId) &&
         (state.queuedSteersByChat[resolvedChatId]?.length ?? 0) > 0;
@@ -4949,9 +5525,9 @@ export const harnessActions = {
         state.liveStreamsByChat[resolvedChatId] &&
         !pendingDoneByChat.has(resolvedChatId)
       ) {
-        const stillRunning = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
+        const outcome = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
         if (
-          !stillRunning &&
+          outcome !== 'running' &&
           isCurrentRun() &&
           state.liveStreamsByChat[resolvedChatId] &&
           !pendingDoneByChat.has(resolvedChatId)
@@ -4986,10 +5562,14 @@ export const harnessActions = {
         return;
       }
 
-      if (!userSavedReceived && !deletedChatIds.has(resolvedChatId)) {
+      const serverAccepted =
+        userSavedReceived || directServerRunId !== undefined || streamOpened;
+      const transientDrop = isTransientStreamDropError(err);
+
+      if (!serverAccepted && !deletedChatIds.has(resolvedChatId)) {
         setState((prev) => ({
           ...prev,
-          error: toErrorMessage(err),
+          errorsByChat: withChatError(prev.errorsByChat, resolvedChatId, toErrorMessage(err)),
           ...withRestoredComposerDraftIfEmpty(
             prev,
             resolvedChatId,
@@ -5000,8 +5580,15 @@ export const harnessActions = {
       }
 
       if (wasAlreadyGenerating && !userSavedReceived && activeLocalRunId === null) {
-        const stillRunning = await refreshChatQuietly(resolvedChatId);
-        if (!stillRunning && !hasStreamControllers(resolvedChatId)) {
+        const outcome = serverAccepted
+          ? await reconcileChatAfterStreamDrop(
+              resolvedChatId,
+              () => !isHmrDisposed && !deletedChatIds.has(resolvedChatId),
+            )
+          : (await refreshChatQuietly(resolvedChatId))
+            ? 'running'
+            : 'settled';
+        if (outcome !== 'running' && !hasStreamControllers(resolvedChatId)) {
           pendingDoneByChat.delete(resolvedChatId);
           setState((prev) => {
             const nextLive = { ...prev.liveStreamsByChat };
@@ -5031,10 +5618,14 @@ export const harnessActions = {
         return;
       }
 
-      const serverAccepted = userSavedReceived || directServerRunId !== undefined;
       if (serverAccepted) {
-        const stillRunning = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
-        if (stillRunning || !isCurrentRun() || !state.liveStreamsByChat[resolvedChatId]) {
+        const outcome = await reconcileChatAfterStreamDrop(resolvedChatId, isCurrentRun);
+        if (
+          outcome === 'running' ||
+          outcome === 'settled' ||
+          !isCurrentRun() ||
+          !state.liveStreamsByChat[resolvedChatId]
+        ) {
           return;
         }
       }
@@ -5045,7 +5636,14 @@ export const harnessActions = {
         delete nextLive[resolvedChatId];
         return {
           ...prev,
-          error: toErrorMessage(err),
+          errorsByChat:
+            serverAccepted && transientDrop
+              ? recordTransientStreamError(
+                  prev.errorsByChat,
+                  resolvedChatId,
+                  TRANSIENT_STREAM_OFFLINE_MSG,
+                )
+              : withChatError(prev.errorsByChat, resolvedChatId, toErrorMessage(err)),
           liveStreamsByChat: nextLive,
           chats: prev.chats.map((c) =>
             c.id === resolvedChatId ? { ...c, status: 'idle' } : c,
@@ -5062,7 +5660,9 @@ export const harnessActions = {
           ),
         };
       });
-      void refreshChatQuietly(resolvedChatId);
+      if (!serverAccepted) {
+        void refreshChatQuietly(resolvedChatId);
+      }
     } finally {
       removeQueuedSteer();
       removeStreamController(resolvedChatId, controller);
@@ -5112,7 +5712,10 @@ export const harnessActions = {
       const rootId = target?.root_chat_id ?? chatId;
       void harnessActions.loadChatSubagents(rootId);
     } catch (err) {
-      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+      setState((prev) => ({
+        ...prev,
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
       void refreshChatQuietly(chatId).then((live) => {
         if (!live && !hasStreamControllers(chatId) && !deletedChatIds.has(chatId)) {
           const prevServerRunId = serverRunIds.get(chatId);
@@ -5141,7 +5744,11 @@ export const harnessActions = {
   },
 
   async rewindToMessage(chatId: string, messageSeq: number): Promise<boolean> {
-    setState((prev) => ({ ...prev, error: null }));
+    setState((prev) => ({
+      ...prev,
+      error: prev.activeChatId === chatId ? null : prev.error,
+      errorsByChat: withChatError(prev.errorsByChat, chatId, null),
+    }));
     try {
       const res = await api.rewindChat(chatId, messageSeq);
       if (deletedChatIds.has(chatId)) {
@@ -5236,7 +5843,10 @@ export const harnessActions = {
       void harnessActions.loadChatSubagents(rootId);
       return !deletedChatIds.has(chatId);
     } catch (err) {
-      setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+      setState((prev) => ({
+        ...prev,
+        errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+      }));
       return false;
     }
   },
@@ -5409,7 +6019,10 @@ export const harnessActions = {
         });
       } catch (err) {
         if (!isHmrDisposed && !deletedChatIds.has(chatId)) {
-          setState((prev) => ({ ...prev, error: toErrorMessage(err) }));
+          setState((prev) => ({
+            ...prev,
+            errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
+          }));
         }
       } finally {
         if (inFlightToolDetailLoads.get(key) === run) {
@@ -5427,7 +6040,28 @@ export const harnessActions = {
   },
 
   clearError(): void {
-    setState((prev) => (prev.error === null ? prev : { ...prev, error: null }));
+    setState((prev) => {
+      const nextErrors = prev.activeChatId
+        ? withChatError(prev.errorsByChat, prev.activeChatId, null)
+        : prev.errorsByChat;
+      if (prev.error === null && nextErrors === prev.errorsByChat) return prev;
+      return { ...prev, error: null, errorsByChat: nextErrors };
+    });
+  },
+
+  setChatError(chatId: string, error: string | null): void {
+    setState((prev) => {
+      const next = withChatError(prev.errorsByChat, chatId, error);
+      return next === prev.errorsByChat ? prev : { ...prev, errorsByChat: next };
+    });
+  },
+
+  clearChatError(chatId: string | null | undefined): void {
+    if (!chatId) return;
+    setState((prev) => {
+      const next = withChatError(prev.errorsByChat, chatId, null);
+      return next === prev.errorsByChat ? prev : { ...prev, errorsByChat: next };
+    });
   },
 };
 
@@ -5555,7 +6189,13 @@ function disposeCurrentStoreInstance(): StoreHmrData {
   if (typeof window !== 'undefined') {
     window.removeEventListener('beforeunload', flushPendingComposerDrafts);
     window.removeEventListener('pagehide', flushPendingComposerDrafts);
+    window.removeEventListener('online', handleWindowOnline);
   }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleDocumentVisibilityChange);
+  }
+  pendingStreamResyncChatIds.clear();
+  transientStreamErrorByChat.clear();
 
   isHmrDisposed = true;
   disposedHmrSnapshot = {
@@ -5634,9 +6274,11 @@ if (hmr) {
     state = {
       ...state,
       ...hotData.state,
+      tasksByChat: hotData.state.tasksByChat ?? {},
       compactionsByChat: hotData.state.compactionsByChat ?? {},
       contextTokensByChat: hotData.state.contextTokensByChat ?? {},
       composerDraftByChat: normalizedDrafts,
+      errorsByChat: hotData.state.errorsByChat ?? {},
     };
     nextRunId = hotData.nextRunId ?? 1;
     hasInitialized = Boolean(hotData.hasInitialized);

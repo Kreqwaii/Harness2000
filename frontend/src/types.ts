@@ -129,8 +129,19 @@ export interface SubagentSwarmResponse {
 
 export type RightPanelView = 'home' | 'subagents';
 
+export interface ChatTask {
+  id: string;
+  chat_id: string;
+  content: string;
+  completed: boolean;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export type RightPanelTab =
   | { id: 'graph'; kind: 'graph' }
+  | { id: 'tasks'; kind: 'tasks' }
   | { id: string; kind: 'side_chat'; chatId: string }
   | { id: string; kind: 'subagent'; chatId: string };
 

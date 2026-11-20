@@ -711,6 +711,33 @@ pub struct TerminalStdinRequest {
     pub input: String,
 }
 
+/// Persisted checklist task attached to a chat session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatTaskDto {
+    pub id: String,
+    pub chat_id: String,
+    pub content: String,
+    pub completed: bool,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Request payload for creating a new task in a chat.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateChatTaskRequest {
+    pub content: String,
+}
+
+/// Request payload for updating task text and/or completion flag.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateChatTaskRequest {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub completed: Option<bool>,
+}
+
 /// Server-sent global event streamed to connected clients.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -736,6 +763,10 @@ pub enum GlobalEvent {
         from_seq: i64,
     },
     AgentMessageSent(AgentMessageDto),
+    ChatTasksUpdated {
+        chat_id: String,
+        tasks: Vec<ChatTaskDto>,
+    },
     TurnEvent {
         chat_id: String,
         run_id: String,

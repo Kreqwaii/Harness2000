@@ -2,6 +2,7 @@ import type {
   AgentMessage,
   ChatDetailResponse,
   ChatSummary,
+  ChatTask,
   CreateChatRequest,
   CreateProviderRequest,
   LiveTurnSnapshot,
@@ -66,6 +67,7 @@ export interface SseStepResetPayload {
 export type StreamEvent = SseEvent | { event: 'step_reset'; data: SseStepResetPayload };
 
 export interface ChatStreamHandlers {
+  onStreamOpen?: () => void;
   onUserSaved?: (message: Message, meta?: SseEventMeta) => void;
   onStage?: (payload: SseStagePayload, meta?: SseEventMeta) => void;
   onThinking?: (delta: string, meta?: SseEventMeta) => void;
@@ -97,6 +99,7 @@ export interface GlobalEventHandlers {
     from_seq: number;
   }) => void;
   onAgentMessageSent?: (edge: AgentMessage) => void;
+  onChatTasksUpdated?: (payload: { chat_id: string; tasks: ChatTask[] }) => void;
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
@@ -344,6 +347,19 @@ function dispatchGlobalEvent(
       handlers.onAgentMessageSent?.(parsed as unknown as AgentMessage);
       return;
     }
+    case 'chat_tasks_updated': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        !Array.isArray(parsed.tasks)
+      ) {
+        return;
+      }
+      handlers.onChatTasksUpdated?.(
+        parsed as unknown as { chat_id: string; tasks: ChatTask[] },
+      );
+      return;
+    }
     case 'active_turns_sync': {
       if (!isObjectRecord(parsed) || !Array.isArray(parsed.turns)) return;
       handlers.onActiveTurnsSync?.(parsed as unknown as SseActiveTurnsSyncPayload);
@@ -580,6 +596,56 @@ export const api = {
     );
   },
 
+  async listChatTasks(chatId: string): Promise<ChatTask[]> {
+    try {
+      return await request<ChatTask[]>(`/chats/${encodeURIComponent(chatId)}/tasks`);
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) {
+        return [];
+      }
+      throw err;
+    }
+  },
+
+  createChatTask(chatId: string, content: string): Promise<ChatTask> {
+    return request<ChatTask>(`/chats/${encodeURIComponent(chatId)}/tasks`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    });
+  },
+
+  updateChatTask(
+    chatId: string,
+    taskId: string,
+    patch: { content?: string; completed?: boolean },
+  ): Promise<ChatTask> {
+    return request<ChatTask>(
+      `/chats/${encodeURIComponent(chatId)}/tasks/${encodeURIComponent(taskId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+
+  deleteChatTask(chatId: string, taskId: string): Promise<{ deleted: boolean }> {
+    return request<{ deleted: boolean }>(
+      `/chats/${encodeURIComponent(chatId)}/tasks/${encodeURIComponent(taskId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  },
+
+  clearCompletedChatTasks(chatId: string): Promise<{ removed: number }> {
+    return request<{ removed: number }>(
+      `/chats/${encodeURIComponent(chatId)}/tasks/clear-completed`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+
   getToolCallDetail(
     chatId: string,
     messageId: string,
@@ -736,6 +802,8 @@ export const api = {
       throw new Error('Streaming response body is unavailable');
     }
 
+    handlers.onStreamOpen?.();
+
     await readSseStream(
       response.body,
       (eventName, rawData, eventId) => dispatchSseEvent(eventName, rawData, handlers, eventId),
@@ -748,6 +816,7 @@ export const api = {
     focus: string,
     onEvent: (ev: StreamEvent, meta?: SseEventMeta) => void,
     signal?: AbortSignal,
+    onStreamOpen?: () => void,
   ): Promise<void> {
     const response = await fetch(`${API_BASE}/chats/${encodeURIComponent(chatId)}/compact`, {
       method: 'POST',
@@ -769,6 +838,8 @@ export const api = {
     if (!response.body) {
       throw new Error('Streaming response body is unavailable');
     }
+
+    onStreamOpen?.();
 
     await readSseStream(
       response.body,

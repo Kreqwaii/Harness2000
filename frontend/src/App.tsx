@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { FileUp, GitFork, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
+import { FileUp, GitFork, ListChecks, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
 import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
@@ -21,6 +21,7 @@ import {
 import type {
   AgentMessage,
   ChatSummary,
+  ChatTask,
   Compaction,
   ComposerImage,
   ComposerSegment,
@@ -53,6 +54,7 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_COMPACTIONS: Compaction[] = [];
 const EMPTY_QUEUED_STEERS: QueuedSteerMessage[] = [];
 const EMPTY_SUBAGENTS: ChatSummary[] = [];
+const EMPTY_TASKS: ChatTask[] = [];
 const EMPTY_TABS: RightPanelTab[] = [];
 const EMPTY_AGENT_MESSAGES: AgentMessage[] = [];
 const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
@@ -144,8 +146,22 @@ const handleOpenSideChatTab = (sideId: string) => {
   void harnessActions.openRightPanelChatTab(sideId, 'side_chat');
 };
 const handleOpenSubagentsGraph = () => harnessActions.openSubagentsGraph();
+const handleOpenTasksTab = () => harnessActions.openTasksTab();
 const handleOpenSubagentTab = (subId: string) => {
   void harnessActions.openSubagentSideChat(subId);
+};
+const handleUpdateTaskAction = (
+  chatId: string,
+  taskId: string,
+  patch: { content?: string; completed?: boolean },
+) => {
+  void harnessActions.updateTaskInChat(chatId, taskId, patch);
+};
+const handleDeleteTaskAction = (chatId: string, taskId: string) => {
+  void harnessActions.deleteTaskInChat(chatId, taskId);
+};
+const handleClearCompletedTasksAction = (chatId: string) => {
+  void harnessActions.clearCompletedTasksInChat(chatId);
 };
 const handleSideDraftChangeAction = (cid: string, segs: ComposerSegment[]) =>
   harnessActions.setComposerDraft(cid, segs);
@@ -176,7 +192,6 @@ const handleSideDeleteItemAction = (cid: string) => {
 const handleSideUpdateChatConfigAction = (cid: string, patch: ChatConfigPatch) => {
   void harnessActions.updateChatConfig(cid, patch);
 };
-const handleSetErrorAction = (msg: string) => harnessActions.setError(msg);
 const handleRenameChatAction = (id: string, title: string) => {
   void harnessActions.updateChatConfig(id, { title });
 };
@@ -200,9 +215,6 @@ const handleCloseSettingsAction = () => {
 };
 const handleProvidersChangedAction = () => {
   void harnessActions.refreshProviders();
-};
-const handleDismissErrorAction = () => {
-  harnessActions.clearError();
 };
 const handleSubmitRemoteProjectPath = async (path: string, name?: string) => {
   await harnessActions.createProjectOrThrow(path, name);
@@ -801,6 +813,7 @@ interface RightPanelSelection {
   sideChats: ChatSummary[];
   subagents: ChatSummary[];
   agentMessages: AgentMessage[];
+  tasks: ChatTask[];
   tabs: RightPanelTab[];
   activeTabId: string | null;
   activeRightTabChatId: string | null;
@@ -826,6 +839,7 @@ const CLOSED_RIGHT_PANEL_SELECTION: RightPanelSelection = {
   sideChats: EMPTY_SUBAGENTS,
   subagents: EMPTY_SUBAGENTS,
   agentMessages: EMPTY_AGENT_MESSAGES,
+  tasks: EMPTY_TASKS,
   tabs: EMPTY_TABS,
   activeTabId: null,
   activeRightTabChatId: null,
@@ -851,18 +865,24 @@ function selectRightPanelState(s: HarnessState): RightPanelSelection {
   }
 
   const rootId = s.activeChatId;
+  const rootKey = rootId ?? '__landing__';
   const rootChat = rootId ? (s.chats.find((c) => c.id === rootId) ?? null) : null;
   const subagents = rootId ? (s.subagentsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const sideChats = rootId ? (s.sideChatsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
-  const tabs = rootId ? (s.rightPanelTabsByRoot[rootId] ?? EMPTY_TABS) : EMPTY_TABS;
-  const activeTabId = rootId ? (s.activeRightTabIdByRoot[rootId] ?? null) : null;
+  const tasks = rootId ? (s.tasksByChat[rootId] ?? EMPTY_TASKS) : EMPTY_TASKS;
+  const tabs = s.rightPanelTabsByRoot[rootKey] ?? EMPTY_TABS;
+  const activeTabId = s.activeRightTabIdByRoot[rootKey] ?? null;
   const activeTab = activeTabId ? (tabs.find((t) => t.id === activeTabId) ?? null) : null;
 
   const isGraphTab = activeTab?.kind === 'graph';
   const activeRightTabChatId =
-    activeTab && activeTab.kind !== 'graph' ? activeTab.chatId : null;
+    activeTab && (activeTab.kind === 'side_chat' || activeTab.kind === 'subagent')
+      ? activeTab.chatId
+      : null;
   const activeRightTabKind =
-    activeTab && activeTab.kind !== 'graph' ? activeTab.kind : null;
+    activeTab && (activeTab.kind === 'side_chat' || activeTab.kind === 'subagent')
+      ? activeTab.kind
+      : null;
   const activeRightChatMessagesUndefined = Boolean(
     activeRightTabChatId && s.messagesByChat[activeRightTabChatId] === undefined,
   );
@@ -922,6 +942,7 @@ function selectRightPanelState(s: HarnessState): RightPanelSelection {
     sideChats,
     subagents,
     agentMessages,
+    tasks,
     tabs,
     activeTabId,
     activeRightTabChatId,
@@ -962,6 +983,7 @@ interface ConnectedRightPanelProps {
     sendSegments?: ComposerSegment[],
     sendImages?: ComposerImage[],
   ) => Promise<boolean>;
+  onCreateTask: (content: string) => Promise<boolean>;
   onAskBtw: (text: string) => void;
   onFocusMainChat: () => void;
   onCopy: (text: string) => void;
@@ -972,6 +994,7 @@ interface ConnectedRightPanelProps {
 const ConnectedRightPanel = memo(function ConnectedRightPanel({
   isRemote,
   onCreateSideChat,
+  onCreateTask,
   onAskBtw,
   onFocusMainChat,
   onCopy,
@@ -984,6 +1007,7 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
     sideChats,
     subagents,
     agentMessages,
+    tasks,
     tabs,
     activeTabId,
     activeRightTabChatId,
@@ -1042,6 +1066,7 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
       sideChats={sideChats}
       subagents={subagents}
       agentMessages={agentMessages}
+      tasks={tasks}
       tabs={tabs}
       activeTabId={activeTabId}
       focusSeq={focusSeq}
@@ -1063,7 +1088,12 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
       onCreateSideChat={onCreateSideChat}
       onOpenSideChat={handleOpenSideChatTab}
       onOpenSubagentGraph={handleOpenSubagentsGraph}
+      onOpenTasks={handleOpenTasksTab}
       onOpenSubagent={handleOpenSubagentTab}
+      onCreateTask={onCreateTask}
+      onUpdateTask={handleUpdateTaskAction}
+      onDeleteTask={handleDeleteTaskAction}
+      onClearCompletedTasks={handleClearCompletedTasksAction}
       onAskBtw={onAskBtw}
       onFocusMainChat={onFocusMainChat}
       onDraftChange={handleSideDraftChangeAction}
@@ -1078,7 +1108,6 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
       onCopy={onCopy}
       onPreviewImages={onPreviewImages}
       onOpenSettings={onOpenSettings}
-      onError={handleSetErrorAction}
       isRemote={isRemote}
     />
   );
@@ -1102,12 +1131,15 @@ interface AppShellSelection {
   providers: Provider[];
   subagentsCount: number;
   runningSubagentsCount: number;
+  tasksCount: number;
+  completedTasksCount: number;
 }
 
 function selectAppShellState(s: HarnessState): AppShellSelection {
   const id = s.activeChatId;
   const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
   const activeSubagents = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
+  const activeTasks = id ? (s.tasksByChat[id] ?? EMPTY_TASKS) : EMPTY_TASKS;
 
   let runningSubagentsCount = 0;
   if (!s.rightPanelOpen && activeSubagents.length > 0) {
@@ -1115,6 +1147,15 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
       const sub = activeSubagents[i];
       if (Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating') {
         runningSubagentsCount += 1;
+      }
+    }
+  }
+
+  let completedTasksCount = 0;
+  if (!s.rightPanelOpen && activeTasks.length > 0) {
+    for (let i = 0; i < activeTasks.length; i++) {
+      if (activeTasks[i].completed) {
+        completedTasksCount += 1;
       }
     }
   }
@@ -1129,10 +1170,12 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
     activeChatReasoning: activeChat ? activeChat.reasoning : 'off',
     rightPanelOpen: s.rightPanelOpen,
     settingsOpen: s.settingsOpen,
-    error: s.error,
+    error: (id ? s.errorsByChat?.[id] : null) ?? s.error,
     providers: s.providers,
     subagentsCount: activeSubagents.length,
     runningSubagentsCount,
+    tasksCount: activeTasks.length,
+    completedTasksCount,
   };
 }
 
@@ -1151,14 +1194,22 @@ export function App() {
     providers,
     subagentsCount,
     runningSubagentsCount,
+    tasksCount,
+    completedTasksCount,
   } = useStoreSelector(selectAppShellState, shallowEqual);
 
   const [remoteSession, setRemoteSession] = useState<RemoteSessionInfo | null>(null);
   const [remoteSessionError, setRemoteSessionError] = useState<string | null>(null);
   const [showRemoteProjectModal, setShowRemoteProjectModal] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 768 : false,
-  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    if (window.innerWidth <= 768) return true;
+    try {
+      return window.localStorage.getItem('harness2000.sidebarCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
@@ -1337,24 +1388,64 @@ export function App() {
     [],
   );
 
+  const handleCreateTask = useCallback(async (content: string) => {
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    const {
+      activeChatId: cid,
+      activeProjectId: pid,
+      selectedProviderId: provId,
+      selectedModel: model,
+      selectedReasoning: reasoning,
+    } = latestShellRef.current;
+
+    let targetChatId = cid;
+    if (!targetChatId) {
+      const created = await harnessActions.createNewChat({
+        provider_id: provId,
+        model,
+        reasoning,
+        project_id: pid,
+      });
+      if (!created) return false;
+      targetChatId = created.id;
+    }
+
+    const createdTask = await harnessActions.createTaskInChat(targetChatId, trimmed);
+    return createdTask !== null;
+  }, []);
+
   const handleAddFiles = useCallback((files: File[], totalDroppedCount?: number) => {
+    const { activeChatId: cid, draftKey: targetDraftKey } = latestShellRef.current;
     if (files.length === 0) {
       if ((totalDroppedCount ?? 0) > 0) {
-        harnessActions.setError(UNSUPPORTED_ATTACHMENT_ERROR);
+        if (cid) {
+          harnessActions.setChatError(cid, UNSUPPORTED_ATTACHMENT_ERROR);
+        } else {
+          harnessActions.setError(UNSUPPORTED_ATTACHMENT_ERROR);
+        }
       }
       return;
     }
 
-    const targetDraftKey = latestShellRef.current.draftKey;
     void readAttachmentFilesToComposerImages(files)
       .then((converted) => {
         harnessActions.addComposerImages(targetDraftKey, converted);
       })
       .catch((err: unknown) => {
-        harnessActions.setError(
-          err instanceof Error ? err.message : 'Failed to read attached file',
-        );
+        const msg = err instanceof Error ? err.message : 'Failed to read attached file';
+        if (cid) {
+          harnessActions.setChatError(cid, msg);
+        } else {
+          harnessActions.setError(msg);
+        }
       });
+  }, []);
+
+  const handleDismissErrorAction = useCallback(() => {
+    const cid = latestShellRef.current.activeChatId;
+    harnessActions.clearChatError(cid);
+    harnessActions.clearError();
   }, []);
 
   useEffect(() => {
@@ -1436,11 +1527,28 @@ export function App() {
   }, []);
 
   const handleToggleSidebar = useCallback(() => {
-    setSidebarCollapsed((c) => !c);
+    setSidebarCollapsed((c) => {
+      const next = !c;
+      if (typeof window !== 'undefined' && window.innerWidth > 768) {
+        try {
+          window.localStorage.setItem('harness2000.sidebarCollapsed', next ? '1' : '0');
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      return next;
+    });
   }, []);
 
   const handleShowSidebar = useCallback(() => {
     setSidebarCollapsed(false);
+    if (typeof window !== 'undefined' && window.innerWidth > 768) {
+      try {
+        window.localStorage.setItem('harness2000.sidebarCollapsed', '0');
+      } catch {
+        // Ignore storage errors
+      }
+    }
   }, []);
 
   const handleSelectChat = useCallback(
@@ -1635,6 +1743,19 @@ export function App() {
 
         {!rightPanelOpen && (
           <div className="floating-right-controls">
+            {tasksCount > 0 && (
+              <button
+                type="button"
+                className="floating-subagents-pill"
+                onClick={handleOpenTasksTab}
+                title="Open Tasks"
+              >
+                <ListChecks size={13} aria-hidden="true" />
+                <span className="tabular-nums">
+                  {`${completedTasksCount}/${tasksCount}`}
+                </span>
+              </button>
+            )}
             {subagentsCount > 0 && (
               <button
                 type="button"
@@ -1708,6 +1829,7 @@ export function App() {
       <ConnectedRightPanel
         isRemote={isRemote}
         onCreateSideChat={handleCreateSideChat}
+        onCreateTask={handleCreateTask}
         onAskBtw={handleAskBtwSelection}
         onFocusMainChat={handleFocusMainChat}
         onCopy={handleCopy}

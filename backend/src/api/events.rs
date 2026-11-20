@@ -481,7 +481,20 @@ fn filter_unwatched_turn_data(
                 "unwatched": true,
             }),
         )),
-        "stage" | "context_usage" | "title_updated" | "compacted" | "error" => Some((event, data)),
+        "error" => {
+            let message = data.get("message");
+            let timings = data.get("timings");
+            Some((
+                event,
+                json!({
+                    "message": message,
+                    "saved_message": null,
+                    "unwatched": true,
+                    "timings": timings,
+                }),
+            ))
+        }
+        "stage" | "context_usage" | "title_updated" | "compacted" => Some((event, data)),
         _ => Some((event, data)),
     }
 }
@@ -534,6 +547,10 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
             }),
         ),
         GlobalEvent::AgentMessageSent(edge) => build_sse_event("agent_message_sent", &edge),
+        GlobalEvent::ChatTasksUpdated { chat_id, tasks } => build_sse_event(
+            "chat_tasks_updated",
+            &json!({ "chat_id": chat_id, "tasks": tasks }),
+        ),
         GlobalEvent::TurnEvent {
             chat_id,
             run_id,
@@ -751,6 +768,31 @@ mod tests {
             assert_eq!(data["unwatched"], true);
             assert_eq!(data["timings"]["total_ms"], 500);
             assert_eq!(data["stopped"], true);
+        } else {
+            panic!("unexpected variant");
+        }
+
+        // Unwatched error strips heavy saved_message and marks unwatched: true.
+        let err_ev = filter_selective_event(
+            GlobalEvent::TurnEvent {
+                chat_id: "other-chat".to_string(),
+                run_id: "r2".to_string(),
+                seq: 10,
+                event: "error".to_string(),
+                data: json!({
+                    "message": "Upstream error",
+                    "saved_message": { "id": "m2", "content": "huge partial" },
+                    "timings": { "total_ms": 250 }
+                }),
+            },
+            &watched,
+        )
+        .expect("error should pass with stripped saved_message");
+        if let GlobalEvent::TurnEvent { data, .. } = err_ev {
+            assert_eq!(data["message"], "Upstream error");
+            assert!(data["saved_message"].is_null());
+            assert_eq!(data["unwatched"], true);
+            assert_eq!(data["timings"]["total_ms"], 250);
         } else {
             panic!("unexpected variant");
         }

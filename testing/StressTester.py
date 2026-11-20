@@ -404,6 +404,10 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_simple_text("PARENT_SAW_SUBAGENT_FAILURE_OK")
             elif "[CASE:AUTO_COMPACT_312K]" in last_user:
                 self._stream_auto_compact_312k()
+            elif last_user.startswith("[Task Verification]\n"):
+                self._stream_task_verification_wakeup(last_user, tool_msgs)
+            elif "[CASE:TASK_AUTO_VERIFY_LOOP]" in last_user:
+                self._stream_task_auto_verify_initial(tool_msgs)
             elif "[Scheduled Wakeup]" in last_user and "Bump FunPay lots" in last_user:
                 self._stream_simple_text("WOKE_BY_TIMER_OK")
             elif "[CASE:SCHEDULE_WAKEUP_FIRE]" in last_user:
@@ -1144,6 +1148,74 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         time.sleep(0.015)
         self._write_flush(_sse_chunk_bytes({"content": f"DONE_{tag}"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_task_auto_verify_initial(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_task_add_3",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "add", "content": "[TASK_VERIFY_MULTI_3]"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "INITIAL_WORK_DONE"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_task_verification_wakeup(self, last_user: str, tool_msgs: list[dict]) -> None:
+        if "[TASK_SLOW_WAKEUP_STOP]" in last_user:
+            for idx in range(30):
+                self._write_flush(_sse_chunk_bytes({"content": f"VERIFY_SLOW_{idx} "}))
+                time.sleep(0.08)
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[TASK_VERIFY_MULTI_1]" in last_user:
+            if len(tool_msgs) == 0:
+                short_id = ""
+                for line in last_user.splitlines():
+                    s = line.strip()
+                    if s.startswith("- [") and "[TASK_VERIFY_MULTI_1]" in s:
+                        short_id = s.split("[", 1)[1].split("]", 1)[0]
+                        break
+                time.sleep(0.02)
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_task_complete_1",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "complete", "task_id": short_id}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"content": "PARTIAL_VERIFY_1_DONE"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_task_complete_all",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "complete_all"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "ALL_TASKS_VERIFIED_DONE"}))
         self._write_flush(b"data: [DONE]\n\n")
 
 
@@ -5188,6 +5260,259 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     f"st={st_e2} uris={len(e2_seen_uris)}",
                 )
 
+                # Byte-budget pruning (24 MiB base64 cap): 3 heavy WAVs (~34.7 MiB b64 total, <= 10 files)
+                # must evict the oldest WAV to a path reference while keeping the newest 2 inline.
+                def _make_wav_of_size(total_bytes: int, marker: bytes) -> bytes:
+                    data_len = max(len(marker), total_bytes - 44)
+                    header = (
+                        b"RIFF"
+                        + struct.pack("<I", data_len + 36)
+                        + b"WAVEfmt "
+                        + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
+                        + b"data"
+                        + struct.pack("<I", data_len)
+                    )
+                    return header + marker + (b"\x00" * (data_len - len(marker)))
+
+                heavy1_bytes = _make_wav_of_size(10 * 1024 * 1024, b"HEAVY_WAV_ONE_01")
+                heavy2_bytes = _make_wav_of_size(8 * 1024 * 1024, b"HEAVY_WAV_TWO_02")
+                heavy3_bytes = _make_wav_of_size(8 * 1024 * 1024, b"HEAVY_WAV_THR_03")
+                heavy1_path = os.path.join(sec_e_dir, "heavy_1.wav")
+                heavy2_path = os.path.join(sec_e_dir, "heavy_2.wav")
+                heavy3_path = os.path.join(sec_e_dir, "heavy_3.wav")
+                for p_h, b_h in (
+                    (heavy1_path, heavy1_bytes),
+                    (heavy2_path, heavy2_bytes),
+                    (heavy3_path, heavy3_bytes),
+                ):
+                    with open(p_h, "wb") as f:
+                        f.write(b_h)
+
+                heavy1_prefix = "data:audio/wav;base64," + base64.b64encode(heavy1_bytes[:63]).decode("ascii")
+                heavy2_prefix = "data:audio/wav;base64," + base64.b64encode(heavy2_bytes[:63]).decode("ascii")
+                heavy3_prefix = "data:audio/wav;base64," + base64.b64encode(heavy3_bytes[:63]).decode("ascii")
+
+                _, chat_eb = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_eb_id = chat_eb["id"]
+                eb_spec = {
+                    "steps": [
+                        [
+                            {"name": "View_Media", "args": {"path": heavy1_path}},
+                            {"name": "View_Media", "args": {"path": heavy2_path}},
+                            {"name": "View_Media", "args": {"path": heavy3_path}},
+                        ]
+                    ],
+                    "reply": "Reviewed all three heavy WAV files.",
+                }
+                req_idx_eb1 = len(mock_state.snapshot_chats())
+                st_eb1, events_eb1, err_eb1 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_eb_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(eb_spec)}"},
+                )
+                eb1_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_eb1:]
+                    if r["body"].get("stream") is True
+                ]
+                eb1_final_msgs = eb1_reqs[-1]["body"].get("messages", []) if eb1_reqs else []
+
+                def _inspect_inline_media(msgs: list[dict]) -> tuple[list[str], str]:
+                    urls: list[str] = []
+                    texts: list[str] = []
+                    for m in msgs:
+                        c = m.get("content")
+                        if isinstance(c, str):
+                            texts.append(c)
+                        elif isinstance(c, list):
+                            for p in c:
+                                if not isinstance(p, dict):
+                                    continue
+                                if p.get("type") == "image_url":
+                                    u = p.get("image_url", {}).get("url")
+                                    if isinstance(u, str):
+                                        urls.append(u)
+                                elif p.get("type") == "text" and isinstance(p.get("text"), str):
+                                    texts.append(p["text"])
+                    return urls, "\n".join(texts)
+
+                max_media_b64_bytes = 24 * 1024 * 1024
+                eb1_urls, eb1_text = _inspect_inline_media(eb1_final_msgs)
+                eb1_total_bytes = sum(len(u) for u in eb1_urls)
+                eb1_kept_2_3 = (
+                    len(eb1_urls) == 2
+                    and any(u.startswith(heavy2_prefix) for u in eb1_urls)
+                    and any(u.startswith(heavy3_prefix) for u in eb1_urls)
+                    and not any(u.startswith(heavy1_prefix) for u in eb1_urls)
+                )
+                eb1_has_old_link = (
+                    "Older image/media omitted" in eb1_text and "heavy_1.wav" in eb1_text
+                )
+                logger.check(
+                    "View_Media mid-turn byte budget (24 MiB base64) evicts oldest heavy WAV to path link",
+                    st_eb1 == 200
+                    and err_eb1 is None
+                    and any(n == "done" for n, _ in events_eb1)
+                    and eb1_total_bytes <= max_media_b64_bytes
+                    and eb1_kept_2_3
+                    and eb1_has_old_link,
+                    f"st={st_eb1} urls={len(eb1_urls)} total_b64={eb1_total_bytes} kept_2_3={eb1_kept_2_3} link={eb1_has_old_link}",
+                )
+
+                # Turn 2 follow-up verifies lazy history loader enforces the same 24 MiB base64 cap
+                req_idx_eb2 = len(mock_state.snapshot_chats())
+                st_eb2, events_eb2, err_eb2 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_eb_id}/send",
+                    {"content": "Continue after three heavy WAV files"},
+                )
+                eb2_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_eb2:]
+                    if r["body"].get("stream") is True
+                ]
+                eb2_msgs = eb2_reqs[0]["body"].get("messages", []) if eb2_reqs else []
+                eb2_urls, eb2_text = _inspect_inline_media(eb2_msgs)
+                eb2_total_bytes = sum(len(u) for u in eb2_urls)
+                eb2_kept_2_3 = (
+                    len(eb2_urls) == 2
+                    and any(u.startswith(heavy2_prefix) for u in eb2_urls)
+                    and any(u.startswith(heavy3_prefix) for u in eb2_urls)
+                    and not any(u.startswith(heavy1_prefix) for u in eb2_urls)
+                )
+                eb2_has_old_link = (
+                    "Older image/media omitted" in eb2_text and "heavy_1.wav" in eb2_text
+                )
+                logger.check(
+                    "View_Media Turn 2 lazy loader enforces 24 MiB base64 budget and keeps oldest WAV path link",
+                    st_eb2 == 200
+                    and err_eb2 is None
+                    and any(n == "done" for n, _ in events_eb2)
+                    and eb2_total_bytes <= max_media_b64_bytes
+                    and eb2_kept_2_3
+                    and eb2_has_old_link,
+                    f"st={st_eb2} urls={len(eb2_urls)} total_b64={eb2_total_bytes} kept_2_3={eb2_kept_2_3} link={eb2_has_old_link}",
+                )
+                http_json(base_url, "DELETE", f"/api/chats/{chat_eb_id}")
+
+                # Strict single-file oversized guard:
+                # (1) View_Media must reject a 20 MiB raw file (> 18 MiB / 24 MiB base64) with compress/frames hint.
+                oversized_bytes = _make_wav_of_size(20 * 1024 * 1024, b"OVERSIZED_20M_WAV")
+                oversized_path = os.path.join(sec_e_dir, "oversized_20m.wav")
+                with open(oversized_path, "wb") as f:
+                    f.write(oversized_bytes)
+
+                _, chat_ov = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                )
+                chat_ov_id = chat_ov["id"]
+                ov_spec = {
+                    "steps": [[{"name": "View_Media", "args": {"path": oversized_path}}]],
+                    "reply": "Will compress or extract frames under 18 MiB.",
+                }
+                req_idx_ov1 = len(mock_state.snapshot_chats())
+                st_ov1, events_ov1, err_ov1 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_ov_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(ov_spec)}"},
+                )
+                ov1_res = next(
+                    (
+                        p
+                        for n, p in events_ov1
+                        if n == "tool_call_result"
+                        and isinstance(p, dict)
+                        and p.get("id") == "call_rw_0_0"
+                    ),
+                    {},
+                )
+                ov1_out = str(ov1_res.get("result") or "")
+                ov1_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_ov1:]
+                    if r["body"].get("stream") is True
+                ]
+                ov1_final_msgs = ov1_reqs[-1]["body"].get("messages", []) if ov1_reqs else []
+                ov1_urls, _ = _inspect_inline_media(ov1_final_msgs)
+                logger.check(
+                    "View_Media rejects single >18 MiB raw file with compress/frames hint and attaches nothing",
+                    st_ov1 == 200
+                    and err_ov1 is None
+                    and ov1_res.get("is_error") is True
+                    and ov1_res.get("image") is None
+                    and "18 MiB" in ov1_out
+                    and ("compress" in ov1_out.lower() or "frame" in ov1_out.lower())
+                    and len(ov1_urls) == 0,
+                    f"st={st_ov1} is_err={ov1_res.get('is_error')} has_img={ov1_res.get('image') is not None} urls={len(ov1_urls)} out={ov1_out[:120]!r}",
+                )
+
+                # (2) Even if an oversized (>24 MiB base64) attachment already exists in chat history
+                # (e.g. legacy View_Media or user upload), strict 24 MiB cap must omit it (no single-file floor bypass).
+                oversized_b64 = base64.b64encode(oversized_bytes).decode("ascii")
+                req_idx_ov2 = len(mock_state.snapshot_chats())
+                st_ov2, events_ov2, err_ov2 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_ov_id}/send",
+                    {
+                        "content": "Check this oversized attachment",
+                        "images": [
+                            {
+                                "filename": "legacy_oversized.wav",
+                                "mime_type": "audio/wav",
+                                "data_base64": oversized_b64,
+                            }
+                        ],
+                    },
+                )
+                ov2_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_ov2:]
+                    if r["body"].get("stream") is True
+                ]
+                ov2_msgs = ov2_reqs[0]["body"].get("messages", []) if ov2_reqs else []
+                ov2_urls, ov2_text = _inspect_inline_media(ov2_msgs)
+                ov2_total_bytes = sum(len(u) for u in ov2_urls)
+
+                req_idx_ov3 = len(mock_state.snapshot_chats())
+                st_ov3, events_ov3, err_ov3 = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_ov_id}/send",
+                    {"content": "Follow-up after legacy oversized attachment"},
+                )
+                ov3_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_ov3:]
+                    if r["body"].get("stream") is True
+                ]
+                ov3_msgs = ov3_reqs[0]["body"].get("messages", []) if ov3_reqs else []
+                ov3_urls, ov3_text = _inspect_inline_media(ov3_msgs)
+                ov3_total_bytes = sum(len(u) for u in ov3_urls)
+                logger.check(
+                    "Strict 24 MiB base64 cap omits single oversized attachment on Turn 1 and Turn 2 with path hint",
+                    st_ov2 == 200
+                    and err_ov2 is None
+                    and any(n == "done" for n, _ in events_ov2)
+                    and len(ov2_urls) == 0
+                    and ov2_total_bytes <= max_media_b64_bytes
+                    and "exceeds" in ov2_text.lower()
+                    and st_ov3 == 200
+                    and err_ov3 is None
+                    and any(n == "done" for n, _ in events_ov3)
+                    and len(ov3_urls) == 0
+                    and ov3_total_bytes <= max_media_b64_bytes
+                    and "exceeds" in ov3_text.lower(),
+                    f"t1_urls={len(ov2_urls)} t1_b64={ov2_total_bytes} t2_urls={len(ov3_urls)} t2_b64={ov3_total_bytes}",
+                )
+                http_json(base_url, "DELETE", f"/api/chats/{chat_ov_id}")
+
             # =====================================================================
             # Section F: Ask_Choice Interactive Lifecycle
             # =====================================================================
@@ -7579,6 +7904,232 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"sw_code={sw_opt_code} full_found={full_amsg is not None} cmp_bytes={len(cmp_text.encode('utf-8')) if cmp_amsg else -1} valid_utf8={cmp_valid_utf8}",
             )
 
+            # 10f. Chat Tasks CRUD, SSE Sync, Manage_Tasks, Auto-Verification Wakeup & Manual Stop Suppression
+            logger.info("\n=== Chat Tasks, Auto-Verification Wakeup & Manual Stop Suppression ===")
+            task_sse_sub = GlobalEventsSubscriber(base_url)
+            try:
+                task_sse_sub.start(timeout=5.0)
+                task_sse_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+
+                _, tcrud_chat = http_json(base_url, "POST", "/api/chats", {})
+                tcrud_id = tcrud_chat["id"]
+                t1_code, t1_obj = http_json(
+                    base_url, "POST", f"/api/chats/{tcrud_id}/tasks", {"content": "Write migration"}
+                )
+                t2_code, t2_obj = http_json(
+                    base_url, "POST", f"/api/chats/{tcrud_id}/tasks", {"content": "Run full suite"}
+                )
+                t_list_code, t_list = http_json(base_url, "GET", f"/api/chats/{tcrud_id}/tasks")
+                t1_patch_code, t1_patched = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{tcrud_id}/tasks/{t1_obj['id']}",
+                    {"content": "Write SQLite migration", "completed": True},
+                )
+                t_clear_code, t_cleared = http_json(
+                    base_url, "POST", f"/api/chats/{tcrud_id}/tasks/clear-completed", {}
+                )
+                _, t_after_clear = http_json(base_url, "GET", f"/api/chats/{tcrud_id}/tasks")
+                t2_del_code, t2_del = http_json(
+                    base_url, "DELETE", f"/api/chats/{tcrud_id}/tasks/{t2_obj['id']}"
+                )
+                _, t_after_del = http_json(base_url, "GET", f"/api/chats/{tcrud_id}/tasks")
+                sse_task_ev = task_sse_sub.wait_for(
+                    lambda n, p: n == "chat_tasks_updated"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == tcrud_id
+                    and p.get("tasks") == [],
+                    timeout=3.0,
+                )
+                logger.check(
+                    "chat_tasks_rest_crud_and_sse: POST/GET/PATCH/clear-completed/DELETE and chat_tasks_updated SSE work cleanly",
+                    t1_code == 201
+                    and t2_code == 201
+                    and t_list_code == 200
+                    and len(t_list) == 2
+                    and t1_patch_code == 200
+                    and t1_patched.get("completed") is True
+                    and t1_patched.get("content") == "Write SQLite migration"
+                    and t_clear_code == 200
+                    and t_cleared.get("removed") == 1
+                    and len(t_after_clear) == 1
+                    and t_after_clear[0]["id"] == t2_obj["id"]
+                    and t2_del_code == 200
+                    and t2_del.get("deleted") is True
+                    and t_after_del == []
+                    and sse_task_ev is not None,
+                    f"codes=({t1_code},{t2_code},{t_list_code},{t1_patch_code},{t_clear_code},{t2_del_code}) sse={sse_task_ev is not None}",
+                )
+            finally:
+                task_sse_sub.stop()
+
+            # Multi-turn auto-wakeup verification loop until all tasks are marked completed
+            _, tloop_chat = http_json(base_url, "POST", "/api/chats", {})
+            tloop_id = tloop_chat["id"]
+            http_json(base_url, "POST", f"/api/chats/{tloop_id}/tasks", {"content": "[TASK_VERIFY_MULTI_1]"})
+            http_json(base_url, "POST", f"/api/chats/{tloop_id}/tasks", {"content": "[TASK_VERIFY_MULTI_2]"})
+            tl_code, _, tl_err = http_sse(
+                base_url,
+                f"/api/chats/{tloop_id}/send",
+                {"content": "[CASE:TASK_AUTO_VERIFY_LOOP] Implement and verify tasks"},
+                timeout=20.0,
+            )
+            tloop_done = False
+            tloop_deadline = time.perf_counter() + 8.0
+            tloop_msgs = []
+            while time.perf_counter() < tloop_deadline:
+                _, tl_det = http_json(base_url, "GET", f"/api/chats/{tloop_id}")
+                tl_status = str(tl_det.get("chat", {}).get("status", "")) if isinstance(tl_det, dict) else ""
+                tloop_msgs = tl_det.get("messages", []) if isinstance(tl_det, dict) else []
+                if tl_status == "idle" and any(
+                    m.get("role") == "assistant" and "ALL_TASKS_VERIFIED_DONE" in str(m.get("content", ""))
+                    for m in tloop_msgs
+                ):
+                    tloop_done = True
+                    break
+                time.sleep(0.12)
+            time.sleep(0.35)
+            _, tloop_tasks = http_json(base_url, "GET", f"/api/chats/{tloop_id}/tasks")
+            _, tloop_det_final = http_json(base_url, "GET", f"/api/chats/{tloop_id}")
+            tloop_msgs_final = tloop_det_final.get("messages", []) if isinstance(tloop_det_final, dict) else []
+            tloop_saw_partial = any(
+                m.get("role") == "assistant" and "PARTIAL_VERIFY_1_DONE" in str(m.get("content", ""))
+                for m in tloop_msgs_final
+            )
+            logger.check(
+                "task_verification_wakes_agent_until_all_tasks_completed: Manage_Tasks + repeated TaskVerification wakeups run until 3/3 completed then stay idle",
+                tl_code == 200
+                and tl_err is None
+                and tloop_done
+                and tloop_saw_partial
+                and isinstance(tloop_tasks, list)
+                and len(tloop_tasks) == 3
+                and all(t.get("completed") is True for t in tloop_tasks)
+                and len(tloop_msgs_final) == len(tloop_msgs),
+                f"done={tloop_done} partial={tloop_saw_partial} tasks={[(t.get('content'), t.get('completed')) for t in (tloop_tasks or [])]} msgs={len(tloop_msgs_final)}",
+            )
+
+            # Strict user rule: Manual Stop NEVER triggers TaskVerification wakeup (neither mid-turn nor mid-wakeup)
+            _, tstop_chat = http_json(base_url, "POST", "/api/chats", {})
+            tstop_id = tstop_chat["id"]
+            http_json(
+                base_url, "POST", f"/api/chats/{tstop_id}/tasks", {"content": "Must NOT wake after manual Stop"}
+            )
+            tstop_holder: dict = {}
+
+            def _run_slow_turn_for_stop() -> None:
+                c, evs, err = http_sse(
+                    base_url,
+                    f"/api/chats/{tstop_id}/send",
+                    {"content": "[CASE:SLOW_STOP] Work slowly while task is open"},
+                    timeout=15.0,
+                )
+                tstop_holder["code"] = c
+                tstop_holder["events"] = evs
+                tstop_holder["err"] = err
+
+            tstop_thread = threading.Thread(target=_run_slow_turn_for_stop, daemon=True)
+            tstop_thread.start()
+            tstop_wait_deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < tstop_wait_deadline:
+                _, ts_det = http_json(base_url, "GET", f"/api/chats/{tstop_id}")
+                if isinstance(ts_det, dict) and ts_det.get("chat", {}).get("status") == "generating":
+                    break
+                time.sleep(0.05)
+            time.sleep(0.12)
+            ts_stop_code, _ = http_json(base_url, "POST", f"/api/chats/{tstop_id}/stop", {})
+            tstop_thread.join(timeout=6.0)
+            time.sleep(0.65)
+            _, ts_after = http_json(base_url, "GET", f"/api/chats/{tstop_id}")
+            _, ts_tasks_after = http_json(base_url, "GET", f"/api/chats/{tstop_id}/tasks")
+            ts_msgs_after = ts_after.get("messages", []) if isinstance(ts_after, dict) else []
+            ts_woke_unexpectedly = any(
+                "[Task Verification]" in json.dumps(m, ensure_ascii=False) for m in ts_msgs_after
+            )
+
+            # Also verify manual Stop during an already-running TaskVerification wakeup turn suppresses re-waking,
+            # and sending a new user message later clears manually_stopped and resumes verification cleanly.
+            _, twstop_chat = http_json(base_url, "POST", "/api/chats", {})
+            twstop_id = twstop_chat["id"]
+            _, tw_task_obj = http_json(
+                base_url, "POST", f"/api/chats/{twstop_id}/tasks", {"content": "[TASK_SLOW_WAKEUP_STOP]"}
+            )
+            http_sse(
+                base_url,
+                f"/api/chats/{twstop_id}/send",
+                {"content": "Quick turn before slow wakeup"},
+                timeout=15.0,
+            )
+            # Wait for the TaskVerification wakeup turn to enter generating
+            tw_entered_gen = False
+            tw_gen_deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < tw_gen_deadline:
+                _, tw_det = http_json(base_url, "GET", f"/api/chats/{twstop_id}")
+                if isinstance(tw_det, dict) and tw_det.get("chat", {}).get("status") == "generating":
+                    tw_entered_gen = True
+                    break
+                time.sleep(0.05)
+            time.sleep(0.12)
+            tw_stop_code, _ = http_json(base_url, "POST", f"/api/chats/{twstop_id}/stop", {})
+            time.sleep(0.65)
+            _, tw_after_stop = http_json(base_url, "GET", f"/api/chats/{twstop_id}")
+            tw_status_after_stop = (
+                str(tw_after_stop.get("chat", {}).get("status", "")) if isinstance(tw_after_stop, dict) else ""
+            )
+            tw_msg_count_after_stop = len(tw_after_stop.get("messages", [])) if isinstance(tw_after_stop, dict) else -1
+            time.sleep(0.45)
+            _, tw_after_stop_2 = http_json(base_url, "GET", f"/api/chats/{twstop_id}")
+            tw_msg_count_after_stop_2 = (
+                len(tw_after_stop_2.get("messages", [])) if isinstance(tw_after_stop_2, dict) else -2
+            )
+
+            # Rename task to remove slow marker, send a fresh user message -> verification resumes & completes!
+            http_json(
+                base_url,
+                "PATCH",
+                f"/api/chats/{twstop_id}/tasks/{tw_task_obj['id']}",
+                {"content": "Resume verification after fresh user turn"},
+            )
+            http_sse(
+                base_url,
+                f"/api/chats/{twstop_id}/send",
+                {"content": "Continue work now"},
+                timeout=15.0,
+            )
+            tw_resumed_ok = False
+            tw_res_deadline = time.perf_counter() + 6.0
+            while time.perf_counter() < tw_res_deadline:
+                _, tw_res_tasks = http_json(base_url, "GET", f"/api/chats/{twstop_id}/tasks")
+                _, tw_res_det = http_json(base_url, "GET", f"/api/chats/{twstop_id}")
+                if (
+                    isinstance(tw_res_tasks, list)
+                    and len(tw_res_tasks) == 1
+                    and tw_res_tasks[0].get("completed") is True
+                    and isinstance(tw_res_det, dict)
+                    and tw_res_det.get("chat", {}).get("status") == "idle"
+                ):
+                    tw_resumed_ok = True
+                    break
+                time.sleep(0.12)
+
+            logger.check(
+                "manual_stop_never_triggers_task_wakeup_and_resumes_on_next_user_message",
+                ts_stop_code == 200
+                and ts_after.get("chat", {}).get("status") == "idle"
+                and isinstance(ts_tasks_after, list)
+                and ts_tasks_after[0].get("completed") is False
+                and not ts_woke_unexpectedly
+                and tw_entered_gen
+                and tw_stop_code == 200
+                and tw_status_after_stop == "idle"
+                and tw_msg_count_after_stop == tw_msg_count_after_stop_2
+                and tw_resumed_ok,
+                f"ts_stop={ts_stop_code} ts_woke={ts_woke_unexpectedly} tw_entered={tw_entered_gen} tw_status={tw_status_after_stop} counts=({tw_msg_count_after_stop},{tw_msg_count_after_stop_2}) resumed={tw_resumed_ok}",
+            )
+
             # Delete provider leaves chat intact with null provider_id
             p_del_code, _ = http_json(base_url, "DELETE", f"/api/providers/{provider_id}")
             _, chats_after_pdel = http_json(base_url, "GET", "/api/chats")
@@ -7669,6 +8220,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "      listTerminals: async () => [],"
         "      getChat: async () => ({ chat: { id: 'c1', title: 'Test', status: 'idle' }, messages: [] }),"
         "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
+        "      listChatTasks: async () => [{ id: 'tsk1', chat_id: 'c1', content: 'Verify HMR', completed: false, position: 0, created_at: '', updated_at: '' }],"
         "      updateEventsWatch: async () => ({ live_turns: [] }),"
         "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: (_handlers, signal) => { signals.push(signal); return new Promise(() => {}); },"
@@ -7688,6 +8240,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  afterProjects: snapAfter.projects.length,"
         "  afterProviders: snapAfter.providers.length,"
         "  afterChats: snapAfter.chats.length,"
+        "  afterTasks: snapAfter.tasksByChat?.c1?.length ?? 0,"
         "  oldSseAborted: signals[0]?.aborted === true,"
         "  newSseAlive: signals[1]?.aborted === false,"
         "}));"
@@ -7711,6 +8264,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         and parsed.get("afterProjects") == 1
         and parsed.get("afterProviders") == 1
         and parsed.get("afterChats") == 1
+        and parsed.get("afterTasks") == 1
         and parsed.get("oldSseAborted") is True
         and parsed.get("newSseAlive") is True
     )
@@ -8054,7 +8608,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "const afterIdleFail = ctx.__lastUseStore();"
         "const idleDraftRestored = afterIdleFail.composerDraftByChat['c1']?.[0]?.text === 'idle failed prompt';"
         "const idleImgRestored = afterIdleFail.composerImagesByChat['c1']?.[0]?.id === 'img-1';"
-        "const idleErrorShown = String(afterIdleFail.error || '').includes('pool timed out');"
+        "const idleErrorShown = String(afterIdleFail.errorsByChat['c1'] || '').includes('pool timed out') && afterIdleFail.error === null;"
         "const idleStreamCleared = !afterIdleFail.liveStreamsByChat['c1'];"
         "ctx.__lastActions.setComposerDraft('c1', []);"
         "ctx.__lastActions.removeComposerImage('c1', 'img-1');"
@@ -8069,7 +8623,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "const steerCleared = (afterSteerFail.queuedSteersByChat['c1']?.length ?? 0) === 0;"
         "const steerDraftRestored = afterSteerFail.composerDraftByChat['c1']?.[0]?.text === 'steer failed prompt';"
         "const steerImgRestored = afterSteerFail.composerImagesByChat['c1']?.[0]?.id === 'img-2';"
-        "const steerErrorShown = String(afterSteerFail.error || '').includes('pool timed out');"
+        "const steerErrorShown = String(afterSteerFail.errorsByChat['c1'] || '').includes('pool timed out') && afterSteerFail.error === null;"
         "const activeStreamKept = Boolean(afterSteerFail.liveStreamsByChat['c1']);"
         "releaseActiveStream?.();"
         "await activeRunPromise;"
@@ -8081,10 +8635,16 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "ctx.__lastActions.restoreComposerDraftIfEmpty('c1', [{ type: 'text', text: '/btw preserved' }], [img2]);"
         "const afterBtwRestore = ctx.__lastUseStore();"
         "const btwRestored = afterBtwRestore.composerDraftByChat['c1']?.[0]?.text === '/btw preserved' && afterBtwRestore.composerImagesByChat['c1']?.[0]?.id === 'img-2';"
+        "ctx.__lastActions.setChatError('side-1', 'Unsupported attachment');"
+        "const afterSideErr = ctx.__lastUseStore();"
+        "const sideErrorIsolated = afterSideErr.errorsByChat['side-1'] === 'Unsupported attachment' && afterSideErr.errorsByChat['c1'] !== 'Unsupported attachment' && afterSideErr.error === null;"
+        "ctx.__lastActions.clearChatError(null);"
+        "ctx.__lastActions.clearChatError('side-1');"
+        "const sideErrorCleared = ctx.__lastUseStore().errorsByChat['side-1'] === undefined;"
         "console.log(JSON.stringify({"
         "  idleDraftRestored, idleImgRestored, idleErrorShown, idleStreamCleared,"
         "  steerCleared, steerDraftRestored, steerImgRestored, steerErrorShown, activeStreamKept,"
-        "  noOverwrite, btwRestored"
+        "  noOverwrite, btwRestored, sideErrorIsolated, sideErrorCleared"
         "}));"
     )
     res = subprocess.run(
@@ -8114,6 +8674,8 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
             "activeStreamKept",
             "noOverwrite",
             "btwRestored",
+            "sideErrorIsolated",
+            "sideErrorCleared",
         )
     )
     logger.check(
@@ -8214,7 +8776,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "await ctx.__lastActions.sendMessage('c1', failSegs, []);"
         "const afterFail = ctx.__lastUseStore();"
         "const failDraftRestored = afterFail.composerDraftByChat['c1']?.[0]?.text === '/compact precious focus text';"
-        "const failErrorShown = String(afterFail.error || '').includes('Cannot compact an empty chat');"
+        "const failErrorShown = String(afterFail.errorsByChat['c1'] || '').includes('Cannot compact an empty chat') && afterFail.error === null;"
         "const failStreamCleared = !afterFail.liveStreamsByChat['c1'];"
         "console.log(JSON.stringify({"
         "  interceptedOk, compactionStored, tokensUpdated, draftClearedOnOk,"
@@ -8373,7 +8935,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "const chatIdleAfterSingleStop = afterStop.chats.find((c) => c.id === 'c1')?.status === 'idle';"
         "const liveClearedAfterSingleStop = afterStop.liveStreamsByChat['c1'] === undefined;"
         "const steerClearedAfterSingleStop = (afterStop.queuedSteersByChat['c1']?.length ?? 0) === 0;"
-        "const noAbortErrorBanner = afterStop.error === null;"
+        "const noAbortErrorBanner = afterStop.error === null && afterStop.errorsByChat['c1'] === undefined;"
         "if (activeSignalAborted && steerSignalAborted) { await Promise.all([p1, p2]); }"
         "stopTriggered = false;"
         "const p3 = ctx.__lastActions.sendMessage('c1', [{ type: 'text', text: 'turn 3' }], []);"
@@ -8627,7 +9189,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "await new Promise((r) => setTimeout(r, 25));"
         "await pFailStopSend;"
         "const afterStopError = ctx.__lastUseStore();"
-        "const stopErrorClearsGenerating = afterStopError.liveStreamsByChat['c1'] === undefined && afterStopError.chats.find((c) => c.id === 'c1')?.status === 'idle' && String(afterStopError.error || '').includes('network down');"
+        "const stopErrorClearsGenerating = afterStopError.liveStreamsByChat['c1'] === undefined && afterStopError.chats.find((c) => c.id === 'c1')?.status === 'idle' && String(afterStopError.errorsByChat['c1'] || '').includes('network down') && afterStopError.error === null;"
         "console.log(JSON.stringify({"
         "  globalHandlersCaptured, sc1UnloadedBefore, switchedToSc1OnRemove, sc1LoadedOnRemove,"
         "  sc2UnloadedBefore, switchedToSc2OnClose, sc2LoadedOnClose,"
