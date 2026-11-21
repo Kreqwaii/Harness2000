@@ -289,6 +289,9 @@ pub type SelectiveSubscriberRegistration = (
     Vec<LiveTurnSnapshot>,
 );
 
+/// Cached model IDs per provider along with fetch timestamp.
+type LiveModelsCache = HashMap<String, (Instant, Vec<String>)>;
+
 /// Shared application state injected into Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -311,8 +314,9 @@ pub struct AppState {
     pub subagent_semaphore: Arc<Semaphore>,
     queued_subagents: Arc<Mutex<HashMap<String, QueuedSubagentEntry>>>,
     queued_subagent_seq: Arc<AtomicU64>,
-    provider_live_models: Arc<Mutex<HashMap<String, (Instant, Vec<String>)>>>,
+    provider_live_models: Arc<Mutex<LiveModelsCache>>,
     pub restart_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
     restart_requested_exit: Arc<AtomicBool>,
     restart_pending: Arc<AtomicBool>,
     auto_restart_when_idle: Arc<AtomicBool>,
@@ -363,6 +367,7 @@ impl AppState {
             .expect("Failed to construct reqwest HTTP client");
 
         let (events_tx, _) = broadcast::channel::<GlobalEvent>(GLOBAL_EVENTS_CAPACITY);
+        let (shutdown_tx, _) = watch::channel(false);
         let self_cell: Arc<OnceLock<AppState>> = Arc::new(OnceLock::new());
 
         let event_bus = events_tx.clone();
@@ -433,6 +438,7 @@ impl AppState {
             queued_subagent_seq: Arc::new(AtomicU64::new(1)),
             provider_live_models: Arc::new(Mutex::new(HashMap::new())),
             restart_notify: Arc::new(Notify::new()),
+            shutdown_tx,
             restart_requested_exit: Arc::new(AtomicBool::new(false)),
             restart_pending: Arc::new(AtomicBool::new(false)),
             auto_restart_when_idle: Arc::new(AtomicBool::new(false)),
@@ -1125,49 +1131,14 @@ impl AppState {
         self.clear_chat_turn_failure(chat_id);
     }
 
-    /// Returns true if `chat_id` already has an active timer, `wake_on_exit` terminal, or running async subagent that will wake it.
-    pub fn has_pending_autonomous_wake_sources(&self, chat_id: &str) -> bool {
-        {
-            let timers = self
-                .scheduled_timers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if timers.values().any(|entry| entry.chat_id == chat_id) {
-                return true;
-            }
-        }
+    /// Subscribes to the backend graceful-shutdown signal so long-lived SSE streams can close cleanly.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
 
-        if self
-            .terminals
-            .list_summaries(Some(chat_id))
-            .iter()
-            .any(|t| t.status == crate::models::TerminalStatus::Running && t.wake_on_exit)
-        {
-            return true;
-        }
-
-        let notifying_peers: Vec<String> = {
-            let comms = self
-                .active_turn_comms
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            comms
-                .iter()
-                .filter(|(peer_id, comm)| {
-                    peer_id.as_str() != chat_id
-                        && !comm.sent_to.contains(chat_id)
-                        && comm
-                            .auto_notify_targets
-                            .iter()
-                            .any(|(target_id, _, _)| target_id == chat_id)
-                })
-                .map(|(peer_id, _)| peer_id.clone())
-                .collect()
-        };
-
-        notifying_peers
-            .iter()
-            .any(|peer_id| self.is_generating(peer_id))
+    /// Signals all long-lived SSE streams to flush and close cleanly during server shutdown/restart.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     /// Removes any queued `WakeupNotice::Terminal` matching `terminal_id` across all chats.

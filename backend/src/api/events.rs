@@ -102,11 +102,17 @@ pub async fn stream_events(
         (rx, turns, None)
     };
 
+    let mut shutdown_rx = state.subscribe_shutdown();
+
     let stream = async_stream::stream! {
         let (subscriber_id, watched_set, _subscriber_guard) = match selective_ctx {
             Some((sub_id, watch_arc, guard)) => (Some(sub_id), Some(watch_arc), Some(guard)),
             None => (None, None, None),
         };
+
+        if *shutdown_rx.borrow() {
+            return;
+        }
 
         let initial_sync_payload = match subscriber_id {
             Some(ref sub_id) => json!({
@@ -128,6 +134,15 @@ pub async fn stream_events(
             let recv_result = if let Some(deadline) = flush_deadline {
                 tokio::select! {
                     biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            for sse_event in coalescer.flush_sse_events() {
+                                yield Ok(sse_event);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
                     _ = tokio::time::sleep_until(deadline) => {
                         flush_deadline = None;
                         for sse_event in coalescer.flush_sse_events() {
@@ -138,7 +153,19 @@ pub async fn stream_events(
                     res = rx.recv() => res,
                 }
             } else {
-                rx.recv().await
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            for sse_event in coalescer.flush_sse_events() {
+                                yield Ok(sse_event);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    res = rx.recv() => res,
+                }
             };
 
             match recv_result {
@@ -835,5 +862,71 @@ mod tests {
         } else {
             panic!("unexpected variant");
         }
+    }
+
+    #[tokio::test]
+    async fn stream_events_closes_cleanly_on_shutdown_signal() {
+        use axum::response::IntoResponse;
+        use futures::StreamExt;
+        use sqlx::sqlite::SqlitePoolOptions;
+
+        let pool = SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory pool");
+        let tmp = std::env::temp_dir().join(format!("h2k-events-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(
+            pool,
+            tmp.join("snaps"),
+            tmp.join("att"),
+            tmp.join("cfg"),
+        );
+
+        let resp = stream_events(
+            State(state.clone()),
+            Query(EventsQuery {
+                selective: Some(1),
+                watch: Some("chat-1".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+
+        let mut body_stream = resp.into_body().into_data_stream();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("initial SSE frame should arrive promptly")
+            .expect("SSE stream should yield initial sync")
+            .expect("initial SSE chunk should be valid");
+        let first_text = String::from_utf8_lossy(&first);
+        assert!(first_text.contains("active_turns_sync"));
+        assert!(first_text.contains("subscriber_id"));
+
+        assert_eq!(
+            state
+                .event_subscribers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+
+        state.signal_shutdown();
+
+        let next = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("SSE stream should terminate promptly after shutdown signal");
+        assert!(
+            next.is_none(),
+            "expected clean EOF after shutdown signal, got {next:?}"
+        );
+
+        drop(body_stream);
+        assert!(state
+            .event_subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty());
     }
 }

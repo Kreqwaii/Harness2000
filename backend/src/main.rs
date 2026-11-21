@@ -92,6 +92,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     }
                 }
             }
+            // Close long-lived SSE streams cleanly before draining HTTP connections so proxy sockets never reset.
+            shutdown_state.signal_shutdown();
             shutdown_started_signal.notify_one();
         }),
     );

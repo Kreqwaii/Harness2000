@@ -6050,7 +6050,7 @@ mod tests {
         let mut single = ToolLoopGuard::default();
         let read_a = make_raw_tool_call("Read_File", r#"{"path":"foo.rs"}"#);
         for iter in 1..=9 {
-            let dec = single.evaluate_batch(&[read_a.clone()]);
+            let dec = single.evaluate_batch(std::slice::from_ref(&read_a));
             assert_eq!(dec.len(), 1);
             match iter {
                 1..=4 => assert_eq!(dec[0], LoopGuardDecision::Allow),
@@ -6063,8 +6063,8 @@ mod tests {
         let mut ping_pong = ToolLoopGuard::default();
         let read_b = make_raw_tool_call("Read_File", r#"{"path":"bar.rs"}"#);
         for round in 1..=8 {
-            let dec_a = ping_pong.evaluate_batch(&[read_a.clone()]);
-            let dec_b = ping_pong.evaluate_batch(&[read_b.clone()]);
+            let dec_a = ping_pong.evaluate_batch(std::slice::from_ref(&read_a));
+            let dec_b = ping_pong.evaluate_batch(std::slice::from_ref(&read_b));
             match round {
                 1..=4 => {
                     assert_eq!(dec_a[0], LoopGuardDecision::Allow);
@@ -6086,21 +6086,21 @@ mod tests {
         let read_c = make_raw_tool_call("Read_File", r#"{"path":"baz.rs"}"#);
         for _ in 0..4 {
             assert_eq!(
-                reset_guard.evaluate_batch(&[read_a.clone()])[0],
+                reset_guard.evaluate_batch(std::slice::from_ref(&read_a))[0],
                 LoopGuardDecision::Allow
             );
         }
         assert_eq!(
-            reset_guard.evaluate_batch(&[read_b.clone()])[0],
+            reset_guard.evaluate_batch(std::slice::from_ref(&read_b))[0],
             LoopGuardDecision::Allow
         );
         assert_eq!(
-            reset_guard.evaluate_batch(&[read_c.clone()])[0],
+            reset_guard.evaluate_batch(std::slice::from_ref(&read_c))[0],
             LoopGuardDecision::Allow
         );
         // After 2 iterations without read_a, calling read_a starts cleanly at 1 (Allow, not Warn).
         assert_eq!(
-            reset_guard.evaluate_batch(&[read_a.clone()])[0],
+            reset_guard.evaluate_batch(std::slice::from_ref(&read_a))[0],
             LoopGuardDecision::Allow
         );
 
@@ -6132,7 +6132,7 @@ mod tests {
         }
         let mut stdin_guard = ToolLoopGuard::default();
         for iter in 1..=8 {
-            let dec = stdin_guard.evaluate_batch(&[term_stdin.clone()])[0];
+            let dec = stdin_guard.evaluate_batch(std::slice::from_ref(&term_stdin))[0];
             match iter {
                 1..=4 => assert_eq!(dec, LoopGuardDecision::Allow),
                 5..=7 => assert_eq!(dec, LoopGuardDecision::Warn { count: iter }),

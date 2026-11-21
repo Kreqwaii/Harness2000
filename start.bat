@@ -38,6 +38,8 @@ popd
 if exist "%~dp0tools\desktop-control\DesktopControl.exe" "%~dp0tools\desktop-control\DesktopControl.exe" fast-status >nul 2>&1
 
 start "Harness2000 Backend" powershell -NoExit -ExecutionPolicy Bypass -File "%~dp0backend_supervisor.ps1"
+echo Waiting for Harness2000 backend on http://127.0.0.1:8377/api/health...
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(15); while ((Get-Date) -lt $deadline) { try { $r = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8377/api/health' -TimeoutSec 1; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Milliseconds 150 }"
 start "Harness2000 Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
 
 echo Backend:  http://127.0.0.1:8377
