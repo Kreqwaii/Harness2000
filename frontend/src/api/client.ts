@@ -3,6 +3,7 @@ import type {
   ChatDetailResponse,
   ChatSummary,
   ChatTask,
+  ChatTaskState,
   CreateChatRequest,
   CreateProviderRequest,
   LiveTurnSnapshot,
@@ -102,7 +103,11 @@ export interface GlobalEventHandlers {
     from_seq: number;
   }) => void;
   onAgentMessageSent?: (edge: AgentMessage) => void;
-  onChatTasksUpdated?: (payload: { chat_id: string; tasks: ChatTask[] }) => void;
+  onChatTasksUpdated?: (payload: {
+    chat_id: string;
+    tasks: ChatTask[];
+    state?: ChatTaskState | null;
+  }) => void;
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
@@ -365,9 +370,13 @@ function dispatchGlobalEvent(
       ) {
         return;
       }
-      handlers.onChatTasksUpdated?.(
-        parsed as unknown as { chat_id: string; tasks: ChatTask[] },
-      );
+      handlers.onChatTasksUpdated?.({
+        chat_id: parsed.chat_id,
+        tasks: parsed.tasks as ChatTask[],
+        state: isObjectRecord(parsed.state)
+          ? (parsed.state as unknown as ChatTaskState)
+          : null,
+      });
       return;
     }
     case 'active_turns_sync': {
@@ -414,6 +423,7 @@ async function readSseStream(
   body: ReadableStream<Uint8Array>,
   onEvent: (eventName: string, rawData: string, eventId?: string) => void,
   signal?: AbortSignal,
+  idleTimeoutMs?: number,
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -455,13 +465,37 @@ async function readSseStream(
     }
   };
 
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const resetIdleTimer = (): void => {
+    clearIdleTimer();
+    if (!idleTimeoutMs || idleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      void reader.cancel().catch(() => {});
+    }, idleTimeoutMs);
+  };
+
   try {
     while (true) {
       if (signal?.aborted) {
         await reader.cancel();
         break;
       }
+      resetIdleTimer();
       const { value, done } = await reader.read();
+      clearIdleTimer();
+      if (timedOut) {
+        throw new Error('SSE stream idle timeout');
+      }
       if (done) {
         buffer += decoder.decode();
         break;
@@ -487,6 +521,7 @@ async function readSseStream(
       }
     }
   } finally {
+    clearIdleTimer();
     reader.releaseLock();
   }
 }
@@ -604,6 +639,10 @@ export const api = {
     return request<ChatSummary[]>('/chats');
   },
 
+  listSideChats(): Promise<ChatSummary[]> {
+    return request<ChatSummary[]>('/side-chats');
+  },
+
   createChat(body?: CreateChatRequest): Promise<ChatSummary> {
     return request<ChatSummary>('/chats', {
       method: 'POST',
@@ -632,6 +671,19 @@ export const api = {
     } catch (err) {
       if ((err as { status?: number })?.status === 404) {
         return [];
+      }
+      throw err;
+    }
+  },
+
+  async getChatTaskState(chatId: string): Promise<ChatTaskState | null> {
+    try {
+      return await request<ChatTaskState | null>(
+        `/chats/${encodeURIComponent(chatId)}/tasks/state`,
+      );
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) {
+        return null;
       }
       throw err;
     }
@@ -1000,8 +1052,8 @@ export const api = {
     );
   },
 
-  getSystemUpdateStatus(): Promise<SystemUpdateStatus> {
-    return request<SystemUpdateStatus>('/system/update-status');
+  getSystemUpdateStatus(signal?: AbortSignal): Promise<SystemUpdateStatus> {
+    return request<SystemUpdateStatus>('/system/update-status', signal ? { signal } : undefined);
   },
 
   requestSystemRestart(body: SystemRestartRequest): Promise<SystemUpdateStatus> {
@@ -1020,10 +1072,17 @@ export const api = {
     signal?: AbortSignal,
     options?: { selective?: boolean; getInitialWatchIds?: () => string[] },
   ): Promise<void> {
+    const SSE_CONNECT_TIMEOUT_MS = 10_000;
+    const SSE_IDLE_TIMEOUT_MS = 45_000;
     let backoffMs = 500;
 
     while (!signal?.aborted) {
       let connected = false;
+      const attemptController = new AbortController();
+      const onParentAbort = (): void => attemptController.abort();
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+      const connectTimer = setTimeout(() => attemptController.abort(), SSE_CONNECT_TIMEOUT_MS);
+
       try {
         let eventsPath = '/events';
         if (options?.selective) {
@@ -1038,8 +1097,9 @@ export const api = {
         const response = await fetch(`${API_BASE}${eventsPath}`, {
           credentials: 'include',
           headers: { Accept: 'text/event-stream' },
-          signal,
+          signal: attemptController.signal,
         });
+        clearTimeout(connectTimer);
 
         if (response.status === 401) {
           notifyRemoteUnauthorized();
@@ -1056,15 +1116,21 @@ export const api = {
         await readSseStream(
           response.body,
           (eventName, rawData) => dispatchGlobalEvent(eventName, rawData, handlers),
-          signal,
+          attemptController.signal,
+          SSE_IDLE_TIMEOUT_MS,
         );
       } catch (err) {
-        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (signal?.aborted) {
           if (connected) {
             handlers.onDisconnect?.();
           }
           return;
         }
+        // Per-attempt connect/idle aborts fall through to reconnect cleanly.
+        void err;
+      } finally {
+        clearTimeout(connectTimer);
+        signal?.removeEventListener('abort', onParentAbort);
       }
 
       if (connected) {
