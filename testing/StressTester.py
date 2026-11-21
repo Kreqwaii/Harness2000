@@ -10516,12 +10516,432 @@ def run_remote_tunnel_suite(exe_path: str, logger: SuiteLogger) -> None:
                 bridge.stop()
 
 
+def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Graceful Restart & Idle Gating Suite ===")
+    mock_state = MockProviderState(SECRET_API_KEY)
+    mock_port = pick_free_port()
+    mock_server = ThreadingMockHTTPServer(("127.0.0.1", mock_port), MockOpenAIHandler, mock_state)
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
+    mock_base_url = f"http://127.0.0.1:{mock_port}"
+
+    def spawn_isolated_backend(tmpdir: str, label: str):
+        port = pick_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        sub_dir = os.path.join(tmpdir, label)
+        os.makedirs(sub_dir, exist_ok=True)
+        staged_dummy = os.path.join(sub_dir, "harness2000_staged.exe")
+        with open(staged_dummy, "wb") as sf:
+            sf.write(b"MZ-STAGED-DUMMY")
+
+        cmd = resolve_backend_command(exe_path, logger)
+        env = os.environ.copy()
+        env["HARNESS_HOST"] = "127.0.0.1"
+        env["HARNESS_PORT"] = str(port)
+        env["HARNESS_DB_PATH"] = os.path.join(sub_dir, "restart_test.db")
+        env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sub_dir, "attachments")
+        env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
+        env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
+        env["HARNESS_STAGED_EXE"] = staged_dummy
+        env["HARNESS_STT_PRELOAD"] = "0"
+        env["HARNESS_TUNNEL_ENABLED"] = "false"
+        env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+
+        out_path = os.path.join(sub_dir, "stdout.log")
+        out_file = open(out_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=BACKEND_DIR,
+            env=env,
+            stdout=out_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return port, base_url, proc, out_file
+
+    def cleanup_backend(proc: subprocess.Popen, out_file, sub: GlobalEventsSubscriber | None) -> None:
+        if sub is not None:
+            sub.stop()
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            try:
+                out_file.close()
+            except OSError:
+                pass
+
+    def create_mock_provider(base_url: str) -> str:
+        code, p_created = http_json(
+            base_url,
+            "POST",
+            "/api/providers",
+            {"name": "MockOpenAI", "base_url": f"{mock_base_url}/", "api_key": SECRET_API_KEY},
+        )
+        if code not in (200, 201) or not isinstance(p_created, dict) or not p_created.get("id"):
+            raise RuntimeError(f"failed to create mock provider: {code} {p_created}")
+        return p_created["id"]
+
+    def start_slow_chat(base_url: str, provider_id: str, label: str):
+        code, chat = http_json(
+            base_url,
+            "POST",
+            "/api/chats",
+            {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+        )
+        if code not in (200, 201) or not isinstance(chat, dict) or not chat.get("id"):
+            raise RuntimeError(f"failed to create chat: {code} {chat}")
+        chat_id = chat["id"]
+        t = threading.Thread(
+            target=http_sse,
+            args=(
+                base_url,
+                f"/api/chats/{chat_id}/send",
+                {"content": f"[CASE:SLOW_STOP] Hold busy for {label}"},
+            ),
+            kwargs={"timeout": 15.0},
+            daemon=True,
+        )
+        t.start()
+        deadline = time.perf_counter() + 5.0
+        saw_active = False
+        while time.perf_counter() < deadline:
+            ac, ab = http_json(base_url, "GET", "/api/system/activity")
+            if ac == 200 and isinstance(ab, dict):
+                gen = ab.get("generating", [])
+                if any(isinstance(it, dict) and it.get("chat_id") == chat_id for it in gen):
+                    saw_active = True
+                    break
+            time.sleep(0.05)
+        return chat_id, t, saw_active
+
+    def wait_exit_code(proc: subprocess.Popen, timeout: float = 6.0) -> int | None:
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    try:
+        with temp_dir_force(prefix="harness2000_restart_suite_") as tmpdir:
+            # 1. mode="when_idle" when already idle (active_generating_chats == 0, stt_recording == False)
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "when_idle_already_idle")
+            sub = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                if sub_ok:
+                    sub.wait_for(lambda name, _: name == "active_turns_sync", timeout=4.0)
+                code, body = http_json(
+                    base_url, "POST", "/api/system/restart", {"mode": "when_idle"}
+                )
+                sse_ev = (
+                    sub.wait_for(
+                        lambda name, payload: name == "system_update_changed"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("status"), dict)
+                        and payload["status"].get("restarting") is True,
+                        timeout=3.0,
+                    )
+                    if sub_ok
+                    else None
+                )
+                exit_code = wait_exit_code(proc, timeout=6.0)
+                logger.check(
+                    "graceful_restart_when_idle_while_already_idle: returns restarting=true, emits SSE restarting=true, and exits 42",
+                    healthy
+                    and sub_ok
+                    and code == 200
+                    and isinstance(body, dict)
+                    and body.get("restarting") is True
+                    and body.get("active_generating_chats") == 0
+                    and body.get("stt_recording") is False
+                    and sse_ev is not None
+                    and exit_code == 42,
+                    f"healthy={healthy} sub_ok={sub_ok} code={code} body={body} sse_ev={sse_ev} exit_code={exit_code}",
+                )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+
+            # 2. mode="now" while busy emits SSE system_update_changed with restarting=true (never resets to false)
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "mode_now_sse")
+            sub = None
+            busy_t = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                provider_id = create_mock_provider(base_url) if healthy else ""
+                chat_id, busy_t, saw_active = (
+                    start_slow_chat(base_url, provider_id, "mode_now") if healthy else ("", None, False)
+                )
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                if sub_ok:
+                    sub.wait_for(lambda name, _: name == "active_turns_sync", timeout=4.0)
+
+                code, body = http_json(base_url, "POST", "/api/system/restart", {"mode": "now"})
+                sse_ev = (
+                    sub.wait_for(
+                        lambda name, payload: name == "system_update_changed"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("status"), dict)
+                        and payload["status"].get("restarting") is True,
+                        timeout=3.0,
+                    )
+                    if sub_ok
+                    else None
+                )
+                exit_code = wait_exit_code(proc, timeout=6.0)
+                update_events = [
+                    payload.get("status")
+                    for name, payload in (sub.snapshot() if sub_ok else [])
+                    if name == "system_update_changed"
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get("status"), dict)
+                ]
+                never_reverted = bool(update_events) and all(
+                    ev.get("restarting") is True for ev in update_events
+                )
+                logger.check(
+                    "graceful_restart_now_keeps_restarting_true_over_sse: mode=now returns & emits restarting=true without reverting and exits 42",
+                    healthy
+                    and saw_active
+                    and sub_ok
+                    and code == 200
+                    and isinstance(body, dict)
+                    and body.get("restarting") is True
+                    and body.get("restart_pending") is True
+                    and sse_ev is not None
+                    and never_reverted
+                    and exit_code == 42,
+                    f"saw_active={saw_active} code={code} body={body} events={update_events} exit_code={exit_code}",
+                )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+                if busy_t is not None:
+                    busy_t.join(timeout=3.0)
+
+            # 3. mode="when_idle" waits for active turn (1 -> 0) and broadcasts restarting=true before exit 42
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "when_idle_wait_turn")
+            sub = None
+            busy_t = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                provider_id = create_mock_provider(base_url) if healthy else ""
+                chat_id, busy_t, saw_active = (
+                    start_slow_chat(base_url, provider_id, "when_idle_wait") if healthy else ("", None, False)
+                )
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                if sub_ok:
+                    sub.wait_for(lambda name, _: name == "active_turns_sync", timeout=4.0)
+
+                code, body = http_json(
+                    base_url, "POST", "/api/system/restart", {"mode": "when_idle"}
+                )
+                time.sleep(0.45)
+                still_alive_while_busy = proc.poll() is None
+
+                if chat_id:
+                    http_json(base_url, "POST", f"/api/chats/{chat_id}/stop", {})
+                if busy_t is not None:
+                    busy_t.join(timeout=5.0)
+
+                sse_restarting = (
+                    sub.wait_for(
+                        lambda name, payload: name == "system_update_changed"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("status"), dict)
+                        and payload["status"].get("restarting") is True
+                        and payload["status"].get("active_generating_chats") == 0,
+                        timeout=3.0,
+                    )
+                    if sub_ok
+                    else None
+                )
+                exit_code = wait_exit_code(proc, timeout=6.0)
+                logger.check(
+                    "graceful_restart_waits_for_active_turn_then_transitions_to_restarting_on_completion: waits while 1 active, emits restarting=true on 1->0, exits 42",
+                    healthy
+                    and saw_active
+                    and sub_ok
+                    and code == 200
+                    and isinstance(body, dict)
+                    and body.get("restart_pending") is True
+                    and body.get("restarting") is False
+                    and body.get("active_generating_chats") == 1
+                    and still_alive_while_busy
+                    and sse_restarting is not None
+                    and exit_code == 42,
+                    f"saw_active={saw_active} code={code} body={body} alive={still_alive_while_busy} sse_restarting={sse_restarting} exit_code={exit_code}",
+                )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+                if busy_t is not None:
+                    busy_t.join(timeout=3.0)
+
+            # 4. Live SSE active_generating_chats count update (2 -> 1) + cancel prevents restart
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "live_count_and_cancel")
+            sub = None
+            t1 = None
+            t2 = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                provider_id = create_mock_provider(base_url) if healthy else ""
+                c1, t1, ok1 = start_slow_chat(base_url, provider_id, "live_count_1") if healthy else ("", None, False)
+                c2, t2, ok2 = start_slow_chat(base_url, provider_id, "live_count_2") if healthy else ("", None, False)
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                if sub_ok:
+                    sub.wait_for(lambda name, _: name == "active_turns_sync", timeout=4.0)
+
+                pend_code, pend_body = http_json(
+                    base_url, "POST", "/api/system/restart", {"mode": "when_idle"}
+                )
+                http_json(base_url, "POST", f"/api/chats/{c1}/stop", {})
+                if t1 is not None:
+                    t1.join(timeout=5.0)
+
+                t_drop = time.perf_counter()
+                sse_one = (
+                    sub.wait_for(
+                        lambda name, payload: name == "system_update_changed"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("status"), dict)
+                        and payload["status"].get("restart_pending") is True
+                        and payload["status"].get("restarting") is False
+                        and payload["status"].get("active_generating_chats") == 1,
+                        timeout=1.8,
+                    )
+                    if sub_ok
+                    else None
+                )
+                sse_one_ms = int((time.perf_counter() - t_drop) * 1000)
+
+                can_code, can_body = http_json(
+                    base_url, "POST", "/api/system/restart", {"mode": "cancel"}
+                )
+                http_json(base_url, "POST", f"/api/chats/{c2}/stop", {})
+                if t2 is not None:
+                    t2.join(timeout=5.0)
+                time.sleep(0.45)
+                stayed_alive_after_cancel = proc.poll() is None
+
+                logger.check(
+                    "graceful_restart_live_count_update_and_cancel_prevents_exit: 2->1 updates immediately over SSE and cancel prevents exit",
+                    healthy
+                    and ok1
+                    and ok2
+                    and sub_ok
+                    and pend_code == 200
+                    and isinstance(pend_body, dict)
+                    and pend_body.get("restart_pending") is True
+                    and pend_body.get("restarting") is False
+                    and pend_body.get("active_generating_chats") == 2
+                    and sse_one is not None
+                    and can_code == 200
+                    and isinstance(can_body, dict)
+                    and can_body.get("restart_pending") is False
+                    and can_body.get("restarting") is False
+                    and stayed_alive_after_cancel,
+                    f"pend={pend_code}:{pend_body} sse_one={sse_one}({sse_one_ms}ms) can={can_code}:{can_body} alive={stayed_alive_after_cancel}",
+                )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+                if t1 is not None:
+                    t1.join(timeout=3.0)
+                if t2 is not None:
+                    t2.join(timeout=3.0)
+
+            # 5. Active STT recording blocks idle restart while active_generating_chats == 0, then unlocks cleanly
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "stt_blocks_idle_restart")
+            sub = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                if sub_ok:
+                    sub.wait_for(lambda name, _: name == "active_turns_sync", timeout=4.0)
+
+                stt_start_code, stt_start_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/stt/start",
+                    {"owner_key": "stress-stt-restart"},
+                    timeout=15.0,
+                )
+                if stt_start_code == 200:
+                    code, body = http_json(
+                        base_url, "POST", "/api/system/restart", {"mode": "when_idle"}
+                    )
+                    time.sleep(0.45)
+                    alive_while_mic = proc.poll() is None
+                    cancel_code, _ = http_json(
+                        base_url, "POST", "/api/stt/cancel", {}, timeout=10.0
+                    )
+                    sse_unlocked = (
+                        sub.wait_for(
+                            lambda name, payload: name == "system_update_changed"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("status"), dict)
+                            and payload["status"].get("stt_recording") is False
+                            and payload["status"].get("restarting") is True,
+                            timeout=3.0,
+                        )
+                        if sub_ok
+                        else None
+                    )
+                    exit_code = wait_exit_code(proc, timeout=6.0)
+                    logger.check(
+                        "graceful_restart_stt_recording_blocks_idle_then_unlocks_on_cancel: stt_recording blocks with active=0 & restarting=false, then unlocks and exits 42",
+                        healthy
+                        and sub_ok
+                        and code == 200
+                        and isinstance(body, dict)
+                        and body.get("restart_pending") is True
+                        and body.get("restarting") is False
+                        and body.get("active_generating_chats") == 0
+                        and body.get("stt_recording") is True
+                        and alive_while_mic
+                        and cancel_code == 200
+                        and sse_unlocked is not None
+                        and exit_code == 42,
+                        f"code={code} body={body} alive={alive_while_mic} cancel={cancel_code} sse_unlocked={sse_unlocked} exit_code={exit_code}",
+                    )
+                else:
+                    upd_code, upd_body = http_json(base_url, "GET", "/api/system/update-status")
+                    logger.check(
+                        "graceful_restart_stt_recording_blocks_idle_then_unlocks_on_cancel: no capture device present; update-status contract still exposes stt_recording & restarting",
+                        healthy
+                        and upd_code == 200
+                        and isinstance(upd_body, dict)
+                        and isinstance(upd_body.get("stt_recording"), bool)
+                        and isinstance(upd_body.get("restarting"), bool),
+                        f"stt_start={stt_start_code}:{stt_start_body} upd={upd_code}:{upd_body}",
+                    )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+    finally:
+        mock_server.shutdown()
+        mock_server.server_close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Harness2000 HTTP/SSE stress test suite")
     parser.add_argument(
         "--live",
         action="store_true",
         help="Run a non-destructive smoke test against an already running backend",
+    )
+    parser.add_argument(
+        "--restart-only",
+        action="store_true",
+        help="Run only the graceful restart & idle gating suite against an isolated backend",
     )
     parser.add_argument(
         "--base-url",
@@ -10545,9 +10965,12 @@ def main() -> None:
     try:
         if args.live:
             run_live_smoke(args.base_url.rstrip("/"), logger)
+        elif args.restart_only:
+            run_graceful_restart_suite(args.exe, logger)
         else:
             run_offline_suite(args.exe, args.port, logger)
             run_remote_tunnel_suite(args.exe, logger)
+            run_graceful_restart_suite(args.exe, logger)
     except Exception as exc:
         import traceback
         logger.info(traceback.format_exc())

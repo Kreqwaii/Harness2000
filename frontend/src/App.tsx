@@ -1197,7 +1197,14 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
   const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
   const backendRestarting = useStoreSelector((s) => s.backendRestarting);
 
-  if (backendRestarting) {
+  const activeCount = systemUpdateStatus?.active_generating_chats ?? 0;
+  const sttRecording = Boolean(systemUpdateStatus?.stt_recording);
+  const isRestarting =
+    backendRestarting ||
+    Boolean(systemUpdateStatus?.restarting) ||
+    Boolean(systemUpdateStatus?.restart_pending && activeCount === 0 && !sttRecording);
+
+  if (isRestarting) {
     return (
       <span className="floating-update-pill restarting" role="status" aria-live="polite">
         <Loader2 size={12} className="spin" aria-hidden="true" />
@@ -1207,28 +1214,37 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
   }
 
   if (systemUpdateStatus?.restart_pending) {
+    const waitingLabel =
+      activeCount > 0 && sttRecording
+        ? `Waiting for idle (${activeCount} + mic)`
+        : activeCount > 0
+          ? `Waiting for idle (${activeCount})`
+          : 'Waiting for mic';
+
     return (
-      <>
+      <div
+        className="floating-update-pill pending"
+        role="group"
+        aria-label="Scheduled backend restart"
+      >
         <button
           type="button"
-          className="floating-update-pill pending"
+          className="floating-update-pill-main"
           onClick={() => void harnessActions.requestBackendRestart('now')}
           title="Click to restart backend immediately"
         >
-          <span className="tabular-nums">
-            {`Waiting for idle (${systemUpdateStatus.active_generating_chats})`}
-          </span>
+          <span className="tabular-nums">{waitingLabel}</span>
         </button>
         <button
           type="button"
-          className="floating-update-cancel"
+          className="floating-update-pill-cancel"
           onClick={() => void harnessActions.requestBackendRestart('cancel')}
           title="Cancel scheduled restart"
           aria-label="Cancel scheduled restart"
         >
           <X size={13} aria-hidden="true" />
         </button>
-      </>
+      </div>
     );
   }
 
@@ -1269,6 +1285,7 @@ export function App() {
   const hasBackendUpdate = useStoreSelector((s) =>
     Boolean(
       s.backendRestarting ||
+        s.systemUpdateStatus?.restarting ||
         s.systemUpdateStatus?.restart_pending ||
         s.systemUpdateStatus?.staged_available,
     ),

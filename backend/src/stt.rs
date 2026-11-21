@@ -337,11 +337,24 @@ impl SttService {
                 flag: Arc::clone(&svc.transcribing),
             };
 
-            let live_samples = stop_and_take_native_samples().map_err(|msg| {
-                svc.set_last_error(Some(msg.clone()));
-                AppError::Internal(msg)
-            })?;
-            svc.active_recording.store(false, Ordering::Release);
+            let live_samples = match stop_and_take_native_samples() {
+                Ok(samples) => {
+                    svc.active_recording.store(false, Ordering::Release);
+                    samples
+                }
+                Err(msg) => {
+                    // Sync active_recording with native capture state so an error never leaves idle restart permanently blocked.
+                    let mut raw_status = SttStatusInfo::default();
+                    let mut status_err = vec![0u8; ERROR_BUFFER_CAP];
+                    unsafe {
+                        SttGetStatus(&mut raw_status, status_err.as_mut_ptr(), status_err.len());
+                    }
+                    svc.active_recording
+                        .store(raw_status.recording, Ordering::Release);
+                    svc.set_last_error(Some(msg.clone()));
+                    return Err(AppError::Internal(msg));
+                }
+            };
 
             let carried_samples = {
                 let mut guard = svc

@@ -26,7 +26,12 @@ pub struct TranscribeRequest {
 
 /// `GET /api/stt/status`
 pub async fn get_status(State(state): State<AppState>) -> Json<SttStatusResponse> {
-    Json(state.stt.status())
+    let was_busy = state.stt.is_recording_or_transcribing();
+    let status = state.stt.status();
+    if was_busy != state.stt.is_recording_or_transcribing() {
+        let _ = state.poll_and_broadcast_update_status();
+    }
+    Json(status)
 }
 
 /// `POST /api/stt/start`

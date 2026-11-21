@@ -801,6 +801,8 @@ pub struct SystemUpdateStatus {
     #[serde(default)]
     pub stt_recording: bool,
     pub restart_pending: bool,
+    #[serde(default)]
+    pub restarting: bool,
     pub auto_restart_when_idle: bool,
 }
 

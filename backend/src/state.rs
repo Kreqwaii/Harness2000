@@ -137,7 +137,7 @@ struct QueuedSubagentEntry {
     queued_at_ms: i64,
 }
 
-type UpdateStatusKey = (bool, Option<u64>, bool, bool, usize, bool);
+type UpdateStatusKey = (bool, Option<u64>, bool, bool, bool, usize, bool);
 
 /// Per-turn communication tracking for deduplicating sync/async replies and firing completion waiters.
 #[derive(Default)]
@@ -1445,6 +1445,7 @@ impl AppState {
 
         self.clear_turn_activity(chat_id);
         self.touch_turn_activity(chat_id);
+        self.notify_update_status_if_restart_pending();
         Ok(permit)
     }
 
@@ -1492,6 +1493,7 @@ impl AppState {
             Ok(permit) => {
                 self.clear_turn_activity(chat_id);
                 self.touch_turn_activity(chat_id);
+                self.notify_update_status_if_restart_pending();
                 return Ok((permit, false));
             }
             Err(rx) => rx,
@@ -1737,6 +1739,7 @@ impl AppState {
             last_activity_at_ms: now_ms,
             queued: true,
         });
+        self.notify_update_status_if_restart_pending();
 
         struct QueuedSlotCleanup {
             state: AppState,
@@ -1757,7 +1760,9 @@ impl AppState {
                         last_activity_at_ms: chrono::Utc::now().timestamp_millis(),
                         queued: false,
                     });
-                    let _ = self.state.maybe_trigger_pending_restart();
+                    if !self.state.maybe_trigger_pending_restart() {
+                        self.state.notify_update_status_if_restart_pending();
+                    }
                 }
             }
         }
@@ -1784,8 +1789,8 @@ impl AppState {
                 queued: false,
             });
         }
-        if permit.is_none() {
-            let _ = self.maybe_trigger_pending_restart();
+        if permit.is_none() && !self.maybe_trigger_pending_restart() {
+            self.notify_update_status_if_restart_pending();
         }
 
         permit
@@ -1821,7 +1826,9 @@ impl AppState {
                 last_activity_at_ms: chrono::Utc::now().timestamp_millis(),
                 queued: false,
             });
-            let _ = self.maybe_trigger_pending_restart();
+            if !self.maybe_trigger_pending_restart() {
+                self.notify_update_status_if_restart_pending();
+            }
             return true;
         }
         false
@@ -1929,6 +1936,7 @@ impl AppState {
         let active_generating_chats = self.active_generating_count();
         let stt_recording = self.stt.is_recording_or_transcribing();
         let restart_pending = self.restart_pending.load(Ordering::SeqCst);
+        let restarting = self.restart_requested_exit.load(Ordering::SeqCst);
         let auto_restart_when_idle = self.auto_restart_when_idle.load(Ordering::SeqCst);
 
         let status = SystemUpdateStatus {
@@ -1938,12 +1946,14 @@ impl AppState {
             active_generating_chats,
             stt_recording,
             restart_pending,
+            restarting,
             auto_restart_when_idle,
         };
         let key = (
             staged_available,
             staged_mtime_secs,
             restart_pending,
+            restarting,
             auto_restart_when_idle,
             active_generating_chats,
             stt_recording,
@@ -1962,6 +1972,52 @@ impl AppState {
         self.broadcast_event(GlobalEvent::SystemUpdateChanged {
             status: status.clone(),
         });
+    }
+
+    fn notify_update_status_if_restart_pending(&self) {
+        if !self.restart_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        let (status, key) = self.compute_update_status_with_key();
+        let changed = {
+            let mut guard = self
+                .last_update_status_key
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.as_ref() != Some(&key) {
+                *guard = Some(key);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.broadcast_event(GlobalEvent::SystemUpdateChanged { status });
+        }
+    }
+
+    fn schedule_restart_notify(&self) {
+        let notify = Arc::clone(&self.restart_notify);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Brief delay lets HTTP responses and SSE `restarting: true` events flush before shutdown closes streams.
+            handle.spawn(async move {
+                tokio::time::sleep(RESTART_NOTIFY_DELAY).await;
+                notify.notify_one();
+            });
+        } else {
+            notify.notify_one();
+        }
+    }
+
+    fn commit_restart_exit(&self) -> SystemUpdateStatus {
+        self.restart_pending.store(true, Ordering::SeqCst);
+        let newly_triggered = !self.restart_requested_exit.swap(true, Ordering::SeqCst);
+        let (status, key) = self.compute_update_status_with_key();
+        self.record_status_key_and_broadcast(&status, key);
+        if newly_triggered {
+            self.schedule_restart_notify();
+        }
+        status
     }
 
     /// Returns the current staged-binary and graceful-restart status snapshot.
@@ -1991,43 +2047,29 @@ impl AppState {
                 status: status.clone(),
             });
         }
-        let _ = self.maybe_trigger_pending_restart();
+        if self.maybe_trigger_pending_restart() {
+            return self.system_update_status();
+        }
         status
     }
 
     /// Applies a restart control mode (`"now"`, `"when_idle"`, or `"cancel"`) and broadcasts the updated status.
     pub fn request_restart(&self, mode: &str) -> SystemUpdateStatus {
         match mode {
-            "now" => {
-                self.restart_pending.store(true, Ordering::SeqCst);
-                let (status, key) = self.compute_update_status_with_key();
-                self.record_status_key_and_broadcast(&status, key);
-
-                if !self.restart_requested_exit.swap(true, Ordering::SeqCst) {
-                    let notify = Arc::clone(&self.restart_notify);
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            tokio::time::sleep(RESTART_NOTIFY_DELAY).await;
-                            notify.notify_one();
-                        });
-                    } else {
-                        notify.notify_one();
-                    }
-                }
-                status
-            }
+            "now" => self.commit_restart_exit(),
             "when_idle" => {
                 self.restart_pending.store(true, Ordering::SeqCst);
+                if !self.is_busy_for_idle_restart() {
+                    return self.commit_restart_exit();
+                }
                 let (status, key) = self.compute_update_status_with_key();
                 self.record_status_key_and_broadcast(&status, key);
-
-                if !self.is_busy_for_idle_restart() {
-                    self.schedule_delayed_idle_restart_check();
-                }
                 status
             }
             "cancel" => {
-                self.restart_pending.store(false, Ordering::SeqCst);
+                if !self.restart_requested_exit.load(Ordering::SeqCst) {
+                    self.restart_pending.store(false, Ordering::SeqCst);
+                }
                 let (status, key) = self.compute_update_status_with_key();
                 self.record_status_key_and_broadcast(&status, key);
                 status
@@ -2036,28 +2078,15 @@ impl AppState {
         }
     }
 
-    /// Updates the `auto_restart_when_idle` flag, broadcasts the updated status, and schedules a restart if already idle with a staged binary.
+    /// Updates the `auto_restart_when_idle` flag, broadcasts the updated status, and triggers restart if already idle with a staged binary.
     pub fn set_auto_restart_when_idle(&self, enabled: bool) -> SystemUpdateStatus {
         self.auto_restart_when_idle.store(enabled, Ordering::SeqCst);
         let (status, key) = self.compute_update_status_with_key();
-        self.record_status_key_and_broadcast(&status, key);
-
         if enabled && status.staged_available && !self.is_busy_for_idle_restart() {
-            self.schedule_delayed_idle_restart_check();
+            return self.commit_restart_exit();
         }
+        self.record_status_key_and_broadcast(&status, key);
         status
-    }
-
-    fn schedule_delayed_idle_restart_check(&self) {
-        let state = self.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                tokio::time::sleep(RESTART_NOTIFY_DELAY).await;
-                let _ = state.maybe_trigger_pending_restart();
-            });
-        } else {
-            let _ = self.maybe_trigger_pending_restart();
-        }
     }
 
     /// Triggers graceful restart exit (code 42) when no chats are generating/queued,
@@ -2086,7 +2115,9 @@ impl AppState {
                 auto_when_idle,
                 "[System] All generating chats idle; triggering graceful restart"
             );
-            self.restart_notify.notify_one();
+            let (status, key) = self.compute_update_status_with_key();
+            self.record_status_key_and_broadcast(&status, key);
+            self.schedule_restart_notify();
         }
         true
     }
@@ -2356,7 +2387,9 @@ impl Drop for TurnPermit {
             self.state.touch_turn_activity(&self.chat_id);
         } else {
             self.state.clear_turn_activity(&self.chat_id);
-            let _ = self.state.maybe_trigger_pending_restart();
+            if !self.state.maybe_trigger_pending_restart() {
+                self.state.notify_update_status_if_restart_pending();
+            }
         }
     }
 }
@@ -2926,10 +2959,12 @@ mod tests {
     #[tokio::test]
     async fn pending_restart_triggers_only_after_last_turn_finishes() {
         let state = test_state().await;
+        let mut rx = state.events_tx.subscribe();
         let permit = state.try_begin_turn("chat-busy").expect("begin turn");
 
         let status = state.request_restart("when_idle");
         assert!(status.restart_pending);
+        assert!(!status.restarting);
         assert_eq!(status.active_generating_chats, 1);
         assert!(!state.should_exit_for_restart());
 
@@ -2937,9 +2972,81 @@ mod tests {
         tokio::pin!(notified);
 
         drop(permit);
+        assert!(state.should_exit_for_restart());
+        assert!(state.system_update_status().restarting);
+
+        let mut saw_restarting_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let GlobalEvent::SystemUpdateChanged { status } = ev {
+                if status.restarting && status.active_generating_chats == 0 {
+                    saw_restarting_event = true;
+                }
+            }
+        }
+        assert!(
+            saw_restarting_event,
+            "dropping last turn should immediately broadcast SystemUpdateChanged with restarting=true"
+        );
+
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("restart_notify should fire when last turn drops");
+    }
+
+    #[tokio::test]
+    async fn when_idle_while_already_idle_commits_restarting_immediately() {
+        let state = test_state().await;
+        let mut rx = state.events_tx.subscribe();
+        let notified = state.restart_notify.notified();
+        tokio::pin!(notified);
+
+        let status = state.request_restart("when_idle");
+        assert!(status.restart_pending);
+        assert!(status.restarting);
+        assert_eq!(status.active_generating_chats, 0);
         assert!(state.should_exit_for_restart());
+
+        let mut saw_restarting = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let GlobalEvent::SystemUpdateChanged { status } = ev {
+                if status.restarting {
+                    saw_restarting = true;
+                }
+            }
+        }
+        assert!(saw_restarting);
+
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("restart_notify should fire for immediate when_idle restart");
+    }
+
+    #[tokio::test]
+    async fn pending_restart_broadcasts_live_active_count_on_turn_drop() {
+        let state = test_state().await;
+        let p1 = state.try_begin_turn("chat-1").expect("p1");
+        let _p2 = state.try_begin_turn("chat-2").expect("p2");
+
+        let status = state.request_restart("when_idle");
+        assert!(status.restart_pending);
+        assert!(!status.restarting);
+        assert_eq!(status.active_generating_chats, 2);
+
+        let mut rx = state.events_tx.subscribe();
+        drop(p1);
+
+        let ev = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("live update event timeout")
+            .expect("live update event");
+        match ev {
+            GlobalEvent::SystemUpdateChanged { status } => {
+                assert!(status.restart_pending);
+                assert!(!status.restarting);
+                assert_eq!(status.active_generating_chats, 1);
+            }
+            other => panic!("expected SystemUpdateChanged, got {other:?}"),
+        }
+        assert!(!state.should_exit_for_restart());
     }
 }

@@ -3730,11 +3730,16 @@ function refreshSystemStatusAndActivity(): void {
     void api
       .getSystemUpdateStatus()
       .then((status) => {
-        clearBackendRestartFallbackTimer();
+        const isRestarting = Boolean(status.restarting);
+        if (isRestarting) {
+          scheduleBackendRestartFallback();
+        } else {
+          clearBackendRestartFallbackTimer();
+        }
         setState((prev) => ({
           ...prev,
           systemUpdateStatus: status,
-          backendRestarting: false,
+          backendRestarting: isRestarting,
         }));
       })
       .catch(() => {});
@@ -4180,12 +4185,23 @@ function startGlobalEventSubscription(): void {
           handleGlobalTurnEvent(payload);
         },
         onSystemUpdateChanged: (status) => {
-          clearBackendRestartFallbackTimer();
-          setState((prev) => ({
-            ...prev,
-            systemUpdateStatus: status,
-            backendRestarting: false,
-          }));
+          let nextRestarting = false;
+          setState((prev) => {
+            nextRestarting =
+              typeof status.restarting === 'boolean'
+                ? status.restarting
+                : prev.backendRestarting && status.restart_pending;
+            return {
+              ...prev,
+              systemUpdateStatus: status,
+              backendRestarting: nextRestarting,
+            };
+          });
+          if (nextRestarting) {
+            scheduleBackendRestartFallback();
+          } else {
+            clearBackendRestartFallbackTimer();
+          }
         },
         onAgentActivity: (ev) => {
           setStateBatched((prev) => ({
@@ -6460,12 +6476,14 @@ export const harnessActions = {
     try {
       const status = await api.requestSystemRestart({ mode });
       const restartingNow =
-        mode === 'now' ||
-        (mode === 'when_idle' &&
-          !status.restart_pending &&
-          status.staged_available &&
-          status.active_generating_chats === 0 &&
-          !status.stt_recording);
+        mode === 'cancel'
+          ? Boolean(status.restarting)
+          : mode === 'now' ||
+            Boolean(status.restarting) ||
+            (mode === 'when_idle' &&
+              status.restart_pending &&
+              status.active_generating_chats === 0 &&
+              !status.stt_recording);
       if (restartingNow) {
         scheduleBackendRestartFallback();
       } else {
@@ -6474,7 +6492,7 @@ export const harnessActions = {
       setState((prev) => ({
         ...prev,
         systemUpdateStatus: status,
-        backendRestarting: mode === 'cancel' ? false : restartingNow,
+        backendRestarting: restartingNow,
       }));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');

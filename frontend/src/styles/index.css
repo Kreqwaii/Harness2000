@@ -3647,51 +3647,74 @@ button.floating-update-pill:active {
 }
 
 button.floating-update-pill:focus-visible,
-.floating-update-cancel:focus-visible {
+.floating-update-pill-main:focus-visible,
+.floating-update-pill-cancel:focus-visible {
   outline: 2px solid rgba(122, 162, 247, 0.65);
   outline-offset: 2px;
 }
 
 .floating-update-pill.pending {
+  padding: 0 4px 0 0;
+  gap: 2px;
   border-color: rgba(224, 175, 104, 0.45);
   color: var(--amber);
+}
+
+.floating-update-pill.pending:has(.floating-update-pill-main:hover) {
+  background: rgba(38, 43, 66, 0.94);
+  border-color: rgba(224, 175, 104, 0.72);
+}
+
+.floating-update-pill.pending:has(.floating-update-pill-main:active) {
+  transform: scale(0.98);
+}
+
+.floating-update-pill-main {
+  height: 100%;
+  padding: 0 6px 0 12px;
+  border: none;
+  border-radius: 999px 0 0 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.floating-update-pill-cancel {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: transparent;
+  color: rgba(224, 175, 104, 0.76);
+  cursor: pointer;
+  transition:
+    background 120ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 120ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.floating-update-pill-cancel:hover {
+  background: rgba(247, 118, 142, 0.16);
+  color: var(--red);
+}
+
+.floating-update-pill-cancel:active {
+  transform: scale(0.92);
 }
 
 .floating-update-pill.restarting {
   border-color: var(--glass-border);
   color: var(--text-secondary);
-}
-
-.floating-update-cancel {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--glass-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-border);
-  color: var(--text-secondary);
-  box-shadow:
-    0 6px 18px rgba(9, 10, 16, 0.42),
-    inset 0 1px 0 var(--glass-highlight);
-  transition:
-    background 120ms cubic-bezier(0.23, 1, 0.32, 1),
-    border-color 120ms cubic-bezier(0.23, 1, 0.32, 1),
-    color 120ms cubic-bezier(0.23, 1, 0.32, 1),
-    transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.floating-update-cancel:hover {
-  background: rgba(31, 35, 53, 0.88);
-  border-color: rgba(122, 162, 247, 0.45);
-  color: var(--text-bright);
-}
-
-.floating-update-cancel:active {
-  transform: scale(0.96);
 }
 
 .right-panel {
@@ -6501,7 +6524,6 @@ button.floating-update-pill:focus-visible,
   .floating-right-toggle,
   .floating-subagents-pill,
   .floating-update-pill,
-  .floating-update-cancel,
   .right-panel-tab,
   .pin-lock-card {
     backdrop-filter: none !important;
@@ -6518,8 +6540,7 @@ button.floating-update-pill:focus-visible,
 
   .floating-sidebar-toggle,
   .floating-right-toggle,
-  .floating-subagents-pill,
-  .floating-update-cancel {
+  .floating-subagents-pill {
     background: rgba(21, 23, 34, 0.95);
   }
 
@@ -6529,12 +6550,12 @@ button.floating-update-pill:focus-visible,
 
   .floating-sidebar-toggle:hover,
   .floating-right-toggle:hover,
-  .floating-subagents-pill:hover,
-  .floating-update-cancel:hover {
+  .floating-subagents-pill:hover {
     background: rgba(31, 35, 53, 0.97);
   }
 
-  button.floating-update-pill:hover {
+  button.floating-update-pill:hover,
+  .floating-update-pill.pending:has(.floating-update-pill-main:hover) {
     background: rgba(38, 43, 66, 0.98);
   }
 

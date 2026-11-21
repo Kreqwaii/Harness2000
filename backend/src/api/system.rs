@@ -139,6 +139,7 @@ mod tests {
         .await
         .expect("schedule when_idle while mic active");
         assert!(pending.restart_pending);
+        assert!(!pending.restarting);
         assert!(pending.stt_recording);
         assert_eq!(pending.active_generating_chats, 0);
         assert!(
@@ -153,5 +154,6 @@ mod tests {
             "idle restart should trigger once microphone recording ends"
         );
         assert!(state.should_exit_for_restart());
+        assert!(state.system_update_status().restarting);
     }
 }

@@ -490,6 +490,7 @@ export interface SystemUpdateStatus {
   active_generating_chats: number;
   stt_recording?: boolean;
   restart_pending: boolean;
+  restarting?: boolean;
   auto_restart_when_idle: boolean;
 }
 
