@@ -134,13 +134,49 @@ export interface SubagentSwarmResponse {
 
 export type RightPanelView = 'home' | 'subagents';
 
+export type TaskAutopilotPhase =
+  | 'ready'
+  | 'working'
+  | 'verifying'
+  | 'reopened'
+  | 'waiting'
+  | 'retrying'
+  | 'stopped'
+  | 'paused'
+  | 'verified';
+
+export type TaskVerifyStatus =
+  | 'pending'
+  | 'running'
+  | 'reopened'
+  | 'passed'
+  | 'blocked';
+
 export interface ChatTask {
   id: string;
   chat_id: string;
   content: string;
   completed: boolean;
+  reopened?: boolean;
+  reopen_note?: string | null;
   position: number;
   created_at: string;
+  updated_at: string;
+}
+
+export interface ChatTaskState {
+  chat_id: string;
+  phase: TaskAutopilotPhase;
+  detail: string | null;
+  verify_status: TaskVerifyStatus;
+  verify_pass_count: number;
+  verify_note: string | null;
+  waiting_reason: string | null;
+  waiting_until: string | null;
+  retry_attempt: number;
+  retry_at: string | null;
+  retry_error: string | null;
+  no_progress_wakeups: number;
   updated_at: string;
 }
 

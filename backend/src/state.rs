@@ -88,11 +88,24 @@ pub struct ScheduledWakeupNotice {
     pub reason: String,
 }
 
-/// Post-turn verification notice fired when a chat finishes a turn with incomplete tasks.
+/// Kind of autopilot task wakeup notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskWakeupKind {
+    Continue,
+    FinalVerification,
+    Recovery,
+}
+
+/// Post-turn autopilot notice fired for incomplete tasks, final verification, or transient error recovery.
 #[derive(Debug, Clone)]
 pub struct TaskVerificationNotice {
     pub notice_id: String,
-    pub tasks: Vec<(String, String)>,
+    pub kind: TaskWakeupKind,
+    /// `(short_id, content, reopened, reopen_note)`
+    pub tasks: Vec<(String, String, bool, Option<String>)>,
+    pub pass_number: i64,
+    pub retry_attempt: i64,
+    pub retry_error: Option<String>,
 }
 
 /// Unified wakeup item queued when a chat is busy or idle.
@@ -111,6 +124,7 @@ pub struct ScheduledTimerEntry {
     pub turn_seq: i64,
     pub delay_secs: u64,
     pub fires_at: Instant,
+    pub fires_at_utc: String,
     pub reason: String,
     pub cancel_tx: watch::Sender<bool>,
 }
@@ -310,6 +324,8 @@ pub struct AppState {
     pub manually_stopped_chats: Arc<Mutex<HashSet<String>>>,
     pub idle_task_wakeup_streaks: Arc<Mutex<HashMap<String, usize>>>,
     pub task_waiting_chats: Arc<Mutex<HashMap<String, String>>>,
+    pub task_retry_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub turn_task_progress: Arc<Mutex<HashSet<String>>>,
     turn_activity: Arc<Mutex<HashMap<String, TurnActivity>>>,
     pub chat_consecutive_failures: Arc<Mutex<HashMap<String, (u32, String)>>>,
     pub subagent_semaphore: Arc<Semaphore>,
@@ -432,6 +448,8 @@ impl AppState {
             manually_stopped_chats: Arc::new(Mutex::new(HashSet::new())),
             idle_task_wakeup_streaks: Arc::new(Mutex::new(HashMap::new())),
             task_waiting_chats: Arc::new(Mutex::new(HashMap::new())),
+            task_retry_cancels: Arc::new(Mutex::new(HashMap::new())),
+            turn_task_progress: Arc::new(Mutex::new(HashSet::new())),
             turn_activity: Arc::new(Mutex::new(HashMap::new())),
             chat_consecutive_failures: Arc::new(Mutex::new(HashMap::new())),
             subagent_semaphore: Arc::new(Semaphore::new(max_concurrent_subagents)),
@@ -872,6 +890,8 @@ impl AppState {
         let timer_id = format!("tmr-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let fires_at = Instant::now() + Duration::from_secs(delay_secs);
+        let fires_at_utc =
+            (chrono::Utc::now() + chrono::Duration::seconds(delay_secs as i64)).to_rfc3339();
 
         {
             let mut guard = self
@@ -886,6 +906,7 @@ impl AppState {
                     turn_seq,
                     delay_secs,
                     fires_at,
+                    fires_at_utc,
                     reason,
                     cancel_tx,
                 },
@@ -932,6 +953,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.values().filter(|e| e.chat_id == chat_id).count()
+    }
+
+    /// Returns the RFC3339 fire timestamp of the earliest active `Schedule_Wakeup` timer for `chat_id`,
+    /// or `None` if no real timer is currently armed.
+    pub fn next_scheduled_wakeup_at(&self, chat_id: &str) -> Option<String> {
+        let guard = self
+            .scheduled_timers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .filter(|entry| entry.chat_id == chat_id)
+            .min_by_key(|entry| entry.fires_at)
+            .map(|entry| entry.fires_at_utc.clone())
     }
 
     /// Lists active scheduled wakeup timers for `chat_id`, sorted by remaining seconds.
@@ -1049,8 +1084,108 @@ impl AppState {
         }
 
         self.clear_task_waiting(chat_id);
+        self.cancel_task_retry(chat_id);
         self.cancel_queued_subagent(chat_id);
         let _ = self.cancel_all_scheduled_wakeups(chat_id);
+    }
+
+    /// Arms a cancellable transient-error recovery retry timer for `chat_id`.
+    /// Replaces any existing pending retry timer for the same chat.
+    pub fn schedule_task_retry(
+        &self,
+        chat_id: &str,
+        delay_ms: u64,
+        retry_attempt: i64,
+        retry_error: Option<String>,
+    ) {
+        self.cancel_task_retry(chat_id);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .task_retry_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(chat_id.to_string(), cancel_tx);
+        }
+
+        let state_clone = self.clone();
+        let cid = chat_id.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => return,
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms.max(50))) => {}
+            }
+
+            {
+                let mut guard = state_clone
+                    .task_retry_cancels
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&cid);
+            }
+
+            if state_clone.is_chat_manually_stopped(&cid)
+                || state_clone.task_waiting_reason(&cid).is_some()
+                || state_clone.is_generating(&cid)
+            {
+                return;
+            }
+
+            let notice = WakeupNotice::TaskVerification(TaskVerificationNotice {
+                notice_id: format!("rty-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                kind: TaskWakeupKind::Recovery,
+                tasks: Vec::new(),
+                pass_number: 0,
+                retry_attempt,
+                retry_error,
+            });
+            crate::api::chat_stream::handle_wakeup_batch(state_clone, cid, vec![notice]).await;
+        });
+    }
+
+    /// Cancels any active transient-error recovery retry timer for `chat_id`.
+    pub fn cancel_task_retry(&self, chat_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .task_retry_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(chat_id)
+        };
+        if let Some(cancel_tx) = removed {
+            let _ = cancel_tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the per-turn task progress marker at the start of a turn.
+    pub fn clear_task_progress_in_turn(&self, chat_id: &str) {
+        let mut guard = self
+            .turn_task_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
+
+    /// Records that the agent made real checklist progress (`add`/`complete`/`reopen`/`verify_pass`) during this turn.
+    pub fn mark_task_progress_in_turn(&self, chat_id: &str) {
+        let mut guard = self
+            .turn_task_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(chat_id.to_string());
+    }
+
+    /// Consumes and returns whether real checklist progress happened during the turn.
+    pub fn take_task_progress_in_turn(&self, chat_id: &str) -> bool {
+        let mut guard = self
+            .turn_task_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id)
     }
 
     /// Marks `chat_id` as intentionally waiting on external work so task-verification auto-wakeup stays paused.
@@ -1116,27 +1251,13 @@ impl AppState {
         guard.remove(chat_id);
     }
 
-    /// Updates and returns the consecutive zero-tool-call task verification streak for `chat_id`.
-    pub fn record_task_wakeup_turn_result(&self, chat_id: &str, used_tools: bool) -> usize {
-        let mut guard = self
-            .idle_task_wakeup_streaks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if used_tools {
-            guard.remove(chat_id);
-            0
-        } else {
-            let entry = guard.entry(chat_id.to_string()).or_insert(0);
-            *entry += 1;
-            *entry
-        }
-    }
-
-    /// Cleans up in-memory manual-stop, task-wakeup, wait, and failure tracking for a deleted chat.
+    /// Cleans up in-memory manual-stop, task-wakeup, wait, retry, progress, and failure tracking for a deleted chat.
     pub fn cleanup_chat_task_runtime(&self, chat_id: &str) {
         self.clear_chat_manually_stopped(chat_id);
         self.reset_task_wakeup_streak(chat_id);
         self.clear_task_waiting(chat_id);
+        self.cancel_task_retry(chat_id);
+        self.clear_task_progress_in_turn(chat_id);
         self.clear_chat_turn_failure(chat_id);
     }
 
@@ -1537,6 +1658,32 @@ impl AppState {
         };
 
         stopped_active || cancelled_queued
+    }
+
+    /// Cancels all active turns and queued subagents when the process begins graceful shutdown/restart
+    /// so detached background tasks stop touching SQLite before WAL checkpoint and pool close.
+    pub fn cancel_all_active_turns_for_shutdown(&self) {
+        let mut ids: Vec<String> = {
+            let guard = self
+                .active_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().cloned().collect()
+        };
+        {
+            let guard = self
+                .queued_subagents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in guard.keys() {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        for id in ids {
+            self.stop_turn(&id);
+        }
     }
 
     /// Updates last activity timestamps for `chat_id` and emits a throttled `AgentActivity` SSE event (every ~5s or on first touch).
@@ -2072,6 +2219,12 @@ impl AppState {
                     return self.commit_restart_exit();
                 }
                 let (status, key) = self.compute_update_status_with_key();
+                if !status.restarting
+                    && status.active_generating_chats == 0
+                    && !status.stt_recording
+                {
+                    return self.commit_restart_exit();
+                }
                 self.record_status_key_and_broadcast(&status, key);
                 status
             }

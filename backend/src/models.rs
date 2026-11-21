@@ -730,8 +730,32 @@ pub struct ChatTaskDto {
     pub chat_id: String,
     pub content: String,
     pub completed: bool,
+    #[serde(default)]
+    pub reopened: bool,
+    #[serde(default)]
+    pub reopen_note: Option<String>,
     pub position: i64,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Persisted autopilot runtime & verification state for a chat's task list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatTaskStateDto {
+    pub chat_id: String,
+    pub phase: String,
+    pub detail: Option<String>,
+    pub verify_status: String,
+    pub verify_pass_count: i64,
+    pub verify_note: Option<String>,
+    pub waiting_reason: Option<String>,
+    /// Live RFC3339 fire timestamp populated only when an active `Schedule_Wakeup` timer exists.
+    #[serde(default)]
+    pub waiting_until: Option<String>,
+    pub retry_attempt: i64,
+    pub retry_at: Option<String>,
+    pub retry_error: Option<String>,
+    pub no_progress_wakeups: i64,
     pub updated_at: String,
 }
 
@@ -778,6 +802,7 @@ pub enum GlobalEvent {
     ChatTasksUpdated {
         chat_id: String,
         tasks: Vec<ChatTaskDto>,
+        state: Option<ChatTaskStateDto>,
     },
     TurnEvent {
         chat_id: String,

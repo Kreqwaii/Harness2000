@@ -382,6 +382,30 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(502, {"error": {"message": "Simulated upstream proxy drop mid-turn"}})
                 return
 
+        if (
+            "[CASE:TASK_TRANSIENT_503_RETRY]" in last_user
+            and not last_user.startswith("[Task Recovery]\n")
+            and not last_user.startswith("[Final Verification]\n")
+        ):
+            self._send_json(
+                503, {"error": {"message": "Simulated transient 503 service unavailable"}}
+            )
+            return
+
+        if (
+            "[CASE:TASK_RETRY_STOP_CANCEL]" in last_user
+            and not last_user.startswith("[Task Recovery]\n")
+        ):
+            self._send_json(529, {"error": {"message": "Upstream overloaded (529)"}})
+            return
+
+        if (
+            "[CASE:TASK_FATAL_401_PAUSE]" in last_user
+            and not last_user.startswith("[Task Recovery]\n")
+        ):
+            self._send_json(401, {"error": {"message": "Invalid API key"}})
+            return
+
         if "[CASE:DELAYED_HEADERS]" in last_user:
             # Delay HTTP status/headers to simulate slow proxies like AGYtoAPI.
             time.sleep(0.25)
@@ -415,8 +439,14 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_simple_text("PARENT_SAW_SUBAGENT_FAILURE_OK")
             elif "[CASE:AUTO_COMPACT_312K]" in last_user:
                 self._stream_auto_compact_312k()
+            elif last_user.startswith("[Final Verification]\n"):
+                self._stream_final_verification_wakeup(last_user, tool_msgs)
+            elif last_user.startswith("[Task Recovery]\n"):
+                self._stream_task_recovery_wakeup(tool_msgs)
             elif last_user.startswith("[Task Verification]\n"):
                 self._stream_task_verification_wakeup(last_user, tool_msgs, messages)
+            elif "[CASE:TASK_WAIT_COUNTDOWN_GATING]" in last_user:
+                self._stream_task_wait_countdown_case(last_user, tool_msgs)
             elif "[CASE:TASKS_WAIT_ESCAPE_HATCH]" in last_user:
                 self._stream_tasks_wait_escape_hatch(tool_msgs)
             elif "[Scheduled Wakeup]" in last_user and "short_reset_wait_timer" in last_user:
@@ -1190,14 +1220,21 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     def _stream_task_verification_wakeup(
         self, last_user: str, tool_msgs: list[dict], messages: list[dict] | None = None
     ) -> None:
-        if "[TASK_SLOW_WAKEUP_STOP]" in last_user:
+        prompt_head = last_user.split("<chat_tasks>", 1)[0]
+        if "[TASK_NO_PROGRESS_LOOP]" in prompt_head:
+            time.sleep(0.01)
+            self._write_flush(_sse_chunk_bytes({"content": "NO_PROGRESS_LOOP_REPLY"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[TASK_SLOW_WAKEUP_STOP]" in prompt_head:
             for idx in range(30):
                 self._write_flush(_sse_chunk_bytes({"content": f"VERIFY_SLOW_{idx} "}))
                 time.sleep(0.08)
             self._write_flush(b"data: [DONE]\n\n")
             return
 
-        if "[TASK_WAIT_ESCAPE_1]" in last_user:
+        if "[TASK_WAIT_ESCAPE_1]" in prompt_head:
             saw_short_timer = any(
                 m.get("role") == "assistant"
                 and "SHORT_TIMER_FIRED_NO_COMPLETE" in str(m.get("content", ""))
@@ -1266,10 +1303,10 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._write_flush(b"data: [DONE]\n\n")
             return
 
-        if "[TASK_VERIFY_MULTI_1]" in last_user:
+        if "[TASK_VERIFY_MULTI_1]" in prompt_head:
             if len(tool_msgs) == 0:
                 short_id = ""
-                for line in last_user.splitlines():
+                for line in prompt_head.splitlines():
                     s = line.strip()
                     if s.startswith("- [") and "[TASK_VERIFY_MULTI_1]" in s:
                         short_id = s.split("[", 1)[1].split("]", 1)[0]
@@ -1306,6 +1343,195 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
         time.sleep(0.02)
         self._write_flush(_sse_chunk_bytes({"content": "ALL_TASKS_VERIFIED_DONE"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_final_verification_wakeup(
+        self, last_user: str, tool_msgs: list[dict]
+    ) -> None:
+        if "[TASK_VERIFY_REOPEN_TARGET]" in last_user and "Pass #1" in last_user:
+            if len(tool_msgs) == 0:
+                short_id = ""
+                for line in last_user.splitlines():
+                    s = line.strip()
+                    if "[TASK_VERIFY_REOPEN_TARGET]" in s and s.startswith("- ["):
+                        # Format in <chat_tasks>: - [x] [short_id] [TASK_VERIFY_REOPEN_TARGET]
+                        after_box = s.split("]", 1)[1].strip()
+                        if after_box.startswith("[") and "]" in after_box:
+                            short_id = after_box.split("[", 1)[1].split("]", 1)[0]
+                            break
+                time.sleep(0.02)
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_final_verify_reopen",
+                        name="Manage_Tasks",
+                        arguments=json.dumps(
+                            {
+                                "action": "reopen",
+                                "task_id": short_id,
+                                "note": "Edge case failed on pass 1",
+                            }
+                        ),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            time.sleep(0.02)
+            self._write_flush(_sse_chunk_bytes({"content": "FINAL_VERIFY_PASS_1_REOPENED"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_final_verify_pass",
+                    name="Manage_Tasks",
+                    arguments=json.dumps(
+                        {
+                            "action": "verify_pass",
+                            "note": "Verified build, tests, and edge cases",
+                        }
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "FINAL_VERIFICATION_PASSED_OK"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_task_recovery_wakeup(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_task_recovery_complete_all",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "complete_all"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        time.sleep(0.02)
+        self._write_flush(_sse_chunk_bytes({"content": "TASK_RECOVERY_COMPLETED_OK"}))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_task_wait_countdown_case(
+        self, last_user: str, tool_msgs: list[dict]
+    ) -> None:
+        n = len(tool_msgs)
+        if "[STEP:REWIND_T1]" in last_user:
+            if n == 0:
+                time.sleep(0.02)
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_rwt1_wait",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "wait", "reason": "Pause snapshot T1"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            self._write_flush(_sse_chunk_bytes({"content": "REWIND_T1_WAIT_OK"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[STEP:WAIT_NO_TIMER]" in last_user:
+            if n == 0:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_add",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "add", "content": "[TASK_WAIT_TIMER_GATE]"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            if n == 1:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_wait_1",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "wait", "reason": "Waiting for async subagent"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            self._write_flush(_sse_chunk_bytes({"content": "WAIT_NO_TIMER_ARMED"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[STEP:WAIT_WITH_TIMER]" in last_user:
+            if n == 0:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_wait_2",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "wait", "reason": "Waiting for 120s timer"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            if n == 1:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_timer_120",
+                        name="Schedule_Wakeup",
+                        arguments=json.dumps({"delay_secs": 120, "reason": "gate_timer_120"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            self._write_flush(_sse_chunk_bytes({"content": "WAIT_WITH_TIMER_ARMED"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        if "[STEP:WAIT_CLEAR_TIMER]" in last_user:
+            if n == 0:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_wait_3",
+                        name="Manage_Tasks",
+                        arguments=json.dumps({"action": "wait", "reason": "Waiting without timer"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            if n == 1:
+                self._write_flush(
+                    _sse_tool_call_bytes(
+                        0,
+                        call_id="call_twcg_cancel_timers",
+                        name="Schedule_Wakeup",
+                        arguments=json.dumps({"action": "cancel_all"}),
+                        finish_reason="tool_calls",
+                    )
+                )
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+            self._write_flush(_sse_chunk_bytes({"content": "WAIT_TIMER_CLEARED"}))
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+
+        self._write_flush(_sse_chunk_bytes({"content": "WAIT_GATE_FALLBACK"}))
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_tasks_wait_escape_hatch(self, tool_msgs: list[dict]) -> None:
@@ -1868,6 +2094,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_ATTACHMENTS_DIR"] = test_attachments_dir
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
+        env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,500,700"
         env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
         env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
 
@@ -8483,7 +8710,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             finally:
                 task_sse_sub.stop()
 
-            # Multi-turn auto-wakeup verification loop until all tasks are marked completed
+            # Multi-turn auto-wakeup verification loop until all tasks are marked completed + Final Verification passes
             _, tloop_chat = http_json(base_url, "POST", "/api/chats", {})
             tloop_id = tloop_chat["id"]
             http_json(base_url, "POST", f"/api/chats/{tloop_id}/tasks", {"content": "[TASK_VERIFY_MULTI_1]"})
@@ -8495,14 +8722,14 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 timeout=20.0,
             )
             tloop_done = False
-            tloop_deadline = time.perf_counter() + 8.0
+            tloop_deadline = time.perf_counter() + 10.0
             tloop_msgs = []
             while time.perf_counter() < tloop_deadline:
                 _, tl_det = http_json(base_url, "GET", f"/api/chats/{tloop_id}")
                 tl_status = str(tl_det.get("chat", {}).get("status", "")) if isinstance(tl_det, dict) else ""
                 tloop_msgs = tl_det.get("messages", []) if isinstance(tl_det, dict) else []
                 if tl_status == "idle" and any(
-                    m.get("role") == "assistant" and "ALL_TASKS_VERIFIED_DONE" in str(m.get("content", ""))
+                    m.get("role") == "assistant" and "FINAL_VERIFICATION_PASSED_OK" in str(m.get("content", ""))
                     for m in tloop_msgs
                 ):
                     tloop_done = True
@@ -8510,6 +8737,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 time.sleep(0.12)
             time.sleep(0.35)
             _, tloop_tasks = http_json(base_url, "GET", f"/api/chats/{tloop_id}/tasks")
+            _, tloop_state = http_json(base_url, "GET", f"/api/chats/{tloop_id}/tasks/state")
             _, tloop_det_final = http_json(base_url, "GET", f"/api/chats/{tloop_id}")
             tloop_msgs_final = tloop_det_final.get("messages", []) if isinstance(tloop_det_final, dict) else []
             tloop_saw_partial = any(
@@ -8517,7 +8745,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 for m in tloop_msgs_final
             )
             logger.check(
-                "task_verification_wakes_agent_until_all_tasks_completed: Manage_Tasks + repeated TaskVerification wakeups run until 3/3 completed then stay idle",
+                "task_verification_wakes_agent_until_all_tasks_completed: Manage_Tasks + repeated wakeups + Final Verification run until 3/3 verified then stay idle",
                 tl_code == 200
                 and tl_err is None
                 and tloop_done
@@ -8525,8 +8753,12 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and isinstance(tloop_tasks, list)
                 and len(tloop_tasks) == 3
                 and all(t.get("completed") is True for t in tloop_tasks)
+                and isinstance(tloop_state, dict)
+                and tloop_state.get("phase") == "verified"
+                and tloop_state.get("verify_status") == "passed"
+                and tloop_state.get("verify_pass_count") == 1
                 and len(tloop_msgs_final) == len(tloop_msgs),
-                f"done={tloop_done} partial={tloop_saw_partial} tasks={[(t.get('content'), t.get('completed')) for t in (tloop_tasks or [])]} msgs={len(tloop_msgs_final)}",
+                f"done={tloop_done} partial={tloop_saw_partial} state={tloop_state} tasks={[(t.get('content'), t.get('completed')) for t in (tloop_tasks or [])]} msgs={len(tloop_msgs_final)}",
             )
 
             # Strict user rule: Manual Stop NEVER triggers TaskVerification wakeup (neither mid-turn nor mid-wakeup)
@@ -8562,6 +8794,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             time.sleep(0.65)
             _, ts_after = http_json(base_url, "GET", f"/api/chats/{tstop_id}")
             _, ts_tasks_after = http_json(base_url, "GET", f"/api/chats/{tstop_id}/tasks")
+            _, ts_state_after = http_json(base_url, "GET", f"/api/chats/{tstop_id}/tasks/state")
             ts_msgs_after = ts_after.get("messages", []) if isinstance(ts_after, dict) else []
             ts_woke_unexpectedly = any(
                 "[Task Verification]" in json.dumps(m, ensure_ascii=False) for m in ts_msgs_after
@@ -8617,14 +8850,17 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 timeout=15.0,
             )
             tw_resumed_ok = False
-            tw_res_deadline = time.perf_counter() + 6.0
+            tw_res_deadline = time.perf_counter() + 8.0
             while time.perf_counter() < tw_res_deadline:
                 _, tw_res_tasks = http_json(base_url, "GET", f"/api/chats/{twstop_id}/tasks")
+                _, tw_res_state = http_json(base_url, "GET", f"/api/chats/{twstop_id}/tasks/state")
                 _, tw_res_det = http_json(base_url, "GET", f"/api/chats/{twstop_id}")
                 if (
                     isinstance(tw_res_tasks, list)
                     and len(tw_res_tasks) == 1
                     and tw_res_tasks[0].get("completed") is True
+                    and isinstance(tw_res_state, dict)
+                    and tw_res_state.get("phase") == "verified"
                     and isinstance(tw_res_det, dict)
                     and tw_res_det.get("chat", {}).get("status") == "idle"
                 ):
@@ -8638,13 +8874,376 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and ts_after.get("chat", {}).get("status") == "idle"
                 and isinstance(ts_tasks_after, list)
                 and ts_tasks_after[0].get("completed") is False
+                and isinstance(ts_state_after, dict)
+                and ts_state_after.get("phase") == "stopped"
                 and not ts_woke_unexpectedly
                 and tw_entered_gen
                 and tw_stop_code == 200
                 and tw_status_after_stop == "idle"
                 and tw_msg_count_after_stop == tw_msg_count_after_stop_2
                 and tw_resumed_ok,
-                f"ts_stop={ts_stop_code} ts_woke={ts_woke_unexpectedly} tw_entered={tw_entered_gen} tw_status={tw_status_after_stop} counts=({tw_msg_count_after_stop},{tw_msg_count_after_stop_2}) resumed={tw_resumed_ok}",
+                f"ts_stop={ts_stop_code} ts_state={ts_state_after} ts_woke={ts_woke_unexpectedly} tw_entered={tw_entered_gen} tw_status={tw_status_after_stop} counts=({tw_msg_count_after_stop},{tw_msg_count_after_stop_2}) resumed={tw_resumed_ok}",
+            )
+
+            # Autopilot Test A: Final verification pass 1 reopens ONLY the broken item (no cascade) -> fix -> pass 2 verified
+            reopen_sse_sub = GlobalEventsSubscriber(base_url)
+            try:
+                reopen_sse_sub.start(timeout=5.0)
+                reopen_sse_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+                _, treopen_chat = http_json(base_url, "POST", "/api/chats", {})
+                treopen_id = treopen_chat["id"]
+                http_json(base_url, "POST", f"/api/chats/{treopen_id}/tasks", {"content": "[TASK_KEEP_DONE_1]"})
+                http_json(base_url, "POST", f"/api/chats/{treopen_id}/tasks", {"content": "[TASK_VERIFY_REOPEN_TARGET]"})
+                http_json(base_url, "POST", f"/api/chats/{treopen_id}/tasks", {"content": "[TASK_KEEP_DONE_3]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{treopen_id}/send",
+                    {"content": "Work through all 3 tasks"},
+                    timeout=20.0,
+                )
+
+                reopened_ev = reopen_sse_sub.wait_for(
+                    lambda n, p: n == "chat_tasks_updated"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == treopen_id
+                    and isinstance(p.get("state"), dict)
+                    and p["state"].get("phase") == "reopened",
+                    timeout=10.0,
+                )
+                reopened_non_cascade_ok = False
+                reopened_payload = (
+                    reopened_ev[1]
+                    if isinstance(reopened_ev, tuple) and len(reopened_ev) == 2
+                    else reopened_ev
+                )
+                if isinstance(reopened_payload, dict):
+                    ev_tasks = reopened_payload.get("tasks", [])
+                    by_name = {t.get("content"): t for t in ev_tasks if isinstance(t, dict)}
+                    t1 = by_name.get("[TASK_KEEP_DONE_1]", {})
+                    t2 = by_name.get("[TASK_VERIFY_REOPEN_TARGET]", {})
+                    t3 = by_name.get("[TASK_KEEP_DONE_3]", {})
+                    reopened_non_cascade_ok = (
+                        t1.get("completed") is True
+                        and t1.get("reopened") is False
+                        and t3.get("completed") is True
+                        and t3.get("reopened") is False
+                        and t2.get("completed") is False
+                        and t2.get("reopened") is True
+                        and "Edge case failed on pass 1" in str(t2.get("reopen_note") or "")
+                    )
+
+                treopen_verified = False
+                treopen_final_state = None
+                treopen_final_tasks = None
+                treopen_deadline = time.perf_counter() + 12.0
+                while time.perf_counter() < treopen_deadline:
+                    _, treopen_det = http_json(base_url, "GET", f"/api/chats/{treopen_id}")
+                    _, treopen_final_state = http_json(base_url, "GET", f"/api/chats/{treopen_id}/tasks/state")
+                    _, treopen_final_tasks = http_json(base_url, "GET", f"/api/chats/{treopen_id}/tasks")
+                    if (
+                        isinstance(treopen_det, dict)
+                        and treopen_det.get("chat", {}).get("status") == "idle"
+                        and isinstance(treopen_final_state, dict)
+                        and treopen_final_state.get("phase") == "verified"
+                        and treopen_final_state.get("verify_pass_count") == 2
+                    ):
+                        treopen_verified = True
+                        break
+                    time.sleep(0.12)
+
+                logger.check(
+                    "tasks_final_verification_reopen_non_cascading_and_pass_2: Pass 1 reopens only target item without cascading, fix triggers Pass 2 verified",
+                    reopened_non_cascade_ok
+                    and treopen_verified
+                    and isinstance(treopen_final_state, dict)
+                    and treopen_final_state.get("verify_status") == "passed"
+                    and isinstance(treopen_final_tasks, list)
+                    and len(treopen_final_tasks) == 3
+                    and all(
+                        t.get("completed") is True
+                        and t.get("reopened") is False
+                        and t.get("reopen_note") is None
+                        for t in treopen_final_tasks
+                    ),
+                    f"non_cascade={reopened_non_cascade_ok} verified={treopen_verified} state={treopen_final_state} tasks={treopen_final_tasks}",
+                )
+            finally:
+                reopen_sse_sub.stop()
+
+            # Autopilot Test B: Rewind restores exact tasks + sanitized state snapshot and emits SSE
+            rewind_sse_sub = GlobalEventsSubscriber(base_url)
+            try:
+                rewind_sse_sub.start(timeout=5.0)
+                rewind_sse_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+                _, trw_chat = http_json(base_url, "POST", "/api/chats", {})
+                trw_id = trw_chat["id"]
+                _, trw_t1 = http_json(base_url, "POST", f"/api/chats/{trw_id}/tasks", {"content": "[REWIND_TASK_1]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{trw_id}/send",
+                    {"content": "[CASE:TASK_WAIT_COUNTDOWN_GATING] [STEP:REWIND_T1] Save snapshot before turn 1"},
+                    timeout=15.0,
+                )
+                _, trw_det_1 = http_json(base_url, "GET", f"/api/chats/{trw_id}")
+                trw_user_seqs = [
+                    m.get("seq")
+                    for m in (trw_det_1.get("messages", []) if isinstance(trw_det_1, dict) else [])
+                    if m.get("role") == "user"
+                ]
+                trw_seq_1 = trw_user_seqs[0] if trw_user_seqs else 1
+
+                # Mutate tasks & advance to verified on turn 2
+                http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{trw_id}/tasks/{trw_t1['id']}",
+                    {"completed": True},
+                )
+                http_json(base_url, "POST", f"/api/chats/{trw_id}/tasks", {"content": "[REWIND_TASK_2]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{trw_id}/send",
+                    {"content": "Finish turn 2 and verify"},
+                    timeout=15.0,
+                )
+                trw_t2_verified = False
+                trw_deadline = time.perf_counter() + 10.0
+                while time.perf_counter() < trw_deadline:
+                    _, trw_st2 = http_json(base_url, "GET", f"/api/chats/{trw_id}/tasks/state")
+                    _, trw_det2 = http_json(base_url, "GET", f"/api/chats/{trw_id}")
+                    if (
+                        isinstance(trw_st2, dict)
+                        and trw_st2.get("phase") == "verified"
+                        and isinstance(trw_det2, dict)
+                        and trw_det2.get("chat", {}).get("status") == "idle"
+                    ):
+                        trw_t2_verified = True
+                        break
+                    time.sleep(0.12)
+
+                # Rewind to seq 1 -> must restore ONLY [REWIND_TASK_1] open + clean ready state
+                trw_rw_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{trw_id}/rewind",
+                    {"message_seq": trw_seq_1},
+                )
+                trw_sse_ev = rewind_sse_sub.wait_for(
+                    lambda n, p: n == "chat_tasks_updated"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == trw_id
+                    and isinstance(p.get("tasks"), list)
+                    and len(p["tasks"]) == 1
+                    and p["tasks"][0].get("content") == "[REWIND_TASK_1]"
+                    and p["tasks"][0].get("completed") is False,
+                    timeout=4.0,
+                )
+                _, trw_tasks_restored = http_json(base_url, "GET", f"/api/chats/{trw_id}/tasks")
+                _, trw_state_restored = http_json(base_url, "GET", f"/api/chats/{trw_id}/tasks/state")
+                logger.check(
+                    "tasks_rewind_restores_tasks_and_state: Rewind restores exact pre-turn tasks, sanitizes state, and emits SSE",
+                    trw_t2_verified
+                    and trw_rw_code == 200
+                    and trw_sse_ev is not None
+                    and isinstance(trw_tasks_restored, list)
+                    and len(trw_tasks_restored) == 1
+                    and trw_tasks_restored[0].get("content") == "[REWIND_TASK_1]"
+                    and trw_tasks_restored[0].get("completed") is False
+                    and isinstance(trw_state_restored, dict)
+                    and trw_state_restored.get("phase") == "ready"
+                    and trw_state_restored.get("waiting_reason") is None
+                    and trw_state_restored.get("waiting_until") is None
+                    and trw_state_restored.get("retry_at") is None
+                    and trw_state_restored.get("no_progress_wakeups") == 0,
+                    f"t2_ver={trw_t2_verified} rw_code={trw_rw_code} sse={trw_sse_ev is not None} tasks={trw_tasks_restored} state={trw_state_restored}",
+                )
+            finally:
+                rewind_sse_sub.stop()
+
+            # Autopilot Test C: Transient 503 auto-retry recovers, Stop cancels 529 retry timer, fatal 401 pauses immediately
+            retry_sse_sub = GlobalEventsSubscriber(base_url)
+            try:
+                retry_sse_sub.start(timeout=5.0)
+                retry_sse_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+                # C1: Transient HTTP 503 -> retrying -> [Task Recovery] -> verified
+                _, tretry_chat = http_json(base_url, "POST", "/api/chats", {})
+                tretry_id = tretry_chat["id"]
+                http_json(base_url, "POST", f"/api/chats/{tretry_id}/tasks", {"content": "[TASK_RETRY_RECOVER_OK]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{tretry_id}/send",
+                    {"content": "[CASE:TASK_TRANSIENT_503_RETRY] Trigger 503 recovery"},
+                    timeout=20.0,
+                )
+                saw_retrying_ev = retry_sse_sub.wait_for(
+                    lambda n, p: n == "chat_tasks_updated"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == tretry_id
+                    and isinstance(p.get("state"), dict)
+                    and p["state"].get("phase") == "retrying"
+                    and bool(p["state"].get("retry_at")),
+                    timeout=12.0,
+                )
+                tretry_verified = False
+                tretry_deadline = time.perf_counter() + 12.0
+                while time.perf_counter() < tretry_deadline:
+                    _, tr_st = http_json(base_url, "GET", f"/api/chats/{tretry_id}/tasks/state")
+                    _, tr_det = http_json(base_url, "GET", f"/api/chats/{tretry_id}")
+                    if (
+                        isinstance(tr_st, dict)
+                        and tr_st.get("phase") == "verified"
+                        and isinstance(tr_det, dict)
+                        and tr_det.get("chat", {}).get("status") == "idle"
+                    ):
+                        tretry_verified = True
+                        break
+                    time.sleep(0.12)
+
+                # C2: Transient HTTP 529 -> retrying -> POST /stop cancels retry timer cleanly
+                _, trstop_chat = http_json(base_url, "POST", "/api/chats", {})
+                trstop_id = trstop_chat["id"]
+                http_json(base_url, "POST", f"/api/chats/{trstop_id}/tasks", {"content": "[TASK_RETRY_CANCEL_ON_STOP]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{trstop_id}/send",
+                    {"content": "[CASE:TASK_RETRY_STOP_CANCEL] Trigger 529 then cancel"},
+                    timeout=10.0,
+                )
+                trstop_saw_retrying = False
+                trstop_wait_deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < trstop_wait_deadline:
+                    _, trs_st = http_json(base_url, "GET", f"/api/chats/{trstop_id}/tasks/state")
+                    if isinstance(trs_st, dict) and trs_st.get("phase") == "retrying":
+                        trstop_saw_retrying = True
+                        break
+                    time.sleep(0.03)
+                trstop_code, _ = http_json(base_url, "POST", f"/api/chats/{trstop_id}/stop", {})
+                time.sleep(0.65)
+                _, trstop_state_after = http_json(base_url, "GET", f"/api/chats/{trstop_id}/tasks/state")
+                _, trstop_tasks_after = http_json(base_url, "GET", f"/api/chats/{trstop_id}/tasks")
+
+                # C3: Fatal HTTP 401 -> immediate paused/blocked without retry
+                _, tfatal_chat = http_json(base_url, "POST", "/api/chats", {})
+                tfatal_id = tfatal_chat["id"]
+                http_json(base_url, "POST", f"/api/chats/{tfatal_id}/tasks", {"content": "[TASK_FATAL_PAUSE]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{tfatal_id}/send",
+                    {"content": "[CASE:TASK_FATAL_401_PAUSE] Trigger fatal 401"},
+                    timeout=10.0,
+                )
+                time.sleep(0.55)
+                _, tfatal_state = http_json(base_url, "GET", f"/api/chats/{tfatal_id}/tasks/state")
+
+                logger.check(
+                    "tasks_transient_error_auto_retry_and_stop_cancel: 503 auto-recovers to verified, Stop cancels retrying timer, 401 pauses immediately",
+                    saw_retrying_ev is not None
+                    and tretry_verified
+                    and trstop_saw_retrying
+                    and trstop_code == 200
+                    and isinstance(trstop_state_after, dict)
+                    and trstop_state_after.get("phase") == "stopped"
+                    and trstop_state_after.get("retry_at") is None
+                    and isinstance(trstop_tasks_after, list)
+                    and trstop_tasks_after[0].get("completed") is False
+                    and isinstance(tfatal_state, dict)
+                    and tfatal_state.get("phase") == "paused"
+                    and tfatal_state.get("verify_status") == "blocked"
+                    and tfatal_state.get("retry_at") is None,
+                    f"c1=(ev={saw_retrying_ev is not None},ver={tretry_verified}) c2=(retrying={trstop_saw_retrying},stop={trstop_code},st={trstop_state_after}) c3=(st={tfatal_state})",
+                )
+            finally:
+                retry_sse_sub.stop()
+
+            # Autopilot Test D: Loop guard pauses after 8 consecutive no-progress auto-wakeups
+            _, tlg_chat = http_json(base_url, "POST", "/api/chats", {})
+            tlg_id = tlg_chat["id"]
+            http_json(base_url, "POST", f"/api/chats/{tlg_id}/tasks", {"content": "[TASK_NO_PROGRESS_LOOP]"})
+            http_sse(
+                base_url,
+                f"/api/chats/{tlg_id}/send",
+                {"content": "Initial message with no task progress"},
+                timeout=15.0,
+            )
+            tlg_paused = False
+            tlg_state = None
+            tlg_msgs_at_pause = 0
+            tlg_deadline = time.perf_counter() + 12.0
+            while time.perf_counter() < tlg_deadline:
+                _, tlg_state = http_json(base_url, "GET", f"/api/chats/{tlg_id}/tasks/state")
+                _, tlg_det = http_json(base_url, "GET", f"/api/chats/{tlg_id}")
+                if (
+                    isinstance(tlg_state, dict)
+                    and tlg_state.get("phase") == "paused"
+                    and isinstance(tlg_det, dict)
+                    and tlg_det.get("chat", {}).get("status") == "idle"
+                ):
+                    tlg_paused = True
+                    tlg_msgs_at_pause = len(tlg_det.get("messages", []))
+                    break
+                time.sleep(0.12)
+            time.sleep(0.55)
+            _, tlg_det_later = http_json(base_url, "GET", f"/api/chats/{tlg_id}")
+            tlg_msgs_later = len(tlg_det_later.get("messages", [])) if isinstance(tlg_det_later, dict) else -1
+            logger.check(
+                "tasks_loop_guard_pauses_after_8_no_progress_wakeups: 8 empty wakeups transition to paused/blocked and stop waking",
+                tlg_paused
+                and isinstance(tlg_state, dict)
+                and tlg_state.get("verify_status") == "blocked"
+                and tlg_state.get("no_progress_wakeups") == 8
+                and tlg_msgs_later == tlg_msgs_at_pause,
+                f"paused={tlg_paused} state={tlg_state} msgs=({tlg_msgs_at_pause},{tlg_msgs_later})",
+            )
+
+            # Autopilot Test E: Waiting countdown is populated ONLY when a real Schedule_Wakeup timer exists
+            _, twcg_chat = http_json(base_url, "POST", "/api/chats", {})
+            twcg_id = twcg_chat["id"]
+            http_sse(
+                base_url,
+                f"/api/chats/{twcg_id}/send",
+                {"content": "[CASE:TASK_WAIT_COUNTDOWN_GATING] [STEP:WAIT_NO_TIMER]"},
+                timeout=15.0,
+            )
+            _, twcg_st1 = http_json(base_url, "GET", f"/api/chats/{twcg_id}/tasks/state")
+
+            http_sse(
+                base_url,
+                f"/api/chats/{twcg_id}/send",
+                {"content": "[CASE:TASK_WAIT_COUNTDOWN_GATING] [STEP:WAIT_WITH_TIMER]"},
+                timeout=15.0,
+            )
+            _, twcg_st2 = http_json(base_url, "GET", f"/api/chats/{twcg_id}/tasks/state")
+
+            http_sse(
+                base_url,
+                f"/api/chats/{twcg_id}/send",
+                {"content": "[CASE:TASK_WAIT_COUNTDOWN_GATING] [STEP:WAIT_CLEAR_TIMER]"},
+                timeout=15.0,
+            )
+            _, twcg_st3 = http_json(base_url, "GET", f"/api/chats/{twcg_id}/tasks/state")
+
+            logger.check(
+                "tasks_waiting_countdown_only_with_real_timer: waiting_until is None without timer, ISO timestamp with timer, None again after cancel",
+                isinstance(twcg_st1, dict)
+                and twcg_st1.get("phase") == "waiting"
+                and twcg_st1.get("waiting_until") is None
+                and isinstance(twcg_st2, dict)
+                and twcg_st2.get("phase") == "waiting"
+                and isinstance(twcg_st2.get("waiting_until"), str)
+                and "T" in str(twcg_st2.get("waiting_until"))
+                and isinstance(twcg_st3, dict)
+                and twcg_st3.get("phase") == "waiting"
+                and twcg_st3.get("waiting_until") is None,
+                f"st1={twcg_st1} st2={twcg_st2} st3={twcg_st3}",
             )
 
             # =====================================================================
@@ -8695,6 +9294,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             # While wait is active (before the 2s timer fires), Tasks must NOT immediately re-wake
             time.sleep(0.55)
             _, tweh_mid_det = http_json(base_url, "GET", f"/api/chats/{tweh_id}")
+            _, tweh_mid_state = http_json(base_url, "GET", f"/api/chats/{tweh_id}/tasks/state")
             tweh_mid_status = (
                 str(tweh_mid_det.get("chat", {}).get("status", ""))
                 if isinstance(tweh_mid_det, dict)
@@ -8707,24 +9307,33 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 tweh_armed
                 and tweh_mid_status == "idle"
                 and len(tweh_mid_msgs) == tweh_armed_msg_count
+                and isinstance(tweh_mid_state, dict)
+                and tweh_mid_state.get("phase") == "waiting"
+                and isinstance(tweh_mid_state.get("waiting_until"), str)
             )
 
-            # Once the 2s timer fires, wait auto-resets and Tasks wakes again to complete the task
+            # Once the 2s timer fires, wait auto-resets and Tasks wakes again to complete + verify the task
             tweh_resumed = False
-            tweh_resume_deadline = time.perf_counter() + 8.0
+            tweh_resume_deadline = time.perf_counter() + 10.0
             tweh_final_msgs = []
             while time.perf_counter() < tweh_resume_deadline:
                 _, tweh_det = http_json(base_url, "GET", f"/api/chats/{tweh_id}")
+                _, tweh_st_now = http_json(base_url, "GET", f"/api/chats/{tweh_id}/tasks/state")
                 tweh_status = (
                     str(tweh_det.get("chat", {}).get("status", ""))
                     if isinstance(tweh_det, dict)
                     else ""
                 )
                 tweh_final_msgs = tweh_det.get("messages", []) if isinstance(tweh_det, dict) else []
-                if tweh_status == "idle" and any(
-                    m.get("role") == "assistant"
-                    and "TASK_WAKEUP_RESUMED_AFTER_TIMER_OK" in str(m.get("content", ""))
-                    for m in tweh_final_msgs
+                if (
+                    tweh_status == "idle"
+                    and isinstance(tweh_st_now, dict)
+                    and tweh_st_now.get("phase") == "verified"
+                    and any(
+                        m.get("role") == "assistant"
+                        and "TASK_WAKEUP_RESUMED_AFTER_TIMER_OK" in str(m.get("content", ""))
+                        for m in tweh_final_msgs
+                    )
                 ):
                     tweh_resumed = True
                     break
@@ -9610,6 +10219,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "      getChat: async () => ({ chat: { id: 'c1', title: 'Test', status: 'idle' }, messages: [] }),"
         "      getChatSubagents: async () => ({ root_chat_id: 'c1', subagents: [], side_chats: [], messages: [] }),"
         "      listChatTasks: async () => [{ id: 'tsk1', chat_id: 'c1', content: 'Verify HMR', completed: false, position: 0, created_at: '', updated_at: '' }],"
+        "      getChatTaskState: async () => null,"
         "      updateEventsWatch: async () => ({ live_turns: [] }),"
         "      getToolCallDetail: async () => ({ id: 't1', arguments: '{}', result: 'ok' }),"
         "      subscribeGlobalEvents: (_handlers, signal) => { signals.push(signal); return new Promise(() => {}); },"
@@ -11477,8 +12087,12 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
                     and isinstance(payload, dict)
                     and isinstance(payload.get("status"), dict)
                 ]
-                never_reverted = bool(update_events) and all(
-                    ev.get("restarting") is True for ev in update_events
+                first_restarting_idx = next(
+                    (i for i, ev in enumerate(update_events) if ev.get("restarting") is True),
+                    None,
+                )
+                never_reverted = first_restarting_idx is not None and all(
+                    ev.get("restarting") is True for ev in update_events[first_restarting_idx:]
                 )
                 logger.check(
                     "graceful_restart_now_keeps_restarting_true_over_sse: mode=now returns & emits restarting=true without reverting and exits 42",
@@ -11699,6 +12313,259 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
                     )
             finally:
                 cleanup_backend(proc, out_file, sub)
+
+            # 6. Fresh SSE connect immediately delivers initial system_update_changed snapshot
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "sse_initial_status")
+            sub = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                sub = GlobalEventsSubscriber(base_url, path="/api/events?selective=1")
+                sub_ok = healthy and sub.start(timeout=5.0)
+                initial_upd = (
+                    sub.wait_for(
+                        lambda name, payload: (
+                            name == "system_update_changed"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("status"), dict)
+                            and payload["status"].get("restarting") is False
+                            and payload["status"].get("restart_pending") is False
+                        ),
+                        timeout=2.5,
+                    )
+                    if sub_ok
+                    else None
+                )
+                logger.check(
+                    "graceful_restart_sse_initial_system_update_status: fresh SSE connect immediately emits system_update_changed(restarting=false)",
+                    healthy and sub_ok and initial_upd is not None,
+                    f"healthy={healthy} sub_ok={sub_ok} initial_upd={initial_upd}",
+                )
+            finally:
+                cleanup_backend(proc, out_file, sub)
+
+            # 7. Restarted backend retries TcpListener::bind when port is briefly still occupied
+            held_port = pick_free_port()
+            holder_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            holder_sock.bind(("127.0.0.1", held_port))
+            holder_sock.listen(1)
+
+            def release_holder() -> None:
+                time.sleep(0.6)
+                try:
+                    holder_sock.close()
+                except OSError:
+                    pass
+
+            sub_dir = os.path.join(tmpdir, "bind_retry")
+            os.makedirs(sub_dir, exist_ok=True)
+            env = os.environ.copy()
+            env["HARNESS_HOST"] = "127.0.0.1"
+            env["HARNESS_PORT"] = str(held_port)
+            env["HARNESS_DB_PATH"] = os.path.join(sub_dir, "restart_test.db")
+            env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sub_dir, "attachments")
+            env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
+            env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
+            env["HARNESS_STT_PRELOAD"] = "0"
+            env["HARNESS_TUNNEL_ENABLED"] = "false"
+            env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+            env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+            out_file = open(os.path.join(sub_dir, "stdout.log"), "w", encoding="utf-8")
+            proc = None
+            rel_thread = threading.Thread(target=release_holder, daemon=True)
+            try:
+                rel_thread.start()
+                proc = subprocess.Popen(
+                    resolve_backend_command(exe_path, logger),
+                    cwd=BACKEND_DIR,
+                    env=env,
+                    stdout=out_file,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                healthy = wait_for_health(f"http://127.0.0.1:{held_port}", proc, timeout=10.0)
+                logger.check(
+                    "graceful_restart_binds_port_when_temporarily_occupied: backend retries bind on AddrInUse and comes up healthy",
+                    healthy and proc.poll() is None,
+                    f"healthy={healthy} poll={proc.poll()}",
+                )
+            finally:
+                try:
+                    holder_sock.close()
+                except OSError:
+                    pass
+                rel_thread.join(timeout=2.0)
+                if proc is not None:
+                    cleanup_backend(proc, out_file, None)
+                else:
+                    out_file.close()
+
+            # 8. Graceful restart still exits with code 42 promptly even when SQLite WAL is locked
+            _, base_url, proc, out_file = spawn_isolated_backend(tmpdir, "sqlite_lock_exit")
+            lock_conn = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                db_path = os.path.join(tmpdir, "sqlite_lock_exit", "restart_test.db")
+                lock_conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+                lock_conn.execute("BEGIN EXCLUSIVE")
+                t0 = time.perf_counter()
+                code, body = http_json(base_url, "POST", "/api/system/restart", {"mode": "now"})
+                exit_code = wait_exit_code(proc, timeout=7.5)
+                elapsed = time.perf_counter() - t0
+                logger.check(
+                    "graceful_restart_exits_promptly_under_active_sqlite_lock: bounded WAL/DB teardown exits code 42 in <7.5s",
+                    healthy and code == 200 and exit_code == 42 and elapsed < 7.5,
+                    f"healthy={healthy} code={code} body={body} exit_code={exit_code} elapsed={elapsed:.2f}s",
+                )
+            finally:
+                if lock_conn is not None:
+                    try:
+                        lock_conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    try:
+                        lock_conn.close()
+                    except sqlite3.Error:
+                        pass
+                cleanup_backend(proc, out_file, None)
+
+            # 9. Real backend_supervisor.ps1 end-to-end hot-swap restart (exit 42 -> swap staged -> relaunch)
+            sup_dir = os.path.join(tmpdir, "supervisor_e2e")
+            os.makedirs(sup_dir, exist_ok=True)
+            sup_live_exe = os.path.join(sup_dir, "harness2000.exe")
+            sup_staged_exe = os.path.join(sup_dir, "harness2000_staged.exe")
+            sup_backup_exe = os.path.join(sup_dir, "harness2000.exe.bak")
+            sup_pid_file = os.path.join(sup_dir, ".supervisor.pid")
+            sup_log_file = os.path.join(sup_dir, ".supervisor.log")
+            shutil.copy2(exe_path, sup_live_exe)
+            shutil.copy2(exe_path, sup_staged_exe)
+
+            sup_port = pick_free_port()
+            sup_base_url = f"http://127.0.0.1:{sup_port}"
+            sup_env = os.environ.copy()
+            sup_env["HARNESS_HOST"] = "127.0.0.1"
+            sup_env["HARNESS_PORT"] = str(sup_port)
+            sup_env["HARNESS_DB_PATH"] = os.path.join(sup_dir, "restart_test.db")
+            sup_env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sup_dir, "attachments")
+            sup_env["HARNESS_LOG_PATH"] = os.path.join(sup_dir, "AppLogs.txt")
+            sup_env["HARNESS_CONFIG_DIR"] = os.path.join(sup_dir, "config")
+            sup_env["HARNESS_STAGED_EXE"] = sup_staged_exe
+            sup_env["HARNESS_STT_PRELOAD"] = "0"
+            sup_env["HARNESS_TUNNEL_ENABLED"] = "false"
+            sup_env["HARNESS_SUPERVISOR_LIVE_EXE"] = sup_live_exe
+            sup_env["HARNESS_SUPERVISOR_STAGED_EXE"] = sup_staged_exe
+            sup_env["HARNESS_SUPERVISOR_BACKUP_EXE"] = sup_backup_exe
+            sup_env["HARNESS_SUPERVISOR_PID_FILE"] = sup_pid_file
+            sup_env["HARNESS_SUPERVISOR_LOG_FILE"] = sup_log_file
+            sup_env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+            sup_env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+
+            sup_script_path = os.path.join(ROOT, "backend_supervisor.ps1")
+            with open(sup_script_path, "r", encoding="utf-8") as sf:
+                sup_supports_isolation = "HARNESS_SUPERVISOR_PID_FILE" in sf.read()
+            sup_out_file = open(os.path.join(sup_dir, "supervisor_stdout.log"), "w", encoding="utf-8")
+            sup_proc = None
+            sup_sub = None
+            try:
+                if not sup_supports_isolation:
+                    logger.check(
+                        "graceful_restart_supervisor_end_to_end_hotswap: supervisor handles exit 42, swaps staged binary, and relaunches healthy backend",
+                        False,
+                        "backend_supervisor.ps1 does not yet support HARNESS_SUPERVISOR_* isolated test overrides",
+                    )
+                else:
+                    # Start with no staged exe first, then drop staged exe after boot so supervisor actually performs a hot-swap.
+                    os.remove(sup_staged_exe)
+                    sup_proc = subprocess.Popen(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            sup_script_path,
+                        ],
+                        cwd=ROOT,
+                        env=sup_env,
+                        stdout=sup_out_file,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                    boot_ok = wait_for_health(sup_base_url, sup_proc, timeout=15.0)
+                    shutil.copy2(exe_path, sup_staged_exe)
+
+                    pre_code, pre_status = http_json(sup_base_url, "GET", "/api/system/update-status")
+                    req_code, req_body = http_json(
+                        sup_base_url, "POST", "/api/system/restart", {"mode": "when_idle"}
+                    )
+
+                    # Wait for old backend to exit, supervisor to swap staged -> live, and new backend to respond.
+                    restarted_ok = False
+                    post_status = None
+                    deadline = time.perf_counter() + 15.0
+                    while time.perf_counter() < deadline:
+                        if sup_proc.poll() is not None:
+                            break
+                        if not os.path.exists(sup_staged_exe):
+                            sc, sb = http_json(sup_base_url, "GET", "/api/system/update-status")
+                            if (
+                                sc == 200
+                                and isinstance(sb, dict)
+                                and sb.get("restarting") is False
+                                and sb.get("restart_pending") is False
+                                and sb.get("staged_available") is False
+                            ):
+                                restarted_ok = True
+                                post_status = sb
+                                break
+                        time.sleep(0.15)
+
+                    sse_post = None
+                    if restarted_ok:
+                        sup_sub = GlobalEventsSubscriber(sup_base_url, path="/api/events?selective=1")
+                        if sup_sub.start(timeout=5.0):
+                            sse_post = sup_sub.wait_for(
+                                lambda name, payload: (
+                                    name == "system_update_changed"
+                                    and isinstance(payload, dict)
+                                    and isinstance(payload.get("status"), dict)
+                                    and payload["status"].get("restarting") is False
+                                ),
+                                timeout=2.5,
+                            )
+
+                    logger.check(
+                        "graceful_restart_supervisor_end_to_end_hotswap: supervisor handles exit 42, swaps staged binary, and relaunches healthy backend",
+                        boot_ok
+                        and pre_code == 200
+                        and isinstance(pre_status, dict)
+                        and pre_status.get("staged_available") is True
+                        and req_code == 200
+                        and isinstance(req_body, dict)
+                        and req_body.get("restarting") is True
+                        and restarted_ok
+                        and os.path.exists(sup_backup_exe)
+                        and not os.path.exists(sup_staged_exe)
+                        and sse_post is not None,
+                        f"boot={boot_ok} pre={pre_code}:{pre_status} req={req_code}:{req_body} restarted={restarted_ok} post={post_status} bak={os.path.exists(sup_backup_exe)} staged={os.path.exists(sup_staged_exe)} sup_poll={sup_proc.poll() if sup_proc else None}",
+                    )
+            finally:
+                if sup_sub is not None:
+                    sup_sub.stop()
+                if sup_proc is not None and sup_proc.poll() is None:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(sup_proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    try:
+                        sup_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        sup_proc.kill()
+                try:
+                    sup_out_file.close()
+                except OSError:
+                    pass
     finally:
         mock_server.shutdown()
         mock_server.server_close()

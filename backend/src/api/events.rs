@@ -127,6 +127,13 @@ pub async fn stream_events(
             yield Ok(sync_event);
         }
 
+        let initial_update_status = state.system_update_status();
+        if let Some(update_event) =
+            build_sse_event("system_update_changed", &json!({ "status": initial_update_status }))
+        {
+            yield Ok(update_event);
+        }
+
         let mut coalescer = DeltaCoalescer::default();
         let mut flush_deadline: Option<tokio::time::Instant> = None;
 
@@ -574,9 +581,13 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
             }),
         ),
         GlobalEvent::AgentMessageSent(edge) => build_sse_event("agent_message_sent", &edge),
-        GlobalEvent::ChatTasksUpdated { chat_id, tasks } => build_sse_event(
+        GlobalEvent::ChatTasksUpdated {
+            chat_id,
+            tasks,
+            state,
+        } => build_sse_event(
             "chat_tasks_updated",
-            &json!({ "chat_id": chat_id, "tasks": tasks }),
+            &json!({ "chat_id": chat_id, "tasks": tasks, "state": state }),
         ),
         GlobalEvent::TurnEvent {
             chat_id,

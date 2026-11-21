@@ -16,6 +16,37 @@ mod tools;
 mod tunnel;
 
 use std::error::Error;
+use std::time::{Duration, Instant};
+
+const BIND_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const GRACEFUL_DRAIN_WINDOW: Duration = Duration::from_secs(2);
+const SHUTDOWN_STT_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_WAL_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_DB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn bind_listener_with_retry(addr: &str) -> Result<tokio::net::TcpListener, std::io::Error> {
+    let deadline = Instant::now() + BIND_RETRY_TIMEOUT;
+    let mut logged_retry = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                if !logged_retry {
+                    tracing::warn!(
+                        addr = %addr,
+                        "[System] Port is temporarily occupied during startup; retrying bind"
+                    );
+                    logged_retry = true;
+                }
+                tokio::time::sleep(BIND_RETRY_INTERVAL).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -74,63 +105,114 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     });
 
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = bind_listener_with_retry(&addr).await?;
     tracing::info!("Listening on http://{addr}");
 
     let shutdown_started = std::sync::Arc::new(tokio::sync::Notify::new());
     let shutdown_started_signal = shutdown_started.clone();
     let shutdown_state = state.clone();
 
-    let server = std::future::IntoFuture::into_future(
-        axum::serve(listener, app).with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown_state.restart_notify.notified() => {
-                    tracing::info!("[System] Shutdown signal received from graceful restart");
-                }
-                ctrl_c = tokio::signal::ctrl_c() => {
-                    if let Err(err) = ctrl_c {
-                        tracing::warn!(error = %err, "Failed to listen for Ctrl+C signal");
-                    } else {
-                        tracing::info!("[System] Shutdown signal received from Ctrl+C");
+    {
+        let server = std::future::IntoFuture::into_future(
+            axum::serve(listener, app).with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = shutdown_state.restart_notify.notified() => {
+                        tracing::info!("[System] Shutdown signal received from graceful restart");
+                    }
+                    ctrl_c = tokio::signal::ctrl_c() => {
+                        if let Err(err) = ctrl_c {
+                            tracing::warn!(error = %err, "Failed to listen for Ctrl+C signal");
+                        } else {
+                            tracing::info!("[System] Shutdown signal received from Ctrl+C");
+                        }
                     }
                 }
+                // Close long-lived SSE streams and cancel detached turn tasks before draining HTTP connections.
+                shutdown_state.signal_shutdown();
+                shutdown_state.cancel_all_active_turns_for_shutdown();
+                shutdown_started_signal.notify_one();
+            }),
+        );
+
+        tokio::pin!(server);
+
+        tokio::select! {
+            res = &mut server => {
+                res?;
             }
-            // Close long-lived SSE streams cleanly before draining HTTP connections so proxy sockets never reset.
-            shutdown_state.signal_shutdown();
-            shutdown_started_signal.notify_one();
-        }),
-    );
-
-    tokio::pin!(server);
-
-    tokio::select! {
-        res = &mut server => {
-            res?;
+            _ = async {
+                shutdown_started.notified().await;
+                // Allow in-flight HTTP responses to finish without hanging indefinitely on long-lived SSE streams.
+                tokio::time::sleep(GRACEFUL_DRAIN_WINDOW).await;
+            } => {
+                tracing::info!("[System] Graceful drain window elapsed; closing remaining streaming connections");
+            }
         }
-        _ = async {
-            shutdown_started.notified().await;
-            // Allow in-flight HTTP responses to finish without hanging indefinitely on long-lived SSE streams.
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        } => {
-            tracing::info!("[System] Graceful drain window elapsed; closing remaining streaming connections");
-        }
+        // `server` (and its TcpListener) drops here so port 8377 closes immediately before DB/STT teardown.
     }
 
     if state.should_exit_for_restart() {
-        if let Err(err) = state.stt.suspend_recording_to_disk() {
+        let exit_started = Instant::now();
+        let stt_state = state.clone();
+        match tokio::time::timeout(
+            SHUTDOWN_STT_TIMEOUT,
+            tokio::task::spawn_blocking(move || stt_state.stt.suspend_recording_to_disk()),
+        )
+        .await
+        {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(err))) => {
+                tracing::warn!(
+                    error = %err,
+                    "[System] Failed to persist active microphone recording before restart"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "[System] STT suspend task panicked before restart"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = SHUTDOWN_STT_TIMEOUT.as_millis() as u64,
+                    "[System] Timed out suspending active microphone recording before restart"
+                );
+            }
+        }
+
+        match tokio::time::timeout(
+            SHUTDOWN_WAL_TIMEOUT,
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&state.db),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "[System] WAL checkpoint before restart failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = SHUTDOWN_WAL_TIMEOUT.as_millis() as u64,
+                    "[System] Timed out running WAL checkpoint before restart"
+                );
+            }
+        }
+
+        if tokio::time::timeout(SHUTDOWN_DB_CLOSE_TIMEOUT, state.db.close())
+            .await
+            .is_err()
+        {
             tracing::warn!(
-                error = %err,
-                "[System] Failed to persist active microphone recording before restart"
+                timeout_ms = SHUTDOWN_DB_CLOSE_TIMEOUT.as_millis() as u64,
+                "[System] Timed out closing SQLite pool before restart"
             );
         }
-        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-            .execute(&state.db)
-            .await
-        {
-            tracing::warn!(error = %err, "[System] WAL checkpoint before restart failed");
-        }
-        state.db.close().await;
-        tracing::info!("[System] Graceful restart exit (code 42)");
+
+        tracing::info!(
+            elapsed_ms = exit_started.elapsed().as_millis() as u64,
+            "[System] Graceful restart exit (code 42)"
+        );
         std::process::exit(state::GRACEFUL_RESTART_EXIT_CODE);
     }
 

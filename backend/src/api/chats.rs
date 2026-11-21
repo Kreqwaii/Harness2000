@@ -105,6 +105,18 @@ pub async fn list_chats(State(state): State<AppState>) -> Result<Json<Vec<ChatSu
     Ok(Json(overlaid))
 }
 
+/// Lists all `/btw` side chats across all root sessions with live generation status.
+pub async fn list_all_side_chats(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ChatSummary>>, AppError> {
+    let side_chats = db::subagents::list_all_side_chats(&state.db).await?;
+    let overlaid = side_chats
+        .into_iter()
+        .map(|chat| overlay_status(&state, chat))
+        .collect();
+    Ok(Json(overlaid))
+}
+
 /// Searches main chats and `/btw` side chats by title and (for queries >= 3 chars) user prompts.
 pub async fn search_chats(
     State(state): State<AppState>,
@@ -410,6 +422,9 @@ pub async fn stop_chat(
             "Requested cascading stop for chat subtree"
         );
     }
+    for cid in &subtree_ids {
+        crate::api::tasks::mark_tasks_stopped_on_manual_stop(&state, cid).await;
+    }
     Ok(Json(json!({ "stopped": stopped, "stopped_count": stopped_count })))
 }
 
@@ -531,6 +546,21 @@ pub async fn rewind_chat(
     let mut response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
     response.restored_images = restored_images;
 
+    let mut rewound_task_chat_ids: Vec<String> = Vec::new();
+    for (target_cid, min_seq) in &rewind_targets {
+        if swarm_plan.deleted_subagent_ids.contains(target_cid) {
+            state.cleanup_chat_task_runtime(target_cid);
+            continue;
+        }
+        state.cancel_task_retry(target_cid);
+        state.clear_chat_manually_stopped(target_cid);
+        state.clear_task_waiting(target_cid);
+        state.reset_task_wakeup_streak(target_cid);
+        state.clear_task_progress_in_turn(target_cid);
+        db::tasks::restore_chat_tasks_from_snapshot(&state.db, target_cid, *min_seq).await?;
+        rewound_task_chat_ids.push(target_cid.clone());
+    }
+
     state
         .snapshots
         .cleanup_backup_files(&id, &backup_files)
@@ -577,6 +607,9 @@ pub async fn rewind_chat(
     );
 
     drop(permits);
+    for target_cid in &rewound_task_chat_ids {
+        let _ = crate::api::tasks::broadcast_tasks_snapshot(&state, target_cid).await;
+    }
     if let Ok(fresh) = db::chats::get_chat(&state.db, &id).await {
         let overlaid = overlay_status(&state, fresh);
         if is_root {

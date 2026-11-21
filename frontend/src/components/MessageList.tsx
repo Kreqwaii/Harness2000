@@ -35,10 +35,12 @@ import {
   Minimize2,
   OctagonX,
   Plug,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
   Settings,
+  ShieldCheck,
   Terminal,
   Trash2,
   Users,
@@ -514,18 +516,61 @@ function extractAgentWakeupParts(
   return { senderHandle, isAutoFinish, body, preview };
 }
 
-function extractTaskWakeupParts(content: string): { preview: string; body: string } {
+function extractTaskWakeupParts(
+  wakeupSource: string,
+  content: string,
+): {
+  kind: 'continue' | 'verify' | 'retry';
+  label: string;
+  preview: string;
+  body: string;
+} {
   const lines = content.split(/\r?\n/);
-  const cleanedLines =
-    lines[0]?.trim() === '[Task Verification]' ? lines.slice(1) : lines;
+  const firstLine = lines[0]?.trim() ?? '';
+  const isVerify =
+    wakeupSource.startsWith('tasks:verify:') || firstLine === '[Final Verification]';
+  const isRetry =
+    wakeupSource.startsWith('tasks:retry:') || firstLine === '[Task Recovery]';
+
+  const hasHeader =
+    firstLine === '[Task Verification]' ||
+    firstLine === '[Final Verification]' ||
+    firstLine === '[Task Recovery]';
+  const cleanedLines = hasHeader ? lines.slice(1) : lines;
   const body = cleanedLines.join('\n').trim();
+
+  if (isVerify) {
+    const parts = wakeupSource.split(':');
+    const passNum = parts.length >= 3 && /^\d+$/.test(parts[2]) ? Number(parts[2]) : null;
+    const label = passNum ? `Final verification · pass ${passNum}` : 'Final verification';
+    const summaryLine = cleanedLines.find((line) => line.trim().length > 0 && !line.trim().startsWith('- ['));
+    const rawPreview = summaryLine
+      ? summaryLine.trim().replace(/^[-*]\s+/, '')
+      : 'Review completed tasks and confirm verification';
+    const preview = rawPreview.length > 84 ? `${rawPreview.slice(0, 81)}...` : rawPreview;
+    return { kind: 'verify', label, preview, body: body || content.trim() };
+  }
+
+  if (isRetry) {
+    const parts = wakeupSource.split(':');
+    const attemptNum = parts.length >= 3 && /^\d+$/.test(parts[2]) ? Number(parts[2]) : null;
+    const label = attemptNum ? `Auto-retry · attempt ${attemptNum}` : 'Auto-retry';
+    const errorLine = cleanedLines.find((line) => line.trim().startsWith('Previous error:'));
+    const firstNonEmpty = cleanedLines.find((line) => line.trim().length > 0);
+    const rawPreview = errorLine
+      ? errorLine.trim().replace(/^Previous error:\s*/, '')
+      : firstNonEmpty?.trim() || 'Resuming active tasks after transient error';
+    const preview = rawPreview.length > 84 ? `${rawPreview.slice(0, 81)}...` : rawPreview;
+    return { kind: 'retry', label, preview, body: body || content.trim() };
+  }
+
   const bulletLine = cleanedLines.find((line) => line.trim().startsWith('- ['));
   const rawPreview = bulletLine
     ? bulletLine.trim().replace(/^-\s*\[[^\]]+\]\s*/, '')
-    : 'Verify remaining tasks before finishing';
+    : 'Continue remaining tasks before finishing';
   const preview =
     rawPreview.length > 84 ? `${rawPreview.slice(0, 81)}...` : rawPreview;
-  return { preview, body: body || content.trim() };
+  return { kind: 'continue', label: 'Tasks', preview, body: body || content.trim() };
 }
 
 function parseWakeupSummary(content: string): string {
@@ -1176,7 +1221,8 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
   };
 
   if (wakeupSource.startsWith('tasks:')) {
-    const { preview, body } = extractTaskWakeupParts(content);
+    const { kind, label, preview, body } = extractTaskWakeupParts(wakeupSource, content);
+    const toneClass = kind === 'retry' ? ' tone-amber' : '';
     return (
       <div className="wakeup-row agent-wakeup-row">
         <div className="agent-wakeup-bar">
@@ -1186,8 +1232,14 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
             onClick={handleToggle}
             aria-expanded={isOpen}
           >
-            <ListChecks size={13} className="task-wakeup-icon" aria-hidden="true" />
-            <span className="task-wakeup-label">Tasks</span>
+            {kind === 'verify' ? (
+              <ShieldCheck size={13} className="task-wakeup-icon" aria-hidden="true" />
+            ) : kind === 'retry' ? (
+              <RefreshCw size={13} className="task-wakeup-icon tone-amber" aria-hidden="true" />
+            ) : (
+              <ListChecks size={13} className="task-wakeup-icon" aria-hidden="true" />
+            )}
+            <span className={`task-wakeup-label${toneClass}`}>{label}</span>
             <span className="tool-summary" title={preview}>
               {preview}
             </span>

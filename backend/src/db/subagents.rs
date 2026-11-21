@@ -549,6 +549,21 @@ pub async fn list_side_chats(
     Ok(rows.into_iter().map(ChatSummary::from).collect())
 }
 
+/// Lists all `/btw` side chats across all root chats ordered by pinned state then recent activity.
+pub async fn list_all_side_chats(pool: &SqlitePool) -> Result<Vec<ChatSummary>, AppError> {
+    let query = format!(
+        "SELECT {CHAT_SELECT_COLUMNS}
+         FROM chats
+         WHERE is_side_chat = 1 AND root_chat_id IS NOT NULL
+         ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC, updated_at DESC, created_at DESC"
+    );
+    let rows = sqlx::query_as::<_, ChatRow>(&query)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows.into_iter().map(ChatSummary::from).collect())
+}
+
 /// Lists all peers (both subagents and `/btw` side chats) belonging to `root_chat_id`.
 pub async fn list_root_session_peers(
     pool: &SqlitePool,
@@ -1765,5 +1780,117 @@ mod tests {
         assert_eq!(snap[2].blocks.len(), 1);
         assert_eq!(snap[3].role, "user");
         assert_eq!(snap[3].content, "Follow-up after compact");
+    }
+
+    #[tokio::test]
+    async fn list_all_side_chats_and_pin_side_chat_work_while_subagent_pin_fails() {
+        use crate::db::chats::update_chat;
+        use crate::models::UpdateChatRequest;
+
+        let pool = setup_test_pool().await;
+        let root_a = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("root_a");
+        let root_b = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Medium, None)
+            .await
+            .expect("root_b");
+
+        let side_1 = create_side_chat(&pool, &root_a.id, &CreateSideChatRequest::default())
+            .await
+            .expect("side_1");
+        let side_2 = create_side_chat(&pool, &root_a.id, &CreateSideChatRequest::default())
+            .await
+            .expect("side_2");
+        let side_b = create_side_chat(&pool, &root_b.id, &CreateSideChatRequest::default())
+            .await
+            .expect("side_b");
+
+        let sub = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root_a.id.clone(),
+                parent_chat_id: root_a.id.clone(),
+                requested_name: Some("worker".to_string()),
+                agent_role: "test".to_string(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Low,
+                project_id: None,
+                read_only: true,
+                can_spawn: false,
+                can_create_chat: false,
+                allowed_tools: None,
+                denied_tools: None,
+                include_rules: false,
+                auto_delete_on_finish: false,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: None,
+            },
+        )
+        .await
+        .expect("subagent");
+
+        sqlx::query("UPDATE chats SET updated_at = '2026-11-21T10:00:00Z' WHERE id = ?")
+            .bind(&side_1.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chats SET updated_at = '2026-11-21T12:00:00Z' WHERE id = ?")
+            .bind(&side_2.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chats SET updated_at = '2026-11-21T11:00:00Z' WHERE id = ?")
+            .bind(&side_b.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Pinning a /btw side chat succeeds and moves it ahead of more recent side chats.
+        let pinned_side_1 = update_chat(
+            &pool,
+            &side_1.id,
+            &UpdateChatRequest {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pin side_1");
+        assert!(pinned_side_1.pinned_at.is_some());
+
+        // Pinning a regular subagent is still rejected.
+        let sub_pin_err = update_chat(
+            &pool,
+            &sub.id,
+            &UpdateChatRequest {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("subagent pin must fail");
+        assert!(matches!(sub_pin_err, AppError::BadRequest(_)));
+
+        let all_sides = list_all_side_chats(&pool).await.expect("list_all_side_chats");
+        let ids: Vec<&str> = all_sides.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec![side_1.id.as_str(), side_2.id.as_str(), side_b.id.as_str()]);
+
+        // Unpinning restores pure updated_at DESC order.
+        let unpinned = update_chat(
+            &pool,
+            &side_1.id,
+            &UpdateChatRequest {
+                pinned: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unpin side_1");
+        assert!(unpinned.pinned_at.is_none());
+
+        let after_unpin = list_all_side_chats(&pool).await.expect("list after unpin");
+        let ids_after: Vec<&str> = after_unpin.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids_after, vec![side_2.id.as_str(), side_b.id.as_str(), side_1.id.as_str()]);
     }
 }

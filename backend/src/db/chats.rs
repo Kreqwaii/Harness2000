@@ -823,9 +823,9 @@ pub async fn update_chat(
     }
 
     if let Some(pinned) = req.pinned {
-        if pinned && !chat.is_root_chat() {
+        if pinned && !chat.is_root_chat() && !chat.is_side_chat {
             return Err(AppError::BadRequest(
-                "Only root chats can be pinned".to_string(),
+                "Only root chats and /btw side chats can be pinned".to_string(),
             ));
         }
         chat.pinned_at = if pinned {
@@ -1831,6 +1831,10 @@ async fn insert_message_inner(
             mime_type: item.mime_type.clone(),
             url: AttachmentStore::attachment_url(&item.id),
         });
+    }
+
+    if role == "user" {
+        crate::db::tasks::snapshot_chat_tasks_tx(&mut tx, chat_id, seq, &created_at).await?;
     }
 
     tx.commit().await?;

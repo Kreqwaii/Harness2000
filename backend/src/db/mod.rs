@@ -56,6 +56,7 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
 
     chats::recover_interrupted_assistant_messages(&pool).await?;
     chats::backfill_missing_context_tokens(&pool).await?;
+    tasks::recover_interrupted_task_states(&pool).await?;
 
     {
         let _write_guard = acquire_write_guard().await;

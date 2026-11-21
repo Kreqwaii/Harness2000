@@ -113,6 +113,7 @@ fn api_router(state: AppState) -> Router {
             "/api/chats",
             get(chats::list_chats).post(chats::create_chat),
         )
+        .route("/api/side-chats", get(chats::list_all_side_chats))
         .route("/api/chats/search", get(chats::search_chats))
         .route(
             "/api/chats/:id",
@@ -136,6 +137,7 @@ fn api_router(state: AppState) -> Router {
             "/api/chats/:id/tasks",
             get(tasks::list_tasks).post(tasks::create_task),
         )
+        .route("/api/chats/:id/tasks/state", get(tasks::get_task_state))
         .route(
             "/api/chats/:id/tasks/clear-completed",
             post(tasks::clear_completed_tasks),

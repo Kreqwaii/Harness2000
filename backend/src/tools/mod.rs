@@ -656,7 +656,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Manage_Tasks",
-            "View, add, update, complete, reopen, delete, or pause/resume auto-wakeup for checklist tasks in this chat (synced live with the Tasks tab in the right panel). Incomplete tasks ALWAYS wake you when your turn finishes regardless of timers or subagents; if you intentionally need to wait for an async subagent, scheduled timer, or background terminal without immediate task auto-wakeup, call Manage_Tasks(action: 'wait', reason: '...') — waiting auto-resumes on the next reply, timer, or message.",
+            "View, add, update, complete, reopen, verify, delete, or pause/resume autopilot for checklist tasks in this chat (synced live with the Tasks tab in the right panel). Incomplete tasks ALWAYS wake you when your turn finishes regardless of timers or subagents. Once all tasks are completed, an automatic Final Verification turn runs so you can honestly verify build/tests/edge cases and call Manage_Tasks(action: 'verify_pass', note: '...') — or call Manage_Tasks(action: 'reopen', task_id: '...', note: '...') on only the specific broken item(s) without resetting unrelated tasks. If you intentionally need to wait for an async subagent, scheduled timer, or background terminal without immediate task auto-wakeup, call Manage_Tasks(action: 'wait', reason: '...') — waiting auto-resumes on the next reply, timer, or message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -671,6 +671,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                             "delete",
                             "complete_all",
                             "clear_completed",
+                            "verify_pass",
                             "wait",
                             "resume"
                         ],
@@ -697,6 +698,10 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     "completed": {
                         "type": "boolean",
                         "description": "Optional completion state when action is 'update'."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Short reason/summary when action is 'reopen' (why the item was reopened) or 'verify_pass' (what checks passed)."
                     },
                     "reason": {
                         "type": "string",
@@ -2067,6 +2072,13 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                         ),
                         (Some(timer_id), Some(state)) => {
                             if state.cancel_scheduled_wakeup(ctx.chat_id, timer_id) {
+                                if state.task_waiting_reason(ctx.chat_id).is_some() {
+                                    let _ = crate::api::tasks::broadcast_tasks_snapshot(
+                                        state,
+                                        ctx.chat_id,
+                                    )
+                                    .await;
+                                }
                                 (format!("Cancelled scheduled wakeup '{timer_id}'."), false)
                             } else {
                                 (
@@ -2082,6 +2094,10 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Ok("cancel_all") => match ctx.state {
                     Some(state) => {
                         let count = state.cancel_all_scheduled_wakeups(ctx.chat_id);
+                        if count > 0 && state.task_waiting_reason(ctx.chat_id).is_some() {
+                            let _ = crate::api::tasks::broadcast_tasks_snapshot(state, ctx.chat_id)
+                                .await;
+                        }
                         if count == 0 {
                             (
                                 "No active scheduled wakeups to cancel for this chat.".to_string(),
@@ -2142,6 +2158,13 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                                     delay_secs,
                                     reason.clone(),
                                 );
+                                if state.task_waiting_reason(ctx.chat_id).is_some() {
+                                    let _ = crate::api::tasks::broadcast_tasks_snapshot(
+                                        state,
+                                        ctx.chat_id,
+                                    )
+                                    .await;
+                                }
                                 (
                                     format!(
                                         "Scheduled wakeup '{timer_id}' in {delay_secs}s (reason: {reason}). You can finish your turn now; you will be woken automatically when the timer elapses."

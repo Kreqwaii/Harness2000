@@ -1,5 +1,18 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { FileUp, GitFork, ListChecks, Loader2, PanelLeft, PanelRight, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  FileUp,
+  GitFork,
+  ListChecks,
+  Loader2,
+  PanelLeft,
+  PanelRight,
+  RefreshCw,
+  Square,
+  X,
+} from 'lucide-react';
 import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
@@ -14,6 +27,8 @@ import { REMOTE_UNAUTHORIZED_EVENT } from './api/client';
 import type { ChatSearchResult } from './api/search';
 import { getRemoteSession, type RemoteSessionInfo } from './api/remote';
 import {
+  collectLiveSidebarChatIds,
+  getActiveViewedSideChatId,
   harnessActions,
   shallowEqual,
   useStoreSelector,
@@ -36,6 +51,7 @@ import type {
   ReasoningLevel,
   RightPanelTab,
   StageName,
+  TaskAutopilotPhase,
   TerminalSummary,
 } from './types';
 import {
@@ -233,41 +249,23 @@ interface SidebarSelection {
   projects: Project[];
   activeProjectId: string | null;
   chats: ChatSummary[];
+  sideChatsByRoot: Record<string, ChatSummary[]>;
   activeChatId: string | null;
+  activeSideChatId: string | null;
   liveChatIdsKey: string;
   unreadCompletedChatIds: Record<string, true>;
 }
 
 function selectSidebarState(s: HarnessState): SidebarSelection {
-  const ids = new Set<string>();
-  for (let i = 0; i < s.chats.length; i++) {
-    const chat = s.chats[i];
-    if (Boolean(s.liveStreamsByChat[chat.id]) || chat.status === 'generating') {
-      ids.add(chat.id);
-    }
-  }
-  for (const [rootId, subs] of Object.entries(s.subagentsByRoot)) {
-    if (
-      !ids.has(rootId) &&
-      subs.some((sub) => Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating')
-    ) {
-      ids.add(rootId);
-    }
-  }
-  for (const [rootId, sides] of Object.entries(s.sideChatsByRoot)) {
-    if (
-      !ids.has(rootId) &&
-      sides.some((sc) => Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating')
-    ) {
-      ids.add(rootId);
-    }
-  }
+  const ids = collectLiveSidebarChatIds(s);
   const liveChatIdsKey = ids.size > 0 ? Array.from(ids).sort().join('\0') : '';
   return {
     projects: s.projects,
     activeProjectId: s.activeProjectId,
     chats: s.chats,
+    sideChatsByRoot: s.sideChatsByRoot,
     activeChatId: s.activeChatId,
+    activeSideChatId: getActiveViewedSideChatId(s),
     liveChatIdsKey,
     unreadCompletedChatIds: s.unreadCompletedChatIds,
   };
@@ -280,6 +278,7 @@ interface ConnectedSidebarProps {
   onOpenSearch: () => void;
   onNewChat: (projectId?: string | null) => void;
   onSelectChat: (id: string) => void;
+  onSelectSideChat: (rootChatId: string, sideChatId: string) => void;
   onPickProjectFolder: () => Promise<void> | void;
   onOpenSettings: () => void;
   onSelectChatAfterMobile: () => void;
@@ -292,6 +291,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
   onOpenSearch,
   onNewChat,
   onSelectChat,
+  onSelectSideChat,
   onPickProjectFolder,
   onOpenSettings,
   onSelectChatAfterMobile,
@@ -300,7 +300,9 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
     projects,
     activeProjectId,
     chats,
+    sideChatsByRoot,
     activeChatId,
+    activeSideChatId,
     liveChatIdsKey,
     unreadCompletedChatIds,
   } = useStoreSelector(selectSidebarState, shallowEqual);
@@ -315,7 +317,9 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
       projects={projects}
       activeProjectId={activeProjectId}
       chats={chats}
+      sideChatsByRoot={sideChatsByRoot}
       activeChatId={activeChatId}
+      activeSideChatId={activeSideChatId}
       liveChatIds={liveChatIds}
       unreadCompletedChatIds={unreadCompletedChatIds}
       collapsed={collapsed}
@@ -323,6 +327,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
       onOpenSearch={onOpenSearch}
       onNewChat={onNewChat}
       onSelectChat={onSelectChat}
+      onSelectSideChat={onSelectSideChat}
       onSelectProject={handleSelectProjectAction}
       onPickProjectFolder={onPickProjectFolder}
       onDeleteProject={handleDeleteProjectAction}
@@ -1151,6 +1156,8 @@ interface AppShellSelection {
   runningSubagentsCount: number;
   tasksCount: number;
   completedTasksCount: number;
+  activeChatTaskPhase: TaskAutopilotPhase | null;
+  activeChatGenerating: boolean;
 }
 
 function selectAppShellState(s: HarnessState): AppShellSelection {
@@ -1194,6 +1201,10 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
     runningSubagentsCount,
     tasksCount: activeTasks.length,
     completedTasksCount,
+    activeChatTaskPhase: id ? (s.taskStateByChat[id]?.phase ?? null) : null,
+    activeChatGenerating: Boolean(
+      id && (Boolean(s.liveStreamsByChat[id]) || activeChat?.status === 'generating'),
+    ),
   };
 }
 
@@ -1284,6 +1295,8 @@ export function App() {
     runningSubagentsCount,
     tasksCount,
     completedTasksCount,
+    activeChatTaskPhase,
+    activeChatGenerating,
   } = useStoreSelector(selectAppShellState, shallowEqual);
 
   const hasBackendUpdate = useStoreSelector((s) =>
@@ -1695,6 +1708,19 @@ export function App() {
     [closeMobileSidebar],
   );
 
+  const handleSelectSideChat = useCallback(
+    (rootChatId: string, sideChatId: string) => {
+      closeMobileSidebar();
+      void harnessActions.openRightPanelChatTab(sideChatId, 'side_chat', {
+        explicitRootId: rootChatId,
+      });
+      if (rootChatId !== latestShellRef.current.activeChatId) {
+        void harnessActions.selectChat(rootChatId);
+      }
+    },
+    [closeMobileSidebar],
+  );
+
   const handlePickProjectFolder = useCallback(async () => {
     if (isRemote) {
       closeMobileSidebar();
@@ -1837,6 +1863,7 @@ export function App() {
         onOpenSearch={handleOpenSearch}
         onNewChat={handleNewChat}
         onSelectChat={handleSelectChat}
+        onSelectSideChat={handleSelectSideChat}
         onPickProjectFolder={handlePickProjectFolder}
         onOpenSettings={handleOpenSettings}
         onSelectChatAfterMobile={closeMobileSidebar}
@@ -1881,19 +1908,83 @@ export function App() {
         {(!rightPanelOpen || hasBackendUpdate) && (
           <div className="floating-right-controls">
             {hasBackendUpdate && <BackendUpdatePill />}
-            {!rightPanelOpen && tasksCount > 0 && (
-              <button
-                type="button"
-                className="floating-subagents-pill"
-                onClick={handleOpenTasksTab}
-                title="Open Tasks"
-              >
-                <ListChecks size={13} aria-hidden="true" />
-                <span className="tabular-nums">
-                  {`${completedTasksCount}/${tasksCount}`}
-                </span>
-              </button>
-            )}
+            {!rightPanelOpen && tasksCount > 0 && (() => {
+              const allDone = completedTasksCount === tasksCount;
+              const phase: TaskAutopilotPhase =
+                activeChatTaskPhase === 'ready' && activeChatGenerating
+                  ? allDone
+                    ? 'verifying'
+                    : 'working'
+                  : (activeChatTaskPhase ??
+                    (allDone
+                      ? activeChatGenerating
+                        ? 'verifying'
+                        : 'verified'
+                      : activeChatGenerating
+                        ? 'working'
+                        : 'ready'));
+
+              let pillToneClass = '';
+              let pillIcon = <ListChecks size={13} aria-hidden="true" />;
+              let pillLabel = `${completedTasksCount}/${tasksCount}`;
+
+              switch (phase) {
+                case 'verifying':
+                  pillToneClass = ' tone-blue';
+                  pillIcon = <Loader2 size={13} className="spin" aria-hidden="true" />;
+                  pillLabel = 'Verifying';
+                  break;
+                case 'working':
+                  pillToneClass = ' tone-blue';
+                  pillIcon = <Loader2 size={13} className="spin" aria-hidden="true" />;
+                  break;
+                case 'retrying':
+                  pillToneClass = ' tone-amber';
+                  pillIcon = <RefreshCw size={13} className="spin-slow" aria-hidden="true" />;
+                  pillLabel = 'Retrying';
+                  break;
+                case 'waiting':
+                  pillToneClass = ' tone-amber';
+                  pillIcon = <Clock size={13} aria-hidden="true" />;
+                  pillLabel = 'Waiting';
+                  break;
+                case 'reopened':
+                  pillToneClass = ' tone-amber';
+                  pillIcon = activeChatGenerating ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <AlertCircle size={13} aria-hidden="true" />
+                  );
+                  break;
+                case 'paused':
+                  pillToneClass = ' tone-red';
+                  pillIcon = <AlertCircle size={13} aria-hidden="true" />;
+                  pillLabel = 'Paused';
+                  break;
+                case 'stopped':
+                  pillIcon = <Square size={11} aria-hidden="true" />;
+                  break;
+                case 'verified':
+                  pillToneClass = ' tone-green';
+                  pillIcon = <Check size={13} aria-hidden="true" />;
+                  break;
+                case 'ready':
+                default:
+                  break;
+              }
+
+              return (
+                <button
+                  type="button"
+                  className={`floating-subagents-pill${pillToneClass}`}
+                  onClick={handleOpenTasksTab}
+                  title="Open Tasks"
+                >
+                  {pillIcon}
+                  <span className="tabular-nums">{pillLabel}</span>
+                </button>
+              );
+            })()}
             {!rightPanelOpen && subagentsCount > 0 && (
               <button
                 type="button"

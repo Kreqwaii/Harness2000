@@ -5,6 +5,7 @@ import type {
   ChatDetailResponse,
   ChatSummary,
   ChatTask,
+  ChatTaskState,
   Compaction,
   ComposerImage,
   ComposerSegment,
@@ -62,6 +63,7 @@ export interface HarnessState {
   sideChatsByRoot: Record<string, ChatSummary[]>;
   agentMessagesByRoot: Record<string, AgentMessage[]>;
   tasksByChat: Record<string, ChatTask[]>;
+  taskStateByChat: Record<string, ChatTaskState | null>;
   rightPanelOpen: boolean;
   rightPanelView: RightPanelView;
   rightPanelTabsByRoot: Record<string, RightPanelTab[]>;
@@ -149,7 +151,10 @@ function persistActiveChatId(chatId: string | null): void {
   }
 }
 
-function readPersistedUnreadCompletedChats(activeChatId: string | null): Record<string, true> {
+function readPersistedUnreadCompletedChats(
+  activeChatId: string | null,
+  viewedSideChatId: string | null = null,
+): Record<string, true> {
   const result: Record<string, true> = {};
   try {
     if (typeof window === 'undefined') return result;
@@ -158,7 +163,12 @@ function readPersistedUnreadCompletedChats(activeChatId: string | null): Record<
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return result;
     for (const item of parsed) {
-      if (typeof item === 'string' && item.length > 0 && item !== activeChatId) {
+      if (
+        typeof item === 'string' &&
+        item.length > 0 &&
+        item !== activeChatId &&
+        item !== viewedSideChatId
+      ) {
         result[item] = true;
       }
     }
@@ -600,18 +610,30 @@ for (const [rootId, tabId] of Object.entries(initialActiveRightTabIdByRoot)) {
   initialActiveSubagentIdByRoot[rootId] = isChatRightTabId(tabId) ? tabId : null;
 }
 const initialComposerDrafts = readPersistedComposerDrafts();
+const initialActiveChatId = initialStoredSelection ? initialStoredSelection : null;
+const initialRightPanelOpen = readPersistedRightPanelOpen();
+const initialViewedSideChatId = (() => {
+  if (!initialActiveChatId || !initialRightPanelOpen) return null;
+  const activeTabId = initialActiveRightTabIdByRoot[initialActiveChatId];
+  if (!isChatRightTabId(activeTabId)) return null;
+  const tab = (initialRightPanelTabsByRoot[initialActiveChatId] ?? []).find(
+    (t) => t.id === activeTabId,
+  );
+  return tab?.kind === 'side_chat' ? activeTabId : null;
+})();
 
 let state: HarnessState = {
   providers: [],
   projects: [],
   activeProjectId: null,
   chats: [],
-  activeChatId: initialStoredSelection ? initialStoredSelection : null,
+  activeChatId: initialActiveChatId,
   subagentsByRoot: {},
   sideChatsByRoot: {},
   agentMessagesByRoot: {},
   tasksByChat: {},
-  rightPanelOpen: readPersistedRightPanelOpen(),
+  taskStateByChat: {},
+  rightPanelOpen: initialRightPanelOpen,
   rightPanelView: 'home',
   rightPanelTabsByRoot: initialRightPanelTabsByRoot,
   activeRightTabIdByRoot: initialActiveRightTabIdByRoot,
@@ -624,7 +646,8 @@ let state: HarnessState = {
   queuedSteersByChat: {},
   liveStreamsByChat: {},
   unreadCompletedChatIds: readPersistedUnreadCompletedChats(
-    initialStoredSelection ? initialStoredSelection : null,
+    initialActiveChatId,
+    initialViewedSideChatId,
   ),
   agentActivityByChat: {},
   systemUpdateStatus: null,
@@ -655,7 +678,7 @@ const pendingTitleWaiters = new Set<string>();
 const inFlightRightTabLoads = new Map<string, number>();
 const viewedChatLru = new Set<string>();
 const unwatchedStubChatIds = new Set<string>();
-const suppressedUnreadRootIds = new Set<string>();
+const suppressedUnreadChatIds = new Set<string>();
 const inFlightToolDetailLoads = new Map<string, Promise<void>>();
 
 function hasStreamControllers(chatId: string): boolean {
@@ -723,6 +746,7 @@ let pendingConnectWatchKey = '';
 let lastSyncedWatchKey = '';
 let watchSyncReqSeq = 0;
 let hasInitialized = false;
+let hasLoadedAllSideChats = false;
 let hasGlobalSyncOnce = false;
 let activeInitPromise: Promise<void> | null = null;
 let initQueuedAfterCurrent = false;
@@ -957,13 +981,16 @@ function updateSubagentStatusInMap(
   map: Record<string, ChatSummary[]>,
   chatId: string,
   status: 'idle' | 'generating',
+  updatedAt?: string,
 ): Record<string, ChatSummary[]> {
   for (const [rootId, list] of Object.entries(map)) {
     const idx = list.findIndex((s) => s.id === chatId);
     if (idx !== -1) {
-      if (list[idx].status === status) return map;
+      const current = list[idx];
+      const nextUpdatedAt = updatedAt ?? current.updated_at;
+      if (current.status === status && current.updated_at === nextUpdatedAt) return map;
       const nextList = list.slice();
-      nextList[idx] = { ...list[idx], status };
+      nextList[idx] = { ...current, status, updated_at: nextUpdatedAt };
       return { ...map, [rootId]: nextList };
     }
   }
@@ -1060,7 +1087,28 @@ function hasSameRecordKeys(
   return true;
 }
 
-function collectLiveRootChatIds(s: HarnessState): Set<string> {
+export function getActiveViewedSideChatId(s: HarnessState): string | null {
+  const rootId = s.activeChatId;
+  if (!rootId || !s.rightPanelOpen) {
+    return null;
+  }
+  const activeTabId = s.activeRightTabIdByRoot[rootId];
+  if (!isChatRightTabId(activeTabId)) {
+    return null;
+  }
+  const sides = s.sideChatsByRoot[rootId];
+  if (sides && sides.some((sc) => sc.id === activeTabId)) {
+    return activeTabId;
+  }
+  const tabs = s.rightPanelTabsByRoot[rootId];
+  const tab = tabs?.find((t) => t.id === activeTabId);
+  if (tab?.kind === 'side_chat') {
+    return activeTabId;
+  }
+  return null;
+}
+
+export function collectLiveSidebarChatIds(s: HarnessState): Set<string> {
   const ids = new Set<string>();
   for (let i = 0; i < s.chats.length; i++) {
     const chat = s.chats[i];
@@ -1068,29 +1116,66 @@ function collectLiveRootChatIds(s: HarnessState): Set<string> {
       ids.add(chat.id);
     }
   }
-  for (const [rootId, subs] of Object.entries(s.subagentsByRoot)) {
-    if (
-      !ids.has(rootId) &&
-      subs.some((sub) => Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating')
-    ) {
-      ids.add(rootId);
-    }
-  }
+
+  const sideIdsByRoot = new Map<string, Set<string>>();
   for (const [rootId, sides] of Object.entries(s.sideChatsByRoot)) {
-    if (
-      !ids.has(rootId) &&
-      sides.some((sc) => Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating')
-    ) {
-      ids.add(rootId);
+    if (sides.length === 0) continue;
+    const set = new Set<string>();
+    for (let i = 0; i < sides.length; i++) {
+      const sc = sides[i];
+      set.add(sc.id);
+      if (Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating') {
+        ids.add(sc.id);
+      }
+    }
+    sideIdsByRoot.set(rootId, set);
+  }
+
+  // Attribute each running subagent to either its ancestor /btw side chat or the root chat.
+  for (const [rootId, subs] of Object.entries(s.subagentsByRoot)) {
+    if (subs.length === 0) continue;
+    const sideIds = sideIdsByRoot.get(rootId);
+    let parentById: Map<string, string | null> | null = null;
+
+    for (let i = 0; i < subs.length; i++) {
+      const sub = subs[i];
+      if (!s.liveStreamsByChat[sub.id] && sub.status !== 'generating') continue;
+
+      if (!sideIds || sideIds.size === 0) {
+        ids.add(rootId);
+        break;
+      }
+
+      if (!parentById) {
+        parentById = new Map();
+        for (let j = 0; j < subs.length; j++) {
+          parentById.set(subs[j].id, subs[j].parent_chat_id ?? null);
+        }
+      }
+
+      let cur: string | null = sub.parent_chat_id ?? null;
+      let ownerId = rootId;
+      for (let depth = 0; depth <= subs.length && cur; depth++) {
+        if (sideIds.has(cur)) {
+          ownerId = cur;
+          break;
+        }
+        if (cur === rootId || !parentById.has(cur)) {
+          break;
+        }
+        cur = parentById.get(cur) ?? null;
+      }
+      ids.add(ownerId);
     }
   }
+
   return ids;
 }
 
-function suppressUnreadForRootChat(chatId: string): void {
+function suppressUnreadForChat(chatId: string): void {
   const target = findChatOrSubagent(state, chatId);
-  if (!target || (!target.parent_chat_id && !target.is_side_chat)) {
-    suppressedUnreadRootIds.add(chatId);
+  if (!target || !target.parent_chat_id || target.is_side_chat) {
+    suppressedUnreadChatIds.add(chatId);
   }
 }
 
@@ -1098,9 +1183,12 @@ function reconcileUnreadCompletedChats(
   prev: HarnessState,
   next: HarnessState,
 ): Record<string, true> {
+  const prevViewedSideChatId = getActiveViewedSideChatId(prev);
+  const nextViewedSideChatId = getActiveViewedSideChatId(next);
   const liveKeysChanged = !hasSameRecordKeys(prev.liveStreamsByChat, next.liveStreamsByChat);
   if (
     prev.activeChatId === next.activeChatId &&
+    prevViewedSideChatId === nextViewedSideChatId &&
     prev.chats === next.chats &&
     prev.subagentsByRoot === next.subagentsByRoot &&
     prev.sideChatsByRoot === next.sideChatsByRoot &&
@@ -1131,37 +1219,66 @@ function reconcileUnreadCompletedChats(
   if (next.activeChatId) {
     clearUnread(next.activeChatId);
   }
+  if (nextViewedSideChatId) {
+    clearUnread(nextViewedSideChatId);
+  }
 
   const shouldPruneRemovedChats =
-    prev.chats !== next.chats &&
+    (prev.chats !== next.chats || prev.sideChatsByRoot !== next.sideChatsByRoot) &&
     (prev.chats.length > 0 || (prev.loadingChats && !next.loadingChats));
   if (shouldPruneRemovedChats) {
     const validChatIds = new Set(next.chats.map((c) => c.id));
+    for (const sides of Object.values(next.sideChatsByRoot)) {
+      for (let i = 0; i < sides.length; i++) {
+        validChatIds.add(sides[i].id);
+      }
+    }
     for (const id of Object.keys(nextUnread)) {
-      if (!validChatIds.has(id)) {
+      if (!validChatIds.has(id) && (hasLoadedAllSideChats || deletedChatIds.has(id))) {
         clearUnread(id);
       }
     }
   }
 
-  const prevLiveRoots = collectLiveRootChatIds(prev);
-  const nextLiveRoots = collectLiveRootChatIds(next);
+  const prevLiveIds = collectLiveSidebarChatIds(prev);
+  const nextLiveIds = collectLiveSidebarChatIds(next);
 
   for (let i = 0; i < next.chats.length; i++) {
     const chatId = next.chats[i].id;
-    const wasLive = prevLiveRoots.has(chatId);
-    const isLive = nextLiveRoots.has(chatId);
+    const wasLive = prevLiveIds.has(chatId);
+    const isLive = nextLiveIds.has(chatId);
     if (isLive) {
       if (!wasLive) {
-        suppressedUnreadRootIds.delete(chatId);
+        suppressedUnreadChatIds.delete(chatId);
       }
       clearUnread(chatId);
     } else if (wasLive) {
-      if (suppressedUnreadRootIds.delete(chatId)) {
+      if (suppressedUnreadChatIds.delete(chatId)) {
         continue;
       }
       if (next.activeChatId !== chatId) {
         markUnread(chatId);
+      }
+    }
+  }
+
+  for (const sides of Object.values(next.sideChatsByRoot)) {
+    for (let i = 0; i < sides.length; i++) {
+      const sideId = sides[i].id;
+      const wasLive = prevLiveIds.has(sideId);
+      const isLive = nextLiveIds.has(sideId);
+      if (isLive) {
+        if (!wasLive) {
+          suppressedUnreadChatIds.delete(sideId);
+        }
+        clearUnread(sideId);
+      } else if (wasLive) {
+        if (suppressedUnreadChatIds.delete(sideId)) {
+          continue;
+        }
+        if (nextViewedSideChatId !== sideId) {
+          markUnread(sideId);
+        }
       }
     }
   }
@@ -1717,16 +1834,22 @@ function applyCompletedStream(
 
   const nextStatus: 'idle' | 'generating' = hasQueuedNextTurn ? 'generating' : 'idle';
 
+  const completedUpdatedAt = message?.created_at ?? new Date().toISOString();
   const currentChat = prev.chats.find((c) => c.id === chatId);
   const nextChats = currentChat
     ? moveChatToTop(prev.chats, chatId, {
         status: nextStatus,
-        updated_at: message?.created_at ?? currentChat.updated_at ?? new Date().toISOString(),
+        updated_at: message?.created_at ?? currentChat.updated_at ?? completedUpdatedAt,
       })
     : prev.chats;
 
   const nextSubagents = updateSubagentStatusInMap(prev.subagentsByRoot, chatId, nextStatus);
-  const nextSideChats = updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, nextStatus);
+  const nextSideChats = updateSubagentStatusInMap(
+    prev.sideChatsByRoot,
+    chatId,
+    nextStatus,
+    completedUpdatedAt,
+  );
 
   return {
     ...prev,
@@ -2891,7 +3014,7 @@ function applyChatStreamEvent(
       const message = payload.message ?? null;
       const stopped = Boolean(payload.stopped);
       if (stopped) {
-        suppressUnreadForRootChat(chatId);
+        suppressUnreadForChat(chatId);
       }
       const stream = state.liveStreamsByChat[chatId];
       const alreadyCaughtUp =
@@ -3097,7 +3220,7 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
       unwatchedStubChatIds.delete(chatId);
       const donePayload = data as Partial<SseDonePayload>;
       if (donePayload.stopped) {
-        suppressUnreadForRootChat(chatId);
+        suppressUnreadForChat(chatId);
       }
       if (donePayload.title_pending) {
         void awaitPendingTitle(chatId);
@@ -3126,18 +3249,19 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
           delete nextMessages[chatId];
           delete nextCompactions[chatId];
         }
+        const nowIso = new Date().toISOString();
         const currentChat = prev.chats.find((c) => c.id === chatId);
         const nextChats = currentChat
           ? moveChatToTop(prev.chats, chatId, {
               status: 'idle',
-              updated_at: new Date().toISOString(),
+              updated_at: nowIso,
             })
           : prev.chats;
         return {
           ...prev,
           chats: nextChats,
           subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
-          sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle'),
+          sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle', nowIso),
           messagesByChat: nextMessages,
           compactionsByChat: nextCompactions,
           liveStreamsByChat: nextLive,
@@ -3690,21 +3814,191 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
   }
 }
 
-let backendRestartFallbackTimer: number | null = null;
+const BACKEND_RESTART_POLL_INTERVAL_MS = 750;
+const BACKEND_RESTART_FIRST_PROBE_DELAY_MS = 350;
+const BACKEND_RESTART_PROBE_TIMEOUT_MS = 2_500;
+const BACKEND_RESTART_STUCK_TIMEOUT_MS = 20_000;
+const BACKEND_RESTART_RECOVERY_INTERVAL_MS = 2_500;
+const BACKEND_RESTART_TIMEOUT_ERROR =
+  'Backend restart timed out — check the backend window or run start.bat';
 
-function clearBackendRestartFallbackTimer(): void {
-  if (backendRestartFallbackTimer !== null) {
-    window.clearTimeout(backendRestartFallbackTimer);
-    backendRestartFallbackTimer = null;
+let backendRestartPollTimer: number | null = null;
+let backendRestartFirstProbeTimer: number | null = null;
+let backendRestartRecoveryTimer: number | null = null;
+let backendRestartProbeController: AbortController | null = null;
+let backendRestartStartedAtMs: number | null = null;
+
+function isStatusActivelyRestarting(status: SystemUpdateStatus | null | undefined): boolean {
+  if (!status) return false;
+  return (
+    Boolean(status.restarting) ||
+    Boolean(status.restart_pending && status.active_generating_chats === 0 && !status.stt_recording)
+  );
+}
+
+function stopBackendTimeoutRecoveryPoll(): void {
+  if (backendRestartRecoveryTimer !== null) {
+    window.clearInterval(backendRestartRecoveryTimer);
+    backendRestartRecoveryTimer = null;
   }
 }
 
-function scheduleBackendRestartFallback(): void {
-  clearBackendRestartFallbackTimer();
-  backendRestartFallbackTimer = window.setTimeout(() => {
-    backendRestartFallbackTimer = null;
-    setState((prev) => (prev.backendRestarting ? { ...prev, backendRestarting: false } : prev));
-  }, 12_000);
+function stopBackendRestartMonitor(): void {
+  if (backendRestartFirstProbeTimer !== null) {
+    window.clearTimeout(backendRestartFirstProbeTimer);
+    backendRestartFirstProbeTimer = null;
+  }
+  if (backendRestartPollTimer !== null) {
+    window.clearInterval(backendRestartPollTimer);
+    backendRestartPollTimer = null;
+  }
+  stopBackendTimeoutRecoveryPoll();
+  if (backendRestartProbeController) {
+    backendRestartProbeController.abort();
+    backendRestartProbeController = null;
+  }
+  backendRestartStartedAtMs = null;
+}
+
+function startBackendTimeoutRecoveryPoll(): void {
+  if (isHmrDisposed || backendRestartRecoveryTimer !== null) return;
+  backendRestartRecoveryTimer = window.setInterval(() => {
+    if (isHmrDisposed || state.error !== BACKEND_RESTART_TIMEOUT_ERROR) {
+      stopBackendTimeoutRecoveryPoll();
+      return;
+    }
+    if (typeof api.getSystemUpdateStatus !== 'function') {
+      stopBackendTimeoutRecoveryPoll();
+      return;
+    }
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), BACKEND_RESTART_PROBE_TIMEOUT_MS);
+    void api
+      .getSystemUpdateStatus(controller.signal)
+      .then((status) => {
+        if (isHmrDisposed) return;
+        if (!isStatusActivelyRestarting(status)) {
+          applyRecoveredSystemStatus(status);
+          refreshNativeSttStatus();
+          refreshSystemActivity();
+          if (activeEventsSubscriberId === null) {
+            restartGlobalEventSubscription();
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+      });
+  }, BACKEND_RESTART_RECOVERY_INTERVAL_MS);
+}
+
+function clearStaleRestartUiState(errorMessage?: string): void {
+  setState((prev) => {
+    const prevStatus = prev.systemUpdateStatus;
+    const nextStatus =
+      prevStatus && isStatusActivelyRestarting(prevStatus)
+        ? {
+            ...prevStatus,
+            restarting: false,
+            restart_pending: false,
+          }
+        : prevStatus;
+    const nextError = errorMessage ?? prev.error;
+    if (!prev.backendRestarting && nextStatus === prevStatus && nextError === prev.error) {
+      return prev;
+    }
+    return {
+      ...prev,
+      backendRestarting: false,
+      systemUpdateStatus: nextStatus,
+      error: nextError,
+    };
+  });
+}
+
+function applyRecoveredSystemStatus(status: SystemUpdateStatus): void {
+  stopBackendRestartMonitor();
+  setState((prev) => ({
+    ...prev,
+    systemUpdateStatus: status,
+    backendRestarting: false,
+    error: prev.error === BACKEND_RESTART_TIMEOUT_ERROR ? null : prev.error,
+  }));
+}
+
+function probeBackendRestartRecovery(): void {
+  if (isHmrDisposed || typeof api.getSystemUpdateStatus !== 'function') {
+    stopBackendRestartMonitor();
+    return;
+  }
+  const startedAt = backendRestartStartedAtMs ?? Date.now();
+  const elapsedMs = Date.now() - startedAt;
+
+  if (backendRestartProbeController) {
+    backendRestartProbeController.abort();
+    backendRestartProbeController = null;
+  }
+
+  const controller = new AbortController();
+  backendRestartProbeController = controller;
+  const probeTimeout = window.setTimeout(() => controller.abort(), BACKEND_RESTART_PROBE_TIMEOUT_MS);
+
+  void api
+    .getSystemUpdateStatus(controller.signal)
+    .then((status) => {
+      if (isHmrDisposed || backendRestartProbeController !== controller) return;
+      if (!isStatusActivelyRestarting(status)) {
+        applyRecoveredSystemStatus(status);
+        refreshNativeSttStatus();
+        refreshSystemActivity();
+        if (activeEventsSubscriberId === null) {
+          restartGlobalEventSubscription();
+        }
+        return;
+      }
+      if (Date.now() - startedAt >= BACKEND_RESTART_STUCK_TIMEOUT_MS) {
+        stopBackendRestartMonitor();
+        clearStaleRestartUiState(BACKEND_RESTART_TIMEOUT_ERROR);
+        restartGlobalEventSubscription();
+        startBackendTimeoutRecoveryPoll();
+      }
+    })
+    .catch(() => {
+      if (isHmrDisposed || backendRestartProbeController !== controller) return;
+      if (elapsedMs >= BACKEND_RESTART_STUCK_TIMEOUT_MS || Date.now() - startedAt >= BACKEND_RESTART_STUCK_TIMEOUT_MS) {
+        stopBackendRestartMonitor();
+        clearStaleRestartUiState(BACKEND_RESTART_TIMEOUT_ERROR);
+        restartGlobalEventSubscription();
+        startBackendTimeoutRecoveryPoll();
+      }
+    })
+    .finally(() => {
+      window.clearTimeout(probeTimeout);
+      if (backendRestartProbeController === controller) {
+        backendRestartProbeController = null;
+      }
+    });
+}
+
+function startBackendRestartMonitor(): void {
+  if (isHmrDisposed) return;
+  if (backendRestartStartedAtMs === null) {
+    backendRestartStartedAtMs = Date.now();
+  }
+  if (backendRestartPollTimer === null) {
+    backendRestartPollTimer = window.setInterval(() => {
+      probeBackendRestartRecovery();
+    }, BACKEND_RESTART_POLL_INTERVAL_MS);
+  }
+  if (backendRestartFirstProbeTimer === null) {
+    backendRestartFirstProbeTimer = window.setTimeout(() => {
+      backendRestartFirstProbeTimer = null;
+      if (backendRestartStartedAtMs !== null) {
+        probeBackendRestartRecovery();
+      }
+    }, BACKEND_RESTART_FIRST_PROBE_DELAY_MS);
+  }
 }
 
 function refreshNativeSttStatus(): void {
@@ -3727,59 +4021,73 @@ function refreshNativeSttStatus(): void {
     .catch(() => {});
 }
 
+function refreshSystemActivity(): void {
+  if (typeof api.getSystemActivity !== 'function') return;
+  void api
+    .getSystemActivity()
+    .then((resp) => {
+      if (!resp || !Array.isArray(resp.generating)) return;
+      setState((prev) => {
+        const nextActivity: Record<string, { lastActivityAtMs: number; queued: boolean }> = {};
+        for (const entry of resp.generating) {
+          if (!entry?.chat_id) continue;
+          const prevEntry = prev.agentActivityByChat[entry.chat_id];
+          const lastActivityAtMs =
+            prevEntry && prevEntry.lastActivityAtMs > entry.last_activity_at_ms
+              ? prevEntry.lastActivityAtMs
+              : entry.last_activity_at_ms;
+          nextActivity[entry.chat_id] = {
+            lastActivityAtMs,
+            queued: Boolean(entry.queued),
+          };
+        }
+        for (const liveChatId of Object.keys(prev.liveStreamsByChat)) {
+          if (!nextActivity[liveChatId] && prev.agentActivityByChat[liveChatId]) {
+            nextActivity[liveChatId] = prev.agentActivityByChat[liveChatId];
+          }
+        }
+        return {
+          ...prev,
+          agentActivityByChat: nextActivity,
+        };
+      });
+    })
+    .catch(() => {});
+}
+
 function refreshSystemStatusAndActivity(): void {
   refreshNativeSttStatus();
   if (typeof api.getSystemUpdateStatus === 'function') {
     void api
       .getSystemUpdateStatus()
       .then((status) => {
-        const isRestarting = Boolean(status.restarting);
+        const isRestarting = isStatusActivelyRestarting(status);
         if (isRestarting) {
-          scheduleBackendRestartFallback();
+          startBackendRestartMonitor();
+          setState((prev) => ({
+            ...prev,
+            systemUpdateStatus: status,
+            backendRestarting: true,
+          }));
         } else {
-          clearBackendRestartFallbackTimer();
+          applyRecoveredSystemStatus(status);
         }
-        setState((prev) => ({
-          ...prev,
-          systemUpdateStatus: status,
-          backendRestarting: isRestarting,
-        }));
       })
       .catch(() => {});
   }
 
-  if (typeof api.getSystemActivity === 'function') {
-    void api
-      .getSystemActivity()
-      .then((resp) => {
-        if (!resp || !Array.isArray(resp.generating)) return;
-        setState((prev) => {
-          const nextActivity: Record<string, { lastActivityAtMs: number; queued: boolean }> = {};
-          for (const entry of resp.generating) {
-            if (!entry?.chat_id) continue;
-            const prevEntry = prev.agentActivityByChat[entry.chat_id];
-            const lastActivityAtMs =
-              prevEntry && prevEntry.lastActivityAtMs > entry.last_activity_at_ms
-                ? prevEntry.lastActivityAtMs
-                : entry.last_activity_at_ms;
-            nextActivity[entry.chat_id] = {
-              lastActivityAtMs,
-              queued: Boolean(entry.queued),
-            };
-          }
-          for (const liveChatId of Object.keys(prev.liveStreamsByChat)) {
-            if (!nextActivity[liveChatId] && prev.agentActivityByChat[liveChatId]) {
-              nextActivity[liveChatId] = prev.agentActivityByChat[liveChatId];
-            }
-          }
-          return {
-            ...prev,
-            agentActivityByChat: nextActivity,
-          };
-        });
-      })
-      .catch(() => {});
+  refreshSystemActivity();
+}
+
+function restartGlobalEventSubscription(): void {
+  if (isHmrDisposed) return;
+  if (globalEventsController) {
+    globalEventsController.abort();
+    globalEventsController = null;
   }
+  activeEventsSubscriberId = null;
+  lastSyncedWatchKey = '';
+  startGlobalEventSubscription();
 }
 
 function startGlobalEventSubscription(): void {
@@ -3933,6 +4241,7 @@ function startGlobalEventSubscription(): void {
             const nextDrafts = { ...prev.composerDraftByChat };
             const nextDraftImages = { ...prev.composerImagesByChat };
             const nextTasks = { ...prev.tasksByChat };
+            const nextTaskStates = { ...prev.taskStateByChat };
             for (const rid of fullRemoved) {
               delete nextMessages[rid];
               delete nextCompactions[rid];
@@ -3943,6 +4252,7 @@ function startGlobalEventSubscription(): void {
               delete nextDrafts[rid];
               delete nextDraftImages[rid];
               delete nextTasks[rid];
+              delete nextTaskStates[rid];
             }
 
             const nextSubsByRoot = { ...prev.subagentsByRoot };
@@ -3973,6 +4283,7 @@ function startGlobalEventSubscription(): void {
               sideChatsByRoot: nextSideByRoot,
               agentMessagesByRoot: nextAgentMsgs,
               tasksByChat: nextTasks,
+              taskStateByChat: nextTaskStates,
               activeSubagentIdByRoot: nextActiveSub,
               rightPanelTabsByRoot: nextTabsByRoot,
               activeRightTabIdByRoot: nextActiveTabByRoot,
@@ -4168,13 +4479,17 @@ function startGlobalEventSubscription(): void {
             },
           }));
         },
-        onChatTasksUpdated: ({ chat_id, tasks }) => {
+        onChatTasksUpdated: ({ chat_id, tasks, state: taskState }) => {
           if (!chat_id || deletedChatIds.has(chat_id)) return;
           setState((prev) => ({
             ...prev,
             tasksByChat: {
               ...prev.tasksByChat,
               [chat_id]: tasks,
+            },
+            taskStateByChat: {
+              ...prev.taskStateByChat,
+              [chat_id]: taskState ?? null,
             },
           }));
         },
@@ -4192,18 +4507,23 @@ function startGlobalEventSubscription(): void {
           setState((prev) => {
             nextRestarting =
               typeof status.restarting === 'boolean'
-                ? status.restarting
-                : prev.backendRestarting && status.restart_pending;
+                ? isStatusActivelyRestarting(status)
+                : isStatusActivelyRestarting(status) ||
+                  (prev.backendRestarting && status.restart_pending);
             return {
               ...prev,
               systemUpdateStatus: status,
               backendRestarting: nextRestarting,
+              error:
+                !nextRestarting && prev.error === BACKEND_RESTART_TIMEOUT_ERROR
+                  ? null
+                  : prev.error,
             };
           });
           if (nextRestarting) {
-            scheduleBackendRestartFallback();
+            startBackendRestartMonitor();
           } else {
-            clearBackendRestartFallbackTimer();
+            stopBackendRestartMonitor();
           }
         },
         onAgentActivity: (ev) => {
@@ -4265,13 +4585,22 @@ export const harnessActions = {
         error: null,
       }));
       try {
-        const [providers, projects, chats, terminals] = await Promise.all([
+        const [providers, projects, chats, sideChats, terminals] = await Promise.all([
           api.listProviders(),
           api.listProjects(),
           api.listChats(),
+          api.listSideChats().catch((err) => {
+            if ((err as { status?: number })?.status === 404) {
+              return null;
+            }
+            throw err;
+          }),
           api.listTerminals(),
         ]);
         hasInitialized = true;
+        if (sideChats !== null) {
+          hasLoadedAllSideChats = true;
+        }
         let chatToOpen: string | null = null;
         let refreshExistingActive = false;
         const storedSelection =
@@ -4292,6 +4621,50 @@ export const harnessActions = {
               ? { ...chat, status: 'generating' as const }
               : chat,
           );
+
+          let nextSideChatsByRoot = prev.sideChatsByRoot;
+          if (sideChats !== null) {
+            const grouped: Record<string, ChatSummary[]> = {};
+            const seenSideIds = new Set<string>();
+            for (const sc of sideChats) {
+              if (!sc.root_chat_id || deletedChatIds.has(sc.id) || deletedChatIds.has(sc.root_chat_id)) {
+                continue;
+              }
+              seenSideIds.add(sc.id);
+              const synced =
+                prev.liveStreamsByChat[sc.id] && sc.status !== 'generating'
+                  ? { ...sc, status: 'generating' as const }
+                  : sc;
+              const bucket = grouped[sc.root_chat_id];
+              if (bucket) {
+                bucket.push(synced);
+              } else {
+                grouped[sc.root_chat_id] = [synced];
+              }
+            }
+            for (const [rootId, existingList] of Object.entries(prev.sideChatsByRoot)) {
+              if (deletedChatIds.has(rootId)) continue;
+              for (const existing of existingList) {
+                if (
+                  !deletedChatIds.has(existing.id) &&
+                  !seenSideIds.has(existing.id) &&
+                  hasStreamControllers(existing.id)
+                ) {
+                  const synced =
+                    prev.liveStreamsByChat[existing.id] && existing.status !== 'generating'
+                      ? { ...existing, status: 'generating' as const }
+                      : existing;
+                  const bucket = grouped[rootId];
+                  if (bucket) {
+                    bucket.push(synced);
+                  } else {
+                    grouped[rootId] = [synced];
+                  }
+                }
+              }
+            }
+            nextSideChatsByRoot = grouped;
+          }
 
           const hasNewChatDraft = (prev.composerDraftByChat['']?.length ?? 0) > 0;
           const shouldStayOnNewChat =
@@ -4324,12 +4697,22 @@ export const harnessActions = {
               nextContextTokens[chat.id] = Math.max(0, Math.round(chat.context_tokens));
             }
           }
+          if (sideChats !== null) {
+            for (const list of Object.values(nextSideChatsByRoot)) {
+              for (const sc of list) {
+                if (typeof sc.context_tokens === 'number' && Number.isFinite(sc.context_tokens)) {
+                  nextContextTokens[sc.id] = Math.max(0, Math.round(sc.context_tokens));
+                }
+              }
+            }
+          }
 
           return {
             ...prev,
             providers,
             projects,
             chats: mergedChats,
+            sideChatsByRoot: nextSideChatsByRoot,
             activeChatId: nextActiveChatId,
             contextTokensByChat: nextContextTokens,
             terminals,
@@ -4559,11 +4942,15 @@ export const harnessActions = {
   async loadChatTasks(chatId: string): Promise<void> {
     if (!chatId || deletedChatIds.has(chatId)) return;
     try {
-      const tasks = await api.listChatTasks(chatId);
+      const [tasks, taskState] = await Promise.all([
+        api.listChatTasks(chatId),
+        api.getChatTaskState(chatId),
+      ]);
       if (deletedChatIds.has(chatId)) return;
       setState((prev) => ({
         ...prev,
         tasksByChat: { ...prev.tasksByChat, [chatId]: tasks },
+        taskStateByChat: { ...prev.taskStateByChat, [chatId]: taskState },
       }));
     } catch {
       // Ignore transient load errors
@@ -4649,15 +5036,21 @@ export const harnessActions = {
   async deleteTaskInChat(chatId: string, taskId: string): Promise<void> {
     if (!chatId || !taskId || deletedChatIds.has(chatId)) return;
     const prevTasks = state.tasksByChat[chatId] ?? [];
+    const prevTaskState = state.taskStateByChat[chatId] ?? null;
     setState((prev) => {
       const list = prev.tasksByChat[chatId];
       if (!list) return prev;
+      const filtered = list.filter((t) => t.id !== taskId);
       return {
         ...prev,
         tasksByChat: {
           ...prev.tasksByChat,
-          [chatId]: list.filter((t) => t.id !== taskId),
+          [chatId]: filtered,
         },
+        taskStateByChat:
+          filtered.length === 0
+            ? { ...prev.taskStateByChat, [chatId]: null }
+            : prev.taskStateByChat,
       };
     });
     try {
@@ -4667,6 +5060,7 @@ export const harnessActions = {
       setState((prev) => ({
         ...prev,
         tasksByChat: { ...prev.tasksByChat, [chatId]: prevTasks },
+        taskStateByChat: { ...prev.taskStateByChat, [chatId]: prevTaskState },
         errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
       }));
     }
@@ -4675,15 +5069,21 @@ export const harnessActions = {
   async clearCompletedTasksInChat(chatId: string): Promise<void> {
     if (!chatId || deletedChatIds.has(chatId)) return;
     const prevTasks = state.tasksByChat[chatId] ?? [];
+    const prevTaskState = state.taskStateByChat[chatId] ?? null;
     setState((prev) => {
       const list = prev.tasksByChat[chatId];
       if (!list) return prev;
+      const filtered = list.filter((t) => !t.completed);
       return {
         ...prev,
         tasksByChat: {
           ...prev.tasksByChat,
-          [chatId]: list.filter((t) => !t.completed),
+          [chatId]: filtered,
         },
+        taskStateByChat:
+          filtered.length === 0
+            ? { ...prev.taskStateByChat, [chatId]: null }
+            : prev.taskStateByChat,
       };
     });
     try {
@@ -4693,6 +5093,7 @@ export const harnessActions = {
       setState((prev) => ({
         ...prev,
         tasksByChat: { ...prev.tasksByChat, [chatId]: prevTasks },
+        taskStateByChat: { ...prev.taskStateByChat, [chatId]: prevTaskState },
         errorsByChat: withChatError(prev.errorsByChat, chatId, toErrorMessage(err)),
       }));
     }
@@ -5305,6 +5706,7 @@ export const harnessActions = {
         const nextDrafts = { ...prev.composerDraftByChat };
         const nextDraftImages = { ...prev.composerImagesByChat };
         const nextTasks = { ...prev.tasksByChat };
+        const nextTaskStates = { ...prev.taskStateByChat };
         for (const rid of allRemoved) {
           delete nextMessages[rid];
           delete nextCompactions[rid];
@@ -5314,6 +5716,7 @@ export const harnessActions = {
           delete nextDrafts[rid];
           delete nextDraftImages[rid];
           delete nextTasks[rid];
+          delete nextTaskStates[rid];
         }
         const nextSubsByRoot = { ...prev.subagentsByRoot };
         const nextSideByRoot = { ...prev.sideChatsByRoot };
@@ -5360,6 +5763,7 @@ export const harnessActions = {
           sideChatsByRoot: nextSideByRoot,
           agentMessagesByRoot: nextAgentMsgs,
           tasksByChat: nextTasks,
+          taskStateByChat: nextTaskStates,
           activeSubagentIdByRoot: nextActiveSub,
           rightPanelTabsByRoot: nextTabsByRoot,
           activeRightTabIdByRoot: nextActiveTabByRoot,
@@ -5797,6 +6201,7 @@ export const harnessActions = {
           prev.sideChatsByRoot,
           resolvedChatId,
           'generating',
+          new Date(now).toISOString(),
         ),
         composerDraftByChat: nextDrafts,
         composerImagesByChat: nextDraftImages,
@@ -6063,7 +6468,7 @@ export const harnessActions = {
   },
 
   async stopGeneration(chatId: string): Promise<void> {
-    suppressUnreadForRootChat(chatId);
+    suppressUnreadForChat(chatId);
     abortStreamControllers(chatId);
     setState((prev) => {
       if (!prev.queuedSteersByChat[chatId]) return prev;
@@ -6229,6 +6634,7 @@ export const harnessActions = {
       const target = findChatOrSubagent(state, chatId);
       const rootId = target?.root_chat_id ?? chatId;
       void harnessActions.loadChatSubagents(rootId);
+      void harnessActions.loadChatTasks(chatId);
       return !deletedChatIds.has(chatId);
     } catch (err) {
       setState((prev) => ({
@@ -6428,6 +6834,7 @@ export const harnessActions = {
   },
 
   clearError(): void {
+    stopBackendTimeoutRecoveryPoll();
     setState((prev) => {
       const nextErrors = prev.activeChatId
         ? withChatError(prev.errorsByChat, prev.activeChatId, null)
@@ -6482,38 +6889,37 @@ export const harnessActions = {
   async requestBackendRestart(mode: 'when_idle' | 'now' | 'cancel'): Promise<void> {
     if (mode === 'now') {
       setState((prev) => ({ ...prev, backendRestarting: true }));
-      scheduleBackendRestartFallback();
+      startBackendRestartMonitor();
     }
     try {
       const status = await api.requestSystemRestart({ mode });
       const restartingNow =
         mode === 'cancel'
           ? Boolean(status.restarting)
-          : mode === 'now' ||
-            Boolean(status.restarting) ||
-            (mode === 'when_idle' &&
-              status.restart_pending &&
-              status.active_generating_chats === 0 &&
-              !status.stt_recording);
+          : mode === 'now' || isStatusActivelyRestarting(status);
       if (restartingNow) {
-        scheduleBackendRestartFallback();
+        startBackendRestartMonitor();
       } else {
-        clearBackendRestartFallbackTimer();
+        stopBackendRestartMonitor();
       }
       setState((prev) => ({
         ...prev,
         systemUpdateStatus: status,
         backendRestarting: restartingNow,
+        error:
+          !restartingNow && prev.error === BACKEND_RESTART_TIMEOUT_ERROR
+            ? null
+            : prev.error,
       }));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
       const isNotFound = msg.includes('404') || msg.toLowerCase().includes('not found');
       if (isNotFound || mode === 'cancel') {
-        clearBackendRestartFallbackTimer();
-        setState((prev) => (prev.backendRestarting ? { ...prev, backendRestarting: false } : prev));
+        stopBackendRestartMonitor();
+        clearStaleRestartUiState();
       } else if (mode === 'when_idle' || mode === 'now') {
         // Backend may have already exited to apply the staged update.
-        scheduleBackendRestartFallback();
+        startBackendRestartMonitor();
         setState((prev) => ({ ...prev, backendRestarting: true }));
       }
     }
@@ -6533,9 +6939,16 @@ export const harnessActions = {
     );
     try {
       const status = await api.requestSystemRestart({ auto_restart_when_idle: enabled });
+      const restartingNow = isStatusActivelyRestarting(status);
+      if (restartingNow) {
+        startBackendRestartMonitor();
+      } else {
+        stopBackendRestartMonitor();
+      }
       setState((prev) => ({
         ...prev,
         systemUpdateStatus: status,
+        backendRestarting: restartingNow,
       }));
     } catch {
       // Silently ignore (e.g. 404 on older backend binary).
@@ -6674,7 +7087,7 @@ function disposeCurrentStoreInstance(): StoreHmrData {
   }
   pendingStreamResyncChatIds.clear();
   transientStreamErrorByChat.clear();
-  suppressedUnreadRootIds.clear();
+  suppressedUnreadChatIds.clear();
 
   isHmrDisposed = true;
   disposedHmrSnapshot = {
@@ -6695,6 +7108,7 @@ function disposeCurrentStoreInstance(): StoreHmrData {
   activeEventsSubscriberId = null;
   lastSyncedWatchKey = '';
   inFlightToolDetailLoads.clear();
+  stopBackendRestartMonitor();
 
   if (globalEventsController) {
     globalEventsController.abort();
@@ -6754,6 +7168,7 @@ if (hmr) {
       ...state,
       ...hotData.state,
       tasksByChat: hotData.state.tasksByChat ?? {},
+      taskStateByChat: hotData.state.taskStateByChat ?? {},
       compactionsByChat: hotData.state.compactionsByChat ?? {},
       contextTokensByChat: hotData.state.contextTokensByChat ?? {},
       composerDraftByChat: normalizedDrafts,
@@ -6762,7 +7177,15 @@ if (hmr) {
         readPersistedUnreadCompletedChats(hotData.state.activeChatId ?? null),
       errorsByChat: hotData.state.errorsByChat ?? {},
       agentActivityByChat: hotData.state.agentActivityByChat ?? {},
-      systemUpdateStatus: hotData.state.systemUpdateStatus ?? null,
+      systemUpdateStatus:
+        hotData.state.systemUpdateStatus &&
+        isStatusActivelyRestarting(hotData.state.systemUpdateStatus)
+          ? {
+              ...hotData.state.systemUpdateStatus,
+              restarting: false,
+              restart_pending: false,
+            }
+          : (hotData.state.systemUpdateStatus ?? null),
       backendRestarting: false,
       nativeSttSnapshot: hotData.state.nativeSttSnapshot ?? null,
     };
@@ -6782,6 +7205,34 @@ if (hmr) {
 
     if (hasInitialized) {
       startGlobalEventSubscription();
+      refreshSystemStatusAndActivity();
+      void api
+        .listSideChats()
+        .then((sideChats) => {
+          hasLoadedAllSideChats = true;
+          setState((prev) => {
+            const grouped: Record<string, ChatSummary[]> = {};
+            for (const sc of sideChats) {
+              if (!sc.root_chat_id || deletedChatIds.has(sc.id) || deletedChatIds.has(sc.root_chat_id)) {
+                continue;
+              }
+              const synced =
+                prev.liveStreamsByChat[sc.id] && sc.status !== 'generating'
+                  ? { ...sc, status: 'generating' as const }
+                  : sc;
+              const bucket = grouped[sc.root_chat_id];
+              if (bucket) {
+                bucket.push(synced);
+              } else {
+                grouped[sc.root_chat_id] = [synced];
+              }
+            }
+            return { ...prev, sideChatsByRoot: grouped };
+          });
+        })
+        .catch(() => {
+          // Ignore 404 before backend binary restart.
+        });
     }
     if (Object.keys(state.liveStreamsByChat).length > 0) {
       ensureAnimationLoop();

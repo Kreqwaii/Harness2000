@@ -417,7 +417,6 @@ enum StepOutcome {
 enum TurnRunResult {
     Completed {
         stopped: bool,
-        had_tool_calls: bool,
         content: String,
         terminal_payload: serde_json::Value,
     },
@@ -426,8 +425,6 @@ enum TurnRunResult {
         terminal_payload: serde_json::Value,
     },
 }
-
-const MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS: usize = 8;
 
 fn resolve_incoming_prompt(req: &SendMessageRequest) -> (String, String, Option<Vec<MessageSegment>>) {
     let normalized_segments = normalize_message_segments(&req.segments);
@@ -480,6 +477,8 @@ pub async fn send_message(
     let (permit, was_steered_handoff) = state.acquire_turn_with_steer(&chat_id).await?;
     state.clear_chat_manually_stopped(&chat_id);
     state.clear_task_waiting(&chat_id);
+    state.cancel_task_retry(&chat_id);
+    state.clear_task_progress_in_turn(&chat_id);
     state.clear_chat_turn_failure(&chat_id);
     state.reset_task_wakeup_streak(&chat_id);
     if was_steered_handoff {
@@ -541,6 +540,9 @@ pub async fn send_message(
         let mut live_sub = chat.clone();
         live_sub.status = "generating".to_string();
         state.broadcast_event(GlobalEvent::SubagentUpdated(live_sub));
+    }
+    if chat.is_root_chat() || chat.is_side_chat {
+        crate::api::tasks::mark_tasks_turn_started(&state, &chat_id, None).await;
     }
 
     let mut flushed_wakeups: Vec<MessageDto> = Vec::new();
@@ -772,7 +774,12 @@ async fn run_manual_compaction_stream(
 
     let tools_schema =
         tools::openai_tool_definitions_for_chat_with_mcp(Some(&chat), Some(&state.mcp));
-    let (active_messages, _) = build_llm_messages_with_context(
+    let chat_tasks_tail = if chat.is_root_chat() || chat.is_side_chat {
+        crate::api::tasks::format_chat_tasks_prompt_tail(&state.db, &chat_id).await
+    } else {
+        None
+    };
+    let (active_messages, _) = build_llm_messages_with_tasks(
         history,
         latest_compaction.as_ref(),
         Some(state.config_dir.as_path()),
@@ -781,6 +788,7 @@ async fn run_manual_compaction_stream(
         &image_data_urls,
         &attachment_paths,
         &agent_prompt_ctx,
+        chat_tasks_tail.as_deref(),
         Some(tools_schema.as_slice()),
         false,
         false,
@@ -1023,6 +1031,7 @@ pub fn handle_wakeup_batch(
             .any(|item| !matches!(item, WakeupNotice::TaskVerification(_)))
         {
             state.clear_task_waiting(&chat_id);
+            state.cancel_task_retry(&chat_id);
         }
 
         if state.is_chat_manually_stopped(&chat_id) || state.task_waiting_reason(&chat_id).is_some()
@@ -1033,24 +1042,37 @@ pub fn handle_wakeup_batch(
             .iter()
             .any(|item| matches!(item, WakeupNotice::TaskVerification(_)))
         {
-            let fresh_incomplete: Vec<(String, String)> =
-                match db::tasks::list_incomplete_chat_tasks(&state.db, &chat_id).await {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .map(|t| {
-                            let short = if t.id.len() >= 8 {
-                                t.id[..8].to_string()
-                            } else {
-                                t.id
-                            };
-                            (short, t.content)
-                        })
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-            if fresh_incomplete.is_empty() {
+            let all_tasks = db::tasks::list_chat_tasks(&state.db, &chat_id)
+                .await
+                .unwrap_or_default();
+            let task_state = db::tasks::get_chat_task_state(&state.db, &chat_id)
+                .await
+                .ok()
+                .flatten();
+            let fresh_incomplete: Vec<(String, String, bool, Option<String>)> = all_tasks
+                .iter()
+                .filter(|t| !t.completed)
+                .map(|t| {
+                    let short = if t.id.len() >= 8 {
+                        t.id[..8].to_string()
+                    } else {
+                        t.id.clone()
+                    };
+                    (short, t.content.clone(), t.reopened, t.reopen_note.clone())
+                })
+                .collect();
+            let already_verified = fresh_incomplete.is_empty()
+                && task_state
+                    .as_ref()
+                    .is_some_and(|s| s.verify_status == db::tasks::VERIFY_PASSED);
+
+            if all_tasks.is_empty() || already_verified {
                 notices.retain(|item| !matches!(item, WakeupNotice::TaskVerification(_)));
             } else {
+                let current_pass = task_state
+                    .as_ref()
+                    .map(|s| s.verify_pass_count.max(1))
+                    .unwrap_or(1);
                 let mut seen_task_notice = false;
                 notices.retain_mut(|item| match item {
                     WakeupNotice::TaskVerification(n) => {
@@ -1059,6 +1081,23 @@ pub fn handle_wakeup_batch(
                         } else {
                             seen_task_notice = true;
                             n.tasks = fresh_incomplete.clone();
+                            match n.kind {
+                                crate::state::TaskWakeupKind::Continue
+                                    if fresh_incomplete.is_empty() =>
+                                {
+                                    n.kind = crate::state::TaskWakeupKind::FinalVerification;
+                                    n.pass_number = current_pass;
+                                }
+                                crate::state::TaskWakeupKind::FinalVerification
+                                    if !fresh_incomplete.is_empty() =>
+                                {
+                                    n.kind = crate::state::TaskWakeupKind::Continue;
+                                }
+                                crate::state::TaskWakeupKind::FinalVerification => {
+                                    n.pass_number = n.pass_number.max(current_pass);
+                                }
+                                _ => {}
+                            }
                             true
                         }
                     }
@@ -1070,6 +1109,10 @@ pub fn handle_wakeup_batch(
             drop(permit);
             return;
         }
+        let batch_task_wakeup_kind = notices.iter().find_map(|item| match item {
+            WakeupNotice::TaskVerification(n) => Some(n.kind),
+            _ => None,
+        });
 
         state.reset_turn_comm(&chat_id);
         let initial_agent_notices: Vec<AgentInboxNotice> = notices
@@ -1149,6 +1192,10 @@ pub fn handle_wakeup_batch(
         } else {
             state.broadcast_event(GlobalEvent::SubagentUpdated(live_chat));
         }
+        if chat.is_root_chat() || chat.is_side_chat {
+            crate::api::tasks::mark_tasks_turn_started(&state, &chat_id, batch_task_wakeup_kind)
+                .await;
+        }
 
         let run_id = Uuid::new_v4().to_string();
         state.begin_live_turn(&chat_id, &run_id, None);
@@ -1198,7 +1245,7 @@ pub fn handle_wakeup_batch(
                 ),
                 WakeupNotice::TaskVerification(notice) => (
                     format_task_verification_wakeup_text(&notice),
-                    format!("tasks:{}", notice.notice_id),
+                    task_wakeup_source(&notice),
                     None,
                 ),
             };
@@ -1376,23 +1423,111 @@ fn format_timer_wakeup_text(notice: &ScheduledWakeupNotice) -> String {
     )
 }
 
+fn task_wakeup_source(notice: &crate::state::TaskVerificationNotice) -> String {
+    match notice.kind {
+        crate::state::TaskWakeupKind::Continue => {
+            format!("tasks:continue:{}", notice.notice_id)
+        }
+        crate::state::TaskWakeupKind::FinalVerification => {
+            format!(
+                "tasks:verify:{}:{}",
+                notice.pass_number.max(1),
+                notice.notice_id
+            )
+        }
+        crate::state::TaskWakeupKind::Recovery => {
+            format!(
+                "tasks:retry:{}:{}",
+                notice.retry_attempt.max(1),
+                notice.notice_id
+            )
+        }
+    }
+}
+
+fn detect_task_wakeup_kind(
+    is_wakeup: bool,
+    user_prompt: &str,
+) -> Option<crate::state::TaskWakeupKind> {
+    if !is_wakeup {
+        return None;
+    }
+    if user_prompt.starts_with("[Final Verification]\n") {
+        Some(crate::state::TaskWakeupKind::FinalVerification)
+    } else if user_prompt.starts_with("[Task Recovery]\n") {
+        Some(crate::state::TaskWakeupKind::Recovery)
+    } else if user_prompt.starts_with("[Task Verification]\n") {
+        Some(crate::state::TaskWakeupKind::Continue)
+    } else {
+        None
+    }
+}
+
+fn format_task_bullets(tasks: &[(String, String, bool, Option<String>)]) -> String {
+    let mut list = String::new();
+    for (short_id, content, reopened, reopen_note) in tasks {
+        if *reopened {
+            match reopen_note.as_deref() {
+                Some(note) => {
+                    list.push_str(&format!("- [{short_id}] {content} [REOPENED: {note}]\n"))
+                }
+                None => list.push_str(&format!("- [{short_id}] {content} [REOPENED]\n")),
+            }
+        } else {
+            list.push_str(&format!("- [{short_id}] {content}\n"));
+        }
+    }
+    list.trim_end().to_string()
+}
+
 fn format_task_verification_wakeup_text(
     notice: &crate::state::TaskVerificationNotice,
 ) -> String {
-    if notice.tasks.len() == 1 {
-        let (short_id, content) = &notice.tasks[0];
-        format!(
-            "[Task Verification]\nMake sure you have truly finished the work and completed this task:\n- [{short_id}] {content}\n\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident it is complete. Fix anything unfinished or broken, then mark the task completed with `Manage_Tasks` (`action: \"complete\"`, `task_id: \"{short_id}\"`)."
-        )
-    } else {
-        let mut list = String::new();
-        for (short_id, content) in &notice.tasks {
-            list.push_str(&format!("- [{short_id}] {content}\n"));
+    match notice.kind {
+        crate::state::TaskWakeupKind::FinalVerification => {
+            let pass = notice.pass_number.max(1);
+            format!(
+                "[Final Verification]\nPass #{pass} — All checklist tasks are marked completed.\n\nHonestly inspect changed files, run build and tests, and check edge cases before finishing:\n- If everything truly passes, call `Manage_Tasks` with `action: \"verify_pass\"` and a concise `note` summarizing what was verified.\n- If you find any bug, missing requirement, or failing check, call `Manage_Tasks` with `action: \"reopen\"`, `task_id` (only the specific broken task — do not reset unrelated tasks), and `note` explaining the issue, then fix it."
+            )
         }
-        format!(
-            "[Task Verification]\nMake sure you have truly finished the work and completed all remaining tasks:\n{}\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident every item is complete. Fix anything unfinished or broken, then mark completed tasks with `Manage_Tasks` (`action: \"complete\"` or `action: \"complete_all\"`).",
-            list.trim_end()
-        )
+        crate::state::TaskWakeupKind::Recovery => {
+            let attempt = notice.retry_attempt.max(1);
+            let err_summary = notice
+                .retry_error
+                .as_deref()
+                .unwrap_or("transient upstream/network interruption");
+            if notice.tasks.is_empty() {
+                format!(
+                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).\n\nAll tasks are checked off and awaiting Final Verification. Inspect current workspace/tool state, verify build and tests, then call `Manage_Tasks` with `action: \"verify_pass\"` (or `action: \"reopen\"` on any specific broken item)."
+                )
+            } else {
+                let list = format_task_bullets(&notice.tasks);
+                format!(
+                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).\n\nInspect current workspace state and continue working through the remaining tasks:\n{list}\n\nKeep `Manage_Tasks` updated as you complete items."
+                )
+            }
+        }
+        crate::state::TaskWakeupKind::Continue => {
+            if notice.tasks.len() == 1 {
+                let (short_id, content, reopened, reopen_note) = &notice.tasks[0];
+                let reopened_suffix = if *reopened {
+                    match reopen_note.as_deref() {
+                        Some(note) => format!(" [REOPENED: {note}]"),
+                        None => " [REOPENED]".to_string(),
+                    }
+                } else {
+                    String::new()
+                };
+                format!(
+                    "[Task Verification]\nMake sure you have truly finished the work and completed this task:\n- [{short_id}] {content}{reopened_suffix}\n\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident it is complete. Fix anything unfinished or broken, then mark the task completed with `Manage_Tasks` (`action: \"complete\"`, `task_id: \"{short_id}\"`)."
+                )
+            } else {
+                let list = format_task_bullets(&notice.tasks);
+                format!(
+                    "[Task Verification]\nMake sure you have truly finished the work and completed all remaining tasks:\n{list}\n\nDouble-check everything thoroughly (code, edge cases, builds, and tests) to be 100% confident every item is complete. Fix anything unfinished or broken, then mark completed tasks with `Manage_Tasks` (`action: \"complete\"` or `action: \"complete_all\"`)."
+                )
+            }
+        }
     }
 }
 
@@ -1950,6 +2085,7 @@ fn append_or_push_user_tail(out: &mut Vec<LlmMessage>, tail: &str) {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_llm_messages_with_context(
     history: Vec<MessageDto>,
@@ -1960,6 +2096,37 @@ fn build_llm_messages_with_context(
     image_data_urls: &HashMap<String, String>,
     attachment_meta: &HashMap<String, AttachmentMediaMeta>,
     agent_ctx: &AgentPromptContext<'_>,
+    tools_schema: Option<&[serde_json::Value]>,
+    append_context_window: bool,
+    expand_generated_images: bool,
+) -> (Vec<LlmMessage>, u64) {
+    build_llm_messages_with_tasks(
+        history,
+        latest_compaction,
+        config_dir,
+        project_path,
+        active_cwd,
+        image_data_urls,
+        attachment_meta,
+        agent_ctx,
+        None,
+        tools_schema,
+        append_context_window,
+        expand_generated_images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_llm_messages_with_tasks(
+    history: Vec<MessageDto>,
+    latest_compaction: Option<&CompactionDto>,
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    active_cwd: &Path,
+    image_data_urls: &HashMap<String, String>,
+    attachment_meta: &HashMap<String, AttachmentMediaMeta>,
+    agent_ctx: &AgentPromptContext<'_>,
+    chat_tasks_tail: Option<&str>,
     tools_schema: Option<&[serde_json::Value]>,
     append_context_window: bool,
     expand_generated_images: bool,
@@ -2058,6 +2225,12 @@ fn build_llm_messages_with_context(
 
     if let Some(active_tail) = tools::format_active_agents_tail(agent_ctx) {
         append_or_push_user_tail(&mut out, &active_tail);
+    }
+
+    if let Some(tasks_tail) = chat_tasks_tail {
+        if !tasks_tail.trim().is_empty() {
+            append_or_push_user_tail(&mut out, tasks_tail);
+        }
     }
 
     let estimated_tokens = client::estimate_llm_context_tokens(&out, tools_schema);
@@ -2518,8 +2691,8 @@ async fn run_turn_stream(
         return;
     }
 
-    let is_task_verification_turn =
-        sink.is_wakeup && user_prompt.starts_with("[Task Verification]\n");
+    let turn_task_wakeup_kind = detect_task_wakeup_kind(sink.is_wakeup, &user_prompt);
+    let had_task_progress = state.take_task_progress_in_turn(&chat_id);
     let was_hard_stopped = permit.is_hard_stopped();
     let pending_comm = (!handing_off_to_steer).then(|| state.take_turn_comm(&chat_id));
     sink.finish_and_emit(terminal_event_name, &terminal_payload)
@@ -2703,62 +2876,253 @@ async fn run_turn_stream(
             return;
         }
 
-        if let TurnRunResult::Completed {
-            stopped: false,
-            had_tool_calls,
-            ..
-        } = outcome
-        {
-            if (chat.is_root_chat() || chat.is_side_chat)
-                && !state.is_chat_manually_stopped(&chat_id)
-                && state.task_waiting_reason(&chat_id).is_none()
-            {
-                if let Ok(incomplete) =
-                    db::tasks::list_incomplete_chat_tasks(&state.db, &chat_id).await
-                {
-                    if incomplete.is_empty() {
-                        state.reset_task_wakeup_streak(&chat_id);
-                    } else {
-                        let idle_streak = if is_task_verification_turn {
-                            state.record_task_wakeup_turn_result(&chat_id, had_tool_calls)
-                        } else {
-                            state.reset_task_wakeup_streak(&chat_id);
-                            0
-                        };
+        let eligible_for_autopilot = (chat.is_root_chat() || chat.is_side_chat)
+            && !state.is_chat_manually_stopped(&chat_id)
+            && state.task_waiting_reason(&chat_id).is_none();
 
-                        if idle_streak < MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS
-                            && !state.is_chat_manually_stopped(&chat_id)
-                        {
-                            let tasks_payload: Vec<(String, String)> = incomplete
-                                .into_iter()
-                                .map(|t| {
-                                    let short = if t.id.len() >= 8 {
-                                        t.id[..8].to_string()
-                                    } else {
-                                        t.id
-                                    };
-                                    (short, t.content)
-                                })
-                                .collect();
-                            let notice = WakeupNotice::TaskVerification(
-                                crate::state::TaskVerificationNotice {
-                                    notice_id: format!(
-                                        "tsk-{}",
-                                        &Uuid::new_v4().simple().to_string()[..8]
-                                    ),
-                                    tasks: tasks_payload,
-                                },
-                            );
-                            tokio::spawn(handle_wakeup_batch(state, chat_id, vec![notice]));
-                        } else if idle_streak >= MAX_CONSECUTIVE_IDLE_TASK_WAKEUPS {
-                            tracing::warn!(
-                                chat_id = %chat_id,
-                                idle_streak,
-                                "Pausing automatic task verification wakeups after repeated tool-free turns"
-                            );
+        if eligible_for_autopilot {
+            match &outcome {
+                TurnRunResult::Failed { error, .. } => {
+                    if let Ok(all_tasks) = db::tasks::list_chat_tasks(&state.db, &chat_id).await {
+                        if !all_tasks.is_empty() {
+                            let stored_state = db::tasks::get_chat_task_state(&state.db, &chat_id)
+                                .await
+                                .ok()
+                                .flatten();
+                            let all_done = all_tasks.iter().all(|t| t.completed);
+                            let already_verified = all_done
+                                && stored_state.as_ref().is_some_and(|s| {
+                                    s.verify_status == db::tasks::VERIFY_PASSED
+                                });
+
+                            if !already_verified {
+                                if crate::api::tasks::is_transient_task_error(error) {
+                                    crate::api::tasks::schedule_transient_task_retry(
+                                        &state, &chat_id, error,
+                                    )
+                                    .await;
+                                } else {
+                                    let short_err = crate::api::tasks::short_error_summary(error);
+                                    let streak = stored_state
+                                        .as_ref()
+                                        .map(|s| s.no_progress_wakeups)
+                                        .unwrap_or(0);
+                                    crate::api::tasks::mark_tasks_paused(
+                                        &state,
+                                        &chat_id,
+                                        short_err.clone(),
+                                        Some("Paused after non-retryable upstream error".to_string()),
+                                        Some(short_err),
+                                        streak,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
+                TurnRunResult::Completed { stopped: false, .. } => {
+                    if let Ok(all_tasks) = db::tasks::list_chat_tasks(&state.db, &chat_id).await {
+                        if all_tasks.is_empty() {
+                            state.reset_task_wakeup_streak(&chat_id);
+                        } else {
+                            let mut st = db::tasks::get_chat_task_state(&state.db, &chat_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| db::tasks::default_chat_task_state(&chat_id));
+                            st.retry_attempt = 0;
+                            st.retry_at = None;
+                            st.retry_error = None;
+
+                            let incomplete: Vec<crate::models::ChatTaskDto> =
+                                all_tasks.iter().filter(|t| !t.completed).cloned().collect();
+                            let is_autopilot_continue_or_verify = matches!(
+                                turn_task_wakeup_kind,
+                                Some(
+                                    crate::state::TaskWakeupKind::Continue
+                                        | crate::state::TaskWakeupKind::FinalVerification
+                                )
+                            );
+
+                            if !incomplete.is_empty() {
+                                if had_task_progress || !is_autopilot_continue_or_verify {
+                                    st.no_progress_wakeups = 0;
+                                    state.reset_task_wakeup_streak(&chat_id);
+                                } else {
+                                    st.no_progress_wakeups += 1;
+                                }
+
+                                if st.no_progress_wakeups
+                                    >= crate::api::tasks::MAX_NO_PROGRESS_TASK_WAKEUPS
+                                {
+                                    tracing::warn!(
+                                        chat_id = %chat_id,
+                                        no_progress_wakeups = st.no_progress_wakeups,
+                                        "Loop guard paused task autopilot after consecutive turns with no task progress"
+                                    );
+                                    crate::api::tasks::mark_tasks_paused(
+                                        &state,
+                                        &chat_id,
+                                        format!(
+                                            "No task progress after {} turns · waiting for input",
+                                            st.no_progress_wakeups
+                                        ),
+                                        Some(
+                                            "Loop guard paused autopilot until you reply"
+                                                .to_string(),
+                                        ),
+                                        None,
+                                        st.no_progress_wakeups,
+                                    )
+                                    .await;
+                                } else if !state.is_chat_manually_stopped(&chat_id) {
+                                    let first_reopened = incomplete.iter().find(|t| t.reopened);
+                                    if let Some(reopened_item) = first_reopened {
+                                        st.phase = db::tasks::PHASE_REOPENED.to_string();
+                                        st.verify_status = db::tasks::VERIFY_REOPENED.to_string();
+                                        st.detail = reopened_item
+                                            .reopen_note
+                                            .clone()
+                                            .or_else(|| Some("Fixing reopened item".to_string()));
+                                    } else {
+                                        st.phase = db::tasks::PHASE_WORKING.to_string();
+                                        st.detail = None;
+                                        if st.verify_status == db::tasks::VERIFY_BLOCKED
+                                            || st.verify_status == db::tasks::VERIFY_PASSED
+                                        {
+                                            st.verify_status =
+                                                db::tasks::VERIFY_PENDING.to_string();
+                                        }
+                                    }
+                                    let _ = db::tasks::upsert_chat_task_state(&state.db, &st).await;
+                                    let _ = crate::api::tasks::broadcast_tasks_snapshot(
+                                        &state, &chat_id,
+                                    )
+                                    .await;
+
+                                    let tasks_payload: Vec<(
+                                        String,
+                                        String,
+                                        bool,
+                                        Option<String>,
+                                    )> = incomplete
+                                        .into_iter()
+                                        .map(|t| {
+                                            let short = if t.id.len() >= 8 {
+                                                t.id[..8].to_string()
+                                            } else {
+                                                t.id
+                                            };
+                                            (short, t.content, t.reopened, t.reopen_note)
+                                        })
+                                        .collect();
+                                    let notice = WakeupNotice::TaskVerification(
+                                        crate::state::TaskVerificationNotice {
+                                            notice_id: format!(
+                                                "tsk-{}",
+                                                &Uuid::new_v4().simple().to_string()[..8]
+                                            ),
+                                            kind: crate::state::TaskWakeupKind::Continue,
+                                            tasks: tasks_payload,
+                                            pass_number: st.verify_pass_count,
+                                            retry_attempt: 0,
+                                            retry_error: None,
+                                        },
+                                    );
+                                    tokio::spawn(handle_wakeup_batch(
+                                        state,
+                                        chat_id,
+                                        vec![notice],
+                                    ));
+                                }
+                            } else if st.verify_status != db::tasks::VERIFY_PASSED {
+                                let repeated_unconcluded_verify = turn_task_wakeup_kind
+                                    == Some(crate::state::TaskWakeupKind::FinalVerification)
+                                    && !had_task_progress;
+
+                                if repeated_unconcluded_verify {
+                                    st.no_progress_wakeups += 1;
+                                } else {
+                                    st.no_progress_wakeups = 0;
+                                    state.reset_task_wakeup_streak(&chat_id);
+                                    if st.verify_status != db::tasks::VERIFY_RUNNING {
+                                        st.verify_pass_count += 1;
+                                    }
+                                }
+                                st.verify_pass_count = st.verify_pass_count.max(1);
+
+                                if st.no_progress_wakeups
+                                    >= crate::api::tasks::MAX_NO_PROGRESS_TASK_WAKEUPS
+                                {
+                                    tracing::warn!(
+                                        chat_id = %chat_id,
+                                        no_progress_wakeups = st.no_progress_wakeups,
+                                        "Loop guard paused Final Verification after consecutive turns without verify_pass or reopen"
+                                    );
+                                    crate::api::tasks::mark_tasks_paused(
+                                        &state,
+                                        &chat_id,
+                                        format!(
+                                            "No verification result after {} turns · waiting for input",
+                                            st.no_progress_wakeups
+                                        ),
+                                        Some(
+                                            "Loop guard paused autopilot until you reply"
+                                                .to_string(),
+                                        ),
+                                        None,
+                                        st.no_progress_wakeups,
+                                    )
+                                    .await;
+                                } else if !state.is_chat_manually_stopped(&chat_id) {
+                                    st.phase = db::tasks::PHASE_VERIFYING.to_string();
+                                    st.verify_status = db::tasks::VERIFY_RUNNING.to_string();
+                                    st.detail = Some(format!(
+                                        "Pass {} · Checking build, tests, and edge cases",
+                                        st.verify_pass_count
+                                    ));
+                                    let _ = db::tasks::upsert_chat_task_state(&state.db, &st).await;
+                                    let _ = crate::api::tasks::broadcast_tasks_snapshot(
+                                        &state, &chat_id,
+                                    )
+                                    .await;
+
+                                    let notice = WakeupNotice::TaskVerification(
+                                        crate::state::TaskVerificationNotice {
+                                            notice_id: format!(
+                                                "vfy-{}",
+                                                &Uuid::new_v4().simple().to_string()[..8]
+                                            ),
+                                            kind: crate::state::TaskWakeupKind::FinalVerification,
+                                            tasks: Vec::new(),
+                                            pass_number: st.verify_pass_count,
+                                            retry_attempt: 0,
+                                            retry_error: None,
+                                        },
+                                    );
+                                    tokio::spawn(handle_wakeup_batch(
+                                        state,
+                                        chat_id,
+                                        vec![notice],
+                                    ));
+                                }
+                            } else {
+                                st.no_progress_wakeups = 0;
+                                state.reset_task_wakeup_streak(&chat_id);
+                                if st.phase != db::tasks::PHASE_VERIFIED {
+                                    st.phase = db::tasks::PHASE_VERIFIED.to_string();
+                                    let _ = db::tasks::upsert_chat_task_state(&state.db, &st).await;
+                                    let _ = crate::api::tasks::broadcast_tasks_snapshot(
+                                        &state, &chat_id,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3068,7 +3432,12 @@ async fn run_turn_stream_inner(
     let mut active_chat = chat.clone();
     let mut tools_schema =
         tools::openai_tool_definitions_for_chat_with_mcp(Some(&active_chat), Some(&state.mcp));
-    let (mut llm_messages, mut current_context_tokens) = build_llm_messages_with_context(
+    let chat_tasks_tail = if chat.is_root_chat() || chat.is_side_chat {
+        crate::api::tasks::format_chat_tasks_prompt_tail(&state.db, &chat_id).await
+    } else {
+        None
+    };
+    let (mut llm_messages, mut current_context_tokens) = build_llm_messages_with_tasks(
         history.clone(),
         latest_compaction.as_ref(),
         Some(state.config_dir.as_path()),
@@ -3077,6 +3446,7 @@ async fn run_turn_stream_inner(
         &image_data_urls,
         &attachment_paths,
         &agent_prompt_ctx,
+        chat_tasks_tail.as_deref(),
         Some(tools_schema.as_slice()),
         true,
         expand_generated_images,
@@ -3088,7 +3458,7 @@ async fn run_turn_stream_inner(
         if tracker.advance(StageName::Compacting) {
             send_stage_event(sink, &tracker).await;
         }
-        let (active_for_compaction, _) = build_llm_messages_with_context(
+        let (active_for_compaction, _) = build_llm_messages_with_tasks(
             history.clone(),
             latest_compaction.as_ref(),
             Some(state.config_dir.as_path()),
@@ -3097,6 +3467,7 @@ async fn run_turn_stream_inner(
             &image_data_urls,
             &attachment_paths,
             &agent_prompt_ctx,
+            chat_tasks_tail.as_deref(),
             Some(tools_schema.as_slice()),
             false,
             false,
@@ -3139,7 +3510,7 @@ async fn run_turn_stream_inner(
                     .await
                     {
                         Ok(compaction_dto) => {
-                            let (rebuilt_msgs, rebuilt_tokens) = build_llm_messages_with_context(
+                            let (rebuilt_msgs, rebuilt_tokens) = build_llm_messages_with_tasks(
                                 history,
                                 Some(&compaction_dto),
                                 Some(state.config_dir.as_path()),
@@ -3148,6 +3519,7 @@ async fn run_turn_stream_inner(
                                 &image_data_urls,
                                 &attachment_paths,
                                 &agent_prompt_ctx,
+                                chat_tasks_tail.as_deref(),
                                 Some(tools_schema.as_slice()),
                                 true,
                                 expand_generated_images,
@@ -4339,6 +4711,16 @@ async fn run_turn_stream_inner(
                                                 {
                                                     tail_parts.push(active_tail);
                                                 }
+                                                if chat.is_root_chat() || chat.is_side_chat {
+                                                    if let Some(tasks_tail) =
+                                                        crate::api::tasks::format_chat_tasks_prompt_tail(
+                                                            &state.db, &chat_id,
+                                                        )
+                                                        .await
+                                                    {
+                                                        tail_parts.push(tasks_tail);
+                                                    }
+                                                }
                                                 tail_parts.push(tools::format_context_window_tail(
                                                     comp_out.tokens_after,
                                                 ));
@@ -4473,7 +4855,7 @@ async fn run_turn_stream_inner(
                                 ),
                                 WakeupNotice::TaskVerification(notice) => (
                                     format_task_verification_wakeup_text(&notice),
-                                    format!("tasks:{}", notice.notice_id),
+                                    task_wakeup_source(&notice),
                                     None,
                                 ),
                             };
@@ -4672,6 +5054,16 @@ async fn run_turn_stream_inner(
                                             {
                                                 tail_parts.push(active_tail);
                                             }
+                                            if chat.is_root_chat() || chat.is_side_chat {
+                                                if let Some(tasks_tail) =
+                                                    crate::api::tasks::format_chat_tasks_prompt_tail(
+                                                        &state.db, &chat_id,
+                                                    )
+                                                    .await
+                                                {
+                                                    tail_parts.push(tasks_tail);
+                                                }
+                                            }
                                             tail_parts.push(tools::format_context_window_tail(
                                                 comp_out.tokens_after,
                                             ));
@@ -4829,9 +5221,6 @@ async fn run_turn_stream_inner(
         let timings = tracker.finish();
 
         let _ = checkpoint_dirty;
-        let had_tool_calls = blocks
-            .iter()
-            .any(|b| matches!(b, TurnBlock::ToolCall { .. }));
         let saved_message =
             if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
                 match flush_assistant_checkpoint(
@@ -4930,7 +5319,6 @@ async fn run_turn_stream_inner(
 
         return TurnRunResult::Completed {
             stopped: stopped || hard_stopped,
-            had_tool_calls,
             content: content_buf,
             terminal_payload: json!({
                 "message": saved_message,
@@ -6237,5 +6625,70 @@ mod tests {
                 _ => assert_eq!(dec, LoopGuardDecision::Stop { count: iter }),
             }
         }
+    }
+
+    #[test]
+    fn chat_tasks_tail_injects_into_last_user_without_mutating_system_prompt() {
+        let cwd = Path::new("C:\\proj");
+        let now = "2026-01-01T00:00:00Z".to_string();
+        let history = vec![MessageDto {
+            id: "m1".to_string(),
+            chat_id: "c1".to_string(),
+            seq: 1,
+            role: "user".to_string(),
+            thinking: String::new(),
+            content: "Implement feature".to_string(),
+            segments: Vec::new(),
+            images: Vec::new(),
+            blocks: Vec::new(),
+            wakeup_source: None,
+            origin_root_seq: Some(1),
+            timings: None,
+            stopped: false,
+            created_at: now,
+        }];
+        let empty_urls = HashMap::new();
+        let empty_meta = HashMap::new();
+        let agent_ctx = AgentPromptContext::default();
+        let tasks_tail = "<chat_tasks>\nPhase: working | Progress: 1/2 | Final verification: pending\nChecklist:\n- [x] [11111111] First\n- [ ] [22222222] Second\n</chat_tasks>";
+
+        let (without_tasks, _) = build_llm_messages_with_tasks(
+            history.clone(),
+            None,
+            None,
+            Some(cwd),
+            cwd,
+            &empty_urls,
+            &empty_meta,
+            &agent_ctx,
+            None,
+            None,
+            true,
+            false,
+        );
+        let (with_tasks, _) = build_llm_messages_with_tasks(
+            history,
+            None,
+            None,
+            Some(cwd),
+            cwd,
+            &empty_urls,
+            &empty_meta,
+            &agent_ctx,
+            Some(tasks_tail),
+            None,
+            true,
+            false,
+        );
+
+        // Prompt-cache invariant: system prompt out[0] is byte-for-byte identical.
+        assert_eq!(without_tasks[0].text_content(), with_tasks[0].text_content());
+        let last_user_text = with_tasks.last().and_then(|m| m.text_content()).unwrap_or("");
+        assert!(last_user_text.contains("Implement feature"));
+        assert!(last_user_text.contains("<chat_tasks>"));
+        assert!(last_user_text.contains("<context_window>"));
+        let tasks_pos = last_user_text.find("<chat_tasks>").unwrap();
+        let ctx_pos = last_user_text.find("<context_window>").unwrap();
+        assert!(tasks_pos < ctx_pos);
     }
 }
