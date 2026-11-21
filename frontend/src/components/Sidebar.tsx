@@ -20,6 +20,7 @@ export interface SidebarProps {
   chats: ChatSummary[];
   activeChatId: string | null;
   liveChatIds: Set<string>;
+  unreadCompletedChatIds: Record<string, true>;
   collapsed: boolean;
   onToggleCollapse: () => void;
   onNewChat: (projectId?: string | null) => void;
@@ -97,6 +98,7 @@ interface ChatItemRowProps {
   isActive: boolean;
   isGenerating: boolean;
   isQueued: boolean;
+  isUnread: boolean;
   isEditing: boolean;
   collapsed: boolean;
   nowMs: number;
@@ -116,6 +118,7 @@ const ChatItemRow = memo(function ChatItemRow({
   isActive,
   isGenerating,
   isQueued,
+  isUnread,
   isEditing,
   collapsed,
   nowMs,
@@ -197,6 +200,12 @@ const ChatItemRow = memo(function ChatItemRow({
               aria-label="Generating"
             />
           </>
+        ) : isUnread ? (
+          <span
+            className="chat-item-unread-dot"
+            aria-label="Completed unread"
+            title="Completed"
+          />
         ) : (
           <span className="chat-item-age">{relativeAge}</span>
         )}
@@ -231,6 +240,7 @@ export const Sidebar = memo(function Sidebar({
   chats,
   activeChatId,
   liveChatIds,
+  unreadCompletedChatIds,
   collapsed,
   onToggleCollapse,
   onNewChat,
@@ -420,6 +430,8 @@ export const Sidebar = memo(function Sidebar({
   const renderChatRow = (chat: ChatSummary) => {
     const isGenerating = liveChatIds.has(chat.id) || chat.status === 'generating';
     const isQueued = isGenerating && Boolean(agentActivityByChat[chat.id]?.queued);
+    const isUnread =
+      !isGenerating && chat.id !== activeChatId && Boolean(unreadCompletedChatIds[chat.id]);
 
     return (
       <ChatItemRow
@@ -428,6 +440,7 @@ export const Sidebar = memo(function Sidebar({
         isActive={chat.id === activeChatId}
         isGenerating={isGenerating}
         isQueued={isQueued}
+        isUnread={isUnread}
         isEditing={!collapsed && editingChatId === chat.id}
         collapsed={collapsed}
         nowMs={nowMs}

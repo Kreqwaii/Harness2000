@@ -230,6 +230,7 @@ interface SidebarSelection {
   chats: ChatSummary[];
   activeChatId: string | null;
   liveChatIdsKey: string;
+  unreadCompletedChatIds: Record<string, true>;
 }
 
 function selectSidebarState(s: HarnessState): SidebarSelection {
@@ -263,6 +264,7 @@ function selectSidebarState(s: HarnessState): SidebarSelection {
     chats: s.chats,
     activeChatId: s.activeChatId,
     liveChatIdsKey,
+    unreadCompletedChatIds: s.unreadCompletedChatIds,
   };
 }
 
@@ -287,8 +289,14 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
   onOpenSettings,
   onSelectChatAfterMobile,
 }: ConnectedSidebarProps) {
-  const { projects, activeProjectId, chats, activeChatId, liveChatIdsKey } =
-    useStoreSelector(selectSidebarState, shallowEqual);
+  const {
+    projects,
+    activeProjectId,
+    chats,
+    activeChatId,
+    liveChatIdsKey,
+    unreadCompletedChatIds,
+  } = useStoreSelector(selectSidebarState, shallowEqual);
 
   const liveChatIds = useMemo(
     () => (liveChatIdsKey ? new Set(liveChatIdsKey.split('\0')) : EMPTY_STRING_SET),
@@ -302,6 +310,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
       chats={chats}
       activeChatId={activeChatId}
       liveChatIds={liveChatIds}
+      unreadCompletedChatIds={unreadCompletedChatIds}
       collapsed={collapsed}
       onToggleCollapse={onToggleCollapse}
       onNewChat={onNewChat}

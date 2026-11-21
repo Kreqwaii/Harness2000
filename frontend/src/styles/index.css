@@ -379,6 +379,19 @@ button:disabled {
   animation-duration: 2.2s;
 }
 
+.chat-item-unread-dot {
+  width: 7px;
+  height: 7px;
+  margin-right: 3px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--blue);
+  box-shadow:
+    0 0 6px rgba(122, 162, 247, 0.72),
+    0 0 12px rgba(122, 162, 247, 0.34);
+  transition: opacity 110ms ease;
+}
+
 .chat-delete-btn,
 .chat-item-delete {
   position: absolute;
@@ -398,7 +411,9 @@ button:disabled {
 .chat-item:hover .chat-item-age,
 .chat-item:focus-within .chat-item-age,
 .chat-item:hover .chat-item-spinner,
-.chat-item:focus-within .chat-item-spinner {
+.chat-item:focus-within .chat-item-spinner,
+.chat-item:hover .chat-item-unread-dot,
+.chat-item:focus-within .chat-item-unread-dot {
   opacity: 0;
 }
 
@@ -5816,8 +5831,14 @@ button.composer-file-chip-main {
   .chat-item:hover .chat-item-age,
   .chat-item:focus-within .chat-item-age,
   .chat-item:hover .chat-item-spinner,
-  .chat-item:focus-within .chat-item-spinner {
+  .chat-item:focus-within .chat-item-spinner,
+  .chat-item:hover .chat-item-unread-dot,
+  .chat-item:focus-within .chat-item-unread-dot {
     opacity: 1;
+  }
+
+  .chat-item-unread-dot {
+    margin-right: 2px;
   }
 
   .chat-delete-btn,

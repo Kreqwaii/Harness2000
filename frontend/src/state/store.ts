@@ -67,6 +67,7 @@ export interface HarnessState {
   contextTokensByChat: Record<string, number>;
   queuedSteersByChat: Record<string, QueuedSteerMessage[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
+  unreadCompletedChatIds: Record<string, true>;
   agentActivityByChat: Record<string, { lastActivityAtMs: number; queued: boolean }>;
   systemUpdateStatus: SystemUpdateStatus | null;
   backendRestarting: boolean;
@@ -103,6 +104,7 @@ const MAX_INACTIVE_CACHED_CHATS_DESKTOP = 8;
 const MAX_INACTIVE_CACHED_CHATS_MOBILE = 4;
 const MOBILE_MEDIA_QUERY = '(max-width: 768px)';
 const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
+const UNREAD_COMPLETED_CHATS_STORAGE_KEY = 'harness2000.unreadCompletedChats';
 const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
 const RIGHT_PANEL_TABS_STORAGE_KEY = 'harness2000.rightPanelTabs';
 const ACTIVE_RIGHT_TAB_STORAGE_KEY = 'harness2000.activeRightTab';
@@ -135,6 +137,39 @@ function persistActiveChatId(chatId: string | null): void {
     window.sessionStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId ?? '');
   } catch {
     // Ignore storage errors (e.g. privacy mode / disabled storage)
+  }
+}
+
+function readPersistedUnreadCompletedChats(activeChatId: string | null): Record<string, true> {
+  const result: Record<string, true> = {};
+  try {
+    if (typeof window === 'undefined') return result;
+    const raw = window.localStorage.getItem(UNREAD_COMPLETED_CHATS_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return result;
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.length > 0 && item !== activeChatId) {
+        result[item] = true;
+      }
+    }
+  } catch {
+    // Ignore malformed or unavailable storage
+  }
+  return result;
+}
+
+function persistUnreadCompletedChats(unread: Record<string, true>): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const ids = Object.keys(unread);
+    if (ids.length === 0) {
+      window.localStorage.removeItem(UNREAD_COMPLETED_CHATS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(UNREAD_COMPLETED_CHATS_STORAGE_KEY, JSON.stringify(ids));
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -579,6 +614,9 @@ let state: HarnessState = {
   contextTokensByChat: {},
   queuedSteersByChat: {},
   liveStreamsByChat: {},
+  unreadCompletedChatIds: readPersistedUnreadCompletedChats(
+    initialStoredSelection ? initialStoredSelection : null,
+  ),
   agentActivityByChat: {},
   systemUpdateStatus: null,
   backendRestarting: false,
@@ -607,6 +645,7 @@ const pendingTitleWaiters = new Set<string>();
 const inFlightRightTabLoads = new Map<string, number>();
 const viewedChatLru = new Set<string>();
 const unwatchedStubChatIds = new Set<string>();
+const suppressedUnreadRootIds = new Set<string>();
 const inFlightToolDetailLoads = new Map<string, Promise<void>>();
 
 function hasStreamControllers(chatId: string): boolean {
@@ -997,6 +1036,129 @@ function scheduleBatchedNotify(): void {
   }
 }
 
+function hasSameRecordKeys(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    if (!(keysA[i] in b)) return false;
+  }
+  return true;
+}
+
+function collectLiveRootChatIds(s: HarnessState): Set<string> {
+  const ids = new Set<string>();
+  for (let i = 0; i < s.chats.length; i++) {
+    const chat = s.chats[i];
+    if (Boolean(s.liveStreamsByChat[chat.id]) || chat.status === 'generating') {
+      ids.add(chat.id);
+    }
+  }
+  for (const [rootId, subs] of Object.entries(s.subagentsByRoot)) {
+    if (
+      !ids.has(rootId) &&
+      subs.some((sub) => Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating')
+    ) {
+      ids.add(rootId);
+    }
+  }
+  for (const [rootId, sides] of Object.entries(s.sideChatsByRoot)) {
+    if (
+      !ids.has(rootId) &&
+      sides.some((sc) => Boolean(s.liveStreamsByChat[sc.id]) || sc.status === 'generating')
+    ) {
+      ids.add(rootId);
+    }
+  }
+  return ids;
+}
+
+function suppressUnreadForRootChat(chatId: string): void {
+  const target = findChatOrSubagent(state, chatId);
+  if (!target || (!target.parent_chat_id && !target.is_side_chat)) {
+    suppressedUnreadRootIds.add(chatId);
+  }
+}
+
+function reconcileUnreadCompletedChats(
+  prev: HarnessState,
+  next: HarnessState,
+): Record<string, true> {
+  const liveKeysChanged = !hasSameRecordKeys(prev.liveStreamsByChat, next.liveStreamsByChat);
+  if (
+    prev.activeChatId === next.activeChatId &&
+    prev.chats === next.chats &&
+    prev.subagentsByRoot === next.subagentsByRoot &&
+    prev.sideChatsByRoot === next.sideChatsByRoot &&
+    !liveKeysChanged
+  ) {
+    return next.unreadCompletedChatIds;
+  }
+
+  let nextUnread = next.unreadCompletedChatIds;
+  let cloned = false;
+  const ensureClone = () => {
+    if (!cloned) {
+      nextUnread = { ...nextUnread };
+      cloned = true;
+    }
+  };
+  const markUnread = (id: string) => {
+    if (nextUnread[id]) return;
+    ensureClone();
+    nextUnread[id] = true;
+  };
+  const clearUnread = (id: string) => {
+    if (!nextUnread[id]) return;
+    ensureClone();
+    delete nextUnread[id];
+  };
+
+  if (next.activeChatId) {
+    clearUnread(next.activeChatId);
+  }
+
+  const shouldPruneRemovedChats =
+    prev.chats !== next.chats &&
+    (prev.chats.length > 0 || (prev.loadingChats && !next.loadingChats));
+  if (shouldPruneRemovedChats) {
+    const validChatIds = new Set(next.chats.map((c) => c.id));
+    for (const id of Object.keys(nextUnread)) {
+      if (!validChatIds.has(id)) {
+        clearUnread(id);
+      }
+    }
+  }
+
+  const prevLiveRoots = collectLiveRootChatIds(prev);
+  const nextLiveRoots = collectLiveRootChatIds(next);
+
+  for (let i = 0; i < next.chats.length; i++) {
+    const chatId = next.chats[i].id;
+    const wasLive = prevLiveRoots.has(chatId);
+    const isLive = nextLiveRoots.has(chatId);
+    if (isLive) {
+      if (!wasLive) {
+        suppressedUnreadRootIds.delete(chatId);
+      }
+      clearUnread(chatId);
+    } else if (wasLive) {
+      if (suppressedUnreadRootIds.delete(chatId)) {
+        continue;
+      }
+      if (next.activeChatId !== chatId) {
+        markUnread(chatId);
+      }
+    }
+  }
+
+  return nextUnread;
+}
+
 function commitStateUpdate(updater: (prev: HarnessState) => HarnessState): boolean {
   if (isHmrDisposed) return false;
   const prevState = state;
@@ -1020,10 +1182,21 @@ function commitStateUpdate(updater: (prev: HarnessState) => HarnessState): boole
     next = enforceMessagesCacheLru(next);
   }
 
+  const nextUnread = reconcileUnreadCompletedChats(prevState, next);
+  if (nextUnread !== next.unreadCompletedChatIds) {
+    next = {
+      ...next,
+      unreadCompletedChatIds: nextUnread,
+    };
+  }
+
   state = next;
 
   if (next.activeChatId !== prevState.activeChatId) {
     persistActiveChatId(next.activeChatId);
+  }
+  if (next.unreadCompletedChatIds !== prevState.unreadCompletedChatIds) {
+    persistUnreadCompletedChats(next.unreadCompletedChatIds);
   }
   if (next.rightPanelOpen !== prevState.rightPanelOpen) {
     persistRightPanelOpen(next.rightPanelOpen);
@@ -2705,6 +2878,9 @@ function applyChatStreamEvent(
       }
       const message = payload.message ?? null;
       const stopped = Boolean(payload.stopped);
+      if (stopped) {
+        suppressUnreadForRootChat(chatId);
+      }
       const stream = state.liveStreamsByChat[chatId];
       const alreadyCaughtUp =
         !stream ||
@@ -2908,6 +3084,9 @@ function handleGlobalTurnEvent(payload: SseScopedTurnEventPayload): void {
       pendingDoneByChat.delete(chatId);
       unwatchedStubChatIds.delete(chatId);
       const donePayload = data as Partial<SseDonePayload>;
+      if (donePayload.stopped) {
+        suppressUnreadForRootChat(chatId);
+      }
       if (donePayload.title_pending) {
         void awaitPendingTitle(chatId);
       }
@@ -5827,6 +6006,7 @@ export const harnessActions = {
   },
 
   async stopGeneration(chatId: string): Promise<void> {
+    suppressUnreadForRootChat(chatId);
     abortStreamControllers(chatId);
     setState((prev) => {
       if (!prev.queuedSteersByChat[chatId]) return prev;
@@ -6407,6 +6587,7 @@ function disposeCurrentStoreInstance(): StoreHmrData {
   }
   pendingStreamResyncChatIds.clear();
   transientStreamErrorByChat.clear();
+  suppressedUnreadRootIds.clear();
 
   isHmrDisposed = true;
   disposedHmrSnapshot = {
@@ -6489,6 +6670,9 @@ if (hmr) {
       compactionsByChat: hotData.state.compactionsByChat ?? {},
       contextTokensByChat: hotData.state.contextTokensByChat ?? {},
       composerDraftByChat: normalizedDrafts,
+      unreadCompletedChatIds:
+        hotData.state.unreadCompletedChatIds ??
+        readPersistedUnreadCompletedChats(hotData.state.activeChatId ?? null),
       errorsByChat: hotData.state.errorsByChat ?? {},
       agentActivityByChat: hotData.state.agentActivityByChat ?? {},
       systemUpdateStatus: hotData.state.systemUpdateStatus ?? null,
