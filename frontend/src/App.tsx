@@ -6,10 +6,12 @@ import { MessageList } from './components/MessageList';
 import { PinLockScreen } from './components/PinLockScreen';
 import { RemoteProjectModal } from './components/RemoteProjectModal';
 import { RightPanel } from './components/RightPanel';
+import { SearchModal } from './components/SearchModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
 import { REMOTE_UNAUTHORIZED_EVENT } from './api/client';
+import type { ChatSearchResult } from './api/search';
 import { getRemoteSession, type RemoteSessionInfo } from './api/remote';
 import {
   harnessActions,
@@ -272,6 +274,7 @@ interface ConnectedSidebarProps {
   collapsed: boolean;
   isRemote: boolean;
   onToggleCollapse: () => void;
+  onOpenSearch: () => void;
   onNewChat: (projectId?: string | null) => void;
   onSelectChat: (id: string) => void;
   onPickProjectFolder: () => Promise<void> | void;
@@ -283,6 +286,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
   collapsed,
   isRemote,
   onToggleCollapse,
+  onOpenSearch,
   onNewChat,
   onSelectChat,
   onPickProjectFolder,
@@ -313,6 +317,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
       unreadCompletedChatIds={unreadCompletedChatIds}
       collapsed={collapsed}
       onToggleCollapse={onToggleCollapse}
+      onOpenSearch={onOpenSearch}
       onNewChat={onNewChat}
       onSelectChat={onSelectChat}
       onSelectProject={handleSelectProjectAction}
@@ -1272,6 +1277,7 @@ export function App() {
   const [remoteSession, setRemoteSession] = useState<RemoteSessionInfo | null>(null);
   const [remoteSessionError, setRemoteSessionError] = useState<string | null>(null);
   const [showRemoteProjectModal, setShowRemoteProjectModal] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     if (window.innerWidth <= 768) return true;
@@ -1554,6 +1560,44 @@ export function App() {
     return () => window.removeEventListener('paste', handleWindowPaste);
   }, [settingsOpen, lightbox, handleAddFiles]);
 
+  useEffect(() => {
+    const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === 'KeyK') {
+        if (settingsOpen || showRemoteProjectModal || lightbox) return;
+        event.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [settingsOpen, showRemoteProjectModal, lightbox]);
+
+  const handleOpenSearch = useCallback(() => {
+    setSearchOpen(true);
+  }, []);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const handleSelectSearchResult = useCallback(
+    (item: ChatSearchResult) => {
+      closeMobileSidebar();
+      if (item.is_side_chat && item.root_chat_id) {
+        void harnessActions.openRightPanelChatTab(item.id, 'side_chat', {
+          explicitRootId: item.root_chat_id,
+        });
+        if (item.root_chat_id !== latestShellRef.current.activeChatId) {
+          void harnessActions.selectChat(item.root_chat_id);
+        }
+      } else {
+        void harnessActions.selectChat(item.id);
+      }
+    },
+    [closeMobileSidebar],
+  );
+
   const handleCopy = useCallback((text: string) => {
     if (!navigator.clipboard) return;
     void navigator.clipboard.writeText(text).catch(() => {
@@ -1769,6 +1813,7 @@ export function App() {
         collapsed={sidebarCollapsed}
         isRemote={isRemote}
         onToggleCollapse={handleToggleSidebar}
+        onOpenSearch={handleOpenSearch}
         onNewChat={handleNewChat}
         onSelectChat={handleSelectChat}
         onPickProjectFolder={handlePickProjectFolder}
@@ -1777,7 +1822,7 @@ export function App() {
       />
 
       <main
-        className="main-area"
+        className={`main-area${hasBackendUpdate ? ' has-floating-update' : ''}`}
         onDragEnter={handleMainDragEnter}
         onDragOver={handleMainDragOver}
         onDragLeave={handleMainDragLeave}
@@ -1936,6 +1981,12 @@ export function App() {
           onClose={handleCloseLightbox}
         />
       )}
+
+      <SearchModal
+        open={searchOpen}
+        onClose={handleCloseSearch}
+        onSelectResult={handleSelectSearchResult}
+      />
     </div>
   );
 }

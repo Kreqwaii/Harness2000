@@ -36,6 +36,12 @@ pub struct GetSubagentsQuery {
     pub compact: Option<u8>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchChatsQuery {
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -97,6 +103,23 @@ pub async fn list_chats(State(state): State<AppState>) -> Result<Json<Vec<ChatSu
         .map(|chat| overlay_status(&state, chat))
         .collect();
     Ok(Json(overlaid))
+}
+
+/// Searches main chats and `/btw` side chats by title and (for queries >= 3 chars) user prompts.
+pub async fn search_chats(
+    State(state): State<AppState>,
+    Query(query): Query<SearchChatsQuery>,
+) -> Result<Json<Vec<db::chats::ChatSearchResult>>, AppError> {
+    let q = query.q.as_deref().unwrap_or("");
+    let mut results = db::chats::search_chats(&state.db, q, query.limit).await?;
+    for item in &mut results {
+        item.status = if state.is_generating(&item.id) {
+            "generating".to_string()
+        } else {
+            "idle".to_string()
+        };
+    }
+    Ok(Json(results))
 }
 
 /// Creates a new chat using provided settings or the default provider and model.

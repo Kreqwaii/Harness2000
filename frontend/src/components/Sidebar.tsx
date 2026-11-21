@@ -6,6 +6,7 @@ import {
   Loader2,
   PanelLeftClose,
   Plus,
+  Search,
   Settings,
   Trash2,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ export interface SidebarProps {
   unreadCompletedChatIds: Record<string, true>;
   collapsed: boolean;
   onToggleCollapse: () => void;
+  onOpenSearch: () => void;
   onNewChat: (projectId?: string | null) => void;
   onSelectChat: (id: string) => void;
   onSelectProject: (id: string | null) => void;
@@ -243,6 +245,7 @@ export const Sidebar = memo(function Sidebar({
   unreadCompletedChatIds,
   collapsed,
   onToggleCollapse,
+  onOpenSearch,
   onNewChat,
   onSelectChat,
   onSelectProject,
@@ -474,6 +477,16 @@ export const Sidebar = memo(function Sidebar({
             tabIndex={collapsed ? -1 : undefined}
           >
             <PanelLeftClose size={16} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn sidebar-search-btn"
+            onClick={onOpenSearch}
+            title="Search chats (Ctrl+K)"
+            aria-label="Search chats"
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            <Search size={15} aria-hidden="true" />
           </button>
         </div>
 

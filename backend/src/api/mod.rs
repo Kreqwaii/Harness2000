@@ -113,6 +113,7 @@ fn api_router(state: AppState) -> Router {
             "/api/chats",
             get(chats::list_chats).post(chats::create_chat),
         )
+        .route("/api/chats/search", get(chats::search_chats))
         .route(
             "/api/chats/:id",
             get(chats::get_chat)

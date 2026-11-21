@@ -204,6 +204,7 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -232,13 +233,15 @@ button:disabled {
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.sidebar-collapse-btn {
+.sidebar-collapse-btn,
+.sidebar-search-btn {
   flex-shrink: 0;
   border: none;
   color: var(--text-muted);
 }
 
-.sidebar-collapse-btn:hover {
+.sidebar-collapse-btn:hover,
+.sidebar-search-btn:hover {
   background: rgba(255, 255, 255, 0.05);
   border-color: transparent;
   color: var(--text-bright);
@@ -507,6 +510,20 @@ button:disabled {
   position: relative;
   overflow: hidden;
   overflow-x: hidden;
+}
+
+@media (min-width: 769px) {
+  .main-area.has-floating-update {
+    padding-top: 46px;
+  }
+
+  .main-area.has-floating-update .message-scroll {
+    padding-top: 10px;
+  }
+
+  .main-area.has-floating-update .error-banner {
+    top: 54px;
+  }
 }
 
 .icon-btn {

@@ -268,6 +268,391 @@ pub async fn list_chats(pool: &SqlitePool) -> Result<Vec<ChatSummary>, AppError>
     Ok(rows.into_iter().map(ChatSummary::from).collect())
 }
 
+const SEARCH_PROMPT_MIN_CHARS: usize = 3;
+const SEARCH_SNIPPET_BEFORE_CHARS: usize = 36;
+const SEARCH_SNIPPET_AFTER_CHARS: usize = 84;
+const SEARCH_DEFAULT_LIMIT: usize = 50;
+const SEARCH_MAX_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChatSearchResult {
+    pub id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub is_side_chat: bool,
+    pub root_chat_id: Option<String>,
+    pub root_chat_title: Option<String>,
+    pub status: String,
+    pub updated_at: String,
+    pub created_at: String,
+    pub match_source: String,
+    pub matched_snippet: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct SearchChatRow {
+    id: String,
+    title: String,
+    project_id: Option<String>,
+    project_name: Option<String>,
+    is_side_chat: i64,
+    root_chat_id: Option<String>,
+    root_chat_title: Option<String>,
+    status: String,
+    updated_at: String,
+    created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SearchPromptRow {
+    chat_id: String,
+    content: String,
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(512));
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn find_first_token_char_index(text: &str, tokens: &[String]) -> Option<usize> {
+    let mut lowered = String::with_capacity(text.len());
+    let mut byte_to_char: Vec<usize> = Vec::with_capacity(text.len());
+    for (char_idx, ch) in text.chars().enumerate() {
+        for lower_ch in ch.to_lowercase() {
+            lowered.push(lower_ch);
+            byte_to_char.resize(lowered.len(), char_idx);
+        }
+    }
+
+    let mut best_byte: Option<usize> = None;
+    for token in tokens {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(pos) = lowered.find(token.as_str()) {
+            best_byte = Some(match best_byte {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+    best_byte.and_then(|b| byte_to_char.get(b).copied())
+}
+
+fn extract_match_snippet(content: &str, tokens: &[String]) -> String {
+    let collapsed = collapse_whitespace(content);
+    if collapsed.is_empty() {
+        return String::new();
+    }
+
+    let char_starts: Vec<usize> = collapsed.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_starts.len();
+    let match_char = find_first_token_char_index(&collapsed, tokens).unwrap_or(0);
+
+    let mut start_char = match_char.saturating_sub(SEARCH_SNIPPET_BEFORE_CHARS);
+    let mut end_char = (match_char + SEARCH_SNIPPET_AFTER_CHARS).min(total_chars);
+
+    if start_char > 0 {
+        let search_limit = (start_char + 12).min(match_char);
+        let bytes = collapsed.as_bytes();
+        for idx in start_char..search_limit {
+            if bytes[char_starts[idx]] == b' ' && idx + 1 < match_char {
+                start_char = idx + 1;
+                break;
+            }
+        }
+    }
+
+    if end_char < total_chars {
+        let min_end = (match_char + 16).min(end_char);
+        let search_floor = end_char.saturating_sub(12).max(min_end);
+        let bytes = collapsed.as_bytes();
+        for idx in (search_floor..end_char).rev() {
+            if bytes[char_starts[idx]] == b' ' {
+                end_char = idx;
+                break;
+            }
+        }
+    }
+
+    let start_byte = char_starts.get(start_char).copied().unwrap_or(0);
+    let end_byte = char_starts.get(end_char).copied().unwrap_or(collapsed.len());
+    let slice = collapsed[start_byte..end_byte].trim();
+
+    let mut out = String::with_capacity(slice.len() + 6);
+    if start_char > 0 {
+        out.push('…');
+    }
+    out.push_str(slice);
+    if end_char < total_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn title_has_prefix_match(title_lower: &str, query_lower: &str, first_token: &str) -> bool {
+    if title_lower.starts_with(query_lower) {
+        return true;
+    }
+    title_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| !word.is_empty() && word.starts_with(first_token))
+}
+
+fn score_chat_match(
+    title_lower: &str,
+    query_lower: &str,
+    tokens: &[String],
+    search_prompts: bool,
+    prompts: &[String],
+) -> Option<(u8, &'static str, Option<String>)> {
+    let first_token = tokens.first()?.as_str();
+    let mut title_matched = vec![false; tokens.len()];
+    for (idx, token) in tokens.iter().enumerate() {
+        if title_lower.contains(token.as_str()) {
+            title_matched[idx] = true;
+        }
+    }
+
+    let title_all = title_matched.iter().all(|&m| m);
+    let title_any = title_matched.iter().any(|&m| m);
+    let prefix = title_has_prefix_match(title_lower, query_lower, first_token);
+
+    if title_all {
+        let rank = if prefix { 0 } else { 1 };
+        return Some((rank, "title", None));
+    }
+
+    if !search_prompts || prompts.is_empty() {
+        return None;
+    }
+
+    let missing_tokens: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !title_matched[*i])
+        .map(|(_, t)| t.clone())
+        .collect();
+
+    let mut covered = title_matched.clone();
+    let mut best_single_all: Option<&str> = None;
+    let mut best_missing_all: Option<&str> = None;
+    let mut best_partial: Option<(&str, usize)> = None;
+
+    for prompt in prompts {
+        let prompt_lower = prompt.to_lowercase();
+        let mut hit_all_tokens = true;
+        let mut hit_all_missing = true;
+        let mut hit_missing_count = 0usize;
+
+        for (idx, token) in tokens.iter().enumerate() {
+            let contains = prompt_lower.contains(token.as_str());
+            if contains {
+                covered[idx] = true;
+                if !title_matched[idx] {
+                    hit_missing_count += 1;
+                }
+            } else {
+                hit_all_tokens = false;
+                if !title_matched[idx] {
+                    hit_all_missing = false;
+                }
+            }
+        }
+
+        if hit_all_tokens && best_single_all.is_none() {
+            best_single_all = Some(prompt.as_str());
+        }
+        if hit_all_missing && best_missing_all.is_none() {
+            best_missing_all = Some(prompt.as_str());
+        }
+        if hit_missing_count > 0 {
+            let replace = match best_partial {
+                Some((_, best_cnt)) => hit_missing_count > best_cnt,
+                None => true,
+            };
+            if replace {
+                best_partial = Some((prompt.as_str(), hit_missing_count));
+            }
+        }
+    }
+
+    if !covered.iter().all(|&m| m) {
+        return None;
+    }
+
+    let chosen_prompt = best_single_all
+        .or(best_missing_all)
+        .or_else(|| best_partial.map(|(p, _)| p))?;
+    let snippet_tokens = if missing_tokens.is_empty() {
+        tokens
+    } else {
+        &missing_tokens
+    };
+    let snippet = extract_match_snippet(chosen_prompt, snippet_tokens);
+
+    if title_any {
+        Some((2, "both", Some(snippet)))
+    } else if best_single_all.is_some() {
+        Some((3, "prompt", Some(snippet)))
+    } else {
+        Some((4, "prompt", Some(snippet)))
+    }
+}
+
+/// Searches main chats and `/btw` side chats by title and (for queries >= 3 chars) user prompts.
+pub async fn search_chats(
+    pool: &SqlitePool,
+    raw_query: &str,
+    limit: Option<usize>,
+) -> Result<Vec<ChatSearchResult>, AppError> {
+    let max_results = limit
+        .unwrap_or(SEARCH_DEFAULT_LIMIT)
+        .clamp(1, SEARCH_MAX_LIMIT);
+    let trimmed = raw_query.trim();
+
+    let rows = sqlx::query_as::<_, SearchChatRow>(
+        "SELECT c.id,
+                c.title,
+                COALESCE(c.project_id, root.project_id) AS project_id,
+                p.name AS project_name,
+                c.is_side_chat,
+                c.root_chat_id,
+                root.title AS root_chat_title,
+                c.status,
+                c.updated_at,
+                c.created_at
+         FROM chats c
+         LEFT JOIN chats root ON root.id = c.root_chat_id
+         LEFT JOIN projects p ON p.id = COALESCE(c.project_id, root.project_id)
+         WHERE (c.parent_chat_id IS NULL AND c.is_side_chat = 0)
+            OR c.is_side_chat = 1
+         ORDER BY c.updated_at DESC, c.created_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    if trimmed.is_empty() {
+        return Ok(rows
+            .into_iter()
+            .take(max_results)
+            .map(|r| ChatSearchResult {
+                id: r.id,
+                title: r.title,
+                project_id: r.project_id,
+                project_name: r.project_name,
+                is_side_chat: r.is_side_chat != 0,
+                root_chat_id: r.root_chat_id,
+                root_chat_title: r.root_chat_title,
+                status: r.status,
+                updated_at: r.updated_at,
+                created_at: r.created_at,
+                match_source: "recent".to_string(),
+                matched_snippet: None,
+            })
+            .collect());
+    }
+
+    let query_lower = trimmed.to_lowercase();
+    let tokens: Vec<String> = query_lower
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let search_prompts = trimmed.chars().count() >= SEARCH_PROMPT_MIN_CHARS;
+    let mut prompts_by_chat: HashMap<String, Vec<String>> = HashMap::new();
+    if search_prompts {
+        let prompt_rows = sqlx::query_as::<_, SearchPromptRow>(
+            "SELECT m.chat_id, m.content
+             FROM messages m
+             INNER JOIN chats c ON c.id = m.chat_id
+             WHERE m.role = 'user'
+               AND m.wakeup_source IS NULL
+               AND ((c.parent_chat_id IS NULL AND c.is_side_chat = 0) OR c.is_side_chat = 1)
+             ORDER BY m.chat_id, m.seq DESC",
+        )
+        .fetch_all(pool)
+        .await?;
+
+        for row in prompt_rows {
+            if !row.content.trim().is_empty() {
+                prompts_by_chat
+                    .entry(row.chat_id)
+                    .or_default()
+                    .push(row.content);
+            }
+        }
+    }
+
+    let mut ranked: Vec<(u8, usize, ChatSearchResult)> = Vec::new();
+    for (order_idx, r) in rows.into_iter().enumerate() {
+        let display_title = if r.title.trim().is_empty() {
+            if r.is_side_chat != 0 {
+                "Side Chat"
+            } else {
+                "New Chat"
+            }
+        } else {
+            r.title.as_str()
+        };
+        let title_lower = display_title.to_lowercase();
+        let prompts = prompts_by_chat
+            .get(&r.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if let Some((tier, source, snippet)) =
+            score_chat_match(&title_lower, &query_lower, &tokens, search_prompts, prompts)
+        {
+            ranked.push((
+                tier,
+                order_idx,
+                ChatSearchResult {
+                    id: r.id,
+                    title: r.title,
+                    project_id: r.project_id,
+                    project_name: r.project_name,
+                    is_side_chat: r.is_side_chat != 0,
+                    root_chat_id: r.root_chat_id,
+                    root_chat_title: r.root_chat_title,
+                    status: r.status,
+                    updated_at: r.updated_at,
+                    created_at: r.created_at,
+                    match_source: source.to_string(),
+                    matched_snippet: snippet,
+                },
+            ));
+        }
+    }
+
+    ranked.sort_by_key(|(tier, order_idx, _)| (*tier, *order_idx));
+    Ok(ranked
+        .into_iter()
+        .take(max_results)
+        .map(|(_, _, item)| item)
+        .collect())
+}
+
 /// Loads the frozen context snapshot messages stored on a `/btw` side chat (empty for regular chats).
 pub async fn get_chat_snapshot_messages(
     pool: &SqlitePool,
@@ -2412,5 +2797,125 @@ mod tests {
             .await
             .expect("query wrong chat");
         assert!(wrong_chat.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_chats_respects_threshold_prompts_cyrillic_and_side_chats() {
+        let pool = setup_test_pool().await;
+        insert_test_project(&pool, "proj-h2k", "Harness2000", "C:\\Harness2000").await;
+
+        let main_chat = create_chat(
+            &pool,
+            None,
+            "gpt-5".to_string(),
+            ReasoningLevel::Off,
+            Some("proj-h2k".to_string()),
+        )
+        .await
+        .expect("create main chat");
+        sqlx::query("UPDATE chats SET title = 'Фикс аудио и звука', updated_at = '2026-11-21T10:00:00Z' WHERE id = ?")
+            .bind(&main_chat.id)
+            .execute(&pool)
+            .await
+            .expect("set main title");
+        insert_message_full(
+            &pool,
+            &main_chat.id,
+            "user",
+            "",
+            "Почини баг когда пропадает Микрофон после перезагрузки системы",
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("insert main user msg");
+        // Autonomous wakeup message (must NOT match user prompt search)
+        sqlx::query(
+            "INSERT INTO messages (id, chat_id, seq, role, thinking, content, wakeup_source, created_at)
+             VALUES ('wake-1', ?, 2, 'user', '', 'секретное_слово_wakeup', 'timer', '2026-11-21T10:01:00Z')",
+        )
+        .bind(&main_chat.id)
+        .execute(&pool)
+        .await
+        .expect("insert wakeup msg");
+
+        // Side chat inheriting project from root chat
+        sqlx::query(
+            "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, is_side_chat, created_at, updated_at)
+             VALUES ('side-1', 'Прокрутка вкладок', NULL, 'gpt-5', 'off', NULL, 'idle', ?, ?, 'btw-1', 1, '2026-11-21T10:05:00Z', '2026-11-21T10:05:00Z')",
+        )
+        .bind(&main_chat.id)
+        .bind(&main_chat.id)
+        .execute(&pool)
+        .await
+        .expect("insert side chat");
+        insert_message_full(
+            &pool,
+            "side-1",
+            "user",
+            "",
+            "Добавь колесико мышки для свайпа боковых вкладок",
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("insert side user msg");
+
+        // Subagent worker (must be excluded from search)
+        sqlx::query(
+            "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, is_side_chat, created_at, updated_at)
+             VALUES ('sub-1', 'Микрофон worker', NULL, 'gpt-5', 'off', 'proj-h2k', 'idle', ?, ?, 'worker', 0, '2026-11-21T10:06:00Z', '2026-11-21T10:06:00Z')",
+        )
+        .bind(&main_chat.id)
+        .bind(&main_chat.id)
+        .execute(&pool)
+        .await
+        .expect("insert subagent");
+
+        // 1. Empty query returns recent main + side chat, excludes subagent
+        let recent = search_chats(&pool, "", None).await.expect("recent search");
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id, "side-1");
+        assert!(recent[0].is_side_chat);
+        assert_eq!(recent[0].project_name.as_deref(), Some("Harness2000"));
+        assert_eq!(recent[0].root_chat_id.as_deref(), Some(main_chat.id.as_str()));
+        assert_eq!(recent[1].id, main_chat.id);
+
+        // 2. 1-2 char query matches titles only (not prompts!)
+        let short = search_chats(&pool, "ми", None).await.expect("short search");
+        assert!(short.is_empty(), "2-char query should not match user prompts");
+        let short_title = search_chats(&pool, "фи", None).await.expect("short title");
+        assert_eq!(short_title.len(), 1);
+        assert_eq!(short_title[0].id, main_chat.id);
+        assert_eq!(short_title[0].match_source, "title");
+
+        // 3. 3+ char Cyrillic case-insensitive prompt search finds prompt snippet & excludes subagent
+        let prompt_hit = search_chats(&pool, "микрофон баг", None)
+            .await
+            .expect("prompt search");
+        assert_eq!(prompt_hit.len(), 1);
+        assert_eq!(prompt_hit[0].id, main_chat.id);
+        assert_eq!(prompt_hit[0].match_source, "prompt");
+        let snippet = prompt_hit[0].matched_snippet.as_deref().unwrap_or("");
+        assert!(snippet.contains("Микрофон"), "snippet={snippet}");
+
+        // 4. Wakeup messages are ignored
+        let wakeup_hit = search_chats(&pool, "секретное_слово_wakeup", None)
+            .await
+            .expect("wakeup search");
+        assert!(wakeup_hit.is_empty());
+
+        // 5. Cross-field (title + prompt) match on side chat
+        let cross = search_chats(&pool, "прокрутка колесико", None)
+            .await
+            .expect("cross search");
+        assert_eq!(cross.len(), 1);
+        assert_eq!(cross[0].id, "side-1");
+        assert_eq!(cross[0].match_source, "both");
+        assert!(cross[0].matched_snippet.as_deref().unwrap_or("").contains("колесико"));
     }
 }
