@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { transcribeRemoteWav } from '../api/remote';
+import { harnessActions, useStoreSelector } from '../state/store';
 import { BrowserAudioRecorder } from '../utils/audioWav';
 import {
   CONTEXT_WINDOW_LIMIT_TOKENS,
@@ -173,6 +174,28 @@ const MODEL_SEARCH_THRESHOLD = 6;
 const MAX_UNDO_HISTORY = 100;
 const TYPING_UNDO_GROUP_MS = 650;
 const SEGMENT_CLIPBOARD_MIME = 'application/x-harness2000-segments';
+const NATIVE_STT_RETRY_ATTEMPTS = 8;
+const NATIVE_STT_RETRY_DELAY_MS = 400;
+
+function isRetryableBackendRestartError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = (err as { status?: unknown }).status;
+  if (status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network error') ||
+    msg.includes('load failed') ||
+    msg.includes('bad gateway')
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
 
 const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }> = [
   { value: 'off', label: 'Off' },
@@ -259,6 +282,7 @@ export const Composer = memo(
     const [otherComposerMicBusy, setOtherComposerMicBusy] = useState<boolean>(
       () => gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current,
     );
+    const nativeSttSnapshot = useStoreSelector((s) => s.nativeSttSnapshot);
 
     const editorRef = useRef<HTMLDivElement | null>(null);
     const selectorsRef = useRef<HTMLDivElement | null>(null);
@@ -268,6 +292,7 @@ export const Composer = memo(
     const startReqPromiseRef = useRef<Promise<unknown> | null>(null);
     const micOpSeqRef = useRef<number>(0);
     const recordStartMsRef = useRef<number>(0);
+    const lastLocalMicActionAtMsRef = useRef<number>(0);
     const isMountedRef = useRef<boolean>(true);
     const pendingSendAfterTranscribeRef = useRef<boolean>(false);
     const browserRecorderRef = useRef<BrowserAudioRecorder | null>(null);
@@ -279,6 +304,15 @@ export const Composer = memo(
         window.location.hostname !== 'localhost' &&
         window.location.hostname !== '127.0.0.1' &&
         window.location.hostname !== '[::1]');
+    const otherBackendMicBusy =
+      !shouldUseBrowserMic &&
+      micState === 'idle' &&
+      Boolean(
+        nativeSttSnapshot?.status.recording &&
+          nativeSttSnapshot.status.owner_key &&
+          nativeSttSnapshot.status.owner_key !== draftKey,
+      );
+    const effectiveOtherComposerMicBusy = otherComposerMicBusy || otherBackendMicBusy;
     const onSendRef = useRef(onSend);
     onSendRef.current = onSend;
     const imagesRef = useRef(images);
@@ -482,6 +516,7 @@ export const Composer = memo(
     const handleStartRecording = useCallback(async () => {
       if (
         micStateRef.current !== 'idle' ||
+        effectiveOtherComposerMicBusy ||
         (gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current)
       ) {
         return;
@@ -492,10 +527,13 @@ export const Composer = memo(
       }
       pendingSendAfterTranscribeRef.current = false;
       const opSeq = ++micOpSeqRef.current;
+      const now = Date.now();
+      const ownerKey = draftKeyRef.current;
+      lastLocalMicActionAtMsRef.current = now;
       micStateRef.current = 'recording';
       setMicError(null);
       setGlobalMicOwner(instanceIdRef.current);
-      recordStartMsRef.current = Date.now();
+      recordStartMsRef.current = now;
       setRecordingElapsedMs(0);
       setMicState('recording');
 
@@ -508,7 +546,13 @@ export const Composer = memo(
         req = recorder.start();
       } else {
         browserRecorderRef.current = null;
-        req = api.startSttRecording();
+        harnessActions.setNativeSttSnapshot({
+          recording: true,
+          recording_ms: 0,
+          owner_key: ownerKey,
+          transcribing: false,
+        });
+        req = api.startSttRecording(ownerKey);
       }
       startReqPromiseRef.current = req;
       try {
@@ -518,6 +562,12 @@ export const Composer = memo(
             browserRecorderRef.current?.cancel();
             browserRecorderRef.current = null;
           } else {
+            harnessActions.setNativeSttSnapshot({
+              recording: false,
+              recording_ms: 0,
+              owner_key: null,
+              transcribing: false,
+            });
             void api.cancelSttRecording().catch(() => {});
           }
         }
@@ -525,6 +575,13 @@ export const Composer = memo(
         if (useBrowser) {
           browserRecorderRef.current?.cancel();
           browserRecorderRef.current = null;
+        } else {
+          harnessActions.setNativeSttSnapshot({
+            recording: false,
+            recording_ms: 0,
+            owner_key: null,
+            transcribing: false,
+          });
         }
         if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
         pendingSendAfterTranscribeRef.current = false;
@@ -540,7 +597,12 @@ export const Composer = memo(
           startReqPromiseRef.current = null;
         }
       }
-    }, [focusEditorAtEnd, getActiveOrSavedSelection, shouldUseBrowserMic]);
+    }, [
+      effectiveOtherComposerMicBusy,
+      focusEditorAtEnd,
+      getActiveOrSavedSelection,
+      shouldUseBrowserMic,
+    ]);
 
     const handleStopRecording = useCallback(
       async (sendAfter = false) => {
@@ -555,6 +617,7 @@ export const Composer = memo(
           pendingSendAfterTranscribeRef.current = true;
         }
         const opSeq = ++micOpSeqRef.current;
+        lastLocalMicActionAtMsRef.current = Date.now();
         micStateRef.current = 'transcribing';
         setMicState('transcribing');
         setMicError(null);
@@ -571,7 +634,39 @@ export const Composer = memo(
             if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
             res = await transcribeRemoteWav(wavBase64);
           } else {
-            res = await api.stopSttRecording();
+            harnessActions.setNativeSttSnapshot({
+              recording: false,
+              transcribing: true,
+            });
+            let stopResult: { text: string } | null = null;
+            let lastErr: unknown = null;
+            for (let attempt = 0; attempt < NATIVE_STT_RETRY_ATTEMPTS; attempt++) {
+              try {
+                stopResult = await api.stopSttRecording();
+                break;
+              } catch (err: unknown) {
+                lastErr = err;
+                if (
+                  attempt + 1 >= NATIVE_STT_RETRY_ATTEMPTS ||
+                  !isRetryableBackendRestartError(err) ||
+                  micOpSeqRef.current !== opSeq ||
+                  !isMountedRef.current
+                ) {
+                  throw err;
+                }
+                await sleepMs(NATIVE_STT_RETRY_DELAY_MS);
+              }
+            }
+            if (!stopResult) {
+              throw lastErr ?? new Error('Voice transcription failed');
+            }
+            res = stopResult;
+            harnessActions.setNativeSttSnapshot({
+              recording: false,
+              recording_ms: 0,
+              owner_key: null,
+              transcribing: false,
+            });
           }
           if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
           micStateRef.current = 'idle';
@@ -593,6 +688,14 @@ export const Composer = memo(
             onSendRef.current(finalSegments);
           }
         } catch (err: unknown) {
+          if (!usingBrowserMicRef.current) {
+            harnessActions.setNativeSttSnapshot({
+              recording: false,
+              recording_ms: 0,
+              owner_key: null,
+              transcribing: false,
+            });
+          }
           if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
           pendingSendAfterTranscribeRef.current = false;
           micStateRef.current = 'idle';
@@ -610,6 +713,7 @@ export const Composer = memo(
     const handleCancelRecording = useCallback(async () => {
       if (micStateRef.current !== 'recording') return;
       ++micOpSeqRef.current;
+      lastLocalMicActionAtMsRef.current = Date.now();
       pendingSendAfterTranscribeRef.current = false;
       micStateRef.current = 'idle';
       setMicState('idle');
@@ -625,7 +729,26 @@ export const Composer = memo(
           browserRecorderRef.current?.cancel();
           browserRecorderRef.current = null;
         } else {
-          await api.cancelSttRecording();
+          harnessActions.setNativeSttSnapshot({
+            recording: false,
+            recording_ms: 0,
+            owner_key: null,
+            transcribing: false,
+          });
+          for (let attempt = 0; attempt < NATIVE_STT_RETRY_ATTEMPTS; attempt++) {
+            try {
+              await api.cancelSttRecording();
+              break;
+            } catch (err: unknown) {
+              if (
+                attempt + 1 >= NATIVE_STT_RETRY_ATTEMPTS ||
+                !isRetryableBackendRestartError(err)
+              ) {
+                break;
+              }
+              await sleepMs(NATIVE_STT_RETRY_DELAY_MS);
+            }
+          }
         }
       } catch {
         // Ignore cancel errors
@@ -676,17 +799,58 @@ export const Composer = memo(
     }, [micError]);
 
     useEffect(() => {
+      if (shouldUseBrowserMic) return;
+      harnessActions.refreshNativeSttStatus();
+    }, [shouldUseBrowserMic]);
+
+    useEffect(() => {
+      if (shouldUseBrowserMic || usingBrowserMicRef.current || !nativeSttSnapshot) return;
+      const st = nativeSttSnapshot.status;
+      if (st.recording) {
+        const ownerMatches = st.owner_key
+          ? st.owner_key === draftKey
+          : gActiveMicOwnerId === null || gActiveMicOwnerId === instanceIdRef.current;
+        if (!ownerMatches) return;
+
+        const derivedStartMs = nativeSttSnapshot.syncedAtMs - Math.max(0, st.recording_ms || 0);
+        if (micStateRef.current === 'idle') {
+          usingBrowserMicRef.current = false;
+          recordStartMsRef.current = derivedStartMs;
+          setRecordingElapsedMs(Math.max(0, Date.now() - derivedStartMs));
+          setGlobalMicOwner(instanceIdRef.current);
+          micStateRef.current = 'recording';
+          setMicState('recording');
+        } else if (
+          micStateRef.current === 'recording' &&
+          Math.abs(recordStartMsRef.current - derivedStartMs) > 1500
+        ) {
+          recordStartMsRef.current = derivedStartMs;
+          setRecordingElapsedMs(Math.max(0, Date.now() - derivedStartMs));
+        }
+      } else if (
+        !st.transcribing &&
+        micStateRef.current === 'recording' &&
+        !startReqPromiseRef.current &&
+        nativeSttSnapshot.requestedAtMs > lastLocalMicActionAtMsRef.current
+      ) {
+        micStateRef.current = 'idle';
+        setMicState('idle');
+        if (gActiveMicOwnerId === instanceIdRef.current) {
+          setGlobalMicOwner(null);
+        }
+      }
+    }, [draftKey, nativeSttSnapshot, shouldUseBrowserMic]);
+
+    useEffect(() => {
       isMountedRef.current = true;
       const instanceId = instanceIdRef.current;
       return () => {
         isMountedRef.current = false;
-        if (micStateRef.current === 'recording') {
-          if (usingBrowserMicRef.current) {
-            browserRecorderRef.current?.cancel();
-            browserRecorderRef.current = null;
-          } else {
-            void api.cancelSttRecording().catch(() => {});
-          }
+        // Only cancel browser-owned MediaStream on unmount. Native PC recording lives on the backend
+        // so Vite HMR or page reloads reattach seamlessly without losing any spoken audio.
+        if (micStateRef.current === 'recording' && usingBrowserMicRef.current) {
+          browserRecorderRef.current?.cancel();
+          browserRecorderRef.current = null;
         }
         if (gActiveMicOwnerId === instanceId) {
           setGlobalMicOwner(null);
@@ -1846,8 +2010,8 @@ export const Composer = memo(
                     }
                   }}
                   onClick={() => void handleStartRecording()}
-                  disabled={otherComposerMicBusy}
-                  title={otherComposerMicBusy ? 'Microphone in use' : 'Voice input'}
+                  disabled={effectiveOtherComposerMicBusy}
+                  title={effectiveOtherComposerMicBusy ? 'Microphone in use' : 'Voice input'}
                   aria-label="Voice input"
                 >
                   <Mic size={15} aria-hidden="true" />

@@ -464,6 +464,8 @@ export interface SttStatusResponse {
   model_loaded: boolean;
   recording: boolean;
   recording_ms: number;
+  owner_key?: string | null;
+  transcribing?: boolean;
   error?: string | null;
 }
 
@@ -486,6 +488,7 @@ export interface SystemUpdateStatus {
   staged_modified_at: string | null;
   running_modified_at: string | null;
   active_generating_chats: number;
+  stt_recording?: boolean;
   restart_pending: boolean;
   auto_restart_when_idle: boolean;
 }

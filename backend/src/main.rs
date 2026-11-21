@@ -53,6 +53,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         remote::RemoteManager::init(&state.db, &config.config_dir).await?,
     );
     let state = state.with_remote(remote.clone());
+    // Resume microphone capture before GPU Whisper preload or HTTP bind so the restart gap stays minimal.
+    state.stt.restore_interrupted_recording();
     state.mcp.spawn_startup_connect();
     if config.stt_preload {
         state.stt.spawn_preload();
@@ -114,6 +116,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 
     if state.should_exit_for_restart() {
+        if let Err(err) = state.stt.suspend_recording_to_disk() {
+            tracing::warn!(
+                error = %err,
+                "[System] Failed to persist active microphone recording before restart"
+            );
+        }
         if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .execute(&state.db)
             .await

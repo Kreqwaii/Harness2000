@@ -123,4 +123,35 @@ mod tests {
         assert_eq!(resp.generating[0].chat_id, "chat-active");
         assert!(!resp.generating[0].queued);
     }
+
+    #[tokio::test]
+    async fn active_stt_recording_blocks_idle_restart_until_finished() {
+        let state = test_state().await;
+        state.stt.set_test_recording_active(true);
+
+        let Json(pending) = post_restart(
+            State(state.clone()),
+            Json(SystemRestartRequest {
+                mode: Some("when_idle".to_string()),
+                auto_restart_when_idle: None,
+            }),
+        )
+        .await
+        .expect("schedule when_idle while mic active");
+        assert!(pending.restart_pending);
+        assert!(pending.stt_recording);
+        assert_eq!(pending.active_generating_chats, 0);
+        assert!(
+            !state.maybe_trigger_pending_restart(),
+            "idle restart must wait while microphone is recording"
+        );
+        assert!(!state.should_exit_for_restart());
+
+        state.stt.set_test_recording_active(false);
+        assert!(
+            state.maybe_trigger_pending_restart(),
+            "idle restart should trigger once microphone recording ends"
+        );
+        assert!(state.should_exit_for_restart());
+    }
 }

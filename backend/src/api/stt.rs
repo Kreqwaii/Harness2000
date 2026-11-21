@@ -11,6 +11,12 @@ use crate::{
 };
 
 #[derive(Debug, Default, Deserialize)]
+pub struct StartRecordingRequest {
+    #[serde(default)]
+    pub owner_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct TranscribeRequest {
     #[serde(default)]
     pub wav_base64: Option<String>,
@@ -24,8 +30,13 @@ pub async fn get_status(State(state): State<AppState>) -> Json<SttStatusResponse
 }
 
 /// `POST /api/stt/start`
-pub async fn start_recording(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    state.stt.start_recording().await?;
+pub async fn start_recording(
+    State(state): State<AppState>,
+    req: Option<Json<StartRecordingRequest>>,
+) -> Result<Json<Value>, AppError> {
+    let owner_key = req.and_then(|Json(body)| body.owner_key);
+    state.stt.start_recording(owner_key).await?;
+    let _ = state.poll_and_broadcast_update_status();
     Ok(Json(json!({ "recording": true })))
 }
 
@@ -33,13 +44,16 @@ pub async fn start_recording(State(state): State<AppState>) -> Result<Json<Value
 pub async fn stop_recording(
     State(state): State<AppState>,
 ) -> Result<Json<SttTranscriptionResult>, AppError> {
-    let result = state.stt.stop_and_transcribe().await?;
-    Ok(Json(result))
+    let res = state.stt.stop_and_transcribe().await;
+    let _ = state.poll_and_broadcast_update_status();
+    Ok(Json(res?))
 }
 
 /// `POST /api/stt/cancel`
 pub async fn cancel_recording(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    state.stt.cancel_recording().await?;
+    let res = state.stt.cancel_recording().await;
+    let _ = state.poll_and_broadcast_update_status();
+    res?;
     Ok(Json(json!({ "cancelled": true })))
 }
 

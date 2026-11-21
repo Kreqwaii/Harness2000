@@ -787,9 +787,10 @@ export const api = {
     return request<SttStatusResponse>('/stt/status');
   },
 
-  startSttRecording(): Promise<SttStartResponse> {
+  startSttRecording(ownerKey?: string): Promise<SttStartResponse> {
     return request<SttStartResponse>('/stt/start', {
       method: 'POST',
+      body: ownerKey ? JSON.stringify({ owner_key: ownerKey }) : undefined,
     });
   },
 

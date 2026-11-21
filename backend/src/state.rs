@@ -137,7 +137,7 @@ struct QueuedSubagentEntry {
     queued_at_ms: i64,
 }
 
-type UpdateStatusKey = (bool, Option<u64>, bool, bool, usize);
+type UpdateStatusKey = (bool, Option<u64>, bool, bool, usize, bool);
 
 /// Per-turn communication tracking for deduplicating sync/async replies and firing completion waiters.
 #[derive(Default)]
@@ -1915,6 +1915,11 @@ impl AppState {
         active_ids.len() + queued_extra
     }
 
+    /// Returns true if any chat is generating/queued or native microphone STT is actively recording/transcribing.
+    pub fn is_busy_for_idle_restart(&self) -> bool {
+        self.active_generating_count() > 0 || self.stt.is_recording_or_transcribing()
+    }
+
     fn compute_update_status_with_key(&self) -> (SystemUpdateStatus, UpdateStatusKey) {
         let (staged_available, staged_mtime_secs, staged_modified_at) =
             resolve_staged_exe_path().map_or((false, None, None), |p| file_modified_info(&p));
@@ -1922,6 +1927,7 @@ impl AppState {
             .ok()
             .map_or((false, None, None), |p| file_modified_info(&p));
         let active_generating_chats = self.active_generating_count();
+        let stt_recording = self.stt.is_recording_or_transcribing();
         let restart_pending = self.restart_pending.load(Ordering::SeqCst);
         let auto_restart_when_idle = self.auto_restart_when_idle.load(Ordering::SeqCst);
 
@@ -1930,6 +1936,7 @@ impl AppState {
             staged_modified_at,
             running_modified_at,
             active_generating_chats,
+            stt_recording,
             restart_pending,
             auto_restart_when_idle,
         };
@@ -1939,6 +1946,7 @@ impl AppState {
             restart_pending,
             auto_restart_when_idle,
             active_generating_chats,
+            stt_recording,
         );
         (status, key)
     }
@@ -2013,7 +2021,7 @@ impl AppState {
                 let (status, key) = self.compute_update_status_with_key();
                 self.record_status_key_and_broadcast(&status, key);
 
-                if status.active_generating_chats == 0 {
+                if !self.is_busy_for_idle_restart() {
                     self.schedule_delayed_idle_restart_check();
                 }
                 status
@@ -2034,7 +2042,7 @@ impl AppState {
         let (status, key) = self.compute_update_status_with_key();
         self.record_status_key_and_broadcast(&status, key);
 
-        if enabled && status.staged_available && status.active_generating_chats == 0 {
+        if enabled && status.staged_available && !self.is_busy_for_idle_restart() {
             self.schedule_delayed_idle_restart_check();
         }
         status
@@ -2052,15 +2060,16 @@ impl AppState {
         }
     }
 
-    /// Triggers graceful restart exit (code 42) when no chats are generating/queued and either
-    /// `restart_pending` is set or `auto_restart_when_idle` is enabled with a staged binary present.
+    /// Triggers graceful restart exit (code 42) when no chats are generating/queued,
+    /// microphone STT is idle, and either `restart_pending` is set or `auto_restart_when_idle`
+    /// is enabled with a staged binary present.
     pub fn maybe_trigger_pending_restart(&self) -> bool {
         let pending = self.restart_pending.load(Ordering::SeqCst);
         let auto_when_idle = self.auto_restart_when_idle.load(Ordering::SeqCst);
         if !pending && !auto_when_idle {
             return false;
         }
-        if self.active_generating_count() > 0 {
+        if self.is_busy_for_idle_restart() {
             return false;
         }
         if !pending {

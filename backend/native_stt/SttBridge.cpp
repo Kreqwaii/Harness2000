@@ -915,16 +915,23 @@ public:
         m_loadedDllPath = whisperDllPath;
         m_loadedModelPath = modelPath;
         m_lastError.clear();
+        m_modelReady.store(true);
 
         std::string recorderErr;
-        m_recorder.Initialize(recorderErr);
+        {
+            std::lock_guard<std::mutex> recLock(m_recorderMutex);
+            m_recorder.Initialize(recorderErr);
+        }
         return true;
     }
 
     void Shutdown()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_recorder.Shutdown();
+        {
+            std::lock_guard<std::mutex> recLock(m_recorderMutex);
+            m_recorder.Shutdown();
+        }
         ReleaseModelLocked();
         if (m_api.moduleHandle)
         {
@@ -935,35 +942,43 @@ public:
 
     void GetStatus(SttStatusInfo* outStatus, std::string& outError) const
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        // Keep status polling lock-free relative to Whisper model load/inference.
+        const bool ready = m_modelReady.load();
         if (outStatus)
         {
-            outStatus->available = (m_ctx != nullptr);
-            outStatus->modelLoaded = (m_ctx != nullptr);
+            outStatus->available = ready;
+            outStatus->modelLoaded = ready;
             outStatus->recording = m_recorder.IsRecording();
             outStatus->recordingMs = m_recorder.GetRecordingMs();
         }
-        outError = m_lastError;
+        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+            outError = m_lastError;
+        }
+        else
+        {
+            outError.clear();
+        }
     }
 
     bool StartRecording(std::string& outError)
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_ctx)
-        {
-            outError = m_lastError.empty()
-                ? "Speech recognition engine is not initialized"
-                : m_lastError;
-            return false;
-        }
-
+        // WASAPI capture does not depend on Whisper GPU context, so recording can start
+        // immediately on boot/restart while the model finishes preloading in parallel.
+        std::lock_guard<std::mutex> recLock(m_recorderMutex);
         if (!m_recorder.StartRecording(outError))
         {
-            m_lastError = outError;
             return false;
         }
+        return true;
+    }
 
-        m_lastError.clear();
+    bool StopAndTakeSamples(std::vector<float>& outSamples, std::string& outError)
+    {
+        std::lock_guard<std::mutex> recLock(m_recorderMutex);
+        outSamples = m_recorder.StopRecording();
+        outError.clear();
         return true;
     }
 
@@ -972,7 +987,11 @@ public:
         SttTranscribeOutput& outMetrics,
         std::string& outError)
     {
-        std::vector<float> samples = m_recorder.StopRecording();
+        std::vector<float> samples;
+        {
+            std::lock_guard<std::mutex> recLock(m_recorderMutex);
+            samples = m_recorder.StopRecording();
+        }
 
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_wavDumpDir.empty() && !samples.empty())
@@ -991,6 +1010,7 @@ public:
 
     bool CancelRecording(std::string& outError)
     {
+        std::lock_guard<std::mutex> recLock(m_recorderMutex);
         m_recorder.CancelRecording();
         outError.clear();
         return true;
@@ -1091,6 +1111,7 @@ private:
 
     void ReleaseModelLocked()
     {
+        m_modelReady.store(false);
         if (m_ctx && m_api.freeContext)
         {
             m_api.freeContext(m_ctx);
@@ -1185,6 +1206,8 @@ private:
     }
 
     mutable std::mutex m_mutex;
+    mutable std::mutex m_recorderMutex;
+    std::atomic<bool> m_modelReady{ false };
     WhisperDynamicApi m_api;
     whisper_context* m_ctx{ nullptr };
     std::wstring m_loadedDllPath;
@@ -1260,6 +1283,53 @@ extern "C"
         }
         CopyToCBuffer(err, errBuf, errCap);
         return ok;
+    }
+
+    bool SttStopAndTakeSamples(
+        float** outSamples,
+        size_t* outCount,
+        char* errBuf,
+        size_t errCap)
+    {
+        if (outSamples)
+        {
+            *outSamples = nullptr;
+        }
+        if (outCount)
+        {
+            *outCount = 0;
+        }
+
+        std::vector<float> samples;
+        std::string err;
+        bool ok = g_sttBridge.StopAndTakeSamples(samples, err);
+        if (!ok)
+        {
+            CopyToCBuffer(err, errBuf, errCap);
+            return false;
+        }
+
+        if (!samples.empty() && outSamples && outCount)
+        {
+            const size_t byteCount = samples.size() * sizeof(float);
+            float* buf = static_cast<float*>(std::malloc(byteCount));
+            if (!buf)
+            {
+                CopyToCBuffer("Failed to allocate buffer for captured audio samples", errBuf, errCap);
+                return false;
+            }
+            std::memcpy(buf, samples.data(), byteCount);
+            *outSamples = buf;
+            *outCount = samples.size();
+        }
+
+        CopyToCBuffer(err, errBuf, errCap);
+        return true;
+    }
+
+    void SttFreeSamples(float* samples)
+    {
+        std::free(samples);
     }
 
     bool SttCancelRecording(

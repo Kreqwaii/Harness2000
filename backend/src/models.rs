@@ -798,6 +798,8 @@ pub struct SystemUpdateStatus {
     pub staged_modified_at: Option<String>,
     pub running_modified_at: Option<String>,
     pub active_generating_chats: usize,
+    #[serde(default)]
+    pub stt_recording: bool,
     pub restart_pending: bool,
     pub auto_restart_when_idle: bool,
 }

@@ -31,6 +31,7 @@ import type {
   SseToolCallResultPayload,
   SseToolCallStartPayload,
   SseWakeupBlockPayload,
+  SttStatusResponse,
   SystemUpdateStatus,
   TerminalSummary,
   TurnBlock,
@@ -44,6 +45,12 @@ import {
   segmentsToPlainText,
   toWireSegments,
 } from '../utils/segments';
+
+export interface NativeSttSnapshot {
+  status: SttStatusResponse;
+  requestedAtMs: number;
+  syncedAtMs: number;
+}
 
 export interface HarnessState {
   providers: Provider[];
@@ -71,6 +78,7 @@ export interface HarnessState {
   agentActivityByChat: Record<string, { lastActivityAtMs: number; queued: boolean }>;
   systemUpdateStatus: SystemUpdateStatus | null;
   backendRestarting: boolean;
+  nativeSttSnapshot: NativeSttSnapshot | null;
   composerDraftByChat: Record<string, ComposerSegment[]>;
   composerImagesByChat: Record<string, ComposerImage[]>;
   terminals: TerminalSummary[];
@@ -620,6 +628,7 @@ let state: HarnessState = {
   agentActivityByChat: {},
   systemUpdateStatus: null,
   backendRestarting: false,
+  nativeSttSnapshot: null,
   composerDraftByChat: initialComposerDrafts,
   composerImagesByChat: {},
   terminals: [],
@@ -3695,7 +3704,28 @@ function scheduleBackendRestartFallback(): void {
   }, 12_000);
 }
 
+function refreshNativeSttStatus(): void {
+  if (typeof api.getSttStatus !== 'function') return;
+  const requestedAtMs = Date.now();
+  void api
+    .getSttStatus()
+    .then((status) => {
+      const syncedAtMs = Date.now();
+      setState((prev) => {
+        if (prev.nativeSttSnapshot && prev.nativeSttSnapshot.requestedAtMs > requestedAtMs) {
+          return prev;
+        }
+        return {
+          ...prev,
+          nativeSttSnapshot: { status, requestedAtMs, syncedAtMs },
+        };
+      });
+    })
+    .catch(() => {});
+}
+
 function refreshSystemStatusAndActivity(): void {
+  refreshNativeSttStatus();
   if (typeof api.getSystemUpdateStatus === 'function') {
     void api
       .getSystemUpdateStatus()
@@ -6395,6 +6425,33 @@ export const harnessActions = {
     });
   },
 
+  refreshNativeSttStatus(): void {
+    refreshNativeSttStatus();
+  },
+
+  setNativeSttSnapshot(patch: Partial<SttStatusResponse>): void {
+    const now = Date.now();
+    setState((prev) => {
+      const base: SttStatusResponse = prev.nativeSttSnapshot?.status ?? {
+        available: true,
+        model_loaded: false,
+        recording: false,
+        recording_ms: 0,
+        owner_key: null,
+        transcribing: false,
+        error: null,
+      };
+      return {
+        ...prev,
+        nativeSttSnapshot: {
+          status: { ...base, ...patch },
+          requestedAtMs: now,
+          syncedAtMs: now,
+        },
+      };
+    });
+  },
+
   async requestBackendRestart(mode: 'when_idle' | 'now' | 'cancel'): Promise<void> {
     if (mode === 'now') {
       setState((prev) => ({ ...prev, backendRestarting: true }));
@@ -6407,7 +6464,8 @@ export const harnessActions = {
         (mode === 'when_idle' &&
           !status.restart_pending &&
           status.staged_available &&
-          status.active_generating_chats === 0);
+          status.active_generating_chats === 0 &&
+          !status.stt_recording);
       if (restartingNow) {
         scheduleBackendRestartFallback();
       } else {
@@ -6677,6 +6735,7 @@ if (hmr) {
       agentActivityByChat: hotData.state.agentActivityByChat ?? {},
       systemUpdateStatus: hotData.state.systemUpdateStatus ?? null,
       backendRestarting: false,
+      nativeSttSnapshot: hotData.state.nativeSttSnapshot ?? null,
     };
     nextRunId = hotData.nextRunId ?? 1;
     hasInitialized = Boolean(hotData.hasInitialized);

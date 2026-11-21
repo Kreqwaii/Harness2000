@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -21,6 +21,11 @@ pub const MIN_SPEECH_RMS_THRESHOLD: f32 = 0.0045;
 const TEXT_BUFFER_CAP: usize = 64 * 1024;
 const ERROR_BUFFER_CAP: usize = 2048;
 const WHISPER_DLL_FILENAME: &str = "whisper.dll";
+const RESUME_STATE_FILENAME: &str = "stt_resume_state.json";
+const RESUME_AUDIO_FILENAME: &str = "stt_resume_audio.f32";
+const LAST_RECORDING_WAV_FILENAME: &str = "LastRecording.wav";
+const RESUME_STATE_MAX_AGE_MS: u64 = 60_000;
+const MAX_RESUME_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 900;
 
 const WAV_FORMAT_PCM: u16 = 1;
 const WAV_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -59,6 +64,7 @@ extern "C" {
 
     fn SttStartRecording(err_buf: *mut u8, err_cap: usize) -> bool;
 
+    #[allow(dead_code)]
     fn SttStopAndTranscribe(
         out_text: *mut u8,
         out_text_cap: usize,
@@ -66,6 +72,15 @@ extern "C" {
         err_buf: *mut u8,
         err_cap: usize,
     ) -> bool;
+
+    fn SttStopAndTakeSamples(
+        out_samples: *mut *mut f32,
+        out_count: *mut usize,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> bool;
+
+    fn SttFreeSamples(samples: *mut f32);
 
     fn SttCancelRecording(err_buf: *mut u8, err_cap: usize) -> bool;
 
@@ -90,6 +105,10 @@ pub struct SttStatusResponse {
     pub model_loaded: bool,
     pub recording: bool,
     pub recording_ms: u64,
+    #[serde(default)]
+    pub owner_key: Option<String>,
+    #[serde(default)]
+    pub transcribing: bool,
     pub error: Option<String>,
 }
 
@@ -98,6 +117,19 @@ pub struct SttTranscriptionResult {
     pub text: String,
     pub duration_ms: u64,
     pub rms: f32,
+}
+
+#[derive(Debug, Default)]
+struct SttRecordingSession {
+    owner_key: Option<String>,
+    carried_samples: Vec<f32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SttResumeMetadata {
+    owner_key: Option<String>,
+    sample_count: usize,
+    saved_at_unix_ms: u64,
 }
 
 #[derive(Debug)]
@@ -112,7 +144,20 @@ pub struct SttService {
     paths: Arc<Mutex<SttPaths>>,
     init_mutex: Arc<Mutex<()>>,
     model_loaded: Arc<AtomicBool>,
+    active_recording: Arc<AtomicBool>,
+    transcribing: Arc<AtomicBool>,
+    session: Arc<Mutex<SttRecordingSession>>,
     last_error: Arc<Mutex<Option<String>>>,
+}
+
+struct AtomicFlagResetGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 impl SttService {
@@ -129,8 +174,21 @@ impl SttService {
             })),
             init_mutex: Arc::new(Mutex::new(())),
             model_loaded: Arc::new(AtomicBool::new(false)),
+            active_recording: Arc::new(AtomicBool::new(false)),
+            transcribing: Arc::new(AtomicBool::new(false)),
+            session: Arc::new(Mutex::new(SttRecordingSession::default())),
             last_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Lock-free check used by idle restart gating so backend never auto-restarts mid-speech.
+    pub fn is_recording_or_transcribing(&self) -> bool {
+        self.active_recording.load(Ordering::Acquire) || self.transcribing.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_recording_active(&self, active: bool) {
+        self.active_recording.store(active, Ordering::Release);
     }
 
     pub fn spawn_preload(&self) {
@@ -162,15 +220,28 @@ impl SttService {
             SttGetStatus(&mut raw_status, err_buf.as_mut_ptr(), err_buf.len());
         }
         let native_err = c_buf_to_string(&err_buf);
+        self.active_recording
+            .store(raw_status.recording, Ordering::Release);
 
         let model_loaded = self.model_loaded.load(Ordering::Acquire);
-        let files_exist = {
+        let transcribing = self.transcribing.load(Ordering::Acquire);
+        let files_exist = self.validate_whisper_files().is_ok();
+
+        let (owner_key, carried_ms) = {
             let guard = self
-                .paths
+                .session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let dll_path = guard.whisper_bin_dir.join(WHISPER_DLL_FILENAME);
-            dll_path.is_file() && guard.whisper_model_path.is_file()
+            let prior_ms =
+                ((guard.carried_samples.len() as u64) * 1000) / (TARGET_SAMPLE_RATE as u64);
+            (
+                if raw_status.recording || transcribing {
+                    guard.owner_key.clone()
+                } else {
+                    None
+                },
+                if raw_status.recording { prior_ms } else { 0 },
+            )
         };
 
         let stored_err = self
@@ -183,19 +254,7 @@ impl SttService {
             if !native_err.is_empty() {
                 Some(native_err)
             } else if !model_loaded && !files_exist {
-                let guard = self
-                    .paths
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let dll_path = guard.whisper_bin_dir.join(WHISPER_DLL_FILENAME);
-                if !dll_path.is_file() {
-                    Some(format!("Whisper DLL not found at {}", dll_path.display()))
-                } else {
-                    Some(format!(
-                        "Whisper model not found at {}",
-                        guard.whisper_model_path.display()
-                    ))
-                }
+                self.validate_whisper_files().err()
             } else {
                 None
             }
@@ -205,16 +264,43 @@ impl SttService {
             available: model_loaded || (files_exist && error.is_none()),
             model_loaded,
             recording: raw_status.recording,
-            recording_ms: raw_status.recording_ms,
+            recording_ms: carried_ms.saturating_add(raw_status.recording_ms),
+            owner_key,
+            transcribing,
             error,
         }
     }
 
-    pub async fn start_recording(&self) -> Result<(), AppError> {
+    pub async fn start_recording(&self, owner_key: Option<String>) -> Result<(), AppError> {
         let svc = self.clone();
+        let normalized_owner = normalize_owner_key(owner_key);
         tokio::task::spawn_blocking(move || {
-            svc.ensure_initialized_blocking()
-                .map_err(AppError::Internal)?;
+            if !svc.model_loaded.load(Ordering::Acquire) {
+                svc.validate_whisper_files().map_err(|msg| {
+                    svc.set_last_error(Some(msg.clone()));
+                    AppError::Internal(msg)
+                })?;
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    svc.spawn_preload();
+                }
+            }
+
+            let mut raw_status = SttStatusInfo::default();
+            let mut status_err = vec![0u8; ERROR_BUFFER_CAP];
+            unsafe {
+                SttGetStatus(&mut raw_status, status_err.as_mut_ptr(), status_err.len());
+            }
+            if raw_status.recording {
+                svc.active_recording.store(true, Ordering::Release);
+                if normalized_owner.is_some() {
+                    let mut guard = svc
+                        .session
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.owner_key = normalized_owner;
+                }
+                return Ok(());
+            }
 
             let mut err_buf = vec![0u8; ERROR_BUFFER_CAP];
             let ok = unsafe { SttStartRecording(err_buf.as_mut_ptr(), err_buf.len()) };
@@ -226,6 +312,16 @@ impl SttService {
                 svc.set_last_error(Some(msg.clone()));
                 return Err(AppError::Internal(msg));
             }
+
+            {
+                let mut guard = svc
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.owner_key = normalized_owner;
+                guard.carried_samples.clear();
+            }
+            svc.active_recording.store(true, Ordering::Release);
             svc.set_last_error(None);
             Ok(())
         })
@@ -236,6 +332,46 @@ impl SttService {
     pub async fn stop_and_transcribe(&self) -> Result<SttTranscriptionResult, AppError> {
         let svc = self.clone();
         tokio::task::spawn_blocking(move || {
+            svc.transcribing.store(true, Ordering::Release);
+            let _transcribing_guard = AtomicFlagResetGuard {
+                flag: Arc::clone(&svc.transcribing),
+            };
+
+            let live_samples = stop_and_take_native_samples().map_err(|msg| {
+                svc.set_last_error(Some(msg.clone()));
+                AppError::Internal(msg)
+            })?;
+            svc.active_recording.store(false, Ordering::Release);
+
+            let carried_samples = {
+                let mut guard = svc
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.owner_key = None;
+                std::mem::take(&mut guard.carried_samples)
+            };
+
+            let mut combined = carried_samples;
+            combined.extend_from_slice(&live_samples);
+            if combined.len() > MAX_RESUME_SAMPLES {
+                combined.truncate(MAX_RESUME_SAMPLES);
+            }
+
+            if !combined.is_empty() {
+                let dump_dir = {
+                    let guard = svc
+                        .paths
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.wav_dump_dir.clone()
+                };
+                if std::fs::create_dir_all(&dump_dir).is_ok() {
+                    let wav_bytes = encode_wav_16k_mono_pcm16(&combined);
+                    let _ = std::fs::write(dump_dir.join(LAST_RECORDING_WAV_FILENAME), wav_bytes);
+                }
+            }
+
             svc.ensure_initialized_blocking()
                 .map_err(AppError::Internal)?;
 
@@ -244,8 +380,16 @@ impl SttService {
             let mut metrics = SttTranscribeOutput::default();
             let start = Instant::now();
 
+            let sample_ptr = if combined.is_empty() {
+                std::ptr::null()
+            } else {
+                combined.as_ptr()
+            };
+
             let ok = unsafe {
-                SttStopAndTranscribe(
+                SttTranscribeSamples(
+                    sample_ptr,
+                    combined.len(),
                     text_buf.as_mut_ptr(),
                     text_buf.len(),
                     &mut metrics,
@@ -283,9 +427,20 @@ impl SttService {
     }
 
     pub async fn cancel_recording(&self) -> Result<(), AppError> {
+        let svc = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut err_buf = vec![0u8; ERROR_BUFFER_CAP];
             let ok = unsafe { SttCancelRecording(err_buf.as_mut_ptr(), err_buf.len()) };
+            svc.active_recording.store(false, Ordering::Release);
+            {
+                let mut guard = svc
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.owner_key = None;
+                guard.carried_samples.clear();
+            }
+            svc.cleanup_resume_files();
             if !ok {
                 let msg = non_empty_or(c_buf_to_string(&err_buf), "Failed to cancel recording");
                 return Err(AppError::Internal(msg));
@@ -294,6 +449,120 @@ impl SttService {
         })
         .await
         .map_err(|err| AppError::Internal(format!("STT cancel task failed: {err}")))?
+    }
+
+    /// Saves an active native microphone recording to disk right before a graceful backend restart
+    /// so the newly spawned process can seamlessly resume capturing and merge both segments.
+    pub fn suspend_recording_to_disk(&self) -> Result<bool, AppError> {
+        let mut raw_status = SttStatusInfo::default();
+        let mut status_err = vec![0u8; ERROR_BUFFER_CAP];
+        unsafe {
+            SttGetStatus(&mut raw_status, status_err.as_mut_ptr(), status_err.len());
+        }
+        if !raw_status.recording {
+            return Ok(false);
+        }
+
+        let live_samples = stop_and_take_native_samples().map_err(AppError::Internal)?;
+        self.active_recording.store(false, Ordering::Release);
+
+        let (owner_key, mut merged_samples) = {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.owner_key.clone(),
+                std::mem::take(&mut guard.carried_samples),
+            )
+        };
+        merged_samples.extend_from_slice(&live_samples);
+        if merged_samples.len() > MAX_RESUME_SAMPLES {
+            merged_samples.truncate(MAX_RESUME_SAMPLES);
+        }
+
+        let dump_dir = self.wav_dump_dir();
+        write_resume_snapshot(&dump_dir, owner_key.as_deref(), &merged_samples)
+            .map_err(AppError::Internal)?;
+
+        tracing::info!(
+            samples = merged_samples.len(),
+            duration_ms = ((merged_samples.len() as u64) * 1000) / (TARGET_SAMPLE_RATE as u64),
+            owner_key = ?owner_key,
+            "[STT] Suspended active microphone recording to disk for graceful restart"
+        );
+        Ok(true)
+    }
+
+    /// Restores a recently suspended recording after a graceful backend restart and immediately
+    /// resumes WASAPI capture (without waiting for Whisper GPU preload).
+    pub fn restore_interrupted_recording(&self) -> bool {
+        let dump_dir = self.wav_dump_dir();
+        let Some((owner_key, carried_samples)) = take_fresh_resume_snapshot(&dump_dir) else {
+            return false;
+        };
+
+        let mut err_buf = vec![0u8; ERROR_BUFFER_CAP];
+        let ok = unsafe { SttStartRecording(err_buf.as_mut_ptr(), err_buf.len()) };
+        if !ok {
+            let msg = non_empty_or(
+                c_buf_to_string(&err_buf),
+                "Failed to resume microphone recording after restart",
+            );
+            tracing::warn!(error = %msg, "[STT] Could not resume microphone after restart");
+            self.set_last_error(Some(msg));
+            return false;
+        }
+
+        let carried_ms = ((carried_samples.len() as u64) * 1000) / (TARGET_SAMPLE_RATE as u64);
+        {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.owner_key = owner_key.clone();
+            guard.carried_samples = carried_samples;
+        }
+        self.active_recording.store(true, Ordering::Release);
+        self.set_last_error(None);
+        tracing::info!(
+            carried_ms,
+            owner_key = ?owner_key,
+            "[STT] Resumed microphone recording seamlessly after backend restart"
+        );
+        true
+    }
+
+    fn wav_dump_dir(&self) -> PathBuf {
+        self.paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .wav_dump_dir
+            .clone()
+    }
+
+    fn cleanup_resume_files(&self) {
+        let dir = self.wav_dump_dir();
+        let _ = std::fs::remove_file(dir.join(RESUME_STATE_FILENAME));
+        let _ = std::fs::remove_file(dir.join(RESUME_AUDIO_FILENAME));
+    }
+
+    fn validate_whisper_files(&self) -> Result<(), String> {
+        let guard = self
+            .paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dll_path = guard.whisper_bin_dir.join(WHISPER_DLL_FILENAME);
+        if !dll_path.is_file() {
+            return Err(format!("Whisper DLL not found at {}", dll_path.display()));
+        }
+        if !guard.whisper_model_path.is_file() {
+            return Err(format!(
+                "Whisper model not found at {}",
+                guard.whisper_model_path.display()
+            ));
+        }
+        Ok(())
     }
 
     pub async fn transcribe_samples(
@@ -662,6 +931,128 @@ pub fn encode_wav_16k_mono_pcm16(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+fn normalize_owner_key(owner_key: Option<String>) -> Option<String> {
+    owner_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn stop_and_take_native_samples() -> Result<Vec<f32>, String> {
+    let mut ptr: *mut f32 = std::ptr::null_mut();
+    let mut count: usize = 0;
+    let mut err_buf = vec![0u8; ERROR_BUFFER_CAP];
+
+    let ok = unsafe {
+        SttStopAndTakeSamples(&mut ptr, &mut count, err_buf.as_mut_ptr(), err_buf.len())
+    };
+    if !ok {
+        if !ptr.is_null() {
+            unsafe {
+                SttFreeSamples(ptr);
+            }
+        }
+        return Err(non_empty_or(
+            c_buf_to_string(&err_buf),
+            "Failed to stop recording and capture samples",
+        ));
+    }
+
+    if ptr.is_null() || count == 0 {
+        if !ptr.is_null() {
+            unsafe {
+                SttFreeSamples(ptr);
+            }
+        }
+        return Ok(Vec::new());
+    }
+
+    let samples = unsafe { std::slice::from_raw_parts(ptr, count).to_vec() };
+    unsafe {
+        SttFreeSamples(ptr);
+    }
+    Ok(samples)
+}
+
+fn write_resume_snapshot(
+    dir: &Path,
+    owner_key: Option<&str>,
+    samples: &[f32],
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create STT resume dir {}: {e}", dir.display()))?;
+
+    let audio_path = dir.join(RESUME_AUDIO_FILENAME);
+    let audio_tmp = dir.join(format!("{RESUME_AUDIO_FILENAME}.tmp"));
+    let mut raw_bytes = Vec::with_capacity(samples.len() * 4);
+    for &sample in samples {
+        raw_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(&audio_tmp, &raw_bytes)
+        .map_err(|e| format!("Failed to write STT resume audio: {e}"))?;
+    let _ = std::fs::remove_file(&audio_path);
+    std::fs::rename(&audio_tmp, &audio_path)
+        .map_err(|e| format!("Failed to finalize STT resume audio: {e}"))?;
+
+    let meta = SttResumeMetadata {
+        owner_key: owner_key.map(ToOwned::to_owned),
+        sample_count: samples.len(),
+        saved_at_unix_ms: current_unix_ms(),
+    };
+    let meta_json = serde_json::to_vec(&meta)
+        .map_err(|e| format!("Failed to serialize STT resume metadata: {e}"))?;
+    let meta_path = dir.join(RESUME_STATE_FILENAME);
+    let meta_tmp = dir.join(format!("{RESUME_STATE_FILENAME}.tmp"));
+    std::fs::write(&meta_tmp, &meta_json)
+        .map_err(|e| format!("Failed to write STT resume metadata: {e}"))?;
+    let _ = std::fs::remove_file(&meta_path);
+    std::fs::rename(&meta_tmp, &meta_path)
+        .map_err(|e| format!("Failed to finalize STT resume metadata: {e}"))?;
+
+    Ok(())
+}
+
+fn take_fresh_resume_snapshot(dir: &Path) -> Option<(Option<String>, Vec<f32>)> {
+    let meta_path = dir.join(RESUME_STATE_FILENAME);
+    let audio_path = dir.join(RESUME_AUDIO_FILENAME);
+    if !meta_path.is_file() {
+        return None;
+    }
+
+    let meta_bytes = std::fs::read(&meta_path).ok();
+    let audio_bytes = std::fs::read(&audio_path).ok();
+    // Always remove files once read so crashes can never loop on stale state.
+    let _ = std::fs::remove_file(&meta_path);
+    let _ = std::fs::remove_file(&audio_path);
+
+    let meta: SttResumeMetadata = serde_json::from_slice(&meta_bytes?).ok()?;
+    let now_ms = current_unix_ms();
+    if now_ms.saturating_sub(meta.saved_at_unix_ms) > RESUME_STATE_MAX_AGE_MS {
+        tracing::info!(
+            age_ms = now_ms.saturating_sub(meta.saved_at_unix_ms),
+            "[STT] Ignoring stale STT resume snapshot"
+        );
+        return None;
+    }
+
+    let raw = audio_bytes.unwrap_or_default();
+    if !raw.len().is_multiple_of(4) {
+        return None;
+    }
+    let count = (raw.len() / 4).min(MAX_RESUME_SAMPLES);
+    let mut samples = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(4).take(count) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+
+    Some((normalize_owner_key(meta.owner_key), samples))
+}
+
 fn path_to_wide_null(path: &Path) -> Vec<u16> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
@@ -789,7 +1180,46 @@ mod tests {
         assert!(!status.recording);
         assert!(status.error.is_some());
 
-        let err = svc.start_recording().await.expect_err("should fail when dll missing");
+        let err = svc
+            .start_recording(None)
+            .await
+            .expect_err("should fail when dll missing");
         assert!(err.to_string().contains("Whisper DLL not found"));
+    }
+
+    #[test]
+    fn resume_snapshot_roundtrips_and_clears_files_and_rejects_stale() {
+        let dir = std::env::temp_dir().join(format!("h2k_stt_resume_{}", uuid::Uuid::new_v4()));
+        let samples = vec![0.125f32, -0.25f32, 0.5f32, 0.0f32];
+        write_resume_snapshot(&dir, Some("chat-42"), &samples).expect("write resume snapshot");
+
+        assert!(dir.join(RESUME_STATE_FILENAME).is_file());
+        assert!(dir.join(RESUME_AUDIO_FILENAME).is_file());
+
+        let (owner, restored) =
+            take_fresh_resume_snapshot(&dir).expect("fresh snapshot should restore");
+        assert_eq!(owner.as_deref(), Some("chat-42"));
+        assert_eq!(restored, samples);
+        assert!(!dir.join(RESUME_STATE_FILENAME).exists());
+        assert!(!dir.join(RESUME_AUDIO_FILENAME).exists());
+
+        // Stale snapshot older than TTL must be rejected and cleaned up.
+        let stale_meta = SttResumeMetadata {
+            owner_key: Some("chat-old".to_string()),
+            sample_count: 2,
+            saved_at_unix_ms: current_unix_ms().saturating_sub(RESUME_STATE_MAX_AGE_MS + 5_000),
+        };
+        std::fs::write(
+            dir.join(RESUME_STATE_FILENAME),
+            serde_json::to_vec(&stale_meta).expect("serialize stale"),
+        )
+        .expect("write stale meta");
+        std::fs::write(dir.join(RESUME_AUDIO_FILENAME), vec![0u8; 8]).expect("write stale audio");
+
+        assert!(take_fresh_resume_snapshot(&dir).is_none());
+        assert!(!dir.join(RESUME_STATE_FILENAME).exists());
+        assert!(!dir.join(RESUME_AUDIO_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

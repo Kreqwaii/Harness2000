@@ -48,6 +48,14 @@ bool SttStopAndTranscribe(
     char* errBuf,
     size_t errCap);
 
+bool SttStopAndTakeSamples(
+    float** outSamples,
+    size_t* outCount,
+    char* errBuf,
+    size_t errCap);
+
+void SttFreeSamples(float* samples);
+
 bool SttCancelRecording(
     char* errBuf,
     size_t errCap);
