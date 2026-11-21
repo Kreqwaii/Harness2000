@@ -11,10 +11,12 @@ import type {
   ComposerSegment,
   CreateChatRequest,
   CreateSideChatRequest,
+  FileChange,
   LiveStreamState,
   LiveTurnBlock,
   LiveTurnSnapshot,
   Message,
+  OpenFileRequest,
   Project,
   Provider,
   QueuedSteerMessage,
@@ -46,6 +48,7 @@ import {
   segmentsToPlainText,
   toWireSegments,
 } from '../utils/segments';
+import { makeFileTabId, normalizeFilePathKey } from '../utils/filePaths';
 
 export interface NativeSttSnapshot {
   status: SttStatusResponse;
@@ -69,6 +72,7 @@ export interface HarnessState {
   rightPanelTabsByRoot: Record<string, RightPanelTab[]>;
   activeRightTabIdByRoot: Record<string, string | null>;
   activeSubagentIdByRoot: Record<string, string | null>;
+  fileRevisionByPath: Record<string, number>;
   sideChatFocusSeq: number;
   loadingSubagentMessages: boolean;
   messagesByChat: Record<string, Message[]>;
@@ -124,7 +128,7 @@ const COMPOSER_DRAFT_STORAGE_PREFIX = 'harness2000.composerDraft:';
 const COMPOSER_DRAFT_DEBOUNCE_MS = 120;
 
 function isChatRightTabId(tabId: string | null | undefined): tabId is string {
-  return Boolean(tabId && tabId !== 'graph' && tabId !== 'tasks');
+  return Boolean(tabId && tabId !== 'graph' && tabId !== 'tasks' && !tabId.startsWith('file:'));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -239,6 +243,22 @@ function readPersistedRightPanelTabsByRoot(): Record<string, RightPanelTab[]> {
         ) {
           seen.add(item.id);
           tabs.push({ id: item.id, kind: item.kind, chatId: item.chatId });
+        } else if (
+          item.kind === 'file' &&
+          typeof item.path === 'string' &&
+          item.path.length > 0
+        ) {
+          const fileTabId = makeFileTabId(item.path);
+          if (!seen.has(fileTabId)) {
+            seen.add(fileTabId);
+            tabs.push({
+              id: fileTabId,
+              kind: 'file',
+              path: item.path,
+              ...(typeof item.lineStart === 'number' ? { lineStart: item.lineStart } : {}),
+              ...(typeof item.lineEnd === 'number' ? { lineEnd: item.lineEnd } : {}),
+            });
+          }
         }
       }
       if (tabs.length > 0) {
@@ -638,6 +658,7 @@ let state: HarnessState = {
   rightPanelTabsByRoot: initialRightPanelTabsByRoot,
   activeRightTabIdByRoot: initialActiveRightTabIdByRoot,
   activeSubagentIdByRoot: initialActiveSubagentIdByRoot,
+  fileRevisionByPath: {},
   sideChatFocusSeq: 0,
   loadingSubagentMessages: false,
   messagesByChat: {},
@@ -1448,6 +1469,7 @@ function createInitialLiveStream(now: number): LiveStreamState {
     targetContent: '',
     displayedContent: '',
     blocks: [],
+    fileChanges: [],
     isFinishing: false,
   };
 }
@@ -1499,6 +1521,7 @@ function createLiveStreamFromSnapshot(
     targetContent: snapshot.content,
     displayedContent: snapshot.content,
     blocks: convertSnapshotBlocks(snapshot.blocks),
+    fileChanges: snapshot.file_changes ?? [],
     isFinishing: false,
   };
 }
@@ -1806,11 +1829,61 @@ function clearAgentActivity(
   return next;
 }
 
+function bumpFileRevisions(
+  prev: Record<string, number>,
+  paths: string[],
+): Record<string, number> {
+  if (paths.length === 0) return prev;
+  let next: Record<string, number> | null = null;
+  const seenKeys = new Set<string>();
+  for (const rawPath of paths) {
+    const key = normalizeFilePathKey(rawPath);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    if (!next) next = { ...prev };
+    next[key] = (next[key] ?? 0) + 1;
+  }
+  return next ?? prev;
+}
+
+function applyTurnFileChangesToMessages(
+  messages: Message[] | undefined,
+  turnSeq: number,
+  fileChanges: FileChange[],
+): Message[] | undefined {
+  if (!messages || messages.length === 0) return messages;
+  const userIdx = messages.findIndex((m) => m.role === 'user' && m.seq === turnSeq);
+  if (userIdx === -1) return messages;
+  let targetIdx = -1;
+  for (let i = userIdx + 1; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg.role === 'user') break;
+    if (msg.role === 'assistant') {
+      targetIdx = i;
+    }
+  }
+  if (targetIdx === -1) return messages;
+  const next = messages.slice();
+  next[targetIdx] = {
+    ...messages[targetIdx],
+    file_changes: fileChanges,
+  };
+  return next;
+}
+
 function applyCompletedStream(
   prev: HarnessState,
   chatId: string,
   message: Message | null,
 ): HarnessState {
+  const prevLive = prev.liveStreamsByChat[chatId];
+  const finalizedMessage =
+    message &&
+    message.file_changes === undefined &&
+    prevLive &&
+    prevLive.fileChanges.length > 0
+      ? { ...message, file_changes: prevLive.fileChanges }
+      : message;
   const hasQueuedNextTurn =
     hasStreamControllers(chatId) && (prev.queuedSteersByChat[chatId]?.length ?? 0) > 0;
   const nextLive = { ...prev.liveStreamsByChat };
@@ -1825,10 +1898,10 @@ function applyCompletedStream(
     prev.activeChatId === chatId ||
     isSubagentViewed(prev, chatId);
   const nextMessagesByChat =
-    message && canAppendMessage
+    finalizedMessage && canAppendMessage
       ? {
           ...prev.messagesByChat,
-          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], message),
+          [chatId]: appendUniqueMessage(prev.messagesByChat[chatId], finalizedMessage),
         }
       : prev.messagesByChat;
 
@@ -4493,6 +4566,63 @@ function startGlobalEventSubscription(): void {
             },
           }));
         },
+        onTurnFileChangesUpdated: (payload) => {
+          if (!payload.chat_id || deletedChatIds.has(payload.chat_id)) return;
+          setState((prev) => {
+            const pathsToBump = [
+              ...payload.touched_paths,
+              ...payload.file_changes.map((f) => f.path),
+            ];
+            const nextRevisions = bumpFileRevisions(prev.fileRevisionByPath, pathsToBump);
+            const existingLive = prev.liveStreamsByChat[payload.chat_id];
+            const nextLiveByChat = existingLive
+              ? {
+                  ...prev.liveStreamsByChat,
+                  [payload.chat_id]: {
+                    ...existingLive,
+                    fileChanges: payload.file_changes,
+                  },
+                }
+              : prev.liveStreamsByChat;
+            const existingMessages = prev.messagesByChat[payload.chat_id];
+            const updatedMessages = applyTurnFileChangesToMessages(
+              existingMessages,
+              payload.turn_seq,
+              payload.file_changes,
+            );
+            const nextMessagesByChat =
+              updatedMessages && updatedMessages !== existingMessages
+                ? {
+                    ...prev.messagesByChat,
+                    [payload.chat_id]: updatedMessages,
+                  }
+                : prev.messagesByChat;
+            if (
+              nextRevisions === prev.fileRevisionByPath &&
+              nextLiveByChat === prev.liveStreamsByChat &&
+              nextMessagesByChat === prev.messagesByChat
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              fileRevisionByPath: nextRevisions,
+              liveStreamsByChat: nextLiveByChat,
+              messagesByChat: nextMessagesByChat,
+            };
+          });
+        },
+        onFilesChanged: (payload) => {
+          if (!payload.paths || payload.paths.length === 0) return;
+          setState((prev) => {
+            const nextRevisions = bumpFileRevisions(prev.fileRevisionByPath, payload.paths);
+            if (nextRevisions === prev.fileRevisionByPath) return prev;
+            return {
+              ...prev,
+              fileRevisionByPath: nextRevisions,
+            };
+          });
+        },
         onActiveTurnsSync: (payload) => {
           handleActiveTurnsSync(payload);
         },
@@ -4801,7 +4931,7 @@ export const harnessActions = {
         if (existingTabs && existingTabs.length > 0) {
           let tabsChanged = false;
           const reconciledTabs = existingTabs.map((tab) => {
-            if (tab.kind === 'graph' || tab.kind === 'tasks') return tab;
+            if (tab.kind === 'graph' || tab.kind === 'tasks' || tab.kind === 'file') return tab;
             const resolvedKind: 'side_chat' | 'subagent' = sideIds.has(tab.chatId)
               ? 'side_chat'
               : subIds.has(tab.chatId)
@@ -4937,6 +5067,62 @@ export const harnessActions = {
     if (activeId) {
       void harnessActions.loadChatTasks(activeId);
     }
+  },
+
+  openFileTab(req: OpenFileRequest): void {
+    const trimmedPath = req.path.trim();
+    if (!trimmedPath) return;
+    const tabId = makeFileTabId(trimmedPath);
+    const pathKey = normalizeFilePathKey(trimmedPath);
+    setState((prev) => {
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+      const existingTabs = prev.rightPanelTabsByRoot[rootKey] ?? [];
+      const existingIdx = existingTabs.findIndex((t) => t.id === tabId);
+      let nextTabs: RightPanelTab[];
+      if (existingIdx !== -1) {
+        const existing = existingTabs[existingIdx];
+        const nextFocusSeq =
+          existing.kind === 'file' ? (existing.focusSeq ?? 0) + 1 : 1;
+        nextTabs = existingTabs.slice();
+        nextTabs[existingIdx] = {
+          id: tabId,
+          kind: 'file',
+          path: trimmedPath,
+          lineStart: req.lineStart ?? null,
+          lineEnd: req.lineEnd ?? null,
+          focusSeq: nextFocusSeq,
+        };
+      } else {
+        nextTabs = [
+          ...existingTabs,
+          {
+            id: tabId,
+            kind: 'file',
+            path: trimmedPath,
+            lineStart: req.lineStart ?? null,
+            lineEnd: req.lineEnd ?? null,
+            focusSeq: 1,
+          },
+        ];
+      }
+      const nextRevisions = pathKey
+        ? {
+            ...prev.fileRevisionByPath,
+            [pathKey]: (prev.fileRevisionByPath[pathKey] ?? 0) + 1,
+          }
+        : prev.fileRevisionByPath;
+      return {
+        ...prev,
+        rightPanelOpen: true,
+        rightPanelView: 'subagents',
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: tabId },
+        activeSubagentIdByRoot: prev.activeChatId
+          ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+          : prev.activeSubagentIdByRoot,
+        fileRevisionByPath: nextRevisions,
+      };
+    });
   },
 
   async loadChatTasks(chatId: string): Promise<void> {
@@ -5200,6 +5386,21 @@ export const harnessActions = {
     }
     if (tab.kind === 'tasks') {
       harnessActions.openTasksTab();
+      return;
+    }
+    if (tab.kind === 'file') {
+      setState((prev) => {
+        const currentRootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+        return {
+          ...prev,
+          rightPanelOpen: true,
+          rightPanelView: 'subagents',
+          activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [currentRootKey]: tab.id },
+          activeSubagentIdByRoot: prev.activeChatId
+            ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+            : prev.activeSubagentIdByRoot,
+        };
+      });
       return;
     }
     void harnessActions.openRightPanelChatTab(tab.chatId, tab.kind);

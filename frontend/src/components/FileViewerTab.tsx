@@ -1,0 +1,372 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, Check, Copy, FileArchive, FileX2, Folder, Loader2 } from 'lucide-react';
+import type { FileReadResponse, LightboxImage, OpenFileRequest } from '../types';
+import { api } from '../api/client';
+import { formatByteSize, splitFilePath } from '../utils/filePaths';
+import { highlightCodeLines } from '../utils/syntaxHighlight';
+import { FileTypeIcon } from './FileTypeIcon';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+export interface FileViewerTabProps {
+  path: string;
+  chatId: string | null;
+  projectPath?: string | null;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  focusSeq?: number;
+  revision: number;
+  onOpenFile: (req: OpenFileRequest) => void;
+  onPreviewImages?: (images: LightboxImage[], index: number) => void;
+}
+
+const SPINNER_DELAY_MS = 300;
+const COPY_RESET_MS = 1500;
+
+export const FileViewerTab = memo(function FileViewerTab({
+  path,
+  chatId,
+  projectPath,
+  lineStart,
+  lineEnd,
+  focusSeq,
+  revision,
+  onOpenFile,
+  onPreviewImages,
+}: FileViewerTabProps) {
+  const [data, setData] = useState<FileReadResponse | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [showSpinner, setShowSpinner] = useState(false);
+  const [mdMode, setMdMode] = useState<'preview' | 'raw'>(lineStart != null ? 'raw' : 'preview');
+  const [copied, setCopied] = useState(false);
+  const [retryCounter, setRetryCounter] = useState(0);
+
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const requestIdRef = useRef(0);
+  const loadedKeyRef = useRef<string | null>(null);
+  const hasDataRef = useRef(false);
+  const pendingScrollRestoreRef = useRef<{ top: number; left: number } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const prevPathRef = useRef(path);
+
+  hasDataRef.current = data !== null;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevPathRef.current !== path) {
+      prevPathRef.current = path;
+      setMdMode(lineStart != null ? 'raw' : 'preview');
+    } else if (lineStart != null) {
+      setMdMode('raw');
+    }
+  }, [path, lineStart, focusSeq]);
+
+  useEffect(() => {
+    const fileKey = `${chatId ?? ''}::${path}`;
+    const isSilentRefresh = loadedKeyRef.current === fileKey && hasDataRef.current;
+    const reqId = ++requestIdRef.current;
+    let spinnerTimer: number | null = null;
+
+    if (!isSilentRefresh) {
+      loadedKeyRef.current = fileKey;
+      pendingScrollRestoreRef.current = null;
+      setData(null);
+      setLoadError(null);
+      setShowSpinner(false);
+      spinnerTimer = window.setTimeout(() => {
+        if (requestIdRef.current === reqId) {
+          setShowSpinner(true);
+        }
+      }, SPINNER_DELAY_MS);
+    }
+
+    api
+      .readFile(path, chatId)
+      .then((res) => {
+        if (requestIdRef.current !== reqId) return;
+        if (spinnerTimer !== null) {
+          window.clearTimeout(spinnerTimer);
+          spinnerTimer = null;
+        }
+        if (isSilentRefresh && bodyRef.current) {
+          pendingScrollRestoreRef.current = {
+            top: bodyRef.current.scrollTop,
+            left: bodyRef.current.scrollLeft,
+          };
+        }
+        setShowSpinner(false);
+        setLoadError(null);
+        setData(res);
+      })
+      .catch((err: unknown) => {
+        if (requestIdRef.current !== reqId) return;
+        if (spinnerTimer !== null) {
+          window.clearTimeout(spinnerTimer);
+          spinnerTimer = null;
+        }
+        setShowSpinner(false);
+        if (!isSilentRefresh) {
+          setData(null);
+          setLoadError(err instanceof Error ? err.message : String(err));
+        }
+      });
+
+    return () => {
+      if (spinnerTimer !== null) {
+        window.clearTimeout(spinnerTimer);
+      }
+    };
+  }, [path, chatId, revision, retryCounter]);
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollRestoreRef.current;
+    const el = bodyRef.current;
+    if (pending && el) {
+      el.scrollTop = pending.top;
+      el.scrollLeft = pending.left;
+      pendingScrollRestoreRef.current = null;
+    }
+  }, [data]);
+
+  const isMarkdownPreview = Boolean(data?.is_markdown && mdMode === 'preview');
+  const isPlaintext = data?.status === 'ok' && !isMarkdownPreview && data.language === 'plaintext';
+  const isCodeView = data?.status === 'ok' && !isMarkdownPreview && data.language !== 'plaintext';
+
+  const highlightedLines = useMemo(() => {
+    if (!isCodeView || !data) return null;
+    return highlightCodeLines(data.content ?? '', data.language);
+  }, [isCodeView, data]);
+
+  const plainLines = useMemo(() => {
+    if (!isPlaintext || !data || lineStart == null) return null;
+    const raw = (data.content ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (raw.length === 0) return [];
+    const trimmed = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
+    return trimmed.split('\n');
+  }, [isPlaintext, data, lineStart]);
+
+  useEffect(() => {
+    if (lineStart == null || data?.status !== 'ok') return;
+    if (data.is_markdown && mdMode === 'preview') return;
+    const container = bodyRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`[data-line="${lineStart}"]`);
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [data?.path, data?.status, data?.is_markdown, mdMode, lineStart, lineEnd, focusSeq]);
+
+  const handleCopy = useCallback(() => {
+    if (data?.status !== 'ok' || data.content == null) return;
+    void navigator.clipboard.writeText(data.content).then(() => {
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, COPY_RESET_MS);
+    });
+  }, [data]);
+
+  const handleRetry = useCallback(() => {
+    loadedKeyRef.current = null;
+    setRetryCounter((c) => c + 1);
+  }, []);
+
+  const { fileName, directory, displayPath } = splitFilePath(data?.path ?? path, projectPath);
+  const highlightStart = lineStart ?? null;
+  const highlightEnd =
+    lineStart != null ? Math.max(lineStart, lineEnd ?? lineStart) : null;
+
+  return (
+    <div className="file-viewer-tab">
+      <div className="file-viewer-header">
+        <div className="file-viewer-header-path" title={displayPath}>
+          <FileTypeIcon fileName={fileName} size={14} />
+          <span className="file-viewer-path-text">
+            {directory && <span className="file-viewer-dir">{directory}/</span>}
+            <span className="file-viewer-name">{fileName}</span>
+          </span>
+          {data?.status === 'ok' && (
+            <span className="file-viewer-meta tabular-nums">
+              {data.line_count} {data.line_count === 1 ? 'line' : 'lines'}
+            </span>
+          )}
+        </div>
+
+        <div className="file-viewer-header-actions">
+          {data?.is_markdown && data.status === 'ok' && (
+            <div className="file-viewer-mode-toggle" role="tablist" aria-label="Markdown view mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mdMode === 'preview'}
+                className={`file-viewer-mode-btn${mdMode === 'preview' ? ' active' : ''}`}
+                onClick={() => setMdMode('preview')}
+              >
+                Preview
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mdMode === 'raw'}
+                className={`file-viewer-mode-btn${mdMode === 'raw' ? ' active' : ''}`}
+                onClick={() => setMdMode('raw')}
+              >
+                Raw
+              </button>
+            </div>
+          )}
+
+          {data?.status === 'ok' && data.content != null && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleCopy}
+              title={copied ? 'Copied' : 'Copy file contents'}
+              aria-label={copied ? 'Copied' : 'Copy file contents'}
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="file-viewer-body" ref={bodyRef}>
+        {showSpinner && !data && !loadError && (
+          <div className="file-viewer-state">
+            <Loader2 size={20} className="spin" />
+            <span className="file-viewer-state-sub">Loading file...</span>
+          </div>
+        )}
+
+        {(loadError || data?.status === 'error') && (
+          <div className="file-viewer-state">
+            <AlertCircle size={24} />
+            <div className="file-viewer-state-title">Could not load file</div>
+            <div className="file-viewer-state-sub">
+              {loadError || data?.error || 'Unknown error'}
+            </div>
+            <button type="button" className="file-viewer-retry-btn" onClick={handleRetry}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        {data?.status === 'deleted' && (
+          <div className="file-viewer-state">
+            <FileX2 size={24} />
+            <div className="file-viewer-state-title">File deleted</div>
+            <div className="file-viewer-state-sub">{displayPath}</div>
+          </div>
+        )}
+
+        {data?.status === 'binary' && (
+          <div className="file-viewer-state">
+            <FileArchive size={24} />
+            <div className="file-viewer-state-title">Binary file</div>
+            <div className="file-viewer-state-sub">
+              <span className="tabular-nums">{formatByteSize(data.size_bytes)}</span>
+              {' · '}
+              {displayPath}
+            </div>
+          </div>
+        )}
+
+        {data?.status === 'too_large' && (
+          <div className="file-viewer-state">
+            <AlertCircle size={24} />
+            <div className="file-viewer-state-title">File too large</div>
+            <div className="file-viewer-state-sub">
+              <span className="tabular-nums">{formatByteSize(data.size_bytes)}</span> exceeds 2 MB
+              preview limit
+            </div>
+          </div>
+        )}
+
+        {data?.status === 'directory' && (
+          <div className="file-viewer-state">
+            <Folder size={24} />
+            <div className="file-viewer-state-title">Directory</div>
+            <div className="file-viewer-state-sub">{displayPath}</div>
+          </div>
+        )}
+
+        {data?.status === 'ok' && isMarkdownPreview && (
+          <div className="file-viewer-markdown">
+            <MarkdownRenderer
+              content={data.content ?? ''}
+              onOpenFile={onOpenFile}
+              onPreviewImages={onPreviewImages}
+            />
+          </div>
+        )}
+
+        {isPlaintext && data && plainLines === null && (
+          <pre className="file-viewer-plaintext">{data.content ?? ''}</pre>
+        )}
+
+        {isPlaintext && plainLines !== null && (
+          <div className="file-viewer-plain-lines">
+            {plainLines.map((line, idx) => {
+              const lineNo = idx + 1;
+              const isHighlighted =
+                highlightStart !== null &&
+                highlightEnd !== null &&
+                lineNo >= highlightStart &&
+                lineNo <= highlightEnd;
+              return (
+                <div
+                  key={lineNo}
+                  data-line={lineNo}
+                  className={`file-viewer-plain-line${
+                    isHighlighted ? ' file-viewer-line-highlight' : ''
+                  }`}
+                >
+                  {line || ' '}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {isCodeView && highlightedLines !== null && (
+          <div className="file-viewer-code">
+            <table className="file-viewer-code-table">
+              <tbody>
+                {highlightedLines.map((html, idx) => {
+                  const lineNo = idx + 1;
+                  const isHighlighted =
+                    highlightStart !== null &&
+                    highlightEnd !== null &&
+                    lineNo >= highlightStart &&
+                    lineNo <= highlightEnd;
+                  return (
+                    <tr
+                      key={lineNo}
+                      data-line={lineNo}
+                      className={isHighlighted ? 'file-viewer-line-highlight' : undefined}
+                    >
+                      <td className="file-viewer-ln tabular-nums">{lineNo}</td>
+                      <td className="file-viewer-lc">
+                        <code dangerouslySetInnerHTML={{ __html: html || ' ' }} />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});

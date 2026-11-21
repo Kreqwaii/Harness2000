@@ -45,6 +45,7 @@ import type {
   LightboxImage,
   LiveStreamState,
   Message,
+  OpenFileRequest,
   Project,
   Provider,
   QueuedSteerMessage,
@@ -81,6 +82,7 @@ const EMPTY_PROVIDERS: Provider[] = [];
 const EMPTY_TERMINALS: TerminalSummary[] = [];
 const EMPTY_STRING_SET = new Set<string>();
 const EMPTY_LIVE_STREAMS: Record<string, LiveStreamState> = {};
+const EMPTY_FILE_REVISIONS: Record<string, number> = {};
 
 const STAGE_LIVE_STREAM_CACHE = new Map<StageName | null, LiveStreamState>();
 function getStageOnlyLiveStream(stage: StageName | null): LiveStreamState {
@@ -96,6 +98,7 @@ function getStageOnlyLiveStream(stage: StageName | null): LiveStreamState {
       targetContent: '',
       displayedContent: '',
       blocks: [],
+      fileChanges: [],
       isFinishing: false,
     };
     STAGE_LIVE_STREAM_CACHE.set(stage, stub);
@@ -168,6 +171,7 @@ const handleOpenTasksTab = () => harnessActions.openTasksTab();
 const handleOpenSubagentTab = (subId: string) => {
   void harnessActions.openSubagentSideChat(subId);
 };
+const handleOpenFile = (req: OpenFileRequest) => harnessActions.openFileTab(req);
 const handleUpdateTaskAction = (
   chatId: string,
   taskId: string,
@@ -347,6 +351,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
 
 interface MainChatPaneSelection {
   activeChatId: string | null;
+  projectPath: string | null;
   messages: Message[];
   compactions: Compaction[];
   queuedMessages: QueuedSteerMessage[];
@@ -361,6 +366,10 @@ interface MainChatPaneSelection {
 function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
   const id = s.activeChatId;
   const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const effectiveProjectId = activeChat ? activeChat.project_id : s.activeProjectId;
+  const projectPath = effectiveProjectId
+    ? (s.projects.find((p) => p.id === effectiveProjectId)?.path ?? null)
+    : null;
   const subs = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const sides = id ? (s.sideChatsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
 
@@ -393,6 +402,7 @@ function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
 
   return {
     activeChatId: id,
+    projectPath,
     messages: id ? (s.messagesByChat[id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
     compactions: id ? (s.compactionsByChat[id] ?? EMPTY_COMPACTIONS) : EMPTY_COMPACTIONS,
     queuedMessages: id ? (s.queuedSteersByChat[id] ?? EMPTY_QUEUED_STEERS) : EMPTY_QUEUED_STEERS,
@@ -424,6 +434,7 @@ const MainChatPane = memo(function MainChatPane({
 }: MainChatPaneProps) {
   const {
     activeChatId,
+    projectPath,
     messages,
     compactions,
     queuedMessages,
@@ -464,6 +475,7 @@ const MainChatPane = memo(function MainChatPane({
   return (
     <MessageList
       chatId={activeChatId}
+      projectPath={projectPath}
       messages={messages}
       compactions={compactions}
       queuedMessages={queuedMessages}
@@ -476,6 +488,7 @@ const MainChatPane = memo(function MainChatPane({
       onQuoteText={onQuoteText}
       onAskBtw={onAskBtw}
       onPreviewImages={onPreviewImages}
+      onOpenFile={handleOpenFile}
       onOpenAgentByHandle={handleOpenMainAgentByHandle}
       hasProviders={hasProviders}
       onOpenSettings={onOpenSettings}
@@ -833,6 +846,8 @@ const MainComposerPane = memo(function MainComposerPane({
 interface RightPanelSelection {
   open: boolean;
   rootChat: ChatSummary | null;
+  projectPath: string | null;
+  fileRevisionByPath: Record<string, number>;
   sideChats: ChatSummary[];
   subagents: ChatSummary[];
   agentMessages: AgentMessage[];
@@ -859,6 +874,8 @@ interface RightPanelSelection {
 const CLOSED_RIGHT_PANEL_SELECTION: RightPanelSelection = {
   open: false,
   rootChat: null,
+  projectPath: null,
+  fileRevisionByPath: EMPTY_FILE_REVISIONS,
   sideChats: EMPTY_SUBAGENTS,
   subagents: EMPTY_SUBAGENTS,
   agentMessages: EMPTY_AGENT_MESSAGES,
@@ -890,6 +907,10 @@ function selectRightPanelState(s: HarnessState): RightPanelSelection {
   const rootId = s.activeChatId;
   const rootKey = rootId ?? '__landing__';
   const rootChat = rootId ? (s.chats.find((c) => c.id === rootId) ?? null) : null;
+  const effectiveProjectId = rootChat ? rootChat.project_id : s.activeProjectId;
+  const projectPath = effectiveProjectId
+    ? (s.projects.find((p) => p.id === effectiveProjectId)?.path ?? null)
+    : null;
   const subagents = rootId ? (s.subagentsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const sideChats = rootId ? (s.sideChatsByRoot[rootId] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const tasks = rootId ? (s.tasksByChat[rootId] ?? EMPTY_TASKS) : EMPTY_TASKS;
@@ -962,6 +983,8 @@ function selectRightPanelState(s: HarnessState): RightPanelSelection {
   return {
     open: true,
     rootChat,
+    projectPath,
+    fileRevisionByPath: activeTab?.kind === 'file' ? s.fileRevisionByPath : EMPTY_FILE_REVISIONS,
     sideChats,
     subagents,
     agentMessages,
@@ -1027,6 +1050,8 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
   const {
     open,
     rootChat,
+    projectPath,
+    fileRevisionByPath,
     sideChats,
     subagents,
     agentMessages,
@@ -1086,6 +1111,8 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
     <RightPanel
       open={open}
       rootChat={rootChat}
+      projectPath={projectPath}
+      fileRevisionByPath={fileRevisionByPath}
       sideChats={sideChats}
       subagents={subagents}
       agentMessages={agentMessages}
@@ -1130,6 +1157,7 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
       onUpdateChatConfig={handleSideUpdateChatConfigAction}
       onCopy={onCopy}
       onPreviewImages={onPreviewImages}
+      onOpenFile={handleOpenFile}
       onOpenSettings={onOpenSettings}
       isRemote={isRemote}
     />

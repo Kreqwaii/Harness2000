@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -10128,6 +10129,8 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 if os.path.exists(tpl_guard_path):
                     os.remove(tpl_guard_path)
 
+            test_turn_file_changes_and_viewer(base_url, provider_id, logger)
+
             # Delete provider leaves chat intact with null provider_id
             p_del_code, _ = http_json(base_url, "DELETE", f"/api/providers/{provider_id}")
             _, chats_after_pdel = http_json(base_url, "GET", "/api/chats")
@@ -10185,6 +10188,378 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             run_frontend_perf_store_check(logger)
 
 
+def test_turn_file_changes_and_viewer(
+    base_url: str, provider_id: str, logger: SuiteLogger
+) -> None:
+    logger.info("\n=== Turn File Changes & File Viewer (/api/files/read) ===")
+
+    def _index_changes(changes: object) -> dict[str, dict]:
+        if not isinstance(changes, list):
+            return {}
+        out: dict[str, dict] = {}
+        for item in changes:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                key = os.path.basename(item["path"]).lower()
+                out[key] = item
+        return out
+
+    def _read_viewer(path_param: str, cid: str | None) -> tuple[int, object]:
+        params = {"path": path_param}
+        if cid is not None:
+            params["chat_id"] = cid
+        qs = urllib.parse.urlencode(params)
+        return http_json(base_url, "GET", f"/api/files/read?{qs}")
+
+    with temp_dir_force(prefix="h2k_file_changes_") as tmp_root:
+        proj_dir = os.path.join(tmp_root, "viewer proj")
+        os.makedirs(proj_dir, exist_ok=True)
+        proj_id: str | None = None
+        chat_id: str | None = None
+        try:
+            p_code, proj = http_json(
+                base_url,
+                "POST",
+                "/api/projects",
+                {"name": "FileChangesProj", "path": proj_dir},
+            )
+            proj_id = proj.get("id") if isinstance(proj, dict) else None
+            c_code, chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {
+                    "provider_id": provider_id,
+                    "model": "mock-fast-v1",
+                    "reasoning": "medium",
+                    "project_id": proj_id,
+                },
+            )
+            chat_id = chat.get("id") if isinstance(chat, dict) else None
+            logger.check(
+                "file_changes: temp project and chat created",
+                p_code in (200, 201)
+                and c_code in (200, 201)
+                and bool(proj_id)
+                and bool(chat_id),
+                f"p_code={p_code} c_code={c_code} proj_id={proj_id} chat_id={chat_id}",
+            )
+            if not chat_id:
+                return
+
+            # Turn 1: Write 4 files, Edit app.rs (+2 net lines), Delete temp.txt (ephemeral), Move notes.txt -> renamed.txt
+            app_rs_initial = (
+                "fn main() {\n"
+                "    let a = 1;\n"
+                "    let b = 2;\n"
+                "    let c = a + b;\n"
+                '    println!("{}", c);\n'
+                "}\n"
+            )
+            readme_initial = (
+                "# Demo Project\n"
+                "Overview line 2\n"
+                "Details line 3\n"
+                "Footer line 4\n"
+            )
+            notes_initial = "note 1\nnote 2\nnote 3\n"
+            temp_initial = "temp 1\ntemp 2\n"
+
+            t1_spec = {
+                "steps": [
+                    [
+                        {"name": "Write_File", "args": {"path": "app.rs", "content": app_rs_initial}},
+                        {"name": "Write_File", "args": {"path": "README.md", "content": readme_initial}},
+                        {"name": "Write_File", "args": {"path": "notes.txt", "content": notes_initial}},
+                        {"name": "Write_File", "args": {"path": "temp.txt", "content": temp_initial}},
+                    ],
+                    [
+                        {
+                            "name": "Edit_File",
+                            "args": {
+                                "path": "app.rs",
+                                "target": "    let a = 1;\n    let b = 2;\n",
+                                "replacement": (
+                                    "    let a = 10;\n"
+                                    "    let b = 20;\n"
+                                    "    let x = 30;\n"
+                                    "    let y = 40;\n"
+                                ),
+                            },
+                        },
+                        {"name": "Delete_File", "args": {"path": "temp.txt"}},
+                        {
+                            "name": "Move_File",
+                            "args": {"source": "notes.txt", "destination": "renamed.txt"},
+                        },
+                    ],
+                ],
+                "reply": "TURN1_FILES_DONE",
+            }
+            st_t1, events_t1, err_t1 = http_sse(
+                base_url,
+                f"/api/chats/{chat_id}/send",
+                {"content": f"[CASE:RW_SCRIPT]{json.dumps(t1_spec)}"},
+            )
+            done_t1 = next(
+                (p for n, p in events_t1 if n == "done" and isinstance(p, dict)), {}
+            )
+            done_t1_changes = done_t1.get("message", {}).get("file_changes", [])
+            _, detail_t1 = http_json(base_url, "GET", f"/api/chats/{chat_id}")
+            msgs_t1 = detail_t1.get("messages", []) if isinstance(detail_t1, dict) else []
+            asst_t1 = [m for m in msgs_t1 if m.get("role") == "assistant"]
+            db_t1_changes = asst_t1[-1].get("file_changes", []) if asst_t1 else []
+
+            def _t1_changes_ok(changes: object) -> bool:
+                if not isinstance(changes, list) or len(changes) != 3:
+                    return False
+                by_name = _index_changes(changes)
+                if "temp.txt" in by_name or "notes.txt" in by_name:
+                    return False
+                app_c = by_name.get("app.rs") or {}
+                rm_c = by_name.get("readme.md") or {}
+                rn_c = by_name.get("renamed.txt") or {}
+                return (
+                    app_c.get("change_kind") == "created"
+                    and app_c.get("added_lines") == 8
+                    and app_c.get("removed_lines") == 0
+                    and rm_c.get("change_kind") == "created"
+                    and rm_c.get("added_lines") == 4
+                    and rm_c.get("removed_lines") == 0
+                    and rn_c.get("change_kind") == "created"
+                    and rn_c.get("added_lines") == 3
+                    and rn_c.get("removed_lines") == 0
+                )
+
+            logger.check(
+                "file_changes: Turn 1 net diff in SSE done and GET /api/chats/:id tracks created/edited/moved and drops ephemeral files",
+                st_t1 == 200
+                and err_t1 is None
+                and _t1_changes_ok(done_t1_changes)
+                and _t1_changes_ok(db_t1_changes),
+                f"st={st_t1} err={err_t1} done={done_t1_changes} db={db_t1_changes}",
+            )
+
+            # /api/files/read checks after Turn 1
+            rc_app, rv_app = _read_viewer("app.rs", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on app.rs returns rust, non-markdown, 8 lines",
+                rc_app == 200
+                and isinstance(rv_app, dict)
+                and rv_app.get("status") == "ok"
+                and rv_app.get("language") == "rust"
+                and rv_app.get("is_markdown") is False
+                and rv_app.get("line_count") == 8
+                and "let x = 30;" in str(rv_app.get("content", "")),
+                f"rc={rc_app} rv={rv_app}",
+            )
+
+            rc_md, rv_md = _read_viewer("README.md", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on README.md returns markdown with is_markdown=True",
+                rc_md == 200
+                and isinstance(rv_md, dict)
+                and rv_md.get("status") == "ok"
+                and rv_md.get("language") == "markdown"
+                and rv_md.get("is_markdown") is True
+                and rv_md.get("line_count") == 4,
+                f"rc={rc_md} rv={rv_md}",
+            )
+
+            rc_txt, rv_txt = _read_viewer("renamed.txt", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on renamed.txt returns plaintext with is_markdown=False",
+                rc_txt == 200
+                and isinstance(rv_txt, dict)
+                and rv_txt.get("status") == "ok"
+                and rv_txt.get("language") == "plaintext"
+                and rv_txt.get("is_markdown") is False
+                and rv_txt.get("line_count") == 3,
+                f"rc={rc_txt} rv={rv_txt}",
+            )
+
+            abs_app_rs = os.path.join(proj_dir, "app.rs").replace("\\", "/")
+            file_uri = "file:///" + urllib.parse.quote(abs_app_rs, safe="/:") + "#L2-L5"
+            rc_uri, rv_uri = _read_viewer(file_uri, None)
+            logger.check(
+                "file_viewer: GET /api/files/read resolves percent-encoded file:///...#L2-L5 URI",
+                rc_uri == 200
+                and "%20" in file_uri
+                and isinstance(rv_uri, dict)
+                and rv_uri.get("status") == "ok"
+                and rv_uri.get("language") == "rust"
+                and rv_uri.get("line_count") == 8,
+                f"uri={file_uri} rc={rc_uri} rv={rv_uri}",
+            )
+
+            rc_miss, rv_miss = _read_viewer("nonexistent_missing_file.rs", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on nonexistent file returns status=deleted",
+                rc_miss == 200
+                and isinstance(rv_miss, dict)
+                and rv_miss.get("status") == "deleted",
+                f"rc={rc_miss} rv={rv_miss}",
+            )
+
+            bin_path = os.path.join(proj_dir, "sample.bin")
+            with open(bin_path, "wb") as bf:
+                bf.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            rc_bin, rv_bin = _read_viewer("sample.bin", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on binary file with NUL byte returns status=binary",
+                rc_bin == 200
+                and isinstance(rv_bin, dict)
+                and rv_bin.get("status") == "binary"
+                and rv_bin.get("content") is None,
+                f"rc={rc_bin} rv={rv_bin}",
+            )
+
+            # Turn 2: Edit app.rs (+1 -2), Spawn_Subagent(wait=True) writing sub_helper.ts (5 lines), Delete README.md (+0 -4)
+            sub_helper_content = (
+                "export function helper(n: number): number {\n"
+                "  const doubled = n * 2;\n"
+                "  const bumped = doubled + 1;\n"
+                "  return bumped;\n"
+                "}\n"
+            )
+            sub_t2_script = {
+                "steps": [
+                    [
+                        {
+                            "name": "Write_File",
+                            "args": {"path": "sub_helper.ts", "content": sub_helper_content},
+                        }
+                    ]
+                ],
+                "reply": "SUB_T2_DONE",
+            }
+            t2_spec = {
+                "steps": [
+                    [
+                        {
+                            "name": "Edit_File",
+                            "args": {
+                                "path": "app.rs",
+                                "target": "    let x = 30;\n    let y = 40;\n",
+                                "replacement": "    let z = 70;\n",
+                            },
+                        },
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": "fc-helper",
+                                "wait": True,
+                                "can_spawn": False,
+                                "task": f"[CASE:RW_SCRIPT]{json.dumps(sub_t2_script)}",
+                            },
+                        },
+                        {"name": "Delete_File", "args": {"path": "README.md"}},
+                    ]
+                ],
+                "reply": "TURN2_FILES_DONE",
+            }
+            st_t2, events_t2, err_t2 = http_sse(
+                base_url,
+                f"/api/chats/{chat_id}/send",
+                {"content": f"[CASE:RW_SCRIPT]{json.dumps(t2_spec)}"},
+            )
+            done_t2 = next(
+                (p for n, p in events_t2 if n == "done" and isinstance(p, dict)), {}
+            )
+            done_t2_changes = done_t2.get("message", {}).get("file_changes", [])
+            _, detail_t2 = http_json(base_url, "GET", f"/api/chats/{chat_id}")
+            msgs_t2 = detail_t2.get("messages", []) if isinstance(detail_t2, dict) else []
+            asst_t2 = [m for m in msgs_t2 if m.get("role") == "assistant"]
+            db_t2_changes = asst_t2[-1].get("file_changes", []) if len(asst_t2) >= 2 else []
+
+            def _t2_changes_ok(changes: object) -> bool:
+                if not isinstance(changes, list) or len(changes) != 3:
+                    return False
+                by_name = _index_changes(changes)
+                app_c = by_name.get("app.rs") or {}
+                rm_c = by_name.get("readme.md") or {}
+                sub_c = by_name.get("sub_helper.ts") or {}
+                return (
+                    app_c.get("change_kind") == "modified"
+                    and app_c.get("added_lines") == 1
+                    and app_c.get("removed_lines") == 2
+                    and rm_c.get("change_kind") == "deleted"
+                    and rm_c.get("added_lines") == 0
+                    and rm_c.get("removed_lines") == 4
+                    and sub_c.get("change_kind") == "created"
+                    and sub_c.get("added_lines") == 5
+                    and sub_c.get("removed_lines") == 0
+                )
+
+            logger.check(
+                "file_changes: Turn 2 bubbles subagent edits into main turn alongside parent edits/deletes",
+                st_t2 == 200
+                and err_t2 is None
+                and _t2_changes_ok(done_t2_changes)
+                and _t2_changes_ok(db_t2_changes),
+                f"st={st_t2} err={err_t2} done={done_t2_changes} db={db_t2_changes}",
+            )
+
+            rc_rm_del, rv_rm_del = _read_viewer("README.md", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read on deleted README.md returns status=deleted",
+                rc_rm_del == 200
+                and isinstance(rv_rm_del, dict)
+                and rv_rm_del.get("status") == "deleted",
+                f"rc={rc_rm_del} rv={rv_rm_del}",
+            )
+
+            # Rewind Turn 2: restores app.rs and README.md, keeps Turn 1 file_changes intact, drops Turn 2 records
+            user_msgs_t2 = [m for m in msgs_t2 if m.get("role") == "user"]
+            t2_user_seq = user_msgs_t2[1].get("seq") if len(user_msgs_t2) >= 2 else 3
+            rw_code, rw_body = http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{chat_id}/rewind",
+                {"message_seq": t2_user_seq},
+            )
+            app_disk_after_rw = ""
+            app_disk_path = os.path.join(proj_dir, "app.rs")
+            if os.path.isfile(app_disk_path):
+                with open(app_disk_path, "r", encoding="utf-8") as f:
+                    app_disk_after_rw = f.read()
+            readme_disk_after_rw = ""
+            readme_disk_path = os.path.join(proj_dir, "README.md")
+            if os.path.isfile(readme_disk_path):
+                with open(readme_disk_path, "r", encoding="utf-8") as f:
+                    readme_disk_after_rw = f.read()
+            _, detail_after_rw = http_json(base_url, "GET", f"/api/chats/{chat_id}")
+            msgs_after_rw = (
+                detail_after_rw.get("messages", [])
+                if isinstance(detail_after_rw, dict)
+                else []
+            )
+            asst_after_rw = [m for m in msgs_after_rw if m.get("role") == "assistant"]
+            t1_changes_after_rw = (
+                asst_after_rw[0].get("file_changes", []) if len(asst_after_rw) == 1 else []
+            )
+            rc_rm_restored, rv_rm_restored = _read_viewer("README.md", chat_id)
+            logger.check(
+                "file_changes: rewind of Turn 2 restores app.rs & README.md, preserves Turn 1 file_changes, and drops Turn 2 records",
+                rw_code == 200
+                and "let x = 30;" in app_disk_after_rw
+                and "let y = 40;" in app_disk_after_rw
+                and "let z = 70;" not in app_disk_after_rw
+                and readme_disk_after_rw == readme_initial
+                and rc_rm_restored == 200
+                and isinstance(rv_rm_restored, dict)
+                and rv_rm_restored.get("status") == "ok"
+                and len(msgs_after_rw) == 2
+                and len(asst_after_rw) == 1
+                and _t1_changes_ok(t1_changes_after_rw),
+                f"rw_code={rw_code} rw_body={rw_body} msgs={len(msgs_after_rw)} t1_after={t1_changes_after_rw} rm_rv={rv_rm_restored}",
+            )
+        finally:
+            if chat_id:
+                http_json(base_url, "DELETE", f"/api/chats/{chat_id}")
+            if proj_id:
+                http_json(base_url, "DELETE", f"/api/projects/{proj_id}")
+
+
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
     logger.info("\n=== Frontend Store HMR Handoff ===")
     store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
@@ -10197,6 +10572,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -10318,6 +10694,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -10551,6 +10928,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -10696,6 +11074,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -10828,6 +11207,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11004,6 +11384,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11245,6 +11626,7 @@ def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"

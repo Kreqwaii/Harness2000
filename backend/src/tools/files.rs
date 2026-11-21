@@ -1,13 +1,18 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::db::file_changes::{
+    baseline_from_text, read_file_baseline, FileBaseline, FileDeltaCapture,
+};
 use crate::snapshots::SnapshotManager;
 use crate::tools::job_object::{resolve_tool_path, strip_verbatim_prefix};
 
 const BINARY_PROBE_BYTES: usize = 8192;
 const MAX_READ_LINES: usize = 10_000;
 const MAX_READ_BYTES: usize = 512 * 1024;
+const MAX_TRACKED_DIR_FILES: usize = 200;
 
 /// Reads a text file with line numbers, binary/BOM handling, and line/byte caps.
 pub async fn exec_read_file(cwd: &Path, args: &Value) -> Result<String, String> {
@@ -91,10 +96,21 @@ pub async fn exec_read_file(cwd: &Path, args: &Value) -> Result<String, String> 
 }
 
 /// Atomically writes UTF-8 content to a file, creating missing parent directories.
+#[cfg(test)]
 pub async fn exec_write_file(
     cwd: &Path,
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    exec_write_file_tracked(cwd, args, backup, None).await
+}
+
+/// Atomically writes UTF-8 content to a file and optionally records its before/after delta.
+pub async fn exec_write_file_tracked(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+    deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
     if raw_path.trim().is_empty() {
@@ -110,6 +126,12 @@ pub async fn exec_write_file(
             return Err(format!("Cannot write '{display_path}': path is a directory"));
         }
     }
+
+    let before = if deltas.is_some() {
+        Some(read_file_baseline(&resolved).await)
+    } else {
+        None
+    };
 
     if let Some((snapshots, chat_id, turn_seq)) = backup {
         snapshots
@@ -127,6 +149,14 @@ pub async fn exec_write_file(
     }
 
     atomic_write_bytes(&resolved, parent, &display_path, content.as_bytes()).await?;
+
+    if let (Some(out), Some(before)) = (deltas, before) {
+        out.push(FileDeltaCapture {
+            path: resolved.clone(),
+            before,
+            after: baseline_from_text(&content),
+        });
+    }
 
     let byte_count = content.len();
     let line_count = if content.is_empty() {
@@ -147,10 +177,21 @@ struct ParsedEdit {
 }
 
 /// Performs single or multi-edit exact/line-ending-tolerant search-and-replace atomically.
+#[cfg(test)]
 pub async fn exec_edit_file(
     cwd: &Path,
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    exec_edit_file_tracked(cwd, args, backup, None).await
+}
+
+/// Performs single or multi-edit search-and-replace atomically and optionally records its delta.
+pub async fn exec_edit_file_tracked(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+    deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
     if raw_path.trim().is_empty() {
@@ -186,6 +227,7 @@ pub async fn exec_edit_file(
     let original = tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("Failed to read '{display_path}': {e}"))?;
+    let before = deltas.as_ref().map(|_| baseline_from_text(&original));
 
     let (updated, response) = if let Some(edits) = multi_edits {
         let edits_len = edits.len();
@@ -232,6 +274,14 @@ pub async fn exec_edit_file(
         .parent()
         .ok_or_else(|| format!("Invalid target path '{display_path}': no parent directory"))?;
     atomic_write_bytes(&resolved, parent, &display_path, updated.as_bytes()).await?;
+
+    if let (Some(out), Some(before)) = (deltas, before) {
+        out.push(FileDeltaCapture {
+            path: resolved.clone(),
+            before,
+            after: baseline_from_text(&updated),
+        });
+    }
 
     Ok(response)
 }
@@ -280,10 +330,21 @@ fn parse_multi_edits(args: &Value) -> Result<Option<Vec<ParsedEdit>>, String> {
 }
 
 /// Moves or renames a file, symlink, or directory with snapshot backup and cross-drive fallback.
+#[cfg(test)]
 pub async fn exec_move_file(
     cwd: &Path,
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    exec_move_file_tracked(cwd, args, backup, None).await
+}
+
+/// Moves or renames a file, symlink, or directory and optionally records affected file deltas.
+pub async fn exec_move_file_tracked(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+    deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_src = extract_required_string(args, "source")?;
     if raw_src.trim().is_empty() {
@@ -337,6 +398,36 @@ pub async fn exec_move_file(
             Vec::new()
         };
 
+        let mut tracked_dir_moves: Vec<(PathBuf, PathBuf, FileBaseline, FileBaseline)> = Vec::new();
+        let mut tracked_removed_dst: Vec<(PathBuf, FileBaseline)> = Vec::new();
+        if deltas.is_some() {
+            let mut covered_dst_keys = HashSet::new();
+            for src_file in src_files.iter().take(MAX_TRACKED_DIR_FILES) {
+                let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
+                    format!(
+                        "Failed to compute relative path for '{}': {e}",
+                        src_file.display()
+                    )
+                })?;
+                let dst_file = dst_resolved.join(rel);
+                covered_dst_keys.insert(path_match_key(&dst_file));
+                let src_before = read_file_baseline(src_file).await;
+                let dst_before = read_file_baseline(&dst_file).await;
+                tracked_dir_moves.push((src_file.clone(), dst_file, src_before, dst_before));
+            }
+
+            if dst_meta.is_some() && overwrite {
+                for old_dst_file in existing_dst_files
+                    .iter()
+                    .filter(|p| !covered_dst_keys.contains(&path_match_key(p)))
+                    .take(MAX_TRACKED_DIR_FILES)
+                {
+                    let old_before = read_file_baseline(old_dst_file).await;
+                    tracked_removed_dst.push((old_dst_file.clone(), old_before));
+                }
+            }
+        }
+
         if let Some((snapshots, chat_id, turn_seq)) = backup {
             if !crate::snapshots::should_skip_backup_path(&src_resolved)
                 || !crate::snapshots::should_skip_backup_path(&dst_resolved)
@@ -373,6 +464,28 @@ pub async fn exec_move_file(
                 .map_err(|e| format!("Failed to remove source directory '{src_display}': {e}"))?;
         }
 
+        if let Some(out) = deltas {
+            for (src_path, dst_path, src_before, dst_before) in tracked_dir_moves {
+                out.push(FileDeltaCapture {
+                    path: src_path,
+                    before: src_before.clone(),
+                    after: FileBaseline::Missing,
+                });
+                out.push(FileDeltaCapture {
+                    path: dst_path,
+                    before: dst_before,
+                    after: src_before,
+                });
+            }
+            for (old_dst_path, old_dst_before) in tracked_removed_dst {
+                out.push(FileDeltaCapture {
+                    path: old_dst_path,
+                    before: old_dst_before,
+                    after: FileBaseline::Missing,
+                });
+            }
+        }
+
         return Ok(format!("Moved {src_display} -> {dst_display}"));
     }
 
@@ -392,6 +505,14 @@ pub async fn exec_move_file(
         }
     }
 
+    let file_baselines = if deltas.is_some() {
+        let src_before = read_file_baseline(&src_resolved).await;
+        let dst_before = read_file_baseline(&dst_resolved).await;
+        Some((src_before, dst_before))
+    } else {
+        None
+    };
+
     if let Some((snapshots, chat_id, turn_seq)) = backup {
         snapshots
             .backup_file_before_modify(chat_id, turn_seq, &src_resolved)
@@ -408,14 +529,38 @@ pub async fn exec_move_file(
 
     move_file_with_fallback(&src_resolved, &dst_resolved, &src_display, &dst_display).await?;
 
+    if let (Some(out), Some((src_before, dst_before))) = (deltas, file_baselines) {
+        out.push(FileDeltaCapture {
+            path: src_resolved.clone(),
+            before: src_before.clone(),
+            after: FileBaseline::Missing,
+        });
+        out.push(FileDeltaCapture {
+            path: dst_resolved.clone(),
+            before: dst_before,
+            after: src_before,
+        });
+    }
+
     Ok(format!("Moved {src_display} -> {dst_display}"))
 }
 
 /// Deletes a file, symlink, or (when `recursive=true`) directory with snapshot backup.
+#[cfg(test)]
 pub async fn exec_delete_file(
     cwd: &Path,
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
+) -> Result<String, String> {
+    exec_delete_file_tracked(cwd, args, backup, None).await
+}
+
+/// Deletes a file, symlink, or directory and optionally records affected file deltas.
+pub async fn exec_delete_file_tracked(
+    cwd: &Path,
+    args: &Value,
+    backup: Option<(&SnapshotManager, &str, i64)>,
+    deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
     if raw_path.trim().is_empty() {
@@ -445,6 +590,23 @@ pub async fn exec_delete_file(
         };
         let count = files.len();
 
+        let mut tracked_dir_deletes: Vec<(PathBuf, FileBaseline)> = Vec::new();
+        if deltas.is_some() {
+            if !skip_backup {
+                for file_path in files.iter().take(MAX_TRACKED_DIR_FILES) {
+                    let before = read_file_baseline(file_path).await;
+                    tracked_dir_deletes.push((file_path.clone(), before));
+                }
+            } else if let Ok(capped_files) =
+                collect_files_recursive_capped(&resolved, MAX_TRACKED_DIR_FILES).await
+            {
+                for file_path in capped_files {
+                    let before = read_file_baseline(&file_path).await;
+                    tracked_dir_deletes.push((file_path, before));
+                }
+            }
+        }
+
         if !skip_backup {
             if let Some((snapshots, chat_id, turn_seq)) = backup {
                 snapshots
@@ -457,6 +619,16 @@ pub async fn exec_delete_file(
             .await
             .map_err(|e| format!("Failed to delete directory '{display_path}': {e}"))?;
 
+        if let Some(out) = deltas {
+            for (path, before) in tracked_dir_deletes {
+                out.push(FileDeltaCapture {
+                    path,
+                    before,
+                    after: FileBaseline::Missing,
+                });
+            }
+        }
+
         if skip_backup {
             return Ok(format!("Deleted directory {display_path}"));
         }
@@ -464,6 +636,12 @@ pub async fn exec_delete_file(
             "Deleted directory {display_path} ({count} file(s))"
         ));
     }
+
+    let before = if deltas.is_some() {
+        Some(read_file_baseline(&resolved).await)
+    } else {
+        None
+    };
 
     if let Some((snapshots, chat_id, turn_seq)) = backup {
         snapshots
@@ -475,6 +653,14 @@ pub async fn exec_delete_file(
     tokio::fs::remove_file(&resolved)
         .await
         .map_err(|e| format!("Failed to delete '{display_path}': {e}"))?;
+
+    if let (Some(out), Some(before)) = (deltas, before) {
+        out.push(FileDeltaCapture {
+            path: resolved.clone(),
+            before,
+            after: FileBaseline::Missing,
+        });
+    }
 
     Ok(format!("Deleted {display_path}"))
 }
@@ -599,6 +785,56 @@ async fn collect_files_recursive(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
 
     Ok(files)
+}
+
+async fn collect_files_recursive_capped(
+    root: &Path,
+    max_files: usize,
+) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        if files.len() >= max_files {
+            break;
+        }
+        let mut reader = tokio::fs::read_dir(&dir).await.map_err(|e| {
+            format!(
+                "Failed to read directory '{}': {e}",
+                strip_verbatim_prefix(&dir)
+            )
+        })?;
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|e| format!("Failed iterating directory: {e}"))?
+        {
+            if files.len() >= max_files {
+                break;
+            }
+            let path = entry.path();
+            let meta = tokio::fs::symlink_metadata(&path)
+                .await
+                .map_err(|e| format!("Failed reading metadata for '{}': {e}", path.display()))?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+#[cfg(windows)]
+fn path_match_key(path: &Path) -> String {
+    strip_verbatim_prefix(path).to_ascii_lowercase()
+}
+
+#[cfg(not(windows))]
+fn path_match_key(path: &Path) -> String {
+    strip_verbatim_prefix(path)
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
@@ -1400,5 +1636,180 @@ mod tests {
         assert!(del_dir.contains("Deleted directory "));
         assert!(del_dir.contains("(2 file(s))"));
         assert!(!folder.exists());
+    }
+
+    #[tokio::test]
+    async fn tracked_write_and_edit_capture_exact_deltas() {
+        let dir = TestDir::new();
+        let file = dir.path.join("notes.txt");
+
+        let mut write_deltas = Vec::new();
+        exec_write_file_tracked(
+            &dir.path,
+            &json!({ "path": "notes.txt", "content": "line 1\nline 2\n" }),
+            None,
+            Some(&mut write_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(write_deltas.len(), 1);
+        assert_eq!(write_deltas[0].path, file);
+        assert_eq!(write_deltas[0].before, FileBaseline::Missing);
+        assert_eq!(
+            write_deltas[0].after,
+            FileBaseline::Text("line 1\nline 2\n".to_string())
+        );
+
+        let mut overwrite_deltas = Vec::new();
+        exec_write_file_tracked(
+            &dir.path,
+            &json!({ "path": "notes.txt", "content": "replaced\n" }),
+            None,
+            Some(&mut overwrite_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(overwrite_deltas.len(), 1);
+        assert_eq!(
+            overwrite_deltas[0].before,
+            FileBaseline::Text("line 1\nline 2\n".to_string())
+        );
+        assert_eq!(
+            overwrite_deltas[0].after,
+            FileBaseline::Text("replaced\n".to_string())
+        );
+
+        let mut edit_deltas = Vec::new();
+        exec_edit_file_tracked(
+            &dir.path,
+            &json!({ "path": "notes.txt", "target": "replaced", "replacement": "updated" }),
+            None,
+            Some(&mut edit_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edit_deltas.len(), 1);
+        assert_eq!(edit_deltas[0].path, file);
+        assert_eq!(
+            edit_deltas[0].before,
+            FileBaseline::Text("replaced\n".to_string())
+        );
+        assert_eq!(
+            edit_deltas[0].after,
+            FileBaseline::Text("updated\n".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn tracked_move_file_and_directory_capture_exact_deltas() {
+        let dir = TestDir::new();
+        let src = dir.path.join("src.txt");
+        let dst = dir.path.join("dst.txt");
+        tokio::fs::write(&src, "hello").await.unwrap();
+        tokio::fs::write(&dst, "old").await.unwrap();
+
+        let mut file_deltas = Vec::new();
+        exec_move_file_tracked(
+            &dir.path,
+            &json!({ "source": "src.txt", "destination": "dst.txt", "overwrite": true }),
+            None,
+            Some(&mut file_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(file_deltas.len(), 2);
+        assert_eq!(file_deltas[0].path, src);
+        assert_eq!(file_deltas[0].before, FileBaseline::Text("hello".to_string()));
+        assert_eq!(file_deltas[0].after, FileBaseline::Missing);
+        assert_eq!(file_deltas[1].path, dst);
+        assert_eq!(file_deltas[1].before, FileBaseline::Text("old".to_string()));
+        assert_eq!(file_deltas[1].after, FileBaseline::Text("hello".to_string()));
+
+        // Directory move with overwrite: keeps moved file and records orphaned old dst file removal
+        let src_dir = dir.path.join("dir_src");
+        let dst_dir = dir.path.join("dir_dst");
+        tokio::fs::create_dir_all(&src_dir).await.unwrap();
+        tokio::fs::create_dir_all(&dst_dir).await.unwrap();
+        let src_a = src_dir.join("a.txt");
+        let dst_a = dst_dir.join("a.txt");
+        let dst_old = dst_dir.join("orphan.txt");
+        tokio::fs::write(&src_a, "new a").await.unwrap();
+        tokio::fs::write(&dst_a, "old a").await.unwrap();
+        tokio::fs::write(&dst_old, "gone").await.unwrap();
+
+        let mut dir_deltas = Vec::new();
+        exec_move_file_tracked(
+            &dir.path,
+            &json!({ "source": "dir_src", "destination": "dir_dst", "overwrite": true }),
+            None,
+            Some(&mut dir_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dir_deltas.len(), 3);
+        let find_delta = |p: &Path| {
+            let key = path_match_key(p);
+            dir_deltas
+                .iter()
+                .find(|d| path_match_key(&d.path) == key)
+                .unwrap()
+        };
+        assert_eq!(find_delta(&src_a).before, FileBaseline::Text("new a".to_string()));
+        assert_eq!(find_delta(&src_a).after, FileBaseline::Missing);
+        assert_eq!(find_delta(&dst_a).before, FileBaseline::Text("old a".to_string()));
+        assert_eq!(find_delta(&dst_a).after, FileBaseline::Text("new a".to_string()));
+        assert_eq!(find_delta(&dst_old).before, FileBaseline::Text("gone".to_string()));
+        assert_eq!(find_delta(&dst_old).after, FileBaseline::Missing);
+    }
+
+    #[tokio::test]
+    async fn tracked_delete_file_and_directory_capture_exact_deltas() {
+        let dir = TestDir::new();
+        let single = dir.path.join("gone.txt");
+        tokio::fs::write(&single, "bye").await.unwrap();
+
+        let mut single_deltas = Vec::new();
+        exec_delete_file_tracked(
+            &dir.path,
+            &json!({ "path": "gone.txt" }),
+            None,
+            Some(&mut single_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(single_deltas.len(), 1);
+        assert_eq!(path_match_key(&single_deltas[0].path), path_match_key(&single));
+        assert_eq!(single_deltas[0].before, FileBaseline::Text("bye".to_string()));
+        assert_eq!(single_deltas[0].after, FileBaseline::Missing);
+
+        let folder = dir.path.join("rm_tree");
+        tokio::fs::create_dir_all(folder.join("sub")).await.unwrap();
+        let f1 = folder.join("one.txt");
+        let f2 = folder.join("sub").join("two.txt");
+        tokio::fs::write(&f1, "1").await.unwrap();
+        tokio::fs::write(&f2, "2").await.unwrap();
+
+        let mut dir_deltas = Vec::new();
+        exec_delete_file_tracked(
+            &dir.path,
+            &json!({ "path": "rm_tree", "recursive": true }),
+            None,
+            Some(&mut dir_deltas),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dir_deltas.len(), 2);
+        let d1 = dir_deltas
+            .iter()
+            .find(|d| path_match_key(&d.path) == path_match_key(&f1))
+            .unwrap();
+        let d2 = dir_deltas
+            .iter()
+            .find(|d| path_match_key(&d.path) == path_match_key(&f2))
+            .unwrap();
+        assert_eq!(d1.before, FileBaseline::Text("1".to_string()));
+        assert_eq!(d1.after, FileBaseline::Missing);
+        assert_eq!(d2.before, FileBaseline::Text("2".to_string()));
+        assert_eq!(d2.after, FileBaseline::Missing);
     }
 }

@@ -1015,6 +1015,7 @@ pub fn build_agent_system_prompt(
          {workspace_line}\n\n\
          Tool guidance:\n\
          - Files: use `Read_File`, `Write_File`, `Edit_File`, `Move_File`, and `Delete_File`. Prefer `Edit_File` for targeted changes (use `edits` array for atomic multi-edit changes in one call) instead of rewriting large files.\n\
+         - File links: when referencing local files or line ranges in your response, format them as clickable Markdown links using `file:///` URIs with forward slashes: `[filename.ext](file:///C:/path/to/filename.ext)` or `[filename.ext](file:///C:/path/to/filename.ext#L10-L25)` (do not wrap file links in backticks). Clicking a link opens the file directly in the user's side viewer.\n\
          - Media: use `View_Media` to inspect local images, PDF documents, audio clips, or video files (PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, MOV; max 18 MiB raw / 24 MiB base64 — compress, trim, or extract key frames first for larger files) by path.\n\
          - Search: use `Grep` for fast text/regex search and `Find_Files` to locate files by glob or filename (both respect `.gitignore` by default and skip binary files).\n\
          - Quick commands: use `Powershell` for fast commands and one-off checks. Pass `detached=true` only when launching interactive GUI windows or daemons that must stay alive after the tool returns.\n\
@@ -1798,16 +1799,96 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
     let (output, is_error) = match name {
         "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
         "Write_File" => {
-            result_to_outcome(files::exec_write_file(ctx.default_cwd, &args, backup_ref).await)
+            let mut deltas = Vec::new();
+            let res = files::exec_write_file_tracked(
+                ctx.default_cwd,
+                &args,
+                backup_ref,
+                Some(&mut deltas),
+            )
+            .await;
+            if res.is_ok() && !deltas.is_empty() {
+                if let Some(state) = ctx.state {
+                    crate::db::file_changes::record_tool_file_deltas(
+                        state,
+                        ctx.chat,
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        &deltas,
+                    )
+                    .await;
+                }
+            }
+            result_to_outcome(res)
         }
         "Edit_File" => {
-            result_to_outcome(files::exec_edit_file(ctx.default_cwd, &args, backup_ref).await)
+            let mut deltas = Vec::new();
+            let res = files::exec_edit_file_tracked(
+                ctx.default_cwd,
+                &args,
+                backup_ref,
+                Some(&mut deltas),
+            )
+            .await;
+            if res.is_ok() && !deltas.is_empty() {
+                if let Some(state) = ctx.state {
+                    crate::db::file_changes::record_tool_file_deltas(
+                        state,
+                        ctx.chat,
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        &deltas,
+                    )
+                    .await;
+                }
+            }
+            result_to_outcome(res)
         }
         "Move_File" => {
-            result_to_outcome(files::exec_move_file(ctx.default_cwd, &args, backup_ref).await)
+            let mut deltas = Vec::new();
+            let res = files::exec_move_file_tracked(
+                ctx.default_cwd,
+                &args,
+                backup_ref,
+                Some(&mut deltas),
+            )
+            .await;
+            if res.is_ok() && !deltas.is_empty() {
+                if let Some(state) = ctx.state {
+                    crate::db::file_changes::record_tool_file_deltas(
+                        state,
+                        ctx.chat,
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        &deltas,
+                    )
+                    .await;
+                }
+            }
+            result_to_outcome(res)
         }
         "Delete_File" => {
-            result_to_outcome(files::exec_delete_file(ctx.default_cwd, &args, backup_ref).await)
+            let mut deltas = Vec::new();
+            let res = files::exec_delete_file_tracked(
+                ctx.default_cwd,
+                &args,
+                backup_ref,
+                Some(&mut deltas),
+            )
+            .await;
+            if res.is_ok() && !deltas.is_empty() {
+                if let Some(state) = ctx.state {
+                    crate::db::file_changes::record_tool_file_deltas(
+                        state,
+                        ctx.chat,
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        &deltas,
+                    )
+                    .await;
+                }
+            }
+            result_to_outcome(res)
         }
         "View_Media" | "View_Image" => {
             match images::exec_view_media(ctx.default_cwd, &args, ctx.chat_id, ctx.attachments)

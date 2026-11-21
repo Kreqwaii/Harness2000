@@ -180,11 +180,57 @@ export interface ChatTaskState {
   updated_at: string;
 }
 
+export interface FileChange {
+  path: string;
+  change_kind: 'created' | 'modified' | 'deleted' | string;
+  added_lines: number;
+  removed_lines: number;
+  is_binary: boolean;
+}
+
+export interface FileReadResponse {
+  path: string;
+  file_name: string;
+  directory: string;
+  status: 'ok' | 'deleted' | 'binary' | 'too_large' | 'directory' | 'error';
+  content?: string | null;
+  size_bytes: number;
+  line_count: number;
+  language: string;
+  is_markdown: boolean;
+  error?: string | null;
+}
+
+export interface OpenFileRequest {
+  path: string;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+}
+
+export interface SseTurnFileChangesUpdatedPayload {
+  chat_id: string;
+  turn_seq: number;
+  file_changes: FileChange[];
+  touched_paths: string[];
+}
+
+export interface SseFilesChangedPayload {
+  paths: string[];
+}
+
 export type RightPanelTab =
   | { id: 'graph'; kind: 'graph' }
   | { id: 'tasks'; kind: 'tasks' }
   | { id: string; kind: 'side_chat'; chatId: string }
-  | { id: string; kind: 'subagent'; chatId: string };
+  | { id: string; kind: 'subagent'; chatId: string }
+  | {
+      id: string;
+      kind: 'file';
+      path: string;
+      lineStart?: number | null;
+      lineEnd?: number | null;
+      focusSeq?: number;
+    };
 
 export interface CreateSideChatRequest {
   provider_id?: string | null;
@@ -265,6 +311,7 @@ export interface Message {
   segments?: MessageSegment[];
   images?: MessageImage[];
   blocks: TurnBlock[];
+  file_changes?: FileChange[];
   wakeup_source?: string | null;
   timings: TurnTimings | null;
   stopped: boolean;
@@ -282,6 +329,7 @@ export interface LiveTurnSnapshot {
   thinking: string;
   content: string;
   blocks: TurnBlock[];
+  file_changes?: FileChange[];
   context_tokens?: number;
 }
 
@@ -364,6 +412,7 @@ export interface LiveStreamState {
   targetContent: string;
   displayedContent: string;
   blocks: LiveTurnBlock[];
+  fileChanges: FileChange[];
   isFinishing: boolean;
 }
 

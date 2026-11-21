@@ -636,6 +636,23 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
                 "queued": queued,
             }),
         ),
+        GlobalEvent::TurnFileChangesUpdated {
+            chat_id,
+            turn_seq,
+            file_changes,
+            touched_paths,
+        } => build_sse_event(
+            "turn_file_changes_updated",
+            &json!({
+                "chat_id": chat_id,
+                "turn_seq": turn_seq,
+                "file_changes": file_changes,
+                "touched_paths": touched_paths,
+            }),
+        ),
+        GlobalEvent::FilesChanged { paths } => {
+            build_sse_event("files_changed", &json!({ "paths": paths }))
+        }
     }
 }
 

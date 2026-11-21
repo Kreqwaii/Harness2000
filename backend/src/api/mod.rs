@@ -2,6 +2,7 @@ pub mod attachments;
 pub mod chat_stream;
 pub mod chats;
 pub mod events;
+pub mod files;
 pub mod mcp;
 pub mod projects;
 pub mod providers;
@@ -68,6 +69,7 @@ fn api_router(state: AppState) -> Router {
             get(remote::get_settings).put(remote::update_settings),
         )
         .route("/api/open-rules-folder", post(open_rules_folder))
+        .route("/api/files/read", get(files::read_file_for_viewer))
         .route("/api/events", get(events::stream_events))
         .route(
             "/api/events/watch",

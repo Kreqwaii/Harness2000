@@ -6,6 +6,8 @@ import type {
   ChatTaskState,
   CreateChatRequest,
   CreateProviderRequest,
+  FileChange,
+  FileReadResponse,
   LiveTurnSnapshot,
   McpServerDto,
   Message,
@@ -21,11 +23,13 @@ import type {
   SseDonePayload,
   SseErrorPayload,
   SseEvent,
+  SseFilesChangedPayload,
   SseStagePayload,
   SseTitleUpdatedPayload,
   SseToolCallResultPayload,
   SseToolCallStartPayload,
   SseTurnEventPayload,
+  SseTurnFileChangesUpdatedPayload,
   SseUserSavedPayload,
   SseWakeupBlockPayload,
   SseWakeupTurnEventPayload,
@@ -108,6 +112,8 @@ export interface GlobalEventHandlers {
     tasks: ChatTask[];
     state?: ChatTaskState | null;
   }) => void;
+  onTurnFileChangesUpdated?: (payload: SseTurnFileChangesUpdatedPayload) => void;
+  onFilesChanged?: (payload: SseFilesChangedPayload) => void;
   onActiveTurnsSync?: (payload: SseActiveTurnsSyncPayload) => void;
   onTurnEvent?: (payload: SseTurnEventPayload) => void;
   onWakeupTurnEvent?: (payload: SseWakeupTurnEventPayload) => void;
@@ -379,6 +385,35 @@ function dispatchGlobalEvent(
       });
       return;
     }
+    case 'turn_file_changes_updated': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.turn_seq !== 'number' ||
+        !Array.isArray(parsed.file_changes)
+      ) {
+        return;
+      }
+      const touchedPaths = Array.isArray(parsed.touched_paths)
+        ? parsed.touched_paths.filter((p): p is string => typeof p === 'string')
+        : [];
+      handlers.onTurnFileChangesUpdated?.({
+        chat_id: parsed.chat_id,
+        turn_seq: parsed.turn_seq,
+        file_changes: parsed.file_changes as FileChange[],
+        touched_paths: touchedPaths,
+      });
+      return;
+    }
+    case 'files_changed': {
+      if (!isObjectRecord(parsed) || !Array.isArray(parsed.paths)) {
+        return;
+      }
+      const paths = parsed.paths.filter((p): p is string => typeof p === 'string');
+      if (paths.length === 0) return;
+      handlers.onFilesChanged?.({ paths });
+      return;
+    }
     case 'active_turns_sync': {
       if (!isObjectRecord(parsed) || !Array.isArray(parsed.turns)) return;
       handlers.onActiveTurnsSync?.(parsed as unknown as SseActiveTurnsSyncPayload);
@@ -544,6 +579,12 @@ function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export const api = {
   health(): Promise<{ ok: boolean }> {
     return request<{ ok: boolean }>('/health');
+  },
+
+  readFile(path: string, chatId?: string | null): Promise<FileReadResponse> {
+    const params = new URLSearchParams({ path });
+    if (chatId) params.set('chat_id', chatId);
+    return request<FileReadResponse>(`/files/read?${params.toString()}`);
   },
 
   listProviders(): Promise<Provider[]> {

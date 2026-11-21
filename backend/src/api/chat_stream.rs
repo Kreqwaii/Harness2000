@@ -3151,6 +3151,7 @@ async fn build_effective_chat_history(
             content: "[Side chat branched while @main is still processing the message above. Handle only the side-chat messages below.]".to_string(),
             segments: Vec::new(),
             blocks: Vec::new(),
+            file_changes: Vec::new(),
             images: Vec::new(),
             wakeup_source: None,
             origin_root_seq: None,
@@ -5221,7 +5222,7 @@ async fn run_turn_stream_inner(
         let timings = tracker.finish();
 
         let _ = checkpoint_dirty;
-        let saved_message =
+        let mut saved_message =
             if !thinking_buf.is_empty() || !content_buf.is_empty() || !blocks.is_empty() {
                 match flush_assistant_checkpoint(
                     state,
@@ -5304,6 +5305,14 @@ async fn run_turn_stream_inner(
             .snapshots
             .finalize_or_refresh_turn_snapshot(&chat_id, *current_turn_seq)
             .await;
+
+        if let Some(ref mut msg) = saved_message {
+            if let Ok(changes) =
+                db::file_changes::list_for_turn(&state.db, &chat_id, *current_turn_seq).await
+            {
+                msg.file_changes = changes;
+            }
+        }
 
         tracing::info!(
             chat_id = %chat_id,
@@ -5396,6 +5405,7 @@ mod tests {
             segments: Vec::new(),
             images: Vec::new(),
             blocks,
+            file_changes: Vec::new(),
             wakeup_source: None,
             origin_root_seq: None,
             timings: None,
@@ -6138,6 +6148,7 @@ mod tests {
             origin_root_seq: None,
             timings: None,
             stopped: false,
+            file_changes: Vec::new(),
             created_at: String::new(),
         };
 
@@ -6641,6 +6652,7 @@ mod tests {
             segments: Vec::new(),
             images: Vec::new(),
             blocks: Vec::new(),
+            file_changes: Vec::new(),
             wakeup_source: None,
             origin_root_seq: Some(1),
             timings: None,

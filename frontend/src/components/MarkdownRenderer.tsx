@@ -7,23 +7,35 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
-import type { ReactNode } from 'react';
+import type { AnchorHTMLAttributes, ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import { Check, Copy, ZoomIn } from 'lucide-react';
-import type { LightboxImage } from '../types';
+import type { LightboxImage, OpenFileRequest } from '../types';
+import { parseFileLinkHref, splitFilePath } from '../utils/filePaths';
+import { highlightCodeBlockHtml } from '../utils/syntaxHighlight';
+import { FileTypeIcon } from './FileTypeIcon';
 
 export interface MarkdownRendererProps {
   content: string;
   streaming?: boolean;
   onPreviewImages?: (images: LightboxImage[], index: number) => void;
+  onOpenFile?: (req: OpenFileRequest) => void;
 }
+
+interface MarkdownRenderContextValue {
+  onOpenFile?: (req: OpenFileRequest) => void;
+  streaming: boolean;
+}
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({ streaming: false });
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const REHYPE_PLUGINS = [rehypeKatex];
@@ -53,8 +65,14 @@ interface CodeBlockProps {
 }
 
 function CodeBlock({ language, code }: CodeBlockProps) {
+  const { streaming } = useContext(MarkdownRenderContext);
   const [copied, setCopied] = useState(false);
   const resetTimerRef = useRef<number | null>(null);
+
+  const highlighted = useMemo(
+    () => (!streaming && language ? highlightCodeBlockHtml(code, language) : null),
+    [code, language, streaming],
+  );
 
   useEffect(() => {
     return () => {
@@ -93,17 +111,30 @@ function CodeBlock({ language, code }: CodeBlockProps) {
         </button>
       </div>
       <pre className="code-block-pre">
-        <code className={language ? `language-${language}` : undefined}>{code}</code>
+        {highlighted !== null ? (
+          <code
+            className={language ? `language-${language} hljs` : 'hljs'}
+            dangerouslySetInnerHTML={{ __html: highlighted }}
+          />
+        ) : (
+          <code className={language ? `language-${language}` : undefined}>{code}</code>
+        )}
       </pre>
     </div>
   );
 }
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|bmp|avif)(?:[;,]|$)/i;
+const FILE_SCHEME_RE = /^file:/i;
+const WINDOWS_ABS_PATH_RE = /^[A-Za-z]:[\\/]/;
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (!trimmed) return '';
+
+  if (FILE_SCHEME_RE.test(trimmed) || WINDOWS_ABS_PATH_RE.test(trimmed)) {
+    return trimmed;
+  }
 
   const colon = trimmed.indexOf(':');
   if (colon === -1) return trimmed;
@@ -169,6 +200,50 @@ function MarkdownImage({ src, alt }: MarkdownImageProps) {
   );
 }
 
+function MarkdownLink({
+  href,
+  children,
+  ...rest
+}: AnchorHTMLAttributes<HTMLAnchorElement>) {
+  const { onOpenFile } = useContext(MarkdownRenderContext);
+
+  if (href && onOpenFile) {
+    const parsed = parseFileLinkHref(href);
+    if (parsed !== null) {
+      const { fileName } = splitFilePath(parsed.path);
+      const lineSuffix =
+        parsed.lineStart != null
+          ? parsed.lineEnd && parsed.lineEnd !== parsed.lineStart
+            ? `:${parsed.lineStart}-${parsed.lineEnd}`
+            : `:${parsed.lineStart}`
+          : '';
+      const tooltipPath = `${parsed.path}${lineSuffix}`;
+
+      return (
+        <a
+          href={href}
+          className="md-file-link"
+          title={tooltipPath}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenFile(parsed);
+          }}
+        >
+          <FileTypeIcon fileName={fileName} size={13} className="md-file-link-icon" />
+          <span className="md-file-link-label">{children}</span>
+        </a>
+      );
+    }
+  }
+
+  return (
+    <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+      {children}
+    </a>
+  );
+}
+
 const MARKDOWN_COMPONENTS: Components = {
   pre({ children }) {
     if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
@@ -187,12 +262,8 @@ const MARKDOWN_COMPONENTS: Components = {
       </code>
     );
   },
-  a({ node: _node, children, ...rest }) {
-    return (
-      <a target="_blank" rel="noopener noreferrer" {...rest}>
-        {children}
-      </a>
-    );
+  a({ node: _node, ...rest }) {
+    return <MarkdownLink {...rest} />;
   },
   img({ src, alt }) {
     return <MarkdownImage src={src} alt={alt} />;
@@ -420,6 +491,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   streaming = false,
   onPreviewImages,
+  onOpenFile,
 }: MarkdownRendererProps) {
   const instanceId = useId();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -427,6 +499,11 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   useLayoutEffect(() => {
     onPreviewImagesRef.current = onPreviewImages;
   }, [onPreviewImages]);
+
+  const renderContextValue = useMemo<MarkdownRenderContextValue>(
+    () => ({ onOpenFile, streaming }),
+    [onOpenFile, streaming],
+  );
 
   const handleImageClick = useCallback(
     (src: string, alt: string, cardEl: HTMLElement) => {
@@ -477,24 +554,28 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
 
   if (!streaming) {
     return (
-      <MarkdownImagePreviewContext.Provider value={previewContextValue}>
-        <div className="markdown-body" ref={bodyRef}>
-          <MarkdownChunk content={content} />
-        </div>
-      </MarkdownImagePreviewContext.Provider>
+      <MarkdownRenderContext.Provider value={renderContextValue}>
+        <MarkdownImagePreviewContext.Provider value={previewContextValue}>
+          <div className="markdown-body" ref={bodyRef}>
+            <MarkdownChunk content={content} />
+          </div>
+        </MarkdownImagePreviewContext.Provider>
+      </MarkdownRenderContext.Provider>
     );
   }
 
   const { frozen, tail } = resolveStreamingMarkdownChunks(instanceId, content);
 
   return (
-    <MarkdownImagePreviewContext.Provider value={previewContextValue}>
-      <div className="markdown-body" ref={bodyRef}>
-        {frozen.map((block, idx) => (
-          <MarkdownChunk key={idx} content={block} />
-        ))}
-        {tail.length > 0 && <MarkdownChunk content={tail} />}
-      </div>
-    </MarkdownImagePreviewContext.Provider>
+    <MarkdownRenderContext.Provider value={renderContextValue}>
+      <MarkdownImagePreviewContext.Provider value={previewContextValue}>
+        <div className="markdown-body" ref={bodyRef}>
+          {frozen.map((block, idx) => (
+            <MarkdownChunk key={idx} content={block} />
+          ))}
+          {tail.length > 0 && <MarkdownChunk content={tail} />}
+        </div>
+      </MarkdownImagePreviewContext.Provider>
+    </MarkdownRenderContext.Provider>
   );
 });

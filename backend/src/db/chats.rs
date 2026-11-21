@@ -226,6 +226,7 @@ fn row_to_message_dto(
         origin_root_seq: row.origin_root_seq,
         timings,
         stopped: row.stopped != 0,
+        file_changes: Vec::new(),
         created_at: row.created_at,
     })
 }
@@ -1234,6 +1235,41 @@ pub async fn backfill_missing_context_tokens(pool: &SqlitePool) -> Result<usize,
     Ok(updated_count)
 }
 
+fn attach_file_changes_to_messages(
+    messages: &mut [MessageDto],
+    mut changes_by_turn: HashMap<i64, Vec<crate::models::FileChangeDto>>,
+) {
+    if changes_by_turn.is_empty() {
+        return;
+    }
+
+    let mut targets: Vec<(i64, usize)> = Vec::new();
+    let mut current_user_seq: Option<i64> = None;
+    let mut last_assistant_idx: Option<usize> = None;
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if msg.role == "user" {
+            if let (Some(u_seq), Some(a_idx)) = (current_user_seq, last_assistant_idx) {
+                targets.push((u_seq, a_idx));
+            }
+            current_user_seq = Some(msg.seq);
+            last_assistant_idx = None;
+        } else if msg.role == "assistant" && current_user_seq.is_some() {
+            last_assistant_idx = Some(idx);
+        }
+    }
+
+    if let (Some(u_seq), Some(a_idx)) = (current_user_seq, last_assistant_idx) {
+        targets.push((u_seq, a_idx));
+    }
+
+    for (u_seq, a_idx) in targets {
+        if let Some(changes) = changes_by_turn.remove(&u_seq) {
+            messages[a_idx].file_changes = changes;
+        }
+    }
+}
+
 /// Lists all messages for a chat ordered by ascending sequence number.
 pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<MessageDto>, AppError> {
     let rows = sqlx::query_as::<_, MessageRow>(
@@ -1252,12 +1288,20 @@ pub async fn list_messages(pool: &SqlitePool, chat_id: &str) -> Result<Vec<Messa
         load_chat_images_map(pool, chat_id).await?
     };
 
-    rows.into_iter()
+    let mut messages = rows
+        .into_iter()
         .map(|row| {
             let images = images_map.remove(&row.id).unwrap_or_default();
             row_to_message_dto(row, images)
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !messages.is_empty() {
+        let changes_by_turn = crate::db::file_changes::list_grouped_by_turn(pool, chat_id).await?;
+        attach_file_changes_to_messages(&mut messages, changes_by_turn);
+    }
+
+    Ok(messages)
 }
 
 /// Fetches untrimmed `arguments` and `result` for a single `ToolCall` block inside a persisted message.
@@ -1557,6 +1601,7 @@ pub async fn upsert_assistant_checkpoint(
         origin_root_seq: meta.origin_root_seq,
         timings: timings.cloned(),
         stopped,
+        file_changes: Vec::new(),
         created_at: meta.created_at,
     })
 }
@@ -1853,6 +1898,7 @@ async fn insert_message_inner(
         origin_root_seq,
         timings: timings.cloned(),
         stopped,
+        file_changes: Vec::new(),
         created_at,
     })
 }
@@ -2022,6 +2068,12 @@ pub async fn rewind_messages(
         .execute(&mut *tx)
         .await?;
 
+    sqlx::query("DELETE FROM turn_file_changes WHERE chat_id = ? AND turn_seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query("DELETE FROM chat_compactions WHERE chat_id = ? AND after_seq >= ?")
         .bind(chat_id)
         .bind(message_seq)
@@ -2066,7 +2118,7 @@ pub async fn rewind_messages(
             .await?;
     }
 
-    let messages = remaining_rows
+    let mut messages = remaining_rows
         .into_iter()
         .map(|row| {
             let images = images_map.remove(&row.id).unwrap_or_default();
@@ -2097,6 +2149,11 @@ pub async fn rewind_messages(
         .await?;
 
     tx.commit().await?;
+
+    if !messages.is_empty() {
+        let changes_by_turn = crate::db::file_changes::list_grouped_by_turn(pool, chat_id).await?;
+        attach_file_changes_to_messages(&mut messages, changes_by_turn);
+    }
 
     Ok(RewindResponse {
         restored_text: target.content,

@@ -152,6 +152,33 @@ pub fn append_turn_text_block(blocks: &mut Vec<TurnBlock>, is_thinking: bool, de
     }
 }
 
+/// Summary of a single file changed during an assistant turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileChangeDto {
+    pub path: String,
+    pub change_kind: String,
+    pub added_lines: i64,
+    pub removed_lines: i64,
+    pub is_binary: bool,
+}
+
+/// Response payload for `GET /api/files/read` used by the in-app file viewer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileReadResponse {
+    pub path: String,
+    pub file_name: String,
+    pub directory: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    pub size_bytes: u64,
+    pub line_count: usize,
+    pub language: String,
+    pub is_markdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// In-memory snapshot of an actively generating assistant turn for reconnect and reload hydration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveTurnSnapshot {
@@ -171,6 +198,8 @@ pub struct LiveTurnSnapshot {
     pub blocks: Vec<TurnBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChangeDto>,
 }
 
 /// Raw provider database row including the unmasked API key.
@@ -575,6 +604,8 @@ pub struct MessageDto {
     pub images: Vec<MessageImageDto>,
     #[serde(default)]
     pub blocks: Vec<TurnBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<FileChangeDto>,
     #[serde(default)]
     pub wakeup_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,6 +856,15 @@ pub enum GlobalEvent {
         chat_id: String,
         last_activity_at_ms: i64,
         queued: bool,
+    },
+    TurnFileChangesUpdated {
+        chat_id: String,
+        turn_seq: i64,
+        file_changes: Vec<FileChangeDto>,
+        touched_paths: Vec<String>,
+    },
+    FilesChanged {
+        paths: Vec<String>,
     },
 }
 

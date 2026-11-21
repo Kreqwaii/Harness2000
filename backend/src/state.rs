@@ -18,8 +18,8 @@ use crate::{
     error::AppError,
     mcp::McpManager,
     models::{
-        append_turn_text_block, AgentActivityEntry, GlobalEvent, LiveTurnSnapshot, MessageImageDto,
-        StageName, StageTiming, SystemUpdateStatus, TurnBlock,
+        append_turn_text_block, AgentActivityEntry, FileChangeDto, GlobalEvent, LiveTurnSnapshot,
+        MessageImageDto, StageName, StageTiming, SystemUpdateStatus, TurnBlock,
     },
     snapshots::SnapshotManager,
     tools::{
@@ -213,6 +213,7 @@ pub struct ActiveTurnState {
     pub needs_content_separator: bool,
     pub blocks: Vec<TurnBlock>,
     pub context_tokens: Option<u64>,
+    pub file_changes: Vec<FileChangeDto>,
 }
 
 impl ActiveTurnState {
@@ -231,6 +232,7 @@ impl ActiveTurnState {
             content: self.content.clone(),
             blocks: self.blocks.clone(),
             context_tokens: self.context_tokens,
+            file_changes: self.file_changes.clone(),
         }
     }
 
@@ -249,6 +251,7 @@ impl ActiveTurnState {
             content: String::new(),
             blocks: Vec::new(),
             context_tokens: self.context_tokens,
+            file_changes: Vec::new(),
         }
     }
 }
@@ -346,6 +349,7 @@ pub struct AppState {
     pub mcp: McpManager,
     pub stt: crate::stt::SttService,
     pub remote: Arc<crate::remote::RemoteManager>,
+    pub file_changes: Arc<crate::db::file_changes::TurnFileTracker>,
     pub config_dir: PathBuf,
 }
 
@@ -470,6 +474,7 @@ impl AppState {
             mcp,
             stt,
             remote,
+            file_changes: Arc::new(crate::db::file_changes::TurnFileTracker::new()),
             config_dir,
         };
 
@@ -513,8 +518,24 @@ impl AppState {
                 needs_content_separator: false,
                 blocks: Vec::new(),
                 context_tokens: None,
+                file_changes: Vec::new(),
             },
         );
+    }
+
+    pub fn set_live_turn_file_changes(
+        &self,
+        chat_id: &str,
+        turn_seq: i64,
+        file_changes: Vec<FileChangeDto>,
+    ) {
+        if let Ok(mut guard) = self.active_turn_snapshots.lock() {
+            if let Some(entry) = guard.get_mut(chat_id) {
+                if entry.after_seq == Some(turn_seq) || entry.after_seq.is_none() {
+                    entry.file_changes = file_changes;
+                }
+            }
+        }
     }
 
     /// Associates the live turn with its incrementally checkpointed SQLite `messages.id`.

@@ -1,4 +1,5 @@
 pub mod chats;
+pub mod file_changes;
 pub mod mcp;
 pub mod projects;
 pub mod providers;

@@ -29,6 +29,7 @@ import type {
   LightboxImage,
   LiveStreamState,
   Message,
+  OpenFileRequest,
   Provider,
   QueuedSteerMessage,
   ReasoningLevel,
@@ -48,11 +49,16 @@ import { MessageList } from './MessageList';
 import { SubagentGraph } from './SubagentGraph';
 import { ConfirmModal } from './ConfirmModal';
 import { TasksPanelView } from './TasksPanelView';
+import { FileTypeIcon } from './FileTypeIcon';
+import { FileViewerTab } from './FileViewerTab';
+import { normalizeFilePathKey, splitFilePath } from '../utils/filePaths';
 import { deriveTasksPhaseMeta } from '../utils/tasks';
 
 export interface RightPanelProps {
   open: boolean;
   rootChat: ChatSummary | null;
+  projectPath?: string | null;
+  fileRevisionByPath: Record<string, number>;
   sideChats: ChatSummary[];
   subagents: ChatSummary[];
   agentMessages: AgentMessage[];
@@ -115,6 +121,7 @@ export interface RightPanelProps {
   ) => void;
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenFile: (req: OpenFileRequest) => void;
   onOpenSettings: () => void;
   isRemote?: boolean;
 }
@@ -153,6 +160,8 @@ function getSideChatDisplayTitle(chat: ChatSummary): string {
 export const RightPanel = memo(function RightPanel({
   open,
   rootChat,
+  projectPath,
+  fileRevisionByPath,
   sideChats,
   subagents,
   agentMessages,
@@ -197,6 +206,7 @@ export const RightPanel = memo(function RightPanel({
   onUpdateChatConfig,
   onCopy,
   onPreviewImages,
+  onOpenFile,
   onOpenSettings,
   isRemote = false,
 }: RightPanelProps) {
@@ -324,7 +334,9 @@ export const RightPanel = memo(function RightPanel({
   }, [tabsBarEl, activeTabIdForScroll, tabs.length]);
 
   const activeChatItem = useMemo(() => {
-    if (!activeTab || activeTab.kind === 'graph' || activeTab.kind === 'tasks') return null;
+    if (!activeTab || activeTab.kind === 'graph' || activeTab.kind === 'tasks' || activeTab.kind === 'file') {
+      return null;
+    }
     if (activeTab.kind === 'side_chat') {
       return sideChats.find((s) => s.id === activeTab.chatId) ?? null;
     }
@@ -812,6 +824,7 @@ export const RightPanel = memo(function RightPanel({
             {tabs.map((tab) => {
               const isActive = activeTab?.id === tab.id;
               let label = 'Subagents';
+              let tabTitle: string | undefined;
               let busy = false;
               let toneClass = '';
               let kindIcon = <GitFork size={12} className="right-panel-tab-icon" />;
@@ -848,6 +861,11 @@ export const RightPanel = memo(function RightPanel({
                 label = sc ? getSideChatDisplayTitle(sc) : 'Side Chat';
                 busy = Boolean(sc && (busyIds.has(sc.id) || sc.status === 'generating'));
                 kindIcon = <MessageSquare size={12} className="right-panel-tab-icon" />;
+              } else if (tab.kind === 'file') {
+                const { fileName, displayPath } = splitFilePath(tab.path, projectPath);
+                label = fileName || tab.path;
+                tabTitle = displayPath;
+                kindIcon = <FileTypeIcon fileName={label} size={12} />;
               } else {
                 const sub = subagents.find((s) => s.id === tab.chatId);
                 label = sub ? `@${getHandle(sub)}` : '@agent';
@@ -866,7 +884,7 @@ export const RightPanel = memo(function RightPanel({
                     type="button"
                     className="right-panel-tab-main"
                     onClick={() => onSelectTab(tab.id)}
-                    title={label}
+                    title={tabTitle ?? label}
                   >
                     {busy ? (
                       <Loader2 size={11} className="spin right-panel-live-icon" />
@@ -1187,6 +1205,20 @@ export const RightPanel = memo(function RightPanel({
         </div>
       )}
 
+      {!showLauncher && activeTab?.kind === 'file' && (
+        <FileViewerTab
+          path={activeTab.path}
+          chatId={rootChatId}
+          projectPath={projectPath}
+          lineStart={activeTab.lineStart}
+          lineEnd={activeTab.lineEnd}
+          focusSeq={activeTab.focusSeq}
+          revision={fileRevisionByPath[normalizeFilePathKey(activeTab.path)] ?? 0}
+          onOpenFile={onOpenFile}
+          onPreviewImages={onPreviewImages}
+        />
+      )}
+
       {!showLauncher && activeChatItem && (
         <div
           className="right-panel-sidechat"
@@ -1226,6 +1258,7 @@ export const RightPanel = memo(function RightPanel({
 
           <MessageList
             chatId={activeChatItem.id}
+            projectPath={projectPath}
             messages={activeTabMessages}
             compactions={activeTabCompactions}
             queuedMessages={activeTabQueuedMessages}
@@ -1249,6 +1282,7 @@ export const RightPanel = memo(function RightPanel({
             onQuoteText={handleQuoteInSideChat}
             onAskBtw={onAskBtw}
             onPreviewImages={onPreviewImages}
+            onOpenFile={onOpenFile}
             onOpenAgentByHandle={handleOpenAgentByHandle}
             hasProviders={providers.length > 0}
             onOpenSettings={onOpenSettings}

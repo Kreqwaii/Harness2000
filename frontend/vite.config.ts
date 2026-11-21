@@ -94,6 +94,10 @@ export default defineConfig({
               name: 'vendor-icons',
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
             },
+            {
+              name: 'vendor-hljs',
+              test: /[\\/]node_modules[\\/]highlight\.js[\\/]/,
+            },
           ],
         },
       },

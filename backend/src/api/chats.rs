@@ -218,6 +218,20 @@ pub async fn get_chat(
         chat = overlay_status(&state, chat);
     }
 
+    if let Some(ref mut snap) = live_turn {
+        if snap.file_changes.is_empty() {
+            if let Some(after_seq) = snap.after_seq {
+                if let Ok(changes) =
+                    db::file_changes::list_for_turn(&state.db, &id, after_seq).await
+                {
+                    if !changes.is_empty() {
+                        snap.file_changes = changes;
+                    }
+                }
+            }
+        }
+    }
+
     let compactions = db::chats::list_compactions(&state.db, &id).await?;
 
     if chat.context_tokens == 0
@@ -354,6 +368,7 @@ pub async fn purge_chat_and_descendants(
     db::chats::delete_chat(&state.db, id).await?;
 
     for cid in &delete_ids {
+        state.file_changes.clear_chat(cid);
         state.snapshots.cleanup_chat_artifacts(cid).await;
         state.attachments.cleanup_chat_dir(cid).await;
     }
@@ -538,6 +553,15 @@ pub async fn rewind_chat(
         .load_restored_images(target_att_entries)
         .await;
 
+    let mut touched_rewind_paths: HashSet<String> = HashSet::new();
+    for (target_cid, min_seq) in &rewind_targets {
+        if let Ok(paths) =
+            db::file_changes::list_paths_from_seq(&state.db, target_cid, *min_seq).await
+        {
+            touched_rewind_paths.extend(paths);
+        }
+    }
+
     if is_root {
         db::subagents::apply_swarm_rewind_records(&state.db, &id, req.message_seq, &swarm_plan)
             .await?;
@@ -545,6 +569,16 @@ pub async fn rewind_chat(
 
     let mut response = db::chats::rewind_messages(&state.db, &id, req.message_seq).await?;
     response.restored_images = restored_images;
+
+    for (target_cid, min_seq) in &rewind_targets {
+        let _ = db::file_changes::delete_from_seq(&state.db, target_cid, *min_seq).await;
+        state.file_changes.clear_from_seq(target_cid, *min_seq);
+    }
+    if !touched_rewind_paths.is_empty() {
+        state.broadcast_event(GlobalEvent::FilesChanged {
+            paths: touched_rewind_paths.into_iter().collect(),
+        });
+    }
 
     let mut rewound_task_chat_ids: Vec<String> = Vec::new();
     for (target_cid, min_seq) in &rewind_targets {
@@ -735,6 +769,7 @@ mod tests {
             origin_root_seq: None,
             timings: None,
             stopped: false,
+            file_changes: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }];
 
