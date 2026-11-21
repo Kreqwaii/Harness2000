@@ -13,7 +13,6 @@ import {
   Pencil,
   Plus,
   Search,
-  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -906,17 +905,6 @@ export const RightPanel = memo(function RightPanel({
         )}
 
         <div className="right-panel-window-actions">
-          {!showLauncher && activeChatItem && isSideGenerating && (
-            <button
-              type="button"
-              className="right-panel-stop-pill"
-              onClick={() => onStopChat(activeChatItem.id)}
-              title="Stop generation"
-            >
-              <Square size={10} fill="currentColor" />
-              <span>Stop</span>
-            </button>
-          )}
           {tabs.length > 0 && (
             <button
               type="button"
