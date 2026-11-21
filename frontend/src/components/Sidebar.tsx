@@ -41,6 +41,8 @@ export interface SidebarProps {
 }
 
 const AGE_REFRESH_INTERVAL_MS = 30_000;
+const VISIBLE_CHAT_LIMIT = 7;
+const STANDALONE_CHAT_GROUP_KEY = '__standalone__';
 const EXPANDED_PROJECTS_STORAGE_KEY = 'harness2000.expandedProjects';
 
 function readPersistedExpandedProjects(): Record<string, boolean> {
@@ -326,6 +328,7 @@ export const Sidebar = memo(function Sidebar({
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>(
     readPersistedExpandedProjects,
   );
+  const [expandedChatLists, setExpandedChatLists] = useState<Record<string, boolean>>({});
   const [pickingProject, setPickingProject] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<{
     kind: 'project' | 'chat';
@@ -465,14 +468,32 @@ export const Sidebar = memo(function Sidebar({
   };
 
   const handleToggleProject = (project: Project, hasChats: boolean) => {
+    const currentExpanded =
+      expandedProjects[project.id] ?? (project.id === activeProjectId || hasChats);
+    const nextExpanded = !currentExpanded;
     setExpandedProjects((prev) => {
-      const current = prev[project.id] ?? (project.id === activeProjectId || hasChats);
-      const next = { ...prev, [project.id]: !current };
+      const prevExpanded = prev[project.id] ?? (project.id === activeProjectId || hasChats);
+      const next = { ...prev, [project.id]: !prevExpanded };
       persistExpandedProjects(next);
       return next;
     });
+    if (!nextExpanded) {
+      setExpandedChatLists((prev) => {
+        if (!prev[project.id]) return prev;
+        const next = { ...prev };
+        delete next[project.id];
+        return next;
+      });
+    }
     onSelectProject(project.id);
   };
+
+  const handleToggleShowAllChats = useCallback((groupKey: string) => {
+    setExpandedChatLists((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  }, []);
 
   const handleSelectChat = useCallback(
     (id: string) => {
@@ -491,6 +512,31 @@ export const Sidebar = memo(function Sidebar({
   );
 
   const agentActivityByChat = useStoreSelector((s) => s.agentActivityByChat);
+
+  const renderChatGroupItems = (groupChats: ChatSummary[], groupKey: string) => {
+    const hiddenCount = groupChats.length - VISIBLE_CHAT_LIMIT;
+    const hasHidden = hiddenCount > 0;
+    const isShowingAll = hasHidden && Boolean(expandedChatLists[groupKey]);
+    const visibleChats =
+      hasHidden && !isShowingAll ? groupChats.slice(0, VISIBLE_CHAT_LIMIT) : groupChats;
+
+    return (
+      <>
+        {visibleChats.map(renderChatRow)}
+        {hasHidden && (
+          <button
+            type="button"
+            className="chat-list-toggle-btn"
+            onClick={() => handleToggleShowAllChats(groupKey)}
+            aria-expanded={isShowingAll}
+            tabIndex={collapsed ? -1 : undefined}
+          >
+            {isShowingAll ? 'Show less' : `See all (${hiddenCount})`}
+          </button>
+        )}
+      </>
+    );
+  };
 
   const renderChatRow = (chat: ChatSummary) => {
     const isGenerating = liveChatIds.has(chat.id) || chat.status === 'generating';
@@ -659,7 +705,7 @@ export const Sidebar = memo(function Sidebar({
 
                 {isExpanded && projectChats.length > 0 && (
                   <div className="project-chats" role="list">
-                    {projectChats.map(renderChatRow)}
+                    {renderChatGroupItems(projectChats, project.id)}
                   </div>
                 )}
               </div>
@@ -684,7 +730,7 @@ export const Sidebar = memo(function Sidebar({
             {standaloneChats.length === 0 ? (
               <div className="chat-list-empty">No chats yet</div>
             ) : (
-              standaloneChats.map(renderChatRow)
+              renderChatGroupItems(standaloneChats, STANDALONE_CHAT_GROUP_KEY)
             )}
           </div>
         </div>

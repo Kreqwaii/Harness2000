@@ -2871,6 +2871,34 @@ button.composer-file-chip-main {
   gap: 1px;
 }
 
+.chat-list-toggle-btn {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 5px 8px;
+  min-height: 29px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.chat-list-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+}
+
+.chat-list-toggle-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px rgba(192, 202, 245, 0.22);
+  color: var(--text-bright);
+}
+
 /* ============================================================================
  * Tool Calls & Terminal Wakeup Rows
  * ============================================================================ */
