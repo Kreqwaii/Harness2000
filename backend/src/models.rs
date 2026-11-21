@@ -265,6 +265,8 @@ pub struct ChatSummary {
     #[serde(default = "default_true")]
     pub can_spawn: bool,
     #[serde(default = "default_true")]
+    pub can_create_chat: bool,
+    #[serde(default = "default_true")]
     pub include_rules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
@@ -276,6 +278,8 @@ pub struct ChatSummary {
     pub auto_delete_on_finish: bool,
     #[serde(default)]
     pub context_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -344,7 +348,7 @@ pub struct CreateChatRequest {
 }
 
 /// Request payload for updating chat settings or title.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateChatRequest {
     pub title: Option<String>,
     #[serde(default)]
@@ -352,6 +356,8 @@ pub struct UpdateChatRequest {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 /// Ordered inline segment within a user prompt (plain text or quoted excerpt).

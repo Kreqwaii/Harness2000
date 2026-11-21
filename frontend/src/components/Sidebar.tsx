@@ -5,6 +5,8 @@ import {
   FolderPlus,
   Loader2,
   PanelLeftClose,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Settings,
@@ -31,6 +33,7 @@ export interface SidebarProps {
   onPickProjectFolder: () => Promise<void> | void;
   onDeleteProject: (id: string) => void;
   onRenameChat: (id: string, title: string) => void;
+  onTogglePinChat: (id: string, pinned: boolean) => void;
   onDeleteChat: (id: string) => void;
   onOpenSettings: () => void;
   isRemote?: boolean;
@@ -95,6 +98,37 @@ function formatRelativeAge(isoTimestamp: string, nowMs: number): string {
   return `${diffDays}d`;
 }
 
+function compareIsoDesc(a: string, b: string): number {
+  const aMs = Date.parse(a);
+  const bMs = Date.parse(b);
+  if (!Number.isNaN(aMs) && !Number.isNaN(bMs) && aMs !== bMs) {
+    return bMs - aMs;
+  }
+  if (b === a) return 0;
+  return b > a ? 1 : -1;
+}
+
+function sortChatsByPinAndRecency(list: ChatSummary[]): ChatSummary[] {
+  if (list.length <= 1) return list;
+  return [...list].sort((a, b) => {
+    const aPinned = Boolean(a.pinned_at);
+    const bPinned = Boolean(b.pinned_at);
+    if (aPinned !== bPinned) {
+      return aPinned ? -1 : 1;
+    }
+    if (aPinned && bPinned) {
+      const pinDiff = compareIsoDesc(a.pinned_at!, b.pinned_at!);
+      if (pinDiff !== 0) return pinDiff;
+    }
+    const updatedDiff = compareIsoDesc(
+      a.updated_at || a.created_at,
+      b.updated_at || b.created_at,
+    );
+    if (updatedDiff !== 0) return updatedDiff;
+    return compareIsoDesc(a.created_at, b.created_at);
+  });
+}
+
 interface ChatItemRowProps {
   chat: ChatSummary;
   isActive: boolean;
@@ -112,6 +146,7 @@ interface ChatItemRowProps {
   onCommitRename: (chat: ChatSummary) => void;
   onCancelRename: () => void;
   onPrepareDeleteDuringEdit: () => void;
+  onTogglePinChat: (id: string, pinned: boolean) => void;
   onDeleteChat: (id: string) => void;
 }
 
@@ -132,10 +167,12 @@ const ChatItemRow = memo(function ChatItemRow({
   onCommitRename,
   onCancelRename,
   onPrepareDeleteDuringEdit,
+  onTogglePinChat,
   onDeleteChat,
 }: ChatItemRowProps) {
   const displayTitle = chat.title.trim() || 'New Chat';
   const relativeAge = formatRelativeAge(chat.updated_at || chat.created_at, nowMs);
+  const isPinned = Boolean(chat.pinned_at);
 
   return (
     <div
@@ -212,25 +249,50 @@ const ChatItemRow = memo(function ChatItemRow({
           <span className="chat-item-age">{relativeAge}</span>
         )}
 
-        <button
-          type="button"
-          className="chat-delete-btn"
-          title="Delete chat"
-          aria-label={`Delete ${displayTitle}`}
-          tabIndex={collapsed ? -1 : undefined}
-          onMouseDown={() => {
-            if (isEditing) {
-              onPrepareDeleteDuringEdit();
-            }
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onDeleteChat(chat.id);
-          }}
-        >
-          <Trash2 size={14} aria-hidden="true" />
-        </button>
+        <div className="chat-item-actions">
+          <button
+            type="button"
+            className={`chat-pin-btn${isPinned ? ' pinned' : ''}`}
+            title={isPinned ? 'Unpin chat' : 'Pin chat'}
+            aria-label={isPinned ? `Unpin ${displayTitle}` : `Pin ${displayTitle}`}
+            aria-pressed={isPinned}
+            tabIndex={collapsed ? -1 : undefined}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (e.detail > 0) {
+                e.currentTarget.blur();
+              }
+              onTogglePinChat(chat.id, !isPinned);
+            }}
+          >
+            {isPinned ? (
+              <PinOff size={13} aria-hidden="true" />
+            ) : (
+              <Pin size={13} aria-hidden="true" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="chat-delete-btn"
+            title="Delete chat"
+            aria-label={`Delete ${displayTitle}`}
+            tabIndex={collapsed ? -1 : undefined}
+            onMouseDown={() => {
+              if (isEditing) {
+                onPrepareDeleteDuringEdit();
+              }
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteChat(chat.id);
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -252,6 +314,7 @@ export const Sidebar = memo(function Sidebar({
   onPickProjectFolder,
   onDeleteProject,
   onRenameChat,
+  onTogglePinChat,
   onDeleteChat,
   onOpenSettings,
   isRemote = false,
@@ -341,7 +404,14 @@ export const Sidebar = memo(function Sidebar({
       }
     }
 
-    return { chatsByProject: grouped, standaloneChats: standalone };
+    for (const [projectId, bucket] of grouped) {
+      grouped.set(projectId, sortChatsByPinAndRecency(bucket));
+    }
+
+    return {
+      chatsByProject: grouped,
+      standaloneChats: sortChatsByPinAndRecency(standalone),
+    };
   }, [chats]);
 
   const startRename = (chat: ChatSummary) => {
@@ -447,6 +517,7 @@ export const Sidebar = memo(function Sidebar({
         onCommitRename={commitRename}
         onCancelRename={cancelRename}
         onPrepareDeleteDuringEdit={handlePrepareDeleteDuringEdit}
+        onTogglePinChat={onTogglePinChat}
         onDeleteChat={handleDeleteChatRow}
       />
     );

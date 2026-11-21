@@ -496,6 +496,7 @@ pub async fn send_message(
             provider_id: req.provider_id,
             model: req.model,
             reasoning: req.reasoning,
+            pinned: None,
         };
         chat = db::chats::update_chat(&state.db, &chat_id, &update).await?;
     }
@@ -5357,6 +5358,7 @@ mod tests {
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
+            pinned_at: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         };

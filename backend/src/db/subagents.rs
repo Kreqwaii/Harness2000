@@ -282,6 +282,7 @@ pub async fn create_subagent(
         is_side_chat: false,
         auto_delete_on_finish: params.auto_delete_on_finish,
         context_tokens: 0,
+        pinned_at: None,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -459,6 +460,7 @@ pub async fn create_side_chat(
         is_side_chat: true,
         auto_delete_on_finish: false,
         context_tokens: initial_context_tokens,
+        pinned_at: None,
         created_at: now.clone(),
         updated_at: now,
     })

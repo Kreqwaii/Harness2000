@@ -95,6 +95,7 @@ export interface ChatConfigPatch {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  pinned?: boolean;
 }
 
 interface PendingDoneInfo {
@@ -5401,6 +5402,12 @@ export const harnessActions = {
           : c.provider_id,
       model: patch.model !== undefined ? patch.model : c.model,
       reasoning: patch.reasoning !== undefined ? patch.reasoning : c.reasoning,
+      pinned_at:
+        patch.pinned !== undefined
+          ? patch.pinned
+            ? (c.pinned_at ?? new Date().toISOString())
+            : null
+          : c.pinned_at,
     });
 
     setState((prev) => ({
@@ -5431,6 +5438,7 @@ export const harnessActions = {
         provider_id?: string;
         model?: string;
         reasoning?: ReasoningLevel;
+        pinned?: boolean;
       } = {};
       if (patch.title !== undefined) apiPatch.title = patch.title;
       if (patch.project_id !== undefined) apiPatch.project_id = patch.project_id;
@@ -5439,6 +5447,7 @@ export const harnessActions = {
       }
       if (patch.model !== undefined) apiPatch.model = patch.model;
       if (patch.reasoning !== undefined) apiPatch.reasoning = patch.reasoning;
+      if (patch.pinned !== undefined) apiPatch.pinned = patch.pinned;
 
       const updated = await api.updateChat(chatId, apiPatch);
       setState((prev) => {

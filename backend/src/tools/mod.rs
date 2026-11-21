@@ -2165,6 +2165,7 @@ mod tests {
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
+            pinned_at: None,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -2552,6 +2553,7 @@ mod tests {
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
+            pinned_at: None,
             created_at: String::new(),
             updated_at: String::new(),
         }

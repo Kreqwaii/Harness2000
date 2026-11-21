@@ -27,18 +27,20 @@ pub(crate) struct ChatRow {
     pub agent_role: String,
     pub read_only: i64,
     pub can_spawn: i64,
+    pub can_create_chat: i64,
     pub include_rules: i64,
     pub allowed_tools_json: Option<String>,
     pub spawned_on_root_seq: Option<i64>,
     pub is_side_chat: i64,
     pub auto_delete_on_finish: i64,
     pub context_tokens: i64,
+    pub pinned_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -141,12 +143,14 @@ impl From<ChatRow> for ChatSummary {
             agent_role: row.agent_role,
             read_only: row.read_only != 0,
             can_spawn: row.can_spawn != 0,
+            can_create_chat: row.can_create_chat != 0,
             include_rules: row.include_rules != 0,
             allowed_tools,
             spawned_on_root_seq: row.spawned_on_root_seq,
             is_side_chat: row.is_side_chat != 0,
             auto_delete_on_finish: row.auto_delete_on_finish != 0,
             context_tokens: row.context_tokens.max(0) as u64,
+            pinned_at: row.pinned_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -255,13 +259,13 @@ async fn ensure_project_exists(pool: &SqlitePool, project_id: &str) -> Result<()
     Ok(())
 }
 
-/// Lists all main root chats ordered by most recent message activity first (excludes subagents and side chats).
+/// Lists all main root chats with pinned chats first (most recently pinned on top), then most recently active.
 pub async fn list_chats(pool: &SqlitePool) -> Result<Vec<ChatSummary>, AppError> {
     let query = format!(
         "SELECT {CHAT_SELECT_COLUMNS}
          FROM chats
          WHERE parent_chat_id IS NULL AND is_side_chat = 0
-         ORDER BY updated_at DESC, created_at DESC"
+         ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC, updated_at DESC, created_at DESC"
     );
     let rows = sqlx::query_as::<_, ChatRow>(&query).fetch_all(pool).await?;
 
@@ -696,8 +700,21 @@ pub async fn create_chat(
     reasoning: ReasoningLevel,
     project_id: Option<String>,
 ) -> Result<ChatSummary, AppError> {
+    create_chat_with_title(pool, "", provider_id, model, reasoning, project_id).await
+}
+
+/// Creates a new idle standalone chat with an explicit initial title (empty for auto-titled UI chats).
+pub async fn create_chat_with_title(
+    pool: &SqlitePool,
+    title: &str,
+    provider_id: Option<String>,
+    model: String,
+    reasoning: ReasoningLevel,
+    project_id: Option<String>,
+) -> Result<ChatSummary, AppError> {
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
+    let title = title.trim().to_string();
     let provider_id = provider_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -712,10 +729,11 @@ pub async fn create_chat(
 
     let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
-        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, created_at, updated_at)
-         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, ?)",
+        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, can_create_chat, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?)",
     )
     .bind(&id)
+    .bind(&title)
     .bind(&provider_id)
     .bind(&model)
     .bind(reasoning.as_str())
@@ -727,7 +745,7 @@ pub async fn create_chat(
 
     Ok(ChatSummary {
         id,
-        title: String::new(),
+        title,
         provider_id,
         model,
         reasoning,
@@ -739,12 +757,14 @@ pub async fn create_chat(
         agent_role: String::new(),
         read_only: false,
         can_spawn: true,
+        can_create_chat: true,
         include_rules: true,
         allowed_tools: None,
         spawned_on_root_seq: None,
         is_side_chat: false,
         auto_delete_on_finish: false,
         context_tokens: 0,
+        pinned_at: None,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -786,14 +806,28 @@ pub async fn update_chat(
         }
     }
 
+    if let Some(pinned) = req.pinned {
+        if pinned && !chat.is_root_chat() {
+            return Err(AppError::BadRequest(
+                "Only root chats can be pinned".to_string(),
+            ));
+        }
+        chat.pinned_at = if pinned {
+            chat.pinned_at.or_else(|| Some(Utc::now().to_rfc3339()))
+        } else {
+            None
+        };
+    }
+
     sqlx::query(
-        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ? WHERE id = ?",
+        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ?, pinned_at = ? WHERE id = ?",
     )
     .bind(&chat.title)
     .bind(&chat.provider_id)
     .bind(&chat.model)
     .bind(chat.reasoning.as_str())
     .bind(&chat.project_id)
+    .bind(&chat.pinned_at)
     .bind(id)
     .execute(pool)
     .await?;
@@ -2082,6 +2116,7 @@ mod tests {
                 model: None,
                 reasoning: None,
                 project_id: Some("nope".to_string()),
+                pinned: None,
             },
         )
         .await
@@ -2097,6 +2132,7 @@ mod tests {
                 model: None,
                 reasoning: None,
                 project_id: Some("   ".to_string()),
+                pinned: None,
             },
         )
         .await
@@ -2917,5 +2953,122 @@ mod tests {
         assert_eq!(cross[0].id, "side-1");
         assert_eq!(cross[0].match_source, "both");
         assert!(cross[0].matched_snippet.as_deref().unwrap_or("").contains("колесико"));
+    }
+
+    #[tokio::test]
+    async fn pin_and_unpin_chat_persists_and_orders_pinned_first() {
+        let pool = setup_test_pool().await;
+        let first = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create first chat");
+        let second = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create second chat");
+        let third = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create third chat");
+
+        // Ensure deterministic updated_at ordering: third > second > first
+        sqlx::query("UPDATE chats SET updated_at = '2026-01-01T00:00:01Z' WHERE id = ?")
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .expect("set first updated_at");
+        sqlx::query("UPDATE chats SET updated_at = '2026-01-01T00:00:02Z' WHERE id = ?")
+            .bind(&second.id)
+            .execute(&pool)
+            .await
+            .expect("set second updated_at");
+        sqlx::query("UPDATE chats SET updated_at = '2026-01-01T00:00:03Z' WHERE id = ?")
+            .bind(&third.id)
+            .execute(&pool)
+            .await
+            .expect("set third updated_at");
+
+        // Pin oldest chat -> moves to top without changing updated_at
+        let pinned_first = update_chat(
+            &pool,
+            &first.id,
+            &UpdateChatRequest {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pin first");
+        assert!(pinned_first.pinned_at.is_some());
+        assert_eq!(pinned_first.updated_at, "2026-01-01T00:00:01Z");
+
+        // Re-pinning is idempotent and keeps original pinned_at
+        let repinned_first = update_chat(
+            &pool,
+            &first.id,
+            &UpdateChatRequest {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("repin first");
+        assert_eq!(repinned_first.pinned_at, pinned_first.pinned_at);
+
+        // Pin second chat with a newer timestamp -> second should sit above first
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let pinned_second = update_chat(
+            &pool,
+            &second.id,
+            &UpdateChatRequest {
+                pinned: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pin second");
+        assert!(pinned_second.pinned_at > pinned_first.pinned_at);
+
+        let listed = list_chats(&pool).await.expect("list after pins");
+        let ids: Vec<&str> = listed.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec![second.id.as_str(), first.id.as_str(), third.id.as_str()]);
+
+        // Updating another field preserves pinned_at
+        let renamed = update_chat(
+            &pool,
+            &first.id,
+            &UpdateChatRequest {
+                title: Some("Pinned Title".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rename pinned chat");
+        assert_eq!(renamed.pinned_at, pinned_first.pinned_at);
+
+        // Unpin both -> returns to original updated_at DESC order
+        let unpinned_first = update_chat(
+            &pool,
+            &first.id,
+            &UpdateChatRequest {
+                pinned: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unpin first");
+        assert!(unpinned_first.pinned_at.is_none());
+        let unpinned_second = update_chat(
+            &pool,
+            &second.id,
+            &UpdateChatRequest {
+                pinned: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("unpin second");
+        assert!(unpinned_second.pinned_at.is_none());
+
+        let after_unpin = list_chats(&pool).await.expect("list after unpin");
+        let ids_after: Vec<&str> = after_unpin.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids_after, vec![third.id.as_str(), second.id.as_str(), first.id.as_str()]);
     }
 }

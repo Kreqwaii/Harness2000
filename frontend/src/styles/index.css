@@ -395,12 +395,22 @@ button:disabled {
   transition: opacity 110ms ease;
 }
 
-.chat-delete-btn,
-.chat-item-delete {
+.chat-item-actions {
   position: absolute;
   right: 0;
+  top: 0;
+  bottom: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   opacity: 0;
   pointer-events: none;
+  transition: opacity 110ms ease;
+}
+
+.chat-pin-btn,
+.chat-delete-btn,
+.chat-item-delete {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -408,7 +418,12 @@ button:disabled {
   height: 20px;
   border-radius: 4px;
   color: var(--text-muted);
-  transition: opacity 110ms ease, color 110ms ease, background 110ms ease;
+  transition: color 110ms ease, background 110ms ease;
+}
+
+.chat-item:hover .chat-item-meta,
+.chat-item:focus-within .chat-item-meta {
+  min-width: 42px;
 }
 
 .chat-item:hover .chat-item-age,
@@ -416,16 +431,31 @@ button:disabled {
 .chat-item:hover .chat-item-spinner,
 .chat-item:focus-within .chat-item-spinner,
 .chat-item:hover .chat-item-unread-dot,
-.chat-item:focus-within .chat-item-unread-dot {
+.chat-item:focus-within .chat-item-unread-dot,
+.chat-item:hover .activity-tag.queued,
+.chat-item:focus-within .activity-tag.queued {
   opacity: 0;
+  pointer-events: none;
 }
 
-.chat-item:hover .chat-delete-btn,
-.chat-item:focus-within .chat-delete-btn,
-.chat-item:hover .chat-item-delete,
-.chat-item:focus-within .chat-item-delete {
+.chat-item:hover .chat-item-actions,
+.chat-item:focus-within .chat-item-actions {
   opacity: 1;
   pointer-events: auto;
+}
+
+.chat-pin-btn:hover {
+  color: var(--blue);
+  background: rgba(122, 162, 247, 0.14);
+}
+
+.chat-pin-btn.pinned {
+  color: var(--blue);
+}
+
+.chat-pin-btn.pinned:hover {
+  color: var(--text-bright);
+  background: rgba(122, 162, 247, 0.18);
 }
 
 .chat-delete-btn:hover,
@@ -5856,7 +5886,9 @@ button.floating-update-pill:focus-visible,
 }
 
 @media (hover: none), (max-width: 768px) {
-  .chat-item-meta {
+  .chat-item-meta,
+  .chat-item:hover .chat-item-meta,
+  .chat-item:focus-within .chat-item-meta {
     min-width: auto;
     gap: 4px;
   }
@@ -5866,21 +5898,33 @@ button.floating-update-pill:focus-visible,
   .chat-item:hover .chat-item-spinner,
   .chat-item:focus-within .chat-item-spinner,
   .chat-item:hover .chat-item-unread-dot,
-  .chat-item:focus-within .chat-item-unread-dot {
+  .chat-item:focus-within .chat-item-unread-dot,
+  .chat-item:hover .activity-tag.queued,
+  .chat-item:focus-within .activity-tag.queued {
     opacity: 1;
+    pointer-events: auto;
   }
 
   .chat-item-unread-dot {
     margin-right: 2px;
   }
 
+  .chat-item-actions {
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .chat-pin-btn,
   .chat-delete-btn,
   .chat-item-delete {
-    position: static;
     opacity: 0.78;
-    pointer-events: auto;
     width: 24px;
     height: 24px;
+  }
+
+  .chat-pin-btn.pinned {
+    opacity: 0.95;
   }
 
   .project-row-actions {

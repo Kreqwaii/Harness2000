@@ -197,6 +197,9 @@ const handleSideUpdateChatConfigAction = (cid: string, patch: ChatConfigPatch) =
 const handleRenameChatAction = (id: string, title: string) => {
   void harnessActions.updateChatConfig(id, { title });
 };
+const handleTogglePinChatAction = (id: string, pinned: boolean) => {
+  void harnessActions.updateChatConfig(id, { pinned });
+};
 const handleDeleteChatAction = (id: string) => {
   void harnessActions.deleteChat(id);
 };
@@ -324,6 +327,7 @@ const ConnectedSidebar = memo(function ConnectedSidebar({
       onPickProjectFolder={onPickProjectFolder}
       onDeleteProject={handleDeleteProjectAction}
       onRenameChat={handleRenameChatAction}
+      onTogglePinChat={handleTogglePinChatAction}
       onDeleteChat={handleDeleteChatAction}
       onOpenSettings={onOpenSettings}
       isRemote={isRemote}

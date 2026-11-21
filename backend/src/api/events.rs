@@ -655,6 +655,7 @@ mod tests {
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
+            pinned_at: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         };

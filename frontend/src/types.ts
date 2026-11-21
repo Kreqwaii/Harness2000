@@ -104,6 +104,7 @@ export interface ChatSummary {
   is_side_chat?: boolean;
   auto_delete_on_finish?: boolean;
   context_tokens?: number;
+  pinned_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -164,6 +165,7 @@ export interface UpdateChatRequest {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  pinned?: boolean;
 }
 
 export interface MessageImage {
