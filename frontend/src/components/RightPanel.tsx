@@ -118,6 +118,9 @@ export interface RightPanelProps {
 const MIN_PANEL_WIDTH = 280;
 const DEFAULT_PANEL_WIDTH = 430;
 const WIDTH_STORAGE_KEY = 'harness2000.rightPanelWidth';
+const TAB_WHEEL_LINE_PX = 16;
+const TAB_WHEEL_DAMPING_RATE = 18;
+const TAB_WHEEL_SNAP_EPSILON_PX = 0.5;
 const EMPTY_COMPACTIONS: Compaction[] = [];
 const EMPTY_STRING_SET = new Set<string>();
 
@@ -205,6 +208,7 @@ export const RightPanel = memo(function RightPanel({
     name: string;
   } | null>(null);
   const sideComposerRef = useRef<ComposerHandle | null>(null);
+  const [tabsBarEl, setTabsBarEl] = useState<HTMLDivElement | null>(null);
   const resizingRef = useRef<{
     startX: number;
     startWidth: number;
@@ -214,6 +218,106 @@ export const RightPanel = memo(function RightPanel({
     () => (activeTabId ? (tabs.find((t) => t.id === activeTabId) ?? null) : null),
     [tabs, activeTabId],
   );
+
+  useEffect(() => {
+    if (!tabsBarEl) return;
+
+    let rafId: number | null = null;
+    let virtualLeft = tabsBarEl.scrollLeft;
+    let targetLeft = virtualLeft;
+    let lastFrameAt = 0;
+
+    const stopAnimation = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const step = (now: number) => {
+      const dt =
+        lastFrameAt > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000)) : 1 / 60;
+      lastFrameAt = now;
+
+      const maxScroll = Math.max(0, tabsBarEl.scrollWidth - tabsBarEl.clientWidth);
+      targetLeft = Math.max(0, Math.min(maxScroll, targetLeft));
+
+      const diff = targetLeft - virtualLeft;
+      if (Math.abs(diff) <= TAB_WHEEL_SNAP_EPSILON_PX) {
+        virtualLeft = targetLeft;
+        tabsBarEl.scrollLeft = targetLeft;
+        rafId = null;
+        return;
+      }
+
+      const factor = 1 - Math.exp(-TAB_WHEEL_DAMPING_RATE * dt);
+      virtualLeft += diff * factor;
+      tabsBarEl.scrollLeft = virtualLeft;
+      rafId = requestAnimationFrame(step);
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      const maxScroll = tabsBarEl.scrollWidth - tabsBarEl.clientWidth;
+      if (maxScroll <= 0) return;
+
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        stopAnimation();
+        return;
+      }
+
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+
+      let deltaPx = e.deltaY;
+      if (e.deltaMode === WheelEvent.DOM_DELTA_LINE) {
+        deltaPx *= TAB_WHEEL_LINE_PX;
+      } else if (e.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+        deltaPx *= tabsBarEl.clientWidth;
+      }
+
+      if (rafId === null) {
+        virtualLeft = tabsBarEl.scrollLeft;
+        targetLeft = virtualLeft;
+        lastFrameAt = 0;
+      }
+      targetLeft = Math.max(0, Math.min(maxScroll, targetLeft + deltaPx));
+
+      if (rafId === null) {
+        rafId = requestAnimationFrame(step);
+      }
+    };
+
+    tabsBarEl.addEventListener('wheel', handleWheel, { passive: false });
+    tabsBarEl.addEventListener('pointerdown', stopAnimation, { passive: true });
+    tabsBarEl.addEventListener('touchstart', stopAnimation, { passive: true });
+
+    return () => {
+      stopAnimation();
+      tabsBarEl.removeEventListener('wheel', handleWheel);
+      tabsBarEl.removeEventListener('pointerdown', stopAnimation);
+      tabsBarEl.removeEventListener('touchstart', stopAnimation);
+    };
+  }, [tabsBarEl]);
+
+  const activeTabIdForScroll = activeTab?.id ?? null;
+  useEffect(() => {
+    if (!tabsBarEl || !activeTabIdForScroll) return;
+    const activeNode = tabsBarEl.querySelector<HTMLElement>('.right-panel-tab.active');
+    if (!activeNode) return;
+    const barRect = tabsBarEl.getBoundingClientRect();
+    const tabRect = activeNode.getBoundingClientRect();
+    if (tabRect.left < barRect.left) {
+      tabsBarEl.scrollTo({
+        left: Math.max(0, tabsBarEl.scrollLeft - (barRect.left - tabRect.left)),
+        behavior: 'smooth',
+      });
+    } else if (tabRect.right > barRect.right) {
+      tabsBarEl.scrollTo({
+        left: tabsBarEl.scrollLeft + (tabRect.right - barRect.right),
+        behavior: 'smooth',
+      });
+    }
+  }, [tabsBarEl, activeTabIdForScroll, tabs.length]);
 
   const activeChatItem = useMemo(() => {
     if (!activeTab || activeTab.kind === 'graph' || activeTab.kind === 'tasks') return null;
@@ -730,7 +834,12 @@ export const RightPanel = memo(function RightPanel({
             <span className="right-panel-crumb-muted">Workspace</span>
           </div>
         ) : (
-          <div className="right-panel-tabs-bar" role="tablist" aria-label="Workspace tabs">
+          <div
+            ref={setTabsBarEl}
+            className="right-panel-tabs-bar"
+            role="tablist"
+            aria-label="Workspace tabs"
+          >
             {tabs.map((tab) => {
               const isActive = activeTab?.id === tab.id;
               let label = 'Subagents';
