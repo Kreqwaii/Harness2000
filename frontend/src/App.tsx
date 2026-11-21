@@ -1236,7 +1236,6 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
       type="button"
       className="floating-update-pill"
       onClick={() => void harnessActions.requestBackendRestart('when_idle')}
-      title="Apply staged backend update"
     >
       <span>Backend Update Available</span>
     </button>

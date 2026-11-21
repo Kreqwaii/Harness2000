@@ -3583,10 +3583,10 @@ button.composer-file-chip-main {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: var(--glass-surface);
+  background: rgba(31, 35, 53, 0.88);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid rgba(122, 162, 247, 0.36);
+  border: 1px solid rgba(122, 162, 247, 0.58);
   color: var(--text-bright);
   font-size: 12px;
   font-weight: 500;
@@ -3603,8 +3603,8 @@ button.composer-file-chip-main {
 }
 
 button.floating-update-pill:hover {
-  background: rgba(31, 35, 53, 0.88);
-  border-color: rgba(122, 162, 247, 0.58);
+  background: rgba(38, 43, 66, 0.94);
+  border-color: rgba(122, 162, 247, 0.72);
   color: var(--text-bright);
 }
 
@@ -6504,17 +6504,23 @@ button.floating-update-pill:focus-visible,
   .floating-sidebar-toggle,
   .floating-right-toggle,
   .floating-subagents-pill,
-  .floating-update-pill,
   .floating-update-cancel {
     background: rgba(21, 23, 34, 0.95);
+  }
+
+  .floating-update-pill {
+    background: rgba(31, 35, 53, 0.96);
   }
 
   .floating-sidebar-toggle:hover,
   .floating-right-toggle:hover,
   .floating-subagents-pill:hover,
-  button.floating-update-pill:hover,
   .floating-update-cancel:hover {
     background: rgba(31, 35, 53, 0.97);
+  }
+
+  button.floating-update-pill:hover {
+    background: rgba(38, 43, 66, 0.98);
   }
 
   .error-banner {
