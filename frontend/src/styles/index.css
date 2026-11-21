@@ -2388,6 +2388,7 @@ button.composer-file-chip-main {
 .settings-modal {
   width: 100%;
   max-width: 840px;
+  height: min(700px, 86vh);
   max-height: 86vh;
   background: rgba(19, 20, 29, 0.92);
   backdrop-filter: blur(24px) saturate(160%);
@@ -2423,7 +2424,7 @@ button.composer-file-chip-main {
 .settings-body {
   display: grid;
   grid-template-columns: 230px 1fr;
-  min-height: 440px;
+  min-height: 0;
   overflow: hidden;
   flex: 1;
 }
@@ -2435,6 +2436,7 @@ button.composer-file-chip-main {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -2491,6 +2493,7 @@ button.composer-file-chip-main {
 
 .settings-editor-pane {
   padding: 18px 22px;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
