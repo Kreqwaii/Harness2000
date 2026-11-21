@@ -1,5 +1,5 @@
 import { createLogger, defineConfig } from 'vite';
-import type { LogErrorOptions } from 'vite';
+import type { LogErrorOptions, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
 const BACKEND_PORT = Number(process.env.HARNESS_BACKEND_PORT) || 8377;
@@ -37,9 +37,42 @@ customLogger.error = (msg: string, options?: LogErrorOptions) => {
   defaultErrorLog(msg, options);
 };
 
+// Prevent Firefox/Chromium dev HTTP cache (304 / no-cache) from serving stale HTML/TSX/CSS
+// modules after HMR updates on normal F5 reload while keeping pre-bundled deps cached.
+function noStaleDevCachePlugin(): Plugin {
+  return {
+    name: 'harness-no-stale-dev-cache',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const url = req.url ?? '';
+        const isImmutableAsset =
+          url.startsWith('/node_modules/.vite/deps/') ||
+          url.startsWith('/node_modules/@fontsource/');
+        if (!isImmutableAsset && !url.startsWith('/api/')) {
+          delete req.headers['if-none-match'];
+          delete req.headers['if-modified-since'];
+          const originalSetHeader = res.setHeader.bind(res);
+          res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+            const lower = name.toLowerCase();
+            if (lower === 'cache-control') {
+              return originalSetHeader(name, 'no-store');
+            }
+            if (lower === 'etag') {
+              return res;
+            }
+            return originalSetHeader(name, value);
+          }) as typeof res.setHeader;
+          originalSetHeader('Cache-Control', 'no-store');
+        }
+        next();
+      });
+    },
+  };
+}
+
 export default defineConfig({
   customLogger,
-  plugins: [react()],
+  plugins: [react(), noStaleDevCachePlugin()],
   build: {
     rolldownOptions: {
       output: {
