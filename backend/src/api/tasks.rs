@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub const MAX_NO_PROGRESS_TASK_WAKEUPS: i64 = 8;
+pub const MAX_TASK_RETRY_ATTEMPTS: i64 = 5;
 const DEFAULT_TASK_RETRY_BACKOFF_MS: &[u64] = &[5_000, 15_000, 30_000, 60_000, 120_000];
 const MAX_SHORT_ERROR_CHARS: usize = 160;
 
@@ -259,9 +260,11 @@ pub async fn mark_tasks_turn_started(
         .unwrap_or_else(|| default_chat_task_state(chat_id));
 
     st.waiting_reason = None;
-    st.retry_attempt = 0;
     st.retry_at = None;
     st.retry_error = None;
+    if !matches!(task_wakeup_kind, Some(TaskWakeupKind::Recovery)) {
+        st.retry_attempt = 0;
+    }
     if task_wakeup_kind.is_none() {
         st.no_progress_wakeups = 0;
     }
@@ -362,6 +365,7 @@ pub async fn mark_tasks_paused(
 }
 
 /// Persists `retrying` with exact backoff `retry_at`, broadcasts SSE, and arms the cancellable timer.
+/// Hard-capped at `MAX_TASK_RETRY_ATTEMPTS` (5): after the 5th retry fails, pauses autopilot cleanly.
 pub async fn schedule_transient_task_retry(state: &AppState, chat_id: &str, raw_error: &str) {
     let mut st = db::tasks::get_chat_task_state(&state.db, chat_id)
         .await
@@ -369,13 +373,31 @@ pub async fn schedule_transient_task_retry(state: &AppState, chat_id: &str, raw_
         .flatten()
         .unwrap_or_else(|| default_chat_task_state(chat_id));
 
+    let short_err = short_error_summary(raw_error);
     let next_attempt = st.retry_attempt.saturating_add(1).max(1);
+    if next_attempt > MAX_TASK_RETRY_ATTEMPTS {
+        let streak = st.no_progress_wakeups;
+        mark_tasks_paused(
+            state,
+            chat_id,
+            format!("Paused after {MAX_TASK_RETRY_ATTEMPTS} failed retries · {short_err}"),
+            Some(format!(
+                "Automatic retries exhausted ({MAX_TASK_RETRY_ATTEMPTS}/{MAX_TASK_RETRY_ATTEMPTS}) · reply to resume"
+            )),
+            Some(short_err),
+            streak,
+        )
+        .await;
+        return;
+    }
+
     let delay_ms = task_retry_delay_ms(next_attempt);
     let retry_at = (Utc::now() + chrono::Duration::milliseconds(delay_ms as i64)).to_rfc3339();
-    let short_err = short_error_summary(raw_error);
 
     st.phase = PHASE_RETRYING.to_string();
-    st.detail = Some(format!("{short_err} · retry #{next_attempt}"));
+    st.detail = Some(format!(
+        "{short_err} · retry {next_attempt}/{MAX_TASK_RETRY_ATTEMPTS}"
+    ));
     st.waiting_reason = None;
     st.retry_attempt = next_attempt;
     st.retry_at = Some(retry_at);
@@ -467,7 +489,7 @@ pub fn is_transient_task_error(error: &str) -> bool {
     TRANSIENT_PATTERNS.iter().any(|p| lower.contains(p))
 }
 
-/// Computes retry backoff delay in milliseconds (`5s -> 15s -> 30s -> 60s -> 120s`, capped at `120s`).
+/// Computes retry backoff delay in milliseconds (`5s -> 15s -> 30s -> 60s -> 120s`, max 5 retries).
 /// Honors `HARNESS_TASK_RETRY_BACKOFF_MS` (comma-separated ms values) when set for automated tests.
 pub fn task_retry_delay_ms(attempt: i64) -> u64 {
     let idx = attempt.saturating_sub(1).max(0) as usize;
@@ -618,6 +640,8 @@ mod tests {
 
     #[test]
     fn retry_backoff_progression_and_cap() {
+        assert_eq!(MAX_TASK_RETRY_ATTEMPTS, 5);
+        assert_eq!(DEFAULT_TASK_RETRY_BACKOFF_MS.len(), MAX_TASK_RETRY_ATTEMPTS as usize);
         // Default progression when env override is unset.
         if std::env::var("HARNESS_TASK_RETRY_BACKOFF_MS").is_err() {
             assert_eq!(task_retry_delay_ms(1), 5_000);
@@ -625,7 +649,6 @@ mod tests {
             assert_eq!(task_retry_delay_ms(3), 30_000);
             assert_eq!(task_retry_delay_ms(4), 60_000);
             assert_eq!(task_retry_delay_ms(5), 120_000);
-            assert_eq!(task_retry_delay_ms(99), 120_000);
         }
     }
 

@@ -183,10 +183,10 @@ export function deriveTasksPhaseMeta(
         taskState?.detail?.trim() ||
         (errText
           ? attempt > 0
-            ? `${errText} · attempt ${attempt}`
+            ? `${errText} · retry ${attempt}/5`
             : errText
           : attempt > 0
-            ? `Recovering after transient error · attempt ${attempt}`
+            ? `Recovering after transient error · retry ${attempt}/5`
             : 'Recovering after transient error');
       return {
         phase: 'retrying',

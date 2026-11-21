@@ -394,6 +394,16 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if (
+            "[CASE:TASK_RETRY_EXHAUST_5]" in last_user
+            or (
+                last_user.startswith("[Task Recovery]\n")
+                and "[TASK_RETRY_EXHAUST_5]" in last_user
+            )
+        ):
+            self._send_json(529, {"error": {"message": "Persistent overloaded 529"}})
+            return
+
+        if (
             "[CASE:TASK_RETRY_STOP_CANCEL]" in last_user
             and not last_user.startswith("[Task Recovery]\n")
         ):
@@ -2095,7 +2105,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_ATTACHMENTS_DIR"] = test_attachments_dir
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
-        env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,500,700"
+        env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,150,150,150,150"
         env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
         env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
 
@@ -9145,8 +9155,47 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 time.sleep(0.55)
                 _, tfatal_state = http_json(base_url, "GET", f"/api/chats/{tfatal_id}/tasks/state")
 
+                # C4: Persistent transient 529 -> runs exactly 5 retries (1..5), then pauses cleanly without a 6th retry
+                _, texh_chat = http_json(base_url, "POST", "/api/chats", {})
+                texh_id = texh_chat["id"]
+                http_json(base_url, "POST", f"/api/chats/{texh_id}/tasks", {"content": "[TASK_RETRY_EXHAUST_5]"})
+                http_sse(
+                    base_url,
+                    f"/api/chats/{texh_id}/send",
+                    {"content": "[CASE:TASK_RETRY_EXHAUST_5] Fail every retry"},
+                    timeout=10.0,
+                )
+                texh_paused = False
+                texh_state = None
+                texh_deadline = time.perf_counter() + 8.0
+                while time.perf_counter() < texh_deadline:
+                    _, texh_state = http_json(base_url, "GET", f"/api/chats/{texh_id}/tasks/state")
+                    _, texh_det = http_json(base_url, "GET", f"/api/chats/{texh_id}")
+                    if (
+                        isinstance(texh_state, dict)
+                        and texh_state.get("phase") == "paused"
+                        and isinstance(texh_det, dict)
+                        and texh_det.get("chat", {}).get("status") == "idle"
+                    ):
+                        texh_paused = True
+                        break
+                    time.sleep(0.08)
+                time.sleep(0.45)
+                _, texh_state_later = http_json(base_url, "GET", f"/api/chats/{texh_id}/tasks/state")
+                texh_seen_attempts = sorted(
+                    {
+                        ev[1]["state"].get("retry_attempt")
+                        for ev in retry_sse_sub.snapshot()
+                        if ev[0] == "chat_tasks_updated"
+                        and isinstance(ev[1], dict)
+                        and ev[1].get("chat_id") == texh_id
+                        and isinstance(ev[1].get("state"), dict)
+                        and ev[1]["state"].get("phase") == "retrying"
+                    }
+                )
+
                 logger.check(
-                    "tasks_transient_error_auto_retry_and_stop_cancel: 503 auto-recovers to verified, Stop cancels retrying timer, 401 pauses immediately",
+                    "tasks_transient_error_auto_retry_and_stop_cancel: 503 auto-recovers, Stop cancels retry, 401 pauses immediately, persistent 529 stops after 5 retries",
                     saw_retrying_ev is not None
                     and tretry_verified
                     and trstop_saw_retrying
@@ -9159,8 +9208,14 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     and isinstance(tfatal_state, dict)
                     and tfatal_state.get("phase") == "paused"
                     and tfatal_state.get("verify_status") == "blocked"
-                    and tfatal_state.get("retry_at") is None,
-                    f"c1=(ev={saw_retrying_ev is not None},ver={tretry_verified}) c2=(retrying={trstop_saw_retrying},stop={trstop_code},st={trstop_state_after}) c3=(st={tfatal_state})",
+                    and tfatal_state.get("retry_at") is None
+                    and texh_paused
+                    and texh_seen_attempts == [1, 2, 3, 4, 5]
+                    and isinstance(texh_state_later, dict)
+                    and texh_state_later.get("phase") == "paused"
+                    and texh_state_later.get("verify_status") == "blocked"
+                    and texh_state_later.get("retry_at") is None,
+                    f"c1=(ev={saw_retrying_ev is not None},ver={tretry_verified}) c2=(retrying={trstop_saw_retrying},stop={trstop_code}) c3=(st={tfatal_state}) c4=(paused={texh_paused},attempts={texh_seen_attempts},st={texh_state_later})",
                 )
             finally:
                 retry_sse_sub.stop()
