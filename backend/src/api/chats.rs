@@ -681,6 +681,7 @@ mod tests {
                     is_error: false,
                     duration_ms: Some(1),
                     image: None,
+                    images: Vec::new(),
                     truncated: None,
                 },
                 TurnBlock::ToolCall {
@@ -693,6 +694,7 @@ mod tests {
                     is_error: false,
                     duration_ms: Some(5),
                     image: None,
+                    images: Vec::new(),
                     truncated: None,
                 },
             ],

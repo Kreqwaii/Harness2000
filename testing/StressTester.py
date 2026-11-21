@@ -261,13 +261,17 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             if messages[idx].get("role") == "user":
                 raw_content = messages[idx].get("content", "")
                 if isinstance(raw_content, list):
-                    last_user = "\n".join(
+                    candidate_text = "\n".join(
                         str(part.get("text", ""))
                         for part in raw_content
                         if isinstance(part, dict) and part.get("type") == "text"
                     )
                 else:
-                    last_user = str(raw_content or "")
+                    candidate_text = str(raw_content or "")
+                # Skip synthetic user messages injected by the backend to carry tool-returned media
+                if candidate_text.lstrip().startswith("Attached media from View_Media:"):
+                    continue
+                last_user = candidate_text
                 last_user_idx = idx
                 break
 
@@ -5990,9 +5994,13 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             )
 
             # =====================================================================
-            # Section G: Native MCP Client (stdio + http + Warm Reuse)
+            # Section G: Native MCP Client (stdio .bat + http alias + Per-Chat Manage_Mcp + Multi-Image + Subagent MCP)
             # =====================================================================
-            logger.info("\n=== Section G: Native MCP Client (stdio + http + Warm Reuse) ===")
+            logger.info("\n=== Section G: Native MCP Client (Per-Chat, Sanitizer, .bat, Multi-Image, Subagent) ===")
+
+            tiny_png_b64_g = (
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+            )
 
             class MockMcpHttpHandler(http.server.BaseHTTPRequestHandler):
                 init_count = 0
@@ -6025,26 +6033,69 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                                     "name": "http_echo",
                                     "description": "Echo via mock HTTP MCP",
                                     "inputSchema": {
+                                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                                        "title": "EchoArgs",
                                         "type": "object",
-                                        "properties": {"msg": {"type": "string"}},
-                                        "required": ["msg"],
+                                        "additionalProperties": False,
+                                        "properties": {
+                                            "msg": {
+                                                "type": ["string", "null"],
+                                                "title": "Message",
+                                                "default": "",
+                                            }
+                                        },
+                                        "required": ["msg", "ghost_missing_prop"],
                                     },
-                                }
+                                },
+                                {
+                                    "name": "multi_image_probe",
+                                    "description": "Return two images and structuredContent",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"label": {"type": "string"}},
+                                    },
+                                },
                             ]
                         }
                     elif method == "tools/call":
                         params = req.get("params") or {}
+                        tool_name = params.get("name", "")
                         args_obj = params.get("arguments") or {}
                         sess_hdr = self.headers.get("mcp-session-id", "")
-                        result = {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": f"http_mcp_ok:{args_obj.get('msg', '')}:sess={sess_hdr}",
-                                }
-                            ],
-                            "isError": False,
-                        }
+                        if tool_name == "multi_image_probe":
+                            result = {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": f"multi_img_ok:{args_obj.get('label', '')}",
+                                    },
+                                    {
+                                        "type": "image",
+                                        "mimeType": "image/png",
+                                        "data": tiny_png_b64_g,
+                                    },
+                                    {
+                                        "type": "image",
+                                        "mimeType": "image/png",
+                                        "data": tiny_png_b64_g,
+                                    },
+                                ],
+                                "structuredContent": {
+                                    "frame_count": 2,
+                                    "tag": "multi",
+                                },
+                                "isError": False,
+                            }
+                        else:
+                            result = {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": f"http_mcp_ok:{args_obj.get('msg', '')}:sess={sess_hdr}",
+                                    }
+                                ],
+                                "isError": False,
+                            }
                     else:
                         result = {}
                     body_bytes = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}).encode("utf-8")
@@ -6092,6 +6143,9 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}) + '\\n')\n"
                         "    sys.stdout.flush()\n"
                     )
+                stdio_bat = os.path.join(sec_g_dir, "run_mock_stdio.bat")
+                with open(stdio_bat, "w", encoding="utf-8", newline="\r\n") as f:
+                    f.write(f'@echo off\n"{sys.executable}" "{stdio_script}" %*\n')
 
                 try:
                     c_http_code, c_http_dto = http_json(
@@ -6100,7 +6154,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         "/api/mcp-servers",
                         {
                             "name": "mock_http",
-                            "transport": "http",
+                            "transport": "streamable-http",
                             "url": f"http://127.0.0.1:{mcp_http_port}/mcp",
                         },
                     )
@@ -6118,8 +6172,8 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         {
                             "name": "mock_stdio",
                             "transport": "stdio",
-                            "command": sys.executable,
-                            "args": [stdio_script],
+                            "command": stdio_bat if os.name == "nt" else sys.executable,
+                            "args": [] if os.name == "nt" else [stdio_script],
                         },
                     )
                     stdio_srv_id = c_stdio_dto.get("id", "") if isinstance(c_stdio_dto, dict) else ""
@@ -6130,16 +6184,18 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     ]
 
                     logger.check(
-                        "MCP HTTP and stdio servers register, connect, and discover qualified tools",
+                        "MCP HTTP (streamable-http alias) and stdio (.bat wrapper) servers connect and discover tools",
                         c_http_code == 200
                         and isinstance(c_http_dto, dict)
+                        and c_http_dto.get("transport") == "http"
                         and c_http_dto.get("status") == "connected"
                         and "mcp__mock_http__http_echo" in http_tool_names
+                        and "mcp__mock_http__multi_image_probe" in http_tool_names
                         and c_stdio_code == 200
                         and isinstance(c_stdio_dto, dict)
                         and c_stdio_dto.get("status") == "connected"
                         and "mcp__mock_stdio__stdio_probe" in stdio_tool_names,
-                        f"http=({c_http_code},{c_http_dto.get('status') if isinstance(c_http_dto, dict) else None}) stdio=({c_stdio_code},{c_stdio_dto.get('status') if isinstance(c_stdio_dto, dict) else None})",
+                        f"http=({c_http_code},{c_http_dto.get('transport') if isinstance(c_http_dto, dict) else None},{c_http_dto.get('status') if isinstance(c_http_dto, dict) else None}) stdio=({c_stdio_code},{c_stdio_dto.get('status') if isinstance(c_stdio_dto, dict) else None})",
                     )
 
                     _, chat_mcp = http_json(
@@ -6150,8 +6206,18 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     )
                     chat_mcp_id = chat_mcp["id"]
 
+                    # Turn 1: starts with MCP OFF -> Manage_Mcp(enable) -> calls HTTP/stdio/multi-image in next step -> Manage_Mcp(disable mock_http)
                     mcp_t1_spec = {
                         "steps": [
+                            [
+                                {
+                                    "name": "Manage_Mcp",
+                                    "args": {
+                                        "action": "enable",
+                                        "servers": ["mock_http", "mock_stdio"],
+                                    },
+                                }
+                            ],
                             [
                                 {
                                     "name": "mcp__mock_http__http_echo",
@@ -6161,7 +6227,20 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                                     "name": "mcp__mock_stdio__stdio_probe",
                                     "args": {"tag": "turn1"},
                                 },
-                            ]
+                                {
+                                    "name": "mcp__mock_http__multi_image_probe",
+                                    "args": {"label": "dual"},
+                                },
+                            ],
+                            [
+                                {
+                                    "name": "Manage_Mcp",
+                                    "args": {
+                                        "action": "disable",
+                                        "servers": ["mock_http"],
+                                    },
+                                }
+                            ],
                         ],
                         "reply": "MCP Turn 1 complete.",
                     }
@@ -6174,11 +6253,20 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     g1_results = [
                         p for n, p in events_g1 if n == "tool_call_result" and isinstance(p, dict)
                     ]
-                    g1_http_res = next(
+                    g1_enable_res = next(
                         (p for p in g1_results if p.get("id") == "call_rw_0_0"), {}
                     )
+                    g1_http_res = next(
+                        (p for p in g1_results if p.get("id") == "call_rw_1_0"), {}
+                    )
                     g1_stdio_res = next(
-                        (p for p in g1_results if p.get("id") == "call_rw_0_1"), {}
+                        (p for p in g1_results if p.get("id") == "call_rw_1_1"), {}
+                    )
+                    g1_multi_res = next(
+                        (p for p in g1_results if p.get("id") == "call_rw_1_2"), {}
+                    )
+                    g1_disable_res = next(
+                        (p for p in g1_results if p.get("id") == "call_rw_2_0"), {}
                     )
                     probe1 = {}
                     try:
@@ -6190,28 +6278,91 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         for r in mock_state.snapshot_chats()[req_idx_g1:]
                         if r["body"].get("stream") is True
                     ]
-                    g1_step2_tool_texts = [
-                        m.get("content", "")
-                        for m in (g1_reqs[1]["body"].get("messages", []) if len(g1_reqs) >= 2 else [])
-                        if m.get("role") == "tool"
-                    ]
+
+                    def _tool_map(req_obj: dict) -> dict:
+                        return {
+                            t["function"]["name"]: t["function"]
+                            for t in (req_obj.get("body", {}).get("tools") or [])
+                            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+                        }
+
+                    step0_tools = _tool_map(g1_reqs[0]) if len(g1_reqs) >= 1 else {}
+                    step1_tools = _tool_map(g1_reqs[1]) if len(g1_reqs) >= 2 else {}
+                    step3_tools = _tool_map(g1_reqs[3]) if len(g1_reqs) >= 4 else {}
+
+                    echo_params = (
+                        step1_tools.get("mcp__mock_http__http_echo", {}).get("parameters") or {}
+                    )
+                    echo_msg_prop = (echo_params.get("properties") or {}).get("msg") or {}
+                    schema_sanitized_ok = (
+                        "$schema" not in echo_params
+                        and "additionalProperties" not in echo_params
+                        and "title" not in echo_params
+                        and echo_params.get("required") == ["msg"]
+                        and echo_msg_prop.get("type") == "string"
+                        and "default" not in echo_msg_prop
+                        and "title" not in echo_msg_prop
+                    )
+
                     logger.check(
-                        "MCP Turn 1 executes HTTP and stdio tools and feeds outputs into LLM context",
+                        "MCP default OFF on new chat + Manage_Mcp hot-enable/disable within same turn + schema sanitizer",
                         st_g1 == 200
                         and err_g1 is None
                         and any(n == "done" for n, _ in events_g1)
-                        and g1_http_res.get("is_error") is False
+                        and chat_mcp.get("enabled_mcp_servers") == []
+                        and "Manage_Mcp" in step0_tools
+                        and not any(k.startswith("mcp__") for k in step0_tools)
+                        and g1_enable_res.get("is_error") is False
+                        and "mcp__mock_http__http_echo" in step1_tools
+                        and "mcp__mock_http__multi_image_probe" in step1_tools
+                        and "mcp__mock_stdio__stdio_probe" in step1_tools
+                        and schema_sanitized_ok
+                        and g1_disable_res.get("is_error") is False
+                        and "mcp__mock_http__http_echo" not in step3_tools
+                        and "mcp__mock_stdio__stdio_probe" in step3_tools,
+                        f"reqs={len(g1_reqs)} s0_mcp={[k for k in step0_tools if k.startswith('mcp__')]} s1_mcp={[k for k in step1_tools if k.startswith('mcp__')]} s3_mcp={[k for k in step3_tools if k.startswith('mcp__')]} echo_params={echo_params}",
+                    )
+
+                    step2_msgs = g1_reqs[2]["body"].get("messages", []) if len(g1_reqs) >= 3 else []
+                    step2_tool_texts = [
+                        str(m.get("content", "")) for m in step2_msgs if m.get("role") == "tool"
+                    ]
+                    step2_img_count = 0
+                    for m in step2_msgs:
+                        c = m.get("content")
+                        if isinstance(c, list):
+                            step2_img_count += sum(
+                                1 for p in c if isinstance(p, dict) and p.get("type") == "image_url"
+                            )
+                    _, chat_mcp_detail = http_json(base_url, "GET", f"/api/chats/{chat_mcp_id}")
+                    persisted_multi_block = {}
+                    for msg_dto in (chat_mcp_detail.get("messages") or []) if isinstance(chat_mcp_detail, dict) else []:
+                        for blk in msg_dto.get("blocks") or []:
+                            if isinstance(blk, dict) and blk.get("id") == "call_rw_1_2":
+                                persisted_multi_block = blk
+
+                    logger.check(
+                        "MCP Turn 1 runs HTTP/stdio/multi-image tools, parses structuredContent, and forwards all images",
+                        g1_http_res.get("is_error") is False
                         and "http_mcp_ok:hello_http:sess=mock-http-sess-1" in str(g1_http_res.get("result", ""))
                         and g1_stdio_res.get("is_error") is False
                         and probe1.get("init_count") == 1
                         and probe1.get("tag") == "turn1"
                         and probe1.get("pid", 0) > 0
-                        and any("http_mcp_ok:hello_http" in t for t in g1_step2_tool_texts)
-                        and any('"tag": "turn1"' in t for t in g1_step2_tool_texts),
-                        f"st={st_g1} http={g1_http_res} probe1={probe1}",
+                        and g1_multi_res.get("is_error") is False
+                        and '"frame_count":2' in str(g1_multi_res.get("result", ""))
+                        and isinstance(g1_multi_res.get("images"), list)
+                        and len(g1_multi_res.get("images") or []) == 2
+                        and isinstance(persisted_multi_block.get("images"), list)
+                        and len(persisted_multi_block.get("images") or []) == 2
+                        and step2_img_count == 2
+                        and any("http_mcp_ok:hello_http" in t for t in step2_tool_texts)
+                        and any('"tag": "turn1"' in t for t in step2_tool_texts)
+                        and any('"frame_count":2' in t for t in step2_tool_texts),
+                        f"http={g1_http_res} probe1={probe1} multi_imgs={len(g1_multi_res.get('images') or [])} persisted_imgs={len(persisted_multi_block.get('images') or [])} llm_imgs={step2_img_count}",
                     )
 
-                    # Turn 2: call stdio MCP tool again -> same PID & init_count == 1 (warm reuse)
+                    # Turn 2: call stdio MCP tool again -> same PID & init_count == 1 (warm reuse; mock_stdio still enabled)
                     mcp_t2_spec = {
                         "steps": [
                             [
@@ -6248,7 +6399,106 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         f"st={st_g2} probe1={probe1} probe2={probe2}",
                     )
 
-                    # DELETE stdio server -> terminates child PID promptly
+                    # Turn 3 (separate clean parent chat): Spawn_Subagent(mcp_servers=["mock_http"]) enables MCP ONLY on subagent
+                    _, chat_sub_mcp_parent = http_json(
+                        base_url,
+                        "POST",
+                        "/api/chats",
+                        {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning_level": "off"},
+                    )
+                    parent_mcp_id = chat_sub_mcp_parent["id"]
+                    sub_mcp_inner = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "mcp__mock_http__http_echo",
+                                    "args": {"msg": "from_subagent"},
+                                }
+                            ]
+                        ],
+                        "reply": "SUB_MCP_OK",
+                    }
+                    parent_mcp_spec = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Spawn_Subagent",
+                                    "args": {
+                                        "name": "mcp-worker",
+                                        "mcp_servers": ["mock_http"],
+                                        "wait": True,
+                                        "delete": True,
+                                        "task": f"[CASE:RW_SCRIPT]{json.dumps(sub_mcp_inner)}",
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Parent MCP isolation verified.",
+                    }
+                    req_idx_g3 = len(mock_state.snapshot_chats())
+                    st_g3, events_g3, err_g3 = http_sse(
+                        base_url,
+                        f"/api/chats/{parent_mcp_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(parent_mcp_spec)}"},
+                    )
+                    g3_results = [
+                        p for n, p in events_g3 if n == "tool_call_result" and isinstance(p, dict)
+                    ]
+                    g3_spawn_res = next(
+                        (p for p in g3_results if p.get("id") == "call_rw_0_0"), {}
+                    )
+                    g3_reqs = [
+                        r
+                        for r in mock_state.snapshot_chats()[req_idx_g3:]
+                        if r["body"].get("stream") is True
+                    ]
+                    # Identify subagent vs parent LLM requests by X-Session-Id header
+                    parent_g3_reqs = [
+                        r
+                        for r in g3_reqs
+                        if r.get("headers", {}).get("x-session-id") == parent_mcp_id
+                    ]
+                    sub_g3_reqs = [
+                        r
+                        for r in g3_reqs
+                        if r.get("headers", {}).get("x-session-id") != parent_mcp_id
+                    ]
+                    parent_saw_any_mcp = any(
+                        any(k.startswith("mcp__") for k in _tool_map(r)) for r in parent_g3_reqs
+                    )
+                    sub_saw_http_echo = any(
+                        "mcp__mock_http__http_echo" in _tool_map(r) for r in sub_g3_reqs
+                    )
+                    sub_got_http_output = any(
+                        any(
+                            "http_mcp_ok:from_subagent" in str(m.get("content", ""))
+                            for m in (r.get("body", {}).get("messages") or [])
+                            if m.get("role") == "tool"
+                        )
+                        for r in sub_g3_reqs
+                    )
+                    _, parent_after = http_json(base_url, "GET", f"/api/chats/{parent_mcp_id}")
+                    parent_enabled_after = (
+                        parent_after.get("chat", {}).get("enabled_mcp_servers")
+                        if isinstance(parent_after, dict)
+                        else None
+                    )
+                    logger.check(
+                        "Spawn_Subagent(mcp_servers=['mock_http']) gives subagent MCP access while keeping parent MCP OFF",
+                        st_g3 == 200
+                        and err_g3 is None
+                        and any(n == "done" for n, _ in events_g3)
+                        and g3_spawn_res.get("is_error") is False
+                        and "SUB_MCP_OK" in str(g3_spawn_res.get("result", ""))
+                        and len(parent_g3_reqs) >= 2
+                        and not parent_saw_any_mcp
+                        and sub_saw_http_echo
+                        and sub_got_http_output
+                        and parent_enabled_after == [],
+                        f"st={st_g3} parent_reqs={len(parent_g3_reqs)} sub_reqs={len(sub_g3_reqs)} parent_mcp={parent_saw_any_mcp} sub_echo={sub_saw_http_echo} sub_out={sub_got_http_output} enabled_after={parent_enabled_after} spawn_res={g3_spawn_res}",
+                    )
+
+                    # DELETE stdio server -> terminates child PID promptly (even through Windows .bat wrapper)
                     del_stdio_code, _ = http_json(
                         base_url, "DELETE", f"/api/mcp-servers/{stdio_srv_id}"
                     )
@@ -8745,6 +8995,529 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and ";base64," not in btw_title_req_user,
                 f"sc={btw_sc_code} send={btw_send_code} title={btw_title!r} req_user={btw_title_req_user!r}",
             )
+
+            # === Create_Chat tool E2E (auto-project, async+notify, sync wait+followup, subagent permissions) ===
+            logger.info("\n=== Create_Chat Tool & Subagent Permission E2E ===")
+            with tempfile.TemporaryDirectory(prefix="h2k_create_chat_") as cc_tmp_dir:
+                _, cc_owner = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+                )
+                cc_owner_id = cc_owner["id"]
+                cc_new_proj_dir = os.path.join(cc_tmp_dir, "AutoCreatedProj")
+
+                # 1) Async Create_Chat (default wait=false) with nonexistent folder + notify_on_complete=true
+                cc_async_payload = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Create_Chat",
+                                "args": {
+                                    "project": cc_new_proj_dir,
+                                    "title": "Agent Auto Chat",
+                                    "model": "mock-fast-v1",
+                                    "prompt": '[CASE:RW_SCRIPT] {"steps": [], "reply": "CREATED_CHAT_ALPHA_DONE"}',
+                                    "notify_on_complete": True,
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "Dispatched Agent Auto Chat.",
+                }
+                cc_a_code, cc_a_ev, cc_a_err = http_sse(
+                    base_url,
+                    f"/api/chats/{cc_owner_id}/send",
+                    {"content": "[CASE:RW_SCRIPT] " + json.dumps(cc_async_payload)},
+                    timeout=20.0,
+                )
+                cc_a_tcr = [p for n, p in cc_a_ev if n == "tool_call_result"]
+                cc_a_out = str(cc_a_tcr[0].get("result", "")) if cc_a_tcr else ""
+                cc_a_is_err = bool(cc_a_tcr[0].get("is_error", True)) if cc_a_tcr else True
+
+                _, projs_after_cc = http_json(base_url, "GET", "/api/projects")
+                auto_proj = next(
+                    (p for p in (projs_after_cc if isinstance(projs_after_cc, list) else []) if p.get("name") == "AutoCreatedProj"),
+                    None,
+                )
+                _, chats_after_cc = http_json(base_url, "GET", "/api/chats")
+                auto_chat = next(
+                    (c for c in (chats_after_cc if isinstance(chats_after_cc, list) else []) if c.get("title") == "Agent Auto Chat"),
+                    None,
+                )
+
+                # Wait for auto-created chat's first turn AND notify_on_complete wakeup back to creator
+                cc_owner_woken = False
+                cc_auto_finished = False
+                cc_notify_deadline = time.perf_counter() + 12.0
+                while time.perf_counter() < cc_notify_deadline:
+                    if auto_chat:
+                        _, auto_det = http_json(base_url, "GET", f"/api/chats/{auto_chat['id']}")
+                        auto_msgs = auto_det.get("messages", []) if isinstance(auto_det, dict) else []
+                        if any(
+                            m.get("role") == "assistant" and "CREATED_CHAT_ALPHA_DONE" in str(m.get("content", ""))
+                            for m in auto_msgs
+                        ):
+                            cc_auto_finished = True
+                    _, owner_det = http_json(base_url, "GET", f"/api/chats/{cc_owner_id}")
+                    owner_msgs = owner_det.get("messages", []) if isinstance(owner_det, dict) else []
+                    if any(
+                        m.get("role") == "user"
+                        and "Finished Turn]" in str(m.get("content", ""))
+                        and "CREATED_CHAT_ALPHA_DONE" in str(m.get("content", ""))
+                        for m in owner_msgs
+                    ):
+                        cc_owner_woken = True
+                    if cc_auto_finished and cc_owner_woken:
+                        break
+                    time.sleep(0.1)
+
+                logger.check(
+                    "create_chat_async_auto_project_and_notify: auto-creates folder & project, creates standard root chat, runs prompt, wakes creator on completion",
+                    cc_a_code == 200
+                    and cc_a_err is None
+                    and not cc_a_is_err
+                    and "(created)" in cc_a_out
+                    and os.path.isdir(cc_new_proj_dir)
+                    and auto_proj is not None
+                    and auto_chat is not None
+                    and auto_chat.get("project_id") == auto_proj.get("id")
+                    and auto_chat.get("can_spawn") is True
+                    and auto_chat.get("can_create_chat") is True
+                    and auto_chat.get("read_only") is False
+                    and auto_chat.get("include_rules") is True
+                    and auto_chat.get("parent_chat_id") is None
+                    and cc_auto_finished
+                    and cc_owner_woken,
+                    f"code={cc_a_code} err={cc_a_err} is_err={cc_a_is_err} auto_proj={auto_proj is not None} auto_chat={auto_chat is not None} fin={cc_auto_finished} woken={cc_owner_woken} out={cc_a_out[:200]!r}",
+                )
+
+                # Wait briefly for creator's wakeup turn to settle back to idle before next turn
+                cc_idle_deadline = time.perf_counter() + 8.0
+                while time.perf_counter() < cc_idle_deadline:
+                    _, owner_det_idle = http_json(base_url, "GET", f"/api/chats/{cc_owner_id}")
+                    if isinstance(owner_det_idle, dict) and owner_det_idle.get("chat", {}).get("status") == "idle":
+                        break
+                    time.sleep(0.1)
+
+                # 2) Sync Create_Chat (wait=true) reusing project by case-insensitive name + follow-up Send_Agent_Message
+                proj_count_before_sync = len(projs_after_cc) if isinstance(projs_after_cc, list) else -1
+                cc_sync_payload = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Create_Chat",
+                                "args": {
+                                    "project": "autocreatedproj",
+                                    "title": "Sync Chat Target",
+                                    "model": "mock-fast-v1",
+                                    "prompt": '[CASE:RW_SCRIPT] {"steps": [], "reply": "SYNC_FIRST_TURN_OK"}',
+                                    "wait": True,
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "Sync chat completed.",
+                }
+                cc_s_code, cc_s_ev, cc_s_err = http_sse(
+                    base_url,
+                    f"/api/chats/{cc_owner_id}/send",
+                    {"content": "[CASE:RW_SCRIPT] " + json.dumps(cc_sync_payload)},
+                    timeout=20.0,
+                )
+                cc_s_tcr = [p for n, p in cc_s_ev if n == "tool_call_result"]
+                cc_s_out = str(cc_s_tcr[0].get("result", "")) if cc_s_tcr else ""
+                cc_s_is_err = bool(cc_s_tcr[0].get("is_error", True)) if cc_s_tcr else True
+
+                _, projs_after_sync = http_json(base_url, "GET", "/api/projects")
+                _, chats_after_sync = http_json(base_url, "GET", "/api/chats")
+                sync_chat = next(
+                    (c for c in (chats_after_sync if isinstance(chats_after_sync, list) else []) if c.get("title") == "Sync Chat Target"),
+                    None,
+                )
+
+                # Follow-up Send_Agent_Message to the newly created chat by short ID
+                cc_f_out = ""
+                cc_f_ok = False
+                if sync_chat:
+                    sync_short = str(sync_chat["id"])[:8]
+                    cc_follow_payload = {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Send_Agent_Message",
+                                    "args": {
+                                        "to": sync_short,
+                                        "message": '[CASE:RW_SCRIPT] {"steps": [], "reply": "FOLLOWUP_REPLY_OK"}',
+                                        "wait": True,
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Followup finished.",
+                    }
+                    cc_f_code, cc_f_ev, cc_f_err = http_sse(
+                        base_url,
+                        f"/api/chats/{cc_owner_id}/send",
+                        {"content": "[CASE:RW_SCRIPT] " + json.dumps(cc_follow_payload)},
+                        timeout=20.0,
+                    )
+                    cc_f_tcr = [p for n, p in cc_f_ev if n == "tool_call_result"]
+                    cc_f_out = str(cc_f_tcr[0].get("result", "")) if cc_f_tcr else ""
+                    cc_f_ok = (
+                        cc_f_code == 200
+                        and cc_f_err is None
+                        and bool(cc_f_tcr)
+                        and not bool(cc_f_tcr[0].get("is_error", True))
+                        and "FOLLOWUP_REPLY_OK" in cc_f_out
+                    )
+
+                logger.check(
+                    "create_chat_sync_wait_and_followup: wait=true returns first turn output, reuses existing project by name, and Send_Agent_Message works by short ID",
+                    cc_s_code == 200
+                    and cc_s_err is None
+                    and not cc_s_is_err
+                    and "SYNC_FIRST_TURN_OK" in cc_s_out
+                    and "(created)" not in cc_s_out
+                    and isinstance(projs_after_sync, list)
+                    and len(projs_after_sync) == proj_count_before_sync
+                    and sync_chat is not None
+                    and cc_f_ok,
+                    f"s_code={cc_s_code} s_is_err={cc_s_is_err} projs={len(projs_after_sync) if isinstance(projs_after_sync, list) else -1}/{proj_count_before_sync} f_ok={cc_f_ok} s_out={cc_s_out[:180]!r} f_out={cc_f_out[:180]!r}",
+                )
+
+                # 3) Subagent permission checks: default subagent denied Create_Chat; granted subagent succeeds
+                cc_denied_sub_task = "[CASE:RW_SCRIPT] " + json.dumps(
+                    {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Create_Chat",
+                                    "args": {
+                                        "project": "AutoCreatedProj",
+                                        "title": "Denied Subagent Chat",
+                                        "model": "mock-fast-v1",
+                                        "prompt": "Should never execute",
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Subagent tried Create_Chat.",
+                    }
+                )
+                cc_granted_sub_task = "[CASE:RW_SCRIPT] " + json.dumps(
+                    {
+                        "steps": [
+                            [
+                                {
+                                    "name": "Create_Chat",
+                                    "args": {
+                                        "project": "AutoCreatedProj",
+                                        "title": "Granted Subagent Chat",
+                                        "model": "mock-fast-v1",
+                                        "prompt": '[CASE:RW_SCRIPT] {"steps": [], "reply": "SUB_GRANTED_CHAT_OK"}',
+                                        "wait": True,
+                                    },
+                                }
+                            ]
+                        ],
+                        "reply": "Subagent created standalone chat.",
+                    }
+                )
+                cc_perm_payload = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "name": "no-create-worker",
+                                    "task": cc_denied_sub_task,
+                                    "wait": True,
+                                },
+                            },
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "name": "can-create-worker",
+                                    "can_create_chat": True,
+                                    "task": cc_granted_sub_task,
+                                    "wait": True,
+                                },
+                            },
+                        ]
+                    ],
+                    "reply": "Subagent permission checks done.",
+                }
+                cc_p_code, cc_p_ev, cc_p_err = http_sse(
+                    base_url,
+                    f"/api/chats/{cc_owner_id}/send",
+                    {"content": "[CASE:RW_SCRIPT] " + json.dumps(cc_perm_payload)},
+                    timeout=25.0,
+                )
+                _, chats_after_sub_perm = http_json(base_url, "GET", "/api/chats")
+                denied_exists = any(
+                    c.get("title") == "Denied Subagent Chat"
+                    for c in (chats_after_sub_perm if isinstance(chats_after_sub_perm, list) else [])
+                )
+                granted_chat = next(
+                    (
+                        c
+                        for c in (chats_after_sub_perm if isinstance(chats_after_sub_perm, list) else [])
+                        if c.get("title") == "Granted Subagent Chat"
+                    ),
+                    None,
+                )
+                granted_chat_ok = False
+                if granted_chat:
+                    _, gc_det = http_json(base_url, "GET", f"/api/chats/{granted_chat['id']}")
+                    gc_msgs = gc_det.get("messages", []) if isinstance(gc_det, dict) else []
+                    granted_chat_ok = any(
+                        m.get("role") == "assistant" and "SUB_GRANTED_CHAT_OK" in str(m.get("content", ""))
+                        for m in gc_msgs
+                    )
+
+                logger.check(
+                    "create_chat_subagent_permissions: default subagent cannot Create_Chat, explicit can_create_chat=true subagent creates full standard root chat",
+                    cc_p_code == 200
+                    and cc_p_err is None
+                    and not denied_exists
+                    and granted_chat is not None
+                    and granted_chat.get("can_spawn") is True
+                    and granted_chat.get("can_create_chat") is True
+                    and granted_chat.get("read_only") is False
+                    and granted_chat.get("include_rules") is True
+                    and granted_chat.get("parent_chat_id") is None
+                    and granted_chat_ok,
+                    f"p_code={cc_p_code} p_err={cc_p_err} denied_exists={denied_exists} granted_chat={granted_chat is not None} gc_ok={granted_chat_ok}",
+                )
+
+            # =====================================================================
+            # Section K: Subagent Templates (config/subagents/*.md), Wildcards & denied_tools
+            # =====================================================================
+            logger.info("\n=== Section K: Subagent Templates, Wildcards & denied_tools ===")
+            subagents_tpl_dir = os.path.join(test_config_dir, "subagents")
+            logger.check(
+                "startup auto-creates config/subagents directory",
+                os.path.isdir(subagents_tpl_dir),
+                f"dir={subagents_tpl_dir}",
+            )
+
+            tpl_guard_path = os.path.join(subagents_tpl_dir, "tpl_guard.md")
+            tpl_guard_content = (
+                "---\n"
+                "name: tpl_guard\n"
+                "description: Guarded template worker\n"
+                "model: mock-fast-v1\n"
+                "reasoning: low\n"
+                "read_only: false\n"
+                "can_spawn: false\n"
+                "include_rules: false\n"
+                "wait: true\n"
+                "delete: false\n"
+                "allowed_tools:\n"
+                "  - \"*_File\"\n"
+                "  - Grep\n"
+                "denied_tools:\n"
+                "  - Delete_File\n"
+                "---\n"
+                "Follow template guard instructions strictly.\n"
+            )
+            try:
+                with open(tpl_guard_path, "w", encoding="utf-8") as f:
+                    f.write(tpl_guard_content)
+                time.sleep(0.08)
+
+                def _k_tool_names(req: dict) -> set[str]:
+                    return {
+                        t.get("function", {}).get("name", "")
+                        for t in (req.get("body", {}).get("tools") or [])
+                        if isinstance(t, dict)
+                    }
+
+                _, chat_k_parent = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "medium"},
+                )
+                parent_k_id = chat_k_parent["id"]
+
+                # Turn K1: hot-loaded template appears in parent system prompt; subagent inherits
+                # wildcard allowed_tools (*_File) while denied_tools (Delete_File) overrides it.
+                sub_k1_inner = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Delete_File",
+                                "args": {"path": "nonexistent_k1.txt"},
+                            }
+                        ]
+                    ],
+                    "reply": "K1_SUB_DONE",
+                }
+                parent_k1_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "template": "tpl_guard",
+                                    "task": f"[CASE:RW_SCRIPT]{json.dumps(sub_k1_inner)}",
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "K1_PARENT_DONE",
+                }
+                req_idx_k1 = len(mock_state.snapshot_chats())
+                st_k1, events_k1, err_k1 = http_sse(
+                    base_url,
+                    f"/api/chats/{parent_k_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(parent_k1_spec)}"},
+                )
+                k1_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_k1:]
+                    if r["body"].get("stream") is True
+                ]
+                parent_k1_reqs = [
+                    r for r in k1_reqs if r.get("headers", {}).get("x-session-id") == parent_k_id
+                ]
+                sub_k1_reqs = [
+                    r for r in k1_reqs if r.get("headers", {}).get("x-session-id") != parent_k_id
+                ]
+                parent_sys_k1 = ""
+                if parent_k1_reqs:
+                    for m in parent_k1_reqs[0].get("body", {}).get("messages") or []:
+                        if m.get("role") == "system":
+                            parent_sys_k1 = str(m.get("content", ""))
+                            break
+                sub_k1_tools = _k_tool_names(sub_k1_reqs[0]) if sub_k1_reqs else set()
+                sub_k1_denied_err = any(
+                    any(
+                        "denied_tools" in str(m.get("content", ""))
+                        for m in (r.get("body", {}).get("messages") or [])
+                        if m.get("role") == "tool"
+                    )
+                    for r in sub_k1_reqs
+                )
+                _, swarm_k1 = http_json(base_url, "GET", f"/api/chats/{parent_k_id}/subagents")
+                sub_k1_row = next(
+                    (
+                        s
+                        for s in (swarm_k1.get("subagents", []) if isinstance(swarm_k1, dict) else [])
+                        if s.get("agent_name") == "tpl_guard"
+                    ),
+                    None,
+                )
+                logger.check(
+                    "subagent template hot-loads into <agent_network>, inherits role/model/reasoning/wildcards, and denied_tools overrides allowed_tools",
+                    st_k1 == 200
+                    and err_k1 is None
+                    and any(n == "done" for n, _ in events_k1)
+                    and "Subagent templates" in parent_sys_k1
+                    and "`tpl_guard`" in parent_sys_k1
+                    and "denied_tools=[Delete_File]" in parent_sys_k1
+                    and "Read_File" in sub_k1_tools
+                    and "Write_File" in sub_k1_tools
+                    and "Grep" in sub_k1_tools
+                    and "Delete_File" not in sub_k1_tools
+                    and "Powershell" not in sub_k1_tools
+                    and sub_k1_denied_err
+                    and sub_k1_row is not None
+                    and sub_k1_row.get("reasoning") == "low"
+                    and sub_k1_row.get("can_spawn") is False
+                    and sub_k1_row.get("allowed_tools") == ["*_File", "Grep"]
+                    and sub_k1_row.get("denied_tools") == ["Delete_File"]
+                    and sub_k1_row.get("agent_role") == "Follow template guard instructions strictly.",
+                    f"st={st_k1} err={err_k1} sys_has_tpl={'`tpl_guard`' in parent_sys_k1} sub_tools={sorted(sub_k1_tools)} denied_err={sub_k1_denied_err} row={sub_k1_row}",
+                )
+
+                # Turn K2: one-off overrides apply only to this spawn without modifying tpl_guard.md,
+                # and unknown template fails closed listing available templates.
+                sub_k2_inner = {
+                    "steps": [],
+                    "reply": "K2_OVERRIDE_DONE",
+                }
+                parent_k2_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "template": "tpl_guard",
+                                    "name": "tpl-override",
+                                    "reasoning": "high",
+                                    "denied_tools": [],
+                                    "role": "One-off override role",
+                                    "task": f"[CASE:RW_SCRIPT]{json.dumps(sub_k2_inner)}",
+                                },
+                            },
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "template": "no_such_template_xyz",
+                                    "task": "Should fail",
+                                },
+                            },
+                        ]
+                    ],
+                    "reply": "K2_PARENT_DONE",
+                }
+                req_idx_k2 = len(mock_state.snapshot_chats())
+                st_k2, events_k2, err_k2 = http_sse(
+                    base_url,
+                    f"/api/chats/{parent_k_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(parent_k2_spec)}"},
+                )
+                k2_results = [
+                    p for n, p in events_k2 if n == "tool_call_result" and isinstance(p, dict)
+                ]
+                k2_unknown_res = next(
+                    (p for p in k2_results if p.get("id") == "call_rw_0_1"), {}
+                )
+                k2_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_k2:]
+                    if r["body"].get("stream") is True
+                ]
+                sub_k2_reqs = [
+                    r for r in k2_reqs if r.get("headers", {}).get("x-session-id") != parent_k_id
+                ]
+                sub_k2_tools = _k_tool_names(sub_k2_reqs[0]) if sub_k2_reqs else set()
+                _, swarm_k2 = http_json(base_url, "GET", f"/api/chats/{parent_k_id}/subagents")
+                sub_k2_row = next(
+                    (
+                        s
+                        for s in (swarm_k2.get("subagents", []) if isinstance(swarm_k2, dict) else [])
+                        if s.get("agent_name") == "tpl-override"
+                    ),
+                    None,
+                )
+                with open(tpl_guard_path, "r", encoding="utf-8") as f:
+                    tpl_disk_after = f.read()
+                logger.check(
+                    "subagent template one-off overrides leave .md file untouched and unknown template errors cleanly",
+                    st_k2 == 200
+                    and err_k2 is None
+                    and any(n == "done" for n, _ in events_k2)
+                    and sub_k2_row is not None
+                    and sub_k2_row.get("reasoning") == "high"
+                    and sub_k2_row.get("can_spawn") is False
+                    and sub_k2_row.get("denied_tools") is None
+                    and sub_k2_row.get("agent_role") == "One-off override role"
+                    and "Delete_File" in sub_k2_tools
+                    and "Powershell" not in sub_k2_tools
+                    and k2_unknown_res.get("is_error") is True
+                    and "Unknown subagent template" in str(k2_unknown_res.get("result", ""))
+                    and "tpl_guard" in str(k2_unknown_res.get("result", ""))
+                    and tpl_disk_after == tpl_guard_content,
+                    f"st={st_k2} err={err_k2} row={sub_k2_row} sub_k2_tools={sorted(sub_k2_tools)} unknown={k2_unknown_res}",
+                )
+            finally:
+                if os.path.exists(tpl_guard_path):
+                    os.remove(tpl_guard_path)
 
             # Delete provider leaves chat intact with null provider_id
             p_del_code, _ = http_json(base_url, "DELETE", f"/api/providers/{provider_id}")

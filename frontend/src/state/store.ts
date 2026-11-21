@@ -1361,6 +1361,7 @@ function convertSnapshotBlocks(blocks: TurnBlock[]): LiveTurnBlock[] {
       is_error: block.is_error,
       duration_ms: block.duration_ms ?? null,
       image: block.image ?? null,
+      ...(block.images && block.images.length > 0 ? { images: block.images } : {}),
       ...(block.truncated !== undefined ? { truncated: block.truncated } : {}),
     };
   });
@@ -1450,6 +1451,7 @@ function applyToolCallResult(
       is_error: payload.is_error,
       duration_ms: payload.duration_ms,
       image: payload.image ?? null,
+      ...(payload.images && payload.images.length > 0 ? { images: payload.images } : {}),
     };
   });
   return changed ? next : blocks;

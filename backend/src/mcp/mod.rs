@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,7 +24,9 @@ use tokio::{
 
 use crate::{
     attachments::AttachmentStore,
-    db::mcp::{get_mcp_server, list_mcp_servers, McpServerRecord},
+    db::mcp::{
+        get_mcp_server, list_mcp_servers, update_mcp_server, McpServerRecord, UpdateMcpServerInput,
+    },
     error::AppError,
     models::MessageImageDto,
     tools::{
@@ -39,6 +42,7 @@ const MAX_TOOLS_LIST_PAGES: usize = 10;
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_OPENAI_TOOL_NAME_LEN: usize = 64;
 const SUMMARY_MAX_CHARS: usize = 90;
+const MAX_SCHEMA_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpToolDto {
@@ -194,6 +198,173 @@ impl McpSession {
 
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Removes an in-flight JSON-RPC waiter from `pending` if the request future is cancelled or times out.
+struct PendingRequestGuard {
+    pending: PendingRpcMap,
+    id: u64,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn new(pending: PendingRpcMap, id: u64) -> Self {
+        Self {
+            pending,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove(&self.id);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_cmd_shell_name(cmd_str: &str) -> bool {
+    let file_name = Path::new(cmd_str)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd_str);
+    file_name.eq_ignore_ascii_case("cmd") || file_name.eq_ignore_ascii_case("cmd.exe")
+}
+
+#[cfg(windows)]
+fn has_batch_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+#[cfg(windows)]
+fn resolve_command_in_dir(dir: &Path, cmd_str: &str, pathext: &[String]) -> Option<PathBuf> {
+    let base = dir.join(cmd_str);
+    for ext in pathext {
+        let candidate = PathBuf::from(format!("{}{}", base.display(), ext));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn should_wrap_with_cmd(cmd_str: &str, cwd: &str) -> bool {
+    let trimmed = cmd_str.trim();
+    if trimmed.is_empty() || is_cmd_shell_name(trimmed) {
+        return false;
+    }
+
+    let cmd_path = Path::new(trimmed);
+    if has_batch_extension(cmd_path) {
+        return true;
+    }
+    if cmd_path.extension().is_some() {
+        return false;
+    }
+
+    let pathext_raw = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let pathext: Vec<String> = pathext_raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let base_dir = if cmd_path.is_absolute() || cwd.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(cwd.trim())
+        };
+        let target = base_dir.join(cmd_path);
+        for ext in &pathext {
+            let candidate = PathBuf::from(format!("{}{}", target.display(), ext));
+            if candidate.is_file() {
+                return has_batch_extension(&candidate);
+            }
+        }
+        return false;
+    }
+
+    if !cwd.trim().is_empty() {
+        if let Some(found) = resolve_command_in_dir(Path::new(cwd.trim()), trimmed, &pathext) {
+            return has_batch_extension(&found);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(found) = resolve_command_in_dir(&dir, trimmed, &pathext) {
+                return has_batch_extension(&found);
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(windows)]
+fn quote_cmd_token(token: &str) -> String {
+    let needs_quotes = token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%' | '!' | ';' | ',' | '='
+                )
+        });
+    if !needs_quotes {
+        return token.to_string();
+    }
+    let escaped = token.replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(windows)]
+fn build_cmd_command_line(cmd_str: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_cmd_token(cmd_str));
+    for arg in args {
+        parts.push(quote_cmd_token(arg));
+    }
+    // `cmd.exe /s /c "<inner>"` always strips exactly one outer pair of quotes.
+    format!("\"{}\"", parts.join(" "))
+}
+
+fn build_stdio_command(cmd_str: &str, args: &[String], cwd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        if should_wrap_with_cmd(cmd_str, cwd) {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/d")
+                .arg("/s")
+                .arg("/c")
+                .raw_arg(build_cmd_command_line(cmd_str, args));
+            return cmd;
+        }
+    }
+    let _ = cwd;
+    let mut cmd = Command::new(cmd_str);
+    cmd.args(args);
+    cmd
+}
+
 struct StdioSession {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -211,9 +382,8 @@ impl StdioSession {
             return Err("Missing command for stdio MCP server".to_string());
         }
 
-        let mut cmd = Command::new(cmd_str);
-        cmd.args(&record.args)
-            .envs(&record.env)
+        let mut cmd = build_stdio_command(cmd_str, &record.args, &record.cwd);
+        cmd.envs(&record.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -309,6 +479,7 @@ impl StdioSession {
         let reader_pending = Arc::clone(&pending);
         let reader_stderr = Arc::clone(&stderr_tail);
         let reader_writer_tx = writer_tx.clone();
+        let reader_server_name = record.name.clone();
         let reader_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let exit_reason;
@@ -343,7 +514,7 @@ impl StdioSession {
                 }
             }
 
-            reader_alive.store(false, Ordering::SeqCst);
+            let was_alive = reader_alive.swap(false, Ordering::SeqCst);
             let tail = reader_stderr
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -354,6 +525,14 @@ impl StdioSession {
             } else {
                 format!("{exit_reason} (stderr: {tail})")
             };
+
+            if was_alive {
+                tracing::warn!(
+                    server_name = %reader_server_name,
+                    error = %full_err,
+                    "MCP stdio session closed"
+                );
+            }
 
             let mut guard = reader_pending.lock().unwrap_or_else(|p| p.into_inner());
             for (_, tx) in guard.drain() {
@@ -412,17 +591,22 @@ impl StdioSession {
             let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             guard.insert(id, tx);
         }
+        let mut pending_guard = PendingRequestGuard::new(Arc::clone(&self.pending), id);
 
         if self.writer_tx.send(line).await.is_err() {
-            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            guard.remove(&id);
             self.alive.store(false, Ordering::SeqCst);
             return Err(self.format_disconnect_error("Failed to write to MCP stdio stdin"));
         }
 
         match rx.await {
-            Ok(res) => res,
-            Err(_) => Err(self.format_disconnect_error("MCP stdio process closed before responding")),
+            Ok(res) => {
+                pending_guard.disarm();
+                res
+            }
+            Err(_) => {
+                pending_guard.disarm();
+                Err(self.format_disconnect_error("MCP stdio process closed before responding"))
+            }
         }
     }
 
@@ -831,7 +1015,10 @@ async fn connect_and_handshake(
 ) -> Result<(Arc<McpSession>, Vec<DiscoveredTool>), String> {
     let session = match record.transport.as_str() {
         "stdio" => Arc::new(McpSession::Stdio(StdioSession::spawn(record)?)),
-        "http" => Arc::new(McpSession::Http(HttpSession::new(http.clone(), record)?)),
+        "http" | "https" | "sse" | "streamable-http" | "streamable_http" | "streamablehttp"
+        | "http-stream" | "http_stream" => {
+            Arc::new(McpSession::Http(HttpSession::new(http.clone(), record)?))
+        }
         other => return Err(format!("Unsupported MCP transport '{other}'")),
     };
 
@@ -971,24 +1158,374 @@ fn disambiguate_qualified_name(base: &str, server_id: &str, original_name: &str)
     format!("{}__{hash:08x}", &base[..prefix_len])
 }
 
-pub fn normalize_input_schema(raw: Option<&Value>) -> Value {
-    let mut map = match raw {
-        Some(Value::Object(obj)) => obj.clone(),
-        _ => Map::new(),
+fn collect_root_defs(root: &Map<String, Value>) -> HashMap<String, Value> {
+    let mut defs = HashMap::new();
+    for key in ["$defs", "definitions"] {
+        if let Some(Value::Object(map)) = root.get(key) {
+            for (name, val) in map {
+                defs.insert(name.clone(), val.clone());
+            }
+        }
+    }
+    defs
+}
+
+fn extract_local_ref_key(ref_str: &str) -> Option<&str> {
+    ref_str
+        .trim()
+        .strip_prefix("#/$defs/")
+        .or_else(|| ref_str.trim().strip_prefix("#/definitions/"))
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_schema_type(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) => {
+            let lower = s.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "object" | "array" | "string" | "number" | "integer" | "boolean" => Some(lower),
+                _ => None,
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    let lower = s.trim().to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "object" | "array" | "string" | "number" | "integer" | "boolean"
+                    ) {
+                        return Some(lower);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_null_only_branch(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    match obj.get("type") {
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("null"),
+        Some(Value::Array(arr)) => {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("null")))
+        }
+        _ => false,
+    }
+}
+
+fn sanitize_schema_node(
+    node: &Value,
+    defs: &HashMap<String, Value>,
+    visited_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Value {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return json!({ "type": "object", "properties": {} });
+    }
+
+    let Some(obj) = node.as_object() else {
+        return json!({ "type": "string" });
     };
 
-    match map.get("type") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {}
-        _ => {
-            map.insert("type".to_string(), Value::String("object".to_string()));
+    // Resolve local `#/$defs/...` or `#/definitions/...` references with cycle protection.
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if let Some(ref_key) = extract_local_ref_key(ref_str) {
+            if let Some(target) = defs.get(ref_key) {
+                if visited_refs.insert(ref_key.to_string()) {
+                    let mut resolved =
+                        sanitize_schema_node(target, defs, visited_refs, depth + 1);
+                    visited_refs.remove(ref_key);
+                    if let Some(Value::String(desc)) = obj.get("description") {
+                        if let Some(rmap) = resolved.as_object_mut() {
+                            if !desc.trim().is_empty() && !rmap.contains_key("description") {
+                                rmap.insert(
+                                    "description".to_string(),
+                                    Value::String(desc.clone()),
+                                );
+                            }
+                        }
+                    }
+                    return resolved;
+                }
+            }
+        }
+        // Fallback when ref is cyclic or unresolvable.
+        let mut fallback = Map::new();
+        fallback.insert("type".to_string(), Value::String("object".to_string()));
+        fallback.insert("properties".to_string(), Value::Object(Map::new()));
+        if let Some(Value::String(desc)) = obj.get("description") {
+            if !desc.trim().is_empty() {
+                fallback.insert("description".to_string(), Value::String(desc.clone()));
+            }
+        }
+        return Value::Object(fallback);
+    }
+
+    // Flatten `allOf` by merging sanitized branches into one schema object.
+    if let Some(Value::Array(branches)) = obj.get("allOf") {
+        let mut merged = obj.clone();
+        merged.remove("allOf");
+        let mut merged_props = match merged.get("properties") {
+            Some(Value::Object(p)) => p.clone(),
+            _ => Map::new(),
+        };
+        let mut merged_req: Vec<String> = merged
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut req_seen: HashSet<String> = merged_req.iter().cloned().collect();
+
+        for branch in branches {
+            let clean_branch = sanitize_schema_node(branch, defs, visited_refs, depth + 1);
+            if let Some(bmap) = clean_branch.as_object() {
+                if !merged.contains_key("type") {
+                    if let Some(t) = bmap.get("type") {
+                        merged.insert("type".to_string(), t.clone());
+                    }
+                }
+                if !merged.contains_key("description") {
+                    if let Some(d) = bmap.get("description") {
+                        merged.insert("description".to_string(), d.clone());
+                    }
+                }
+                if let Some(Value::Object(bp)) = bmap.get("properties") {
+                    for (k, v) in bp {
+                        merged_props.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(Value::Array(br)) = bmap.get("required") {
+                    for r in br.iter().filter_map(Value::as_str) {
+                        if req_seen.insert(r.to_string()) {
+                            merged_req.push(r.to_string());
+                        }
+                    }
+                }
+                for passthrough in [
+                    "items",
+                    "enum",
+                    "minimum",
+                    "maximum",
+                    "minLength",
+                    "maxLength",
+                    "minItems",
+                    "maxItems",
+                    "pattern",
+                ] {
+                    if !merged.contains_key(passthrough) {
+                        if let Some(v) = bmap.get(passthrough) {
+                            merged.insert(passthrough.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !merged_props.is_empty() {
+            merged.insert("properties".to_string(), Value::Object(merged_props));
+        }
+        if !merged_req.is_empty() {
+            merged.insert(
+                "required".to_string(),
+                Value::Array(merged_req.into_iter().map(Value::String).collect()),
+            );
+        }
+        return sanitize_schema_node(&Value::Object(merged), defs, visited_refs, depth + 1);
+    }
+
+    // Resolve `anyOf` / `oneOf` by selecting the primary non-null branch.
+    for composite_key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = obj.get(composite_key) {
+            let chosen = branches
+                .iter()
+                .find(|b| !is_null_only_branch(b))
+                .or_else(|| branches.first());
+            if let Some(branch) = chosen {
+                let mut resolved =
+                    sanitize_schema_node(branch, defs, visited_refs, depth + 1);
+                if let Some(Value::String(desc)) = obj.get("description") {
+                    if let Some(rmap) = resolved.as_object_mut() {
+                        if !desc.trim().is_empty() && !rmap.contains_key("description") {
+                            rmap.insert("description".to_string(), Value::String(desc.clone()));
+                        }
+                    }
+                }
+                return resolved;
+            }
         }
     }
 
+    let mut out = Map::new();
+
+    if let Some(Value::String(desc)) = obj.get("description") {
+        if !desc.is_empty() {
+            out.insert("description".to_string(), Value::String(desc.clone()));
+        }
+    }
+
+    let mut resolved_type = normalize_schema_type(obj.get("type"));
+
+    if let Some(Value::Array(enum_vals)) = obj.get("enum") {
+        let filtered: Vec<Value> = enum_vals
+            .iter()
+            .filter(|v| !v.is_null())
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            if resolved_type.is_none() {
+                resolved_type = match &filtered[0] {
+                    Value::String(_) => Some("string".to_string()),
+                    Value::Bool(_) => Some("boolean".to_string()),
+                    Value::Number(n) if n.is_i64() || n.is_u64() => Some("integer".to_string()),
+                    Value::Number(_) => Some("number".to_string()),
+                    _ => None,
+                };
+            }
+            out.insert("enum".to_string(), Value::Array(filtered));
+        }
+    } else if let Some(const_val) = obj.get("const") {
+        if matches!(
+            const_val,
+            Value::String(_) | Value::Bool(_) | Value::Number(_)
+        ) {
+            if resolved_type.is_none() {
+                resolved_type = match const_val {
+                    Value::String(_) => Some("string".to_string()),
+                    Value::Bool(_) => Some("boolean".to_string()),
+                    Value::Number(n) if n.is_i64() || n.is_u64() => Some("integer".to_string()),
+                    Value::Number(_) => Some("number".to_string()),
+                    _ => None,
+                };
+            }
+            out.insert("enum".to_string(), Value::Array(vec![const_val.clone()]));
+        }
+    }
+
+    if let Some(Value::Object(props)) = obj.get("properties") {
+        if resolved_type.is_none() {
+            resolved_type = Some("object".to_string());
+        }
+        let mut clean_props = Map::new();
+        for (prop_name, prop_schema) in props {
+            clean_props.insert(
+                prop_name.clone(),
+                sanitize_schema_node(prop_schema, defs, visited_refs, depth + 1),
+            );
+        }
+        out.insert("properties".to_string(), Value::Object(clean_props));
+    }
+
+    if let Some(items_val) = obj.get("items") {
+        if resolved_type.is_none() {
+            resolved_type = Some("array".to_string());
+        }
+        let clean_items = match items_val {
+            Value::Object(_) => sanitize_schema_node(items_val, defs, visited_refs, depth + 1),
+            Value::Array(arr) => arr
+                .first()
+                .map(|first| sanitize_schema_node(first, defs, visited_refs, depth + 1))
+                .unwrap_or_else(|| json!({ "type": "string" })),
+            _ => json!({ "type": "string" }),
+        };
+        out.insert("items".to_string(), clean_items);
+    }
+
+    for num_key in [
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+    ] {
+        if let Some(Value::Number(n)) = obj.get(num_key) {
+            out.insert(num_key.to_string(), Value::Number(n.clone()));
+        }
+    }
+    if let Some(Value::String(pat)) = obj.get("pattern") {
+        if !pat.is_empty() {
+            out.insert("pattern".to_string(), Value::String(pat.clone()));
+        }
+    }
+
+    let final_type = resolved_type.unwrap_or_else(|| "string".to_string());
+    out.insert("type".to_string(), Value::String(final_type.clone()));
+
+    if final_type == "object" {
+        if !matches!(out.get("properties"), Some(Value::Object(_))) {
+            out.insert("properties".to_string(), Value::Object(Map::new()));
+        }
+        if let Some(Value::Array(req_arr)) = obj.get("required") {
+            let prop_keys: HashSet<String> = out
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|p| p.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut seen = HashSet::new();
+            let filtered_req: Vec<Value> = req_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|k| prop_keys.contains(*k) && seen.insert((*k).to_string()))
+                .map(|k| Value::String(k.to_string()))
+                .collect();
+            if !filtered_req.is_empty() {
+                out.insert("required".to_string(), Value::Array(filtered_req));
+            }
+        }
+    } else if final_type == "array" && !matches!(out.get("items"), Some(Value::Object(_))) {
+        out.insert("items".to_string(), json!({ "type": "string" }));
+    }
+
+    Value::Object(out)
+}
+
+pub fn normalize_input_schema(raw: Option<&Value>) -> Value {
+    let Some(Value::Object(root)) = raw else {
+        return json!({ "type": "object", "properties": {} });
+    };
+
+    let defs = collect_root_defs(root);
+    let mut visited = HashSet::new();
+    let mut sanitized = sanitize_schema_node(&Value::Object(root.clone()), &defs, &mut visited, 0);
+
+    let Some(map) = sanitized.as_object_mut() else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    map.insert("type".to_string(), Value::String("object".to_string()));
     if !matches!(map.get("properties"), Some(Value::Object(_))) {
         map.insert("properties".to_string(), Value::Object(Map::new()));
     }
-
-    Value::Object(map)
+    if let Some(Value::Array(req)) = map.get("required") {
+        let prop_keys: HashSet<String> = map
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default();
+        let filtered: Vec<Value> = req
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|k| prop_keys.contains(*k))
+            .map(|k| Value::String(k.to_string()))
+            .collect();
+        if filtered.is_empty() {
+            map.remove("required");
+        } else {
+            map.insert("required".to_string(), Value::Array(filtered));
+        }
+    }
+    sanitized
 }
 
 pub fn is_mcp_tool_name(name: &str) -> bool {
@@ -1177,6 +1714,7 @@ impl McpManager {
                     });
                 }
 
+                let tool_count = cached_tools.len();
                 let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.servers.insert(
                     record.id.clone(),
@@ -1188,9 +1726,22 @@ impl McpManager {
                     },
                 );
                 state.rebuild_tool_index();
+                drop(state);
+                tracing::info!(
+                    server_id = %record.id,
+                    server_name = %record.name,
+                    tool_count,
+                    "MCP server connected"
+                );
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(
+                    server_id = %record.id,
+                    server_name = %record.name,
+                    error = %err,
+                    "MCP server connection failed"
+                );
                 let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.servers.insert(
                     record.id.clone(),
@@ -1235,28 +1786,121 @@ impl McpManager {
         Ok(build_server_dto(&record, state.servers.get(&record.id)))
     }
 
+    pub async fn resolve_server_selectors(
+        &self,
+        selectors: &[String],
+    ) -> Result<Vec<McpServerRecord>, String> {
+        let all_records = list_mcp_servers(&self.inner.db)
+            .await
+            .map_err(|err| format!("Failed to load configured MCP servers: {err}"))?;
+
+        if all_records.is_empty() {
+            return Err("No MCP servers are configured in Settings".to_string());
+        }
+
+        let mut matched = Vec::new();
+        let mut seen_ids = HashSet::new();
+
+        for raw in selectors {
+            let sel = raw.trim();
+            if sel.is_empty() {
+                continue;
+            }
+            if sel == "*" || sel.eq_ignore_ascii_case("all") {
+                for rec in &all_records {
+                    if rec.enabled && seen_ids.insert(rec.id.clone()) {
+                        matched.push(rec.clone());
+                    }
+                }
+                continue;
+            }
+
+            let found = all_records
+                .iter()
+                .find(|rec| server_matches_selector(&rec.id, &rec.name, sel));
+            match found {
+                Some(rec) => {
+                    if seen_ids.insert(rec.id.clone()) {
+                        matched.push(rec.clone());
+                    }
+                }
+                None => {
+                    let available: Vec<&str> =
+                        all_records.iter().map(|r| r.name.as_str()).collect();
+                    return Err(format!(
+                        "Unknown MCP server '{sel}'. Configured servers: {}",
+                        available.join(", ")
+                    ));
+                }
+            }
+        }
+
+        Ok(matched)
+    }
+
+    pub async fn ensure_server_connected(&self, server_id: &str) -> Result<McpServerDto, String> {
+        let mut record = get_mcp_server(&self.inner.db, server_id)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        if !record.enabled {
+            record = update_mcp_server(
+                &self.inner.db,
+                &record.id,
+                UpdateMcpServerInput {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| format!("Failed to enable MCP server '{}': {err}", record.name))?;
+        }
+
+        let needs_connect = {
+            let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            match state.servers.get(&record.id) {
+                Some(rt) => {
+                    rt.status != ConnectionStatus::Connected
+                        || rt.session.as_ref().is_none_or(|s| !s.is_alive())
+                }
+                None => true,
+            }
+        };
+
+        if needs_connect {
+            self.refresh_server(&record).await?;
+        }
+
+        self.get_server_dto(&record.id)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     pub fn list_openai_tool_definitions(
         &self,
         read_only_chat: bool,
         allowed_tools: Option<&[String]>,
+        denied_tools: Option<&[String]>,
+        enabled_mcp_servers: &[String],
     ) -> Vec<Value> {
+        if enabled_mcp_servers.is_empty() {
+            return Vec::new();
+        }
+
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut tools: Vec<&CachedMcpTool> = state.tool_index.values().collect();
         tools.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
 
         let mut defs = Vec::new();
         for tool in tools {
-            if let Some(list) = allowed_tools {
-                let server_wildcard = format!("mcp:{}", tool.server_name);
-                let allowed = list.iter().any(|entry| {
-                    let e = entry.trim();
-                    e.eq_ignore_ascii_case(&tool.qualified_name)
-                        || e.eq_ignore_ascii_case("mcp:*")
-                        || e.eq_ignore_ascii_case(&server_wildcard)
-                });
-                if !allowed {
-                    continue;
-                }
+            if !server_enabled_for_chat(&tool.server_id, &tool.server_name, enabled_mcp_servers) {
+                continue;
+            }
+            if denied_tools_blocks_mcp(tool, denied_tools) {
+                continue;
+            }
+            if !allowed_tools_permits_mcp(tool, allowed_tools) {
+                continue;
             }
 
             if read_only_chat && !tool.read_only_hint {
@@ -1293,23 +1937,28 @@ impl McpManager {
         tool_name: &str,
         read_only_chat: bool,
         allowed_tools: Option<&[String]>,
+        denied_tools: Option<&[String]>,
+        enabled_mcp_servers: &[String],
     ) -> bool {
+        if enabled_mcp_servers.is_empty() {
+            return false;
+        }
+
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(tool) = state.tool_index.get(tool_name) else {
-            return true;
+            return false;
         };
 
-        if let Some(list) = allowed_tools {
-            let server_wildcard = format!("mcp:{}", tool.server_name);
-            let allowed = list.iter().any(|entry| {
-                let e = entry.trim();
-                e.eq_ignore_ascii_case(&tool.qualified_name)
-                    || e.eq_ignore_ascii_case("mcp:*")
-                    || e.eq_ignore_ascii_case(&server_wildcard)
-            });
-            if !allowed {
-                return false;
-            }
+        if !server_enabled_for_chat(&tool.server_id, &tool.server_name, enabled_mcp_servers) {
+            return false;
+        }
+
+        if denied_tools_blocks_mcp(tool, denied_tools) {
+            return false;
+        }
+
+        if !allowed_tools_permits_mcp(tool, allowed_tools) {
+            return false;
         }
 
         if read_only_chat && !tool.read_only_hint {
@@ -1358,7 +2007,7 @@ impl McpManager {
         args: &Value,
         attachments: Option<&AttachmentStore>,
         mut cancel_rx: watch::Receiver<bool>,
-    ) -> Result<(String, bool, Option<ToolImageAttachment>), String> {
+    ) -> Result<(String, bool, Vec<ToolImageAttachment>), String> {
         if *cancel_rx.borrow() {
             return Err("[Stopped by user]".to_string());
         }
@@ -1385,7 +2034,16 @@ impl McpManager {
                 if !record.enabled {
                     return Err(format!("MCP server '{}' is disabled", record.name));
                 }
-                self.refresh_server(&record).await?;
+                if let Err(err) = self.refresh_server(&record).await {
+                    tracing::warn!(
+                        chat_id = %chat_id,
+                        server_id = %server_id,
+                        tool = %tool_name,
+                        error = %err,
+                        "MCP auto-reconnect failed before tool call"
+                    );
+                    return Err(err);
+                }
                 let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 state
                     .servers
@@ -1422,16 +2080,116 @@ impl McpManager {
 
         let result = tokio::select! {
             _ = cancel_fut => {
+                tracing::info!(
+                    chat_id = %chat_id,
+                    server_id = %server_id,
+                    tool = %tool_name,
+                    "MCP tool call cancelled by user"
+                );
                 return Err("[Stopped by user]".to_string());
             }
             _ = tokio::time::sleep(TOOL_CALL_TIMEOUT) => {
-                return Err(format!("MCP tool '{tool_name}' timed out after {}s", TOOL_CALL_TIMEOUT.as_secs()));
+                let msg = format!(
+                    "MCP tool '{tool_name}' timed out after {}s",
+                    TOOL_CALL_TIMEOUT.as_secs()
+                );
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    server_id = %server_id,
+                    tool = %tool_name,
+                    timeout_secs = TOOL_CALL_TIMEOUT.as_secs(),
+                    "MCP tool call timed out"
+                );
+                return Err(msg);
             }
-            res = call_fut => res?,
+            res = call_fut => match res {
+                Ok(val) => val,
+                Err(err) => {
+                    tracing::warn!(
+                        chat_id = %chat_id,
+                        server_id = %server_id,
+                        tool = %tool_name,
+                        error = %err,
+                        "MCP tool call failed"
+                    );
+                    return Err(err);
+                }
+            },
         };
 
-        parse_tool_call_result(chat_id, &original_name, result, attachments).await
+        let parsed = parse_tool_call_result(chat_id, &original_name, result, attachments).await?;
+        if parsed.1 {
+            tracing::warn!(
+                chat_id = %chat_id,
+                server_id = %server_id,
+                tool = %tool_name,
+                "MCP tool call returned isError=true"
+            );
+        }
+        Ok(parsed)
     }
+}
+
+fn server_matches_selector(server_id: &str, server_name: &str, selector: &str) -> bool {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    if sel.eq_ignore_ascii_case(server_id) || sel.eq_ignore_ascii_case(server_name) {
+        return true;
+    }
+    if sel.len() >= 6
+        && server_id.len() >= sel.len()
+        && server_id[..sel.len()].eq_ignore_ascii_case(sel)
+    {
+        return true;
+    }
+    let sanitized_server = sanitize_name_segment(server_name, "server");
+    let sanitized_sel = sanitize_name_segment(sel, "");
+    !sanitized_sel.is_empty() && sanitized_server.eq_ignore_ascii_case(&sanitized_sel)
+}
+
+fn server_enabled_for_chat(server_id: &str, server_name: &str, enabled_servers: &[String]) -> bool {
+    enabled_servers
+        .iter()
+        .any(|sel| sel == "*" || server_matches_selector(server_id, server_name, sel))
+}
+
+fn denied_tools_blocks_mcp(tool: &CachedMcpTool, denied_tools: Option<&[String]>) -> bool {
+    let Some(list) = denied_tools else {
+        return false;
+    };
+    let server_by_id = format!("mcp:{}", tool.server_id);
+    let server_by_name = format!("mcp:{}", tool.server_name);
+    list.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (crate::tools::tool_pattern_matches(e, &tool.qualified_name)
+                || e.eq_ignore_ascii_case(&server_by_id)
+                || e.eq_ignore_ascii_case(&server_by_name))
+    })
+}
+
+fn allowed_tools_permits_mcp(tool: &CachedMcpTool, allowed_tools: Option<&[String]>) -> bool {
+    let Some(list) = allowed_tools else {
+        return true;
+    };
+    let has_mcp_entry = list
+        .iter()
+        .any(|entry| crate::tools::is_mcp_filter_pattern(entry));
+    if !has_mcp_entry {
+        return true;
+    }
+
+    let server_by_id = format!("mcp:{}", tool.server_id);
+    let server_by_name = format!("mcp:{}", tool.server_name);
+    list.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (crate::tools::tool_pattern_matches(e, &tool.qualified_name)
+                || e.eq_ignore_ascii_case(&server_by_id)
+                || e.eq_ignore_ascii_case(&server_by_name))
+    })
 }
 
 async fn parse_tool_call_result(
@@ -1439,14 +2197,14 @@ async fn parse_tool_call_result(
     original_name: &str,
     result: Value,
     attachments: Option<&AttachmentStore>,
-) -> Result<(String, bool, Option<ToolImageAttachment>), String> {
+) -> Result<(String, bool, Vec<ToolImageAttachment>), String> {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
     let mut text_parts: Vec<String> = Vec::new();
-    let mut image_attachment: Option<ToolImageAttachment> = None;
+    let mut image_attachments: Vec<ToolImageAttachment> = Vec::new();
 
     if let Some(content) = result.get("content").and_then(Value::as_array) {
         for block in content {
@@ -1496,42 +2254,45 @@ async fn parse_tool_call_result(
                         match base64::engine::general_purpose::STANDARD.decode(&clean_b64) {
                             Ok(bytes) => {
                                 let ext = mime_to_ext(&mime_type);
-                                if image_attachment.is_none() {
-                                    let filename = format!("{original_name}.{ext}");
-                                    let prepared = AttachmentStore::create_disk_prepared_image(
-                                        chat_id,
-                                        &filename,
-                                        &mime_type,
-                                        ext,
-                                        bytes,
-                                    )
-                                    .map_err(|err| err.to_string())?;
+                                let img_idx = image_attachments.len();
+                                let filename = if img_idx == 0 {
+                                    format!("{original_name}.{ext}")
+                                } else {
+                                    format!("{original_name}_{}.{}", img_idx + 1, ext)
+                                };
+                                let prepared = AttachmentStore::create_disk_prepared_image(
+                                    chat_id,
+                                    &filename,
+                                    &mime_type,
+                                    ext,
+                                    bytes,
+                                )
+                                .map_err(|err| err.to_string())?;
 
-                                    if let Some(store) = attachments {
-                                        store
-                                            .write_prepared_images(std::slice::from_ref(&prepared))
-                                            .await
-                                            .map_err(|err| err.to_string())?;
-                                        store.register_pending_images(std::slice::from_ref(&prepared));
-                                    }
-
-                                    let dto = MessageImageDto {
-                                        id: prepared.id.clone(),
-                                        filename: prepared.filename.clone(),
-                                        mime_type: prepared.mime_type.clone(),
-                                        url: AttachmentStore::attachment_url(&prepared.id),
-                                    };
-                                    let source_path = attachments.and_then(|store| {
-                                        store.resolve_disk_path(&prepared.storage_rel_path).ok()
-                                    });
-                                    let data_url = format!("data:{mime_type};base64,{clean_b64}");
-                                    image_attachment = Some(ToolImageAttachment {
-                                        prepared,
-                                        dto,
-                                        data_url,
-                                        source_path,
-                                    });
+                                if let Some(store) = attachments {
+                                    store
+                                        .write_prepared_images(std::slice::from_ref(&prepared))
+                                        .await
+                                        .map_err(|err| err.to_string())?;
+                                    store.register_pending_images(std::slice::from_ref(&prepared));
                                 }
+
+                                let dto = MessageImageDto {
+                                    id: prepared.id.clone(),
+                                    filename: prepared.filename.clone(),
+                                    mime_type: prepared.mime_type.clone(),
+                                    url: AttachmentStore::attachment_url(&prepared.id),
+                                };
+                                let source_path = attachments.and_then(|store| {
+                                    store.resolve_disk_path(&prepared.storage_rel_path).ok()
+                                });
+                                let data_url = format!("data:{mime_type};base64,{clean_b64}");
+                                image_attachments.push(ToolImageAttachment {
+                                    prepared,
+                                    dto,
+                                    data_url,
+                                    source_path,
+                                });
                                 text_parts.push(format!("[Image attached: {mime_type}]"));
                             }
                             Err(err) => {
@@ -1551,6 +2312,14 @@ async fn parse_tool_call_result(
         }
     }
 
+    if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        if let Ok(serialized) = serde_json::to_string(structured) {
+            if !text_parts.iter().any(|part| part.trim() == serialized) {
+                text_parts.push(serialized);
+            }
+        }
+    }
+
     let output = if text_parts.is_empty() {
         if result.is_null() {
             "(no output)".to_string()
@@ -1561,7 +2330,7 @@ async fn parse_tool_call_result(
         text_parts.join("\n")
     };
 
-    Ok((output, is_error, image_attachment))
+    Ok((output, is_error, image_attachments))
 }
 
 fn mime_to_ext(mime: &str) -> &'static str {
@@ -1646,27 +2415,82 @@ mod tests {
     }
 
     #[test]
-    fn schema_normalization_fills_missing_type_and_properties() {
+    fn schema_normalization_sanitizes_strict_provider_incompatible_keywords() {
         let empty = normalize_input_schema(None);
         assert_eq!(empty, json!({ "type": "object", "properties": {} }));
 
+        // Dangling required key without matching property is stripped so strict providers do not 400.
         let partial = json!({ "required": ["query"] });
         let normalized = normalize_input_schema(Some(&partial));
-        assert_eq!(
-            normalized,
-            json!({
-                "type": "object",
-                "properties": {},
-                "required": ["query"]
-            })
-        );
+        assert_eq!(normalized, json!({ "type": "object", "properties": {} }));
 
-        let full = json!({
+        // Complex real-world schema with $schema, $defs/$ref, recursive cycle, anyOf nullables,
+        // allOf merge, const -> enum, type array, additionalProperties, title/default, array without items.
+        let complex = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/tool.json",
+            "title": "ComplexTool",
             "type": "object",
-            "properties": { "q": { "type": "string" } },
-            "required": ["q"]
+            "additionalProperties": false,
+            "$defs": {
+                "Point": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "x": { "type": "number", "default": 0 },
+                        "y": { "type": ["number", "null"] }
+                    },
+                    "required": ["x", "ghost"]
+                },
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "child": { "$ref": "#/$defs/Node" }
+                    }
+                }
+            },
+            "properties": {
+                "pos": { "$ref": "#/$defs/Point" },
+                "mode": { "const": "fast" },
+                "opt": {
+                    "anyOf": [
+                        { "type": "null" },
+                        { "type": "string", "minLength": 1 }
+                    ]
+                },
+                "merged": {
+                    "allOf": [
+                        { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+                        { "type": "object", "properties": { "b": { "type": "integer" } }, "required": ["b"] }
+                    ]
+                },
+                "tags": { "type": "array" },
+                "cycle": { "$ref": "#/$defs/Node" }
+            },
+            "required": ["pos", "missing_prop"]
         });
-        assert_eq!(normalize_input_schema(Some(&full)), full);
+
+        let cleaned = normalize_input_schema(Some(&complex));
+        let cleaned_str = serde_json::to_string(&cleaned).unwrap();
+        for forbidden in ["$schema", "$id", "$defs", "$ref", "additionalProperties", "\"const\"", "\"anyOf\"", "\"allOf\"", "\"default\"", "\"title\""] {
+            assert!(
+                !cleaned_str.contains(forbidden),
+                "sanitized schema still contains {forbidden}: {cleaned_str}"
+            );
+        }
+        assert_eq!(cleaned["required"], json!(["pos"]));
+        assert_eq!(cleaned["properties"]["pos"]["properties"]["x"]["type"], json!("number"));
+        assert_eq!(cleaned["properties"]["pos"]["properties"]["y"]["type"], json!("number"));
+        assert_eq!(cleaned["properties"]["pos"]["required"], json!(["x"]));
+        assert_eq!(cleaned["properties"]["mode"], json!({ "type": "string", "enum": ["fast"] }));
+        assert_eq!(cleaned["properties"]["opt"]["type"], json!("string"));
+        assert_eq!(cleaned["properties"]["opt"]["minLength"], json!(1));
+        assert_eq!(cleaned["properties"]["merged"]["properties"]["a"]["type"], json!("string"));
+        assert_eq!(cleaned["properties"]["merged"]["properties"]["b"]["type"], json!("integer"));
+        assert_eq!(cleaned["properties"]["merged"]["required"], json!(["a", "b"]));
+        assert_eq!(cleaned["properties"]["tags"]["items"]["type"], json!("string"));
+        // Cyclic $ref terminates gracefully without stack overflow.
+        assert_eq!(cleaned["properties"]["cycle"]["type"], json!("object"));
     }
 
     #[tokio::test]
@@ -1808,20 +2632,59 @@ mod tests {
         .await
         .expect("create server");
 
-        let manager = McpManager::new(pool, reqwest::Client::new());
+        let manager = McpManager::new(pool.clone(), reqwest::Client::new());
         manager.refresh_server(&record).await.expect("refresh http");
         assert!(mock_state.initialized_seen.load(Ordering::SeqCst));
 
+        // By default (empty enabled_mcp_servers) no tools are exposed.
+        assert!(manager
+            .list_openai_tool_definitions(false, None, None, &[])
+            .is_empty());
+        assert!(!manager.is_tool_permitted("mcp__docs__read_item", false, None, None, &[]));
+
+        let enabled = vec![record.id.clone()];
         // Read-only chat filters out write_item unless explicitly whitelisted.
-        let ro_defs = manager.list_openai_tool_definitions(true, None);
+        let ro_defs = manager.list_openai_tool_definitions(true, None, None, &enabled);
         assert_eq!(ro_defs.len(), 1);
         assert_eq!(ro_defs[0]["function"]["name"], "mcp__docs__read_item");
 
-        let all_defs = manager.list_openai_tool_definitions(false, None);
+        // Subagent with non-MCP allowed_tools + enabled server still receives its enabled MCP tools.
+        let scoped_allowed = vec!["Read_File".to_string()];
+        let scoped_defs =
+            manager.list_openai_tool_definitions(false, Some(&scoped_allowed), None, &enabled);
+        assert_eq!(scoped_defs.len(), 2);
+
+        // Wildcard allow + explicit deny excludes only the denied MCP tool while keeping siblings.
+        let wildcard_allowed = vec!["mcp__docs__*".to_string()];
+        let explicit_denied = vec!["mcp__docs__write_item".to_string()];
+        let filtered_defs = manager.list_openai_tool_definitions(
+            false,
+            Some(&wildcard_allowed),
+            Some(&explicit_denied),
+            &enabled,
+        );
+        assert_eq!(filtered_defs.len(), 1);
+        assert_eq!(filtered_defs[0]["function"]["name"], "mcp__docs__read_item");
+        assert!(manager.is_tool_permitted(
+            "mcp__docs__read_item",
+            false,
+            Some(&wildcard_allowed),
+            Some(&explicit_denied),
+            &enabled,
+        ));
+        assert!(!manager.is_tool_permitted(
+            "mcp__docs__write_item",
+            false,
+            Some(&wildcard_allowed),
+            Some(&explicit_denied),
+            &enabled,
+        ));
+
+        let all_defs = manager.list_openai_tool_definitions(false, None, None, &enabled);
         assert_eq!(all_defs.len(), 2);
 
         let (_tx, rx) = watch::channel(false);
-        let (out, is_err, img) = manager
+        let (out, is_err, imgs) = manager
             .execute_mcp_tool(
                 "chat-1",
                 "mcp__docs__write_item",
@@ -1833,9 +2696,93 @@ mod tests {
             .expect("execute http tool");
         assert_eq!(out, "called:write_item:hello");
         assert!(!is_err);
-        assert!(img.is_none());
+        assert!(imgs.is_empty());
+
+        // Transport alias 'streamable-http' and 'sse' normalize cleanly to 'http' and connect.
+        let sse_record = crate::db::mcp::create_mcp_server(
+            &pool,
+            crate::db::mcp::CreateMcpServerInput {
+                name: "docs_sse".to_string(),
+                transport: "streamable-http".to_string(),
+                enabled: true,
+                command: String::new(),
+                args: Vec::new(),
+                env: HashMap::new(),
+                cwd: String::new(),
+                url: format!("http://{addr}/mcp"),
+                headers: HashMap::new(),
+            },
+        )
+        .await
+        .expect("create alias server");
+        assert_eq!(sse_record.transport, "http");
+        manager
+            .refresh_server(&sse_record)
+            .await
+            .expect("refresh streamable-http alias");
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn parse_tool_call_result_preserves_multiple_images_and_structured_content() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nimg1");
+        let jpg_b64 = base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0img2");
+        let raw = json!({
+            "content": [
+                { "type": "text", "text": "Captured 2 frames" },
+                { "type": "image", "mimeType": "image/png", "data": png_b64 },
+                { "type": "image", "mimeType": "image/jpeg", "data": jpg_b64 }
+            ],
+            "structuredContent": { "frameCount": 2, "ok": true },
+            "isError": false
+        });
+        let (out, is_err, imgs) = parse_tool_call_result("chat-img", "capture", raw, None)
+            .await
+            .expect("parse multi-image result");
+        assert!(!is_err);
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0].dto.filename, "capture.png");
+        assert_eq!(imgs[1].dto.filename, "capture_2.jpg");
+        assert!(out.contains("Captured 2 frames"));
+        assert!(out.contains("\"frameCount\":2"));
+    }
+
+    #[test]
+    fn pending_request_guard_removes_entry_on_drop_and_keeps_when_disarmed() {
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        {
+            let mut g = map.lock().unwrap();
+            g.insert(1, tx1);
+            g.insert(2, tx2);
+        }
+        {
+            let _guard_drop = PendingRequestGuard::new(Arc::clone(&map), 1);
+            let mut guard_disarm = PendingRequestGuard::new(Arc::clone(&map), 2);
+            guard_disarm.disarm();
+        }
+        let g = map.lock().unwrap();
+        assert!(!g.contains_key(&1));
+        assert!(g.contains_key(&2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_wrapper_detects_batch_scripts_and_quotes_spaces() {
+        assert!(should_wrap_with_cmd(r"C:\My Tools\mcp.bat", ""));
+        assert!(should_wrap_with_cmd(r"C:\My Tools\mcp.CMD", ""));
+        assert!(!should_wrap_with_cmd("cmd.exe", ""));
+        assert!(!should_wrap_with_cmd("powershell.exe", ""));
+
+        let cmdline = build_cmd_command_line(
+            r"C:\Program Files\Demo\run mcp.bat",
+            &["--flag".to_string(), "hello world".to_string()],
+        );
+        assert!(cmdline.starts_with("\"\"C:\\Program Files\\Demo\\run mcp.bat\""));
+        assert!(cmdline.contains("\"hello world\""));
+        assert!(cmdline.ends_with('"'));
     }
 
     #[cfg(windows)]
@@ -1886,7 +2833,7 @@ while ($true) {
         .await
         .expect("create stdio server");
 
-        let manager = McpManager::new(pool, reqwest::Client::new());
+        let manager = McpManager::new(pool.clone(), reqwest::Client::new());
         manager.refresh_server(&record).await.expect("refresh stdio");
 
         let (_tx, rx) = watch::channel(false);

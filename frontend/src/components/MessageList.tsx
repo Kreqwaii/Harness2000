@@ -398,6 +398,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <Terminal size={13} aria-hidden="true" />;
     case 'Spawn_Subagent':
       return <GitFork size={13} aria-hidden="true" />;
+    case 'Create_Chat':
+      return <MessageSquarePlus size={13} aria-hidden="true" />;
     case 'Send_Agent_Message':
       return <Send size={13} aria-hidden="true" />;
     case 'List_Agents':
@@ -413,6 +415,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <Minimize2 size={13} aria-hidden="true" />;
     case 'Schedule_Wakeup':
       return <Clock size={13} aria-hidden="true" />;
+    case 'Manage_Mcp':
+      return <Plug size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }
@@ -1006,6 +1010,7 @@ interface ToolCallBlockProps {
   durationMs?: number | null;
   isRunning?: boolean;
   image?: MessageImage | null;
+  images?: MessageImage[];
   onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
@@ -1025,6 +1030,7 @@ const ToolCallBlock = memo(function ToolCallBlock({
   durationMs,
   isRunning,
   image,
+  images,
   onPreviewImages,
 }: ToolCallBlockProps) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
@@ -1093,15 +1099,28 @@ const ToolCallBlock = memo(function ToolCallBlock({
       {isOpen && (
         <div className="tool-body">
           <pre className="tool-pre">{formattedArgs}</pre>
-          {image && (
-            <div className="tool-image-row">
-              <MediaAttachmentPreview
-                media={image}
-                variant="tool"
-                onOpenImage={() => onPreviewImages([{ src: image.url, alt: image.filename }], 0)}
-              />
-            </div>
-          )}
+          {(() => {
+            const mediaList =
+              images && images.length > 0 ? images : image ? [image] : [];
+            if (mediaList.length === 0) return null;
+            const lightboxList: LightboxImage[] = mediaList.map((m) => ({
+              src: m.url,
+              alt: m.filename,
+              mimeType: m.mime_type,
+            }));
+            return (
+              <div className="tool-image-row">
+                {mediaList.map((mediaItem, mediaIdx) => (
+                  <MediaAttachmentPreview
+                    key={mediaItem.id || `${mediaItem.url}-${mediaIdx}`}
+                    media={mediaItem}
+                    variant="tool"
+                    onOpenImage={() => onPreviewImages(lightboxList, mediaIdx)}
+                  />
+                ))}
+              </div>
+            );
+          })()}
           {result != null && (
             <pre className={`tool-pre${isError ? ' error' : ''}`}>
               {result.length > 0 ? result : '(empty output)'}
@@ -1576,6 +1595,7 @@ function renderPersistedBlocks(
                 isError={block.is_error}
                 durationMs={block.duration_ms ?? null}
                 image={block.image ?? null}
+                images={block.images}
                 onPreviewImages={onPreviewImages}
               />
             );
@@ -1712,6 +1732,7 @@ function renderLiveBlocks(
                 durationMs={block.duration_ms}
                 isRunning={block.result === null}
                 image={block.image ?? null}
+                images={block.images}
                 onPreviewImages={onPreviewImages}
               />
             );
@@ -1811,6 +1832,11 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
         } else if (block.type === 'tool_call') {
           if (block.result) textParts.push(block.result);
           if (block.image?.url) textParts.push(block.image.url);
+          if (Array.isArray(block.images)) {
+            for (const img of block.images) {
+              if (img.url) textParts.push(img.url);
+            }
+          }
         }
       }
     }

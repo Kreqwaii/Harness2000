@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use chrono::{Duration, Utc};
@@ -10,6 +13,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     db::{
         self,
+        chats::create_chat_with_title,
         subagents::{
             agent_handle_of, create_subagent, insert_agent_message, is_strict_spawned_descendant,
             list_agent_messages, list_all_chats_global, list_recent_or_generating_chats,
@@ -17,7 +21,7 @@ use crate::{
             resolve_current_origin_root_seq, root_id_of, CreateSubagentParams,
         },
     },
-    models::{ChatSummary, GlobalEvent, ProviderDto, ReasoningLevel, TurnBlock},
+    models::{ChatSummary, GlobalEvent, ProjectDto, ProviderDto, ReasoningLevel, TurnBlock},
     state::{AgentInboxNotice, AgentWaitOutcome, AppState, WakeupNotice},
 };
 
@@ -190,6 +194,18 @@ async fn resolve_spawn_provider_and_model(
     Ok((inherited_pid, inherited_model))
 }
 
+fn parse_reasoning_str(raw: &str, field_name: &str) -> Result<ReasoningLevel, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(ReasoningLevel::Off),
+        "low" => Ok(ReasoningLevel::Low),
+        "medium" | "med" => Ok(ReasoningLevel::Medium),
+        "high" => Ok(ReasoningLevel::High),
+        other => Err(format!(
+            "Invalid '{field_name}' value '{other}'. Expected one of: off, low, medium, high"
+        )),
+    }
+}
+
 fn parse_optional_reasoning(
     args: &Value,
     fallback: ReasoningLevel,
@@ -201,19 +217,11 @@ fn parse_optional_reasoning(
     if trimmed.is_empty() {
         return Ok(fallback);
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "off" | "none" => Ok(ReasoningLevel::Off),
-        "low" => Ok(ReasoningLevel::Low),
-        "medium" | "med" => Ok(ReasoningLevel::Medium),
-        "high" => Ok(ReasoningLevel::High),
-        other => Err(format!(
-            "Invalid 'reasoning' value '{other}'. Expected one of: off, low, medium, high"
-        )),
-    }
+    parse_reasoning_str(trimmed, "reasoning")
 }
 
-fn parse_optional_allowed_tools(args: &Value) -> Result<Option<Vec<String>>, String> {
-    let Some(val) = args.get("allowed_tools") else {
+fn parse_optional_tool_list(args: &Value, field: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = args.get(field) else {
         return Ok(None);
     };
     if val.is_null() {
@@ -221,18 +229,41 @@ fn parse_optional_allowed_tools(args: &Value) -> Result<Option<Vec<String>>, Str
     }
     let arr = val
         .as_array()
-        .ok_or_else(|| "'allowed_tools' must be an array of tool name strings".to_string())?;
+        .ok_or_else(|| format!("'{field}' must be an array of tool name or pattern strings"))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item
             .as_str()
-            .ok_or_else(|| "'allowed_tools' entries must be strings".to_string())?
+            .ok_or_else(|| format!("'{field}' entries must be strings"))?
             .trim();
         if !s.is_empty() {
             out.push(s.to_string());
         }
     }
     Ok(Some(out))
+}
+
+fn parse_optional_mcp_servers(args: &Value) -> Result<Vec<String>, String> {
+    let Some(val) = args.get("mcp_servers") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "'mcp_servers' must be an array of MCP server name or ID strings".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "'mcp_servers' entries must be strings".to_string())?
+            .trim();
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// Spawns a new subagent inside the caller's root session and sends its initial task (`wait = true` by default).
@@ -269,45 +300,183 @@ pub async fn exec_spawn_subagent(
 
     let root_chat_id = root_id_of(&caller).to_string();
     let caller_handle = agent_handle_of(&caller);
+
+    let caller_project_path: Option<PathBuf> = match caller.project_id.as_deref() {
+        Some(pid) => db::projects::get_project(&state.db, pid)
+            .await
+            .ok()
+            .map(|proj| PathBuf::from(proj.path)),
+        None => None,
+    };
+
+    let template_name = args
+        .get("template")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let template = match template_name {
+        Some(tpl_name) => {
+            match crate::customizations::find_subagent_template(
+                Some(state.config_dir.as_path()),
+                caller_project_path.as_deref(),
+                tpl_name,
+            ) {
+                Some(found) => Some(found),
+                None => {
+                    let available = crate::customizations::load_subagent_templates(
+                        Some(state.config_dir.as_path()),
+                        caller_project_path.as_deref(),
+                    );
+                    if available.is_empty() {
+                        return Err(format!(
+                            "Unknown subagent template '{tpl_name}'. No templates are configured in config/subagents/ or project .agents/subagents/."
+                        ));
+                    }
+                    let names: Vec<String> = available.into_iter().map(|t| t.name).collect();
+                    return Err(format!(
+                        "Unknown subagent template '{tpl_name}'. Available templates: {}",
+                        names.join(", ")
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
+
     let requested_name = args
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let role = args
+        .map(str::to_string)
+        .or_else(|| template.as_ref().map(|t| t.name.clone()));
+
+    let role = if let Some(explicit_role) = args
         .get("role")
         .or_else(|| args.get("instructions"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    {
+        explicit_role.trim().to_string()
+    } else {
+        template
+            .as_ref()
+            .and_then(|t| t.role.clone())
+            .unwrap_or_default()
+    };
 
-    let requested_provider = args.get("provider_id").and_then(Value::as_str);
-    let requested_model = args.get("model").and_then(Value::as_str);
+    let explicit_provider = args
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // When the caller explicitly overrides `model` without `provider_id`, do not carry over
+    // the template's `provider_id`, so provider auto-resolution matches the overridden model.
+    let requested_provider = explicit_provider.or_else(|| {
+        if explicit_model.is_some() {
+            None
+        } else {
+            template.as_ref().and_then(|t| t.provider_id.as_deref())
+        }
+    });
+    let requested_model =
+        explicit_model.or_else(|| template.as_ref().and_then(|t| t.model.as_deref()));
     let (provider_id, model) =
         resolve_spawn_provider_and_model(state, &caller, requested_provider, requested_model)
             .await?;
 
-    let reasoning = parse_optional_reasoning(args, caller.reasoning)?;
+    let reasoning_fallback = match template.as_ref().and_then(|t| t.reasoning.as_deref()) {
+        Some(tpl_reasoning) => parse_reasoning_str(tpl_reasoning, "template.reasoning")?,
+        None => caller.reasoning,
+    };
+    let reasoning = parse_optional_reasoning(args, reasoning_fallback)?;
     let read_only = args
         .get("read_only")
         .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.read_only))
         .unwrap_or(false);
     let can_spawn = args
         .get("can_spawn")
         .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.can_spawn))
         .unwrap_or(true);
+    let can_create_chat = args
+        .get("can_create_chat")
+        .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.can_create_chat))
+        .unwrap_or(false);
+    if can_create_chat && !caller.can_create_chat {
+        return Err(
+            "Cannot grant 'can_create_chat: true' to a subagent because you do not have Create_Chat permission"
+                .to_string(),
+        );
+    }
+    if can_create_chat && read_only {
+        return Err(
+            "Cannot combine 'read_only: true' with 'can_create_chat: true'".to_string(),
+        );
+    }
     let include_rules = args
         .get("include_rules")
         .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.include_rules))
         .unwrap_or(false);
-    let allowed_tools = parse_optional_allowed_tools(args)?;
-    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+
+    let allowed_tools = if args.get("allowed_tools").is_some() {
+        parse_optional_tool_list(args, "allowed_tools")?
+    } else {
+        template.as_ref().and_then(|t| t.allowed_tools.clone())
+    };
+    let denied_tools = if args.get("denied_tools").is_some() {
+        parse_optional_tool_list(args, "denied_tools")?.filter(|list| !list.is_empty())
+    } else {
+        template
+            .as_ref()
+            .and_then(|t| t.denied_tools.clone())
+            .filter(|list| !list.is_empty())
+    };
+    let requested_mcp_servers = if args.get("mcp_servers").is_some() {
+        parse_optional_mcp_servers(args)?
+    } else {
+        template
+            .as_ref()
+            .and_then(|t| t.mcp_servers.clone())
+            .unwrap_or_default()
+    };
+    let mut enabled_mcp_servers: Vec<String> = Vec::new();
+    if !requested_mcp_servers.is_empty() {
+        let resolved_servers = state
+            .mcp
+            .resolve_server_selectors(&requested_mcp_servers)
+            .await?;
+        for srv in resolved_servers {
+            let dto = state.mcp.ensure_server_connected(&srv.id).await?;
+            if dto.status != "connected" {
+                let err_detail = dto
+                    .error
+                    .unwrap_or_else(|| format!("status={}", dto.status));
+                return Err(format!(
+                    "Failed to connect MCP server '{}' for subagent: {err_detail}",
+                    srv.name
+                ));
+            }
+            enabled_mcp_servers.push(srv.id);
+        }
+    }
+    let wait = args
+        .get("wait")
+        .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.wait))
+        .unwrap_or(true);
     let auto_delete_on_finish = args
         .get("delete")
         .or_else(|| args.get("auto_delete"))
         .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().and_then(|t| t.delete))
         .unwrap_or(false);
 
     let origin_root_seq = resolve_current_origin_root_seq(&state.db, &caller)
@@ -327,8 +496,11 @@ pub async fn exec_spawn_subagent(
             project_id: caller.project_id.clone(),
             read_only,
             can_spawn,
+            can_create_chat,
             include_rules,
             allowed_tools,
+            denied_tools,
+            enabled_mcp_servers,
             spawned_on_root_seq: origin_root_seq,
             auto_delete_on_finish,
         },
@@ -490,6 +662,410 @@ pub async fn exec_spawn_subagent(
         format!(
             "Subagent '@{}' (id: {}, model: {}) completed task:\n\n{}",
             outcome.agent_name, outcome.agent_id, subagent.model, body
+        )
+    };
+
+    Ok((header, outcome.is_error || outcome.stopped))
+}
+
+fn looks_like_filesystem_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if Path::new(trimmed).is_absolute()
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed == "~"
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn expand_project_path(raw: &str, default_cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .ok_or_else(|| "Cannot expand '~' because USERPROFILE/HOME is not set".to_string())?;
+        let mut path = PathBuf::from(home);
+        if trimmed.len() > 2 {
+            path.push(&trimmed[2..]);
+        }
+        return Ok(path);
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(default_cwd.join(p))
+    }
+}
+
+async fn resolve_or_create_project_for_chat(
+    state: &AppState,
+    default_cwd: &Path,
+    raw_project: &str,
+) -> Result<(ProjectDto, bool), String> {
+    let query = raw_project.trim();
+    if query.is_empty() {
+        return Err("Missing required 'project' argument for Create_Chat".to_string());
+    }
+
+    let existing = db::projects::list_projects(&state.db)
+        .await
+        .map_err(|e| format!("Failed to list projects: {e}"))?;
+
+    // 1. Exact ID match.
+    if let Some(proj) = existing.iter().find(|p| p.id == query) {
+        return Ok((proj.clone(), false));
+    }
+
+    let is_path = looks_like_filesystem_path(query);
+
+    // 2. Unique 8+ char ID prefix match (non-path strings only).
+    if !is_path && query.len() >= 8 {
+        let lower = query.to_ascii_lowercase();
+        let prefix_matches: Vec<&ProjectDto> = existing
+            .iter()
+            .filter(|p| p.id.to_ascii_lowercase().starts_with(&lower))
+            .collect();
+        if prefix_matches.len() == 1 {
+            return Ok((prefix_matches[0].clone(), false));
+        }
+    }
+
+    // 3. Exact case-insensitive project name match.
+    let name_matches: Vec<&ProjectDto> = existing
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(query))
+        .collect();
+    if name_matches.len() == 1 {
+        return Ok((name_matches[0].clone(), false));
+    }
+    if name_matches.len() > 1 {
+        let details = name_matches
+            .iter()
+            .map(|p| format!("'{}' (id: {}, path: {})", p.name, p.id, p.path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Multiple projects match name '{query}': [{details}]. Pass the project ID or full directory path."
+        ));
+    }
+
+    if !is_path {
+        let available = existing
+            .iter()
+            .map(|p| format!("'{}' (id: {}, path: {})", p.name, p.id, p.path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Project '{query}' not found. Pass an existing project ID/name, or an absolute/relative directory path (e.g. 'C:\\path\\to\\project') to auto-create and register it. Existing projects: [{available}]"
+        ));
+    }
+
+    // 4. Filesystem path: reuse existing dir/project or create dir on disk and register in DB.
+    let target_path = expand_project_path(query, default_cwd)?;
+    match std::fs::metadata(&target_path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Project path '{}' exists and is not a directory",
+                    target_path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&target_path).map_err(|e| {
+                format!(
+                    "Failed to create project directory '{}': {e}",
+                    target_path.display()
+                )
+            })?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect project path '{}': {err}",
+                target_path.display()
+            ));
+        }
+    }
+
+    let raw_str = target_path.to_string_lossy().into_owned();
+    let norm = db::projects::normalize_fs_path(&raw_str)
+        .map_err(|e| format!("Invalid project path '{}': {e}", target_path.display()))?;
+
+    if let Some(proj) = existing
+        .iter()
+        .find(|p| p.path.eq_ignore_ascii_case(&norm))
+    {
+        return Ok((proj.clone(), false));
+    }
+
+    let project = db::projects::create_or_get_project(&state.db, &norm, None)
+        .await
+        .map_err(|e| format!("Failed to register project '{}': {e}", norm))?;
+
+    let was_created = !existing.iter().any(|p| p.id == project.id);
+    if was_created {
+        state.broadcast_event(GlobalEvent::ProjectsChanged);
+    }
+
+    Ok((project, was_created))
+}
+
+/// Creates a standalone main chat in the sidebar bound to a project and sends its initial prompt.
+pub async fn exec_create_chat(
+    state: &AppState,
+    caller_chat_id: &str,
+    default_cwd: &Path,
+    args: &Value,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut steer_rx: watch::Receiver<bool>,
+) -> Result<(String, bool), String> {
+    if *cancel_rx.borrow() {
+        return Err("[Stopped by user]".to_string());
+    }
+
+    let caller = db::chats::get_chat(&state.db, caller_chat_id)
+        .await
+        .map_err(|e| format!("Failed to load caller chat: {e}"))?;
+
+    if !caller.can_create_chat || caller.read_only {
+        return Err(
+            "This agent does not have permission to call Create_Chat (can_create_chat is disabled or read_only is enabled)"
+                .to_string(),
+        );
+    }
+
+    let project_raw = args
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'project' argument for Create_Chat".to_string())?;
+
+    let title_raw = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'title' argument for Create_Chat".to_string())?;
+
+    let requested_model = args
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'model' argument for Create_Chat".to_string())?;
+
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing required 'prompt' argument for Create_Chat".to_string())?;
+
+    let requested_provider = args.get("provider_id").and_then(Value::as_str);
+    let (provider_id, model) =
+        resolve_spawn_provider_and_model(state, &caller, requested_provider, Some(requested_model))
+            .await?;
+
+    let reasoning = parse_optional_reasoning(args, caller.reasoning)?;
+    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let notify_on_complete = args
+        .get("notify_on_complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (project, project_created) =
+        resolve_or_create_project_for_chat(state, default_cwd, project_raw).await?;
+
+    let new_chat = create_chat_with_title(
+        &state.db,
+        &title_raw,
+        provider_id,
+        model.clone(),
+        reasoning,
+        Some(project.id.clone()),
+    )
+    .await
+    .map_err(|e| format!("Failed to create chat: {e}"))?;
+
+    state.broadcast_event(GlobalEvent::ChatCreated(new_chat.clone()));
+
+    let root_chat_id = root_id_of(&caller).to_string();
+    let caller_handle = agent_handle_of(&caller);
+    let origin_root_seq = resolve_current_origin_root_seq(&state.db, &caller)
+        .await
+        .map_err(|e| format!("Failed resolving root turn sequence: {e}"))?;
+    let recipient_short = new_chat.short_id().to_string();
+
+    let edge = insert_agent_message(
+        &state.db,
+        &root_chat_id,
+        &caller.id,
+        &caller_handle,
+        &new_chat.id,
+        &recipient_short,
+        prompt,
+        origin_root_seq,
+    )
+    .await
+    .map_err(|e| format!("Failed to record initial chat prompt edge: {e}"))?;
+    state.broadcast_event(GlobalEvent::AgentMessageSent(edge));
+
+    let sender_label_for_inbox = format!("{} [chat {}]", caller_handle, caller.short_id());
+    let project_tag = if project_created { " (created)" } else { "" };
+
+    if !wait {
+        let notice = AgentInboxNotice {
+            sender_chat_id: caller.id.clone(),
+            sender_name: sender_label_for_inbox,
+            recipient_chat_id: new_chat.id.clone(),
+            content: prompt.to_string(),
+            origin_root_seq: None,
+            is_auto_finish: false,
+            notify_sender_on_finish: notify_on_complete,
+            reply_tx: None,
+        };
+        crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
+
+        let notify_note = if notify_on_complete {
+            "You will be woken with a report when its first turn finishes."
+        } else {
+            "Auto-wakeup on completion is disabled; use Read_Agent_Chat or Send_Agent_Message to follow up."
+        };
+        return Ok((
+            format!(
+                "Created standalone chat \"{}\" (id: {}, short_id: {})\nProject: {} ({}){project_tag}\nModel: {}, reasoning: {}\nInitial prompt dispatched asynchronously. {notify_note}",
+                new_chat.title,
+                new_chat.id,
+                recipient_short,
+                project.name,
+                project.path,
+                new_chat.model,
+                new_chat.reasoning.as_str(),
+            ),
+            false,
+        ));
+    }
+
+    let wait_guard = state
+        .try_begin_agent_wait(&caller.id, &new_chat.id)
+        .ok_or_else(|| "Unexpected wait cycle on newly created chat".to_string())?;
+
+    let (tx, mut rx) = oneshot::channel::<AgentWaitOutcome>();
+    let shared_tx = Arc::new(Mutex::new(Some(tx)));
+    let notice = AgentInboxNotice {
+        sender_chat_id: caller.id.clone(),
+        sender_name: sender_label_for_inbox,
+        recipient_chat_id: new_chat.id.clone(),
+        content: prompt.to_string(),
+        origin_root_seq: None,
+        is_auto_finish: false,
+        notify_sender_on_finish: false,
+        reply_tx: Some(Arc::clone(&shared_tx)),
+    };
+    crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
+
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => {
+            drop(wait_guard);
+            let _ = state.detach_sync_waiter(
+                &caller.id,
+                &caller_handle,
+                &new_chat.id,
+                None,
+                &shared_tx,
+                false,
+            );
+            return Err("[Stopped by user]".to_string());
+        }
+        _ = wait_cancelled(&mut steer_rx) => {
+            drop(wait_guard);
+            if *cancel_rx.borrow() {
+                let _ = state.detach_sync_waiter(
+                    &caller.id,
+                    &caller_handle,
+                    &new_chat.id,
+                    None,
+                    &shared_tx,
+                    false,
+                );
+                return Err("[Stopped by user]".to_string());
+            }
+            if let Ok(out) = rx.try_recv() {
+                out
+            } else {
+                if let Some(buffered_reply) = state.detach_sync_waiter(
+                    &caller.id,
+                    &caller_handle,
+                    &new_chat.id,
+                    None,
+                    &shared_tx,
+                    true,
+                ) {
+                    return Ok((
+                        format!(
+                            "Created standalone chat \"{}\" (id: {}, short_id: {}, project: {}){project_tag} replied:\n\n{}",
+                            new_chat.title, new_chat.id, recipient_short, project.name, buffered_reply
+                        ),
+                        false,
+                    ));
+                }
+                return Ok((
+                    format!(
+                        "Wait interrupted by incoming user message. Standalone chat \"{}\" (id: {}, short_id: {}, project: {}){project_tag} continues running in the background and will notify you when its first turn finishes.",
+                        new_chat.title, new_chat.id, recipient_short, project.name
+                    ),
+                    false,
+                ));
+            }
+        }
+        res = &mut rx => {
+            drop(wait_guard);
+            match res {
+                Ok(out) => out,
+                Err(_) => {
+                    return Ok((
+                        format!(
+                            "Created standalone chat \"{}\" (id: {}, short_id: {}), but it stopped before producing a reply.",
+                            new_chat.title, new_chat.id, recipient_short
+                        ),
+                        true,
+                    ));
+                }
+            }
+        }
+    };
+
+    let body = if outcome.output.trim().is_empty() {
+        "(completed with no text output)".to_string()
+    } else {
+        outcome.output
+    };
+
+    let header = if outcome.stopped {
+        format!(
+            "Created standalone chat \"{}\" (id: {}, short_id: {}, project: {} ({}){project_tag}, model: {}) — stopped:\n\n{}",
+            new_chat.title, new_chat.id, recipient_short, project.name, project.path, new_chat.model, body
+        )
+    } else if outcome.is_error {
+        format!(
+            "Created standalone chat \"{}\" (id: {}, short_id: {}, project: {} ({}){project_tag}, model: {}) — encountered an error:\n\n{}",
+            new_chat.title, new_chat.id, recipient_short, project.name, project.path, new_chat.model, body
+        )
+    } else {
+        format!(
+            "Created standalone chat \"{}\" (id: {}, short_id: {}, project: {} ({}){project_tag}, model: {}) — completed first turn:\n\n{}",
+            new_chat.title, new_chat.id, recipient_short, project.name, project.path, new_chat.model, body
         )
     };
 
@@ -1322,8 +1898,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1344,8 +1923,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1411,5 +1993,501 @@ mod tests {
             .expect("chat_a deletes its own worker-a");
         assert!(del_own.contains("Deleted subagent '@worker-a'"));
         assert!(db::chats::get_chat(&state.db, &sub_a.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn create_chat_validates_required_fields_permissions_and_auto_creates_project() {
+        let state = setup_app_state().await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let prov = db::providers::create_provider(
+            &state.db,
+            "TestProv",
+            "http://127.0.0.1:9",
+            "k",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(
+            &state.db,
+            &prov.id,
+            &["gpt-5".to_string(), "fast-model".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let root_chat = create_chat(
+            &state.db,
+            Some(prov.id.clone()),
+            "gpt-5".to_string(),
+            ReasoningLevel::High,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(root_chat.can_create_chat);
+
+        let temp_root =
+            std::env::temp_dir().join(format!("h2k_create_chat_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        // 1. Missing required arguments must fail cleanly.
+        for bad_args in [
+            json!({ "title": "T", "model": "gpt-5", "prompt": "Hi" }),
+            json!({ "project": temp_root.to_string_lossy(), "model": "gpt-5", "prompt": "Hi" }),
+            json!({ "project": temp_root.to_string_lossy(), "title": "T", "prompt": "Hi" }),
+            json!({ "project": temp_root.to_string_lossy(), "title": "T", "model": "gpt-5" }),
+            json!({ "project": "NonExistentProjectName", "title": "T", "model": "gpt-5", "prompt": "Hi" }),
+        ] {
+            let res = exec_create_chat(
+                &state,
+                &root_chat.id,
+                &temp_root,
+                &bad_args,
+                cancel_rx.clone(),
+                steer_rx.clone(),
+            )
+            .await;
+            assert!(res.is_err(), "Expected error for args {bad_args}");
+        }
+
+        // 2. Existing file path (not a directory) must fail.
+        let file_path = temp_root.join("not_a_dir.txt");
+        std::fs::write(&file_path, "x").unwrap();
+        let file_err = exec_create_chat(
+            &state,
+            &root_chat.id,
+            &temp_root,
+            &json!({
+                "project": file_path.to_string_lossy(),
+                "title": "Bad",
+                "model": "gpt-5",
+                "prompt": "Hi"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await;
+        assert!(file_err.is_err());
+
+        // 3. New directory path auto-creates folder + registers project + broadcasts events + creates standard chat.
+        let (mut events_rx, _) = state.subscribe_with_active_turns();
+        let new_proj_dir = temp_root.join("BrandNewApp");
+        assert!(!new_proj_dir.exists());
+
+        let (out, is_err) = exec_create_chat(
+            &state,
+            &root_chat.id,
+            &temp_root,
+            &json!({
+                "project": new_proj_dir.to_string_lossy(),
+                "title": "Build  API\nService",
+                "model": "fast-model",
+                "prompt": "Bootstrap the API service."
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .expect("Create_Chat should succeed on new directory path");
+        assert!(!is_err);
+        assert!(new_proj_dir.is_dir(), "Missing directory must be created on disk");
+        assert!(out.contains("Build API Service"));
+        assert!(out.contains("(created)"));
+
+        let projects = db::projects::list_projects(&state.db).await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "BrandNewApp");
+
+        let root_chats = db::chats::list_chats(&state.db).await.unwrap();
+        let created = root_chats
+            .iter()
+            .find(|c| c.title == "Build API Service")
+            .expect("New standalone chat must appear in root chat list");
+        assert_eq!(created.project_id.as_deref(), Some(projects[0].id.as_str()));
+        assert_eq!(created.model, "fast-model");
+        assert_eq!(created.reasoning, ReasoningLevel::High);
+        assert!(created.is_root_chat());
+        assert!(created.can_spawn);
+        assert!(created.can_create_chat);
+        assert!(!created.read_only);
+        assert!(created.include_rules);
+        assert!(created.allowed_tools.is_none());
+
+        let mut saw_projects_changed = false;
+        let mut saw_chat_created = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                GlobalEvent::ProjectsChanged => saw_projects_changed = true,
+                GlobalEvent::ChatCreated(c) if c.id == created.id => saw_chat_created = true,
+                _ => {}
+            }
+        }
+        assert!(saw_projects_changed, "ProjectsChanged must be broadcast");
+        assert!(saw_chat_created, "ChatCreated must be broadcast");
+
+        // 4. Reusing existing project by case-insensitive name does not duplicate project.
+        let (out2, is_err2) = exec_create_chat(
+            &state,
+            &root_chat.id,
+            &temp_root,
+            &json!({
+                "project": "brandnewapp",
+                "title": "Second Chat",
+                "model": "gpt-5",
+                "prompt": "Check status."
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .expect("Create_Chat by existing project name should succeed");
+        assert!(!is_err2);
+        assert!(!out2.contains("(created)"));
+        assert_eq!(db::projects::list_projects(&state.db).await.unwrap().len(), 1);
+
+        // 5. Subagent permission enforcement: default subagent blocked, cannot escalate, explicit grant succeeds.
+        let sub_no_perm = create_subagent(
+            &state.db,
+            CreateSubagentParams {
+                root_chat_id: root_chat.id.clone(),
+                parent_chat_id: root_chat.id.clone(),
+                requested_name: Some("worker-no-create".to_string()),
+                agent_role: String::new(),
+                provider_id: Some(prov.id.clone()),
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: Some(projects[0].id.clone()),
+                read_only: false,
+                can_spawn: true,
+                can_create_chat: false,
+                include_rules: false,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!sub_no_perm.can_create_chat);
+
+        assert!(exec_create_chat(
+            &state,
+            &sub_no_perm.id,
+            &temp_root,
+            &json!({
+                "project": projects[0].id,
+                "title": "Blocked",
+                "model": "gpt-5",
+                "prompt": "Should fail"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .is_err());
+
+        // Escalation attempt by sub_no_perm via Spawn_Subagent(can_create_chat: true) must fail.
+        assert!(exec_spawn_subagent(
+            &state,
+            &sub_no_perm.id,
+            &json!({
+                "task": "Try escalate",
+                "can_create_chat": true,
+                "wait": false
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .is_err());
+
+        // Combining read_only: true + can_create_chat: true must fail.
+        assert!(exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "task": "Invalid combo",
+                "read_only": true,
+                "can_create_chat": true,
+                "wait": false
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .is_err());
+
+        // Subagent explicitly granted can_create_chat: true can create a full standard chat.
+        let sub_with_perm = create_subagent(
+            &state.db,
+            CreateSubagentParams {
+                root_chat_id: root_chat.id.clone(),
+                parent_chat_id: root_chat.id.clone(),
+                requested_name: Some("worker-creator".to_string()),
+                agent_role: String::new(),
+                provider_id: Some(prov.id.clone()),
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: Some(projects[0].id.clone()),
+                read_only: false,
+                can_spawn: false,
+                can_create_chat: true,
+                include_rules: false,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(1),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(sub_with_perm.can_create_chat);
+
+        let (_sub_out, sub_is_err) = exec_create_chat(
+            &state,
+            &sub_with_perm.id,
+            &temp_root,
+            &json!({
+                "project": projects[0].id,
+                "title": "From Subagent",
+                "model": "gpt-5",
+                "prompt": "Run full workflow"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .expect("Subagent with can_create_chat=true should create chat");
+        assert!(!sub_is_err);
+
+        let from_sub = db::chats::list_chats(&state.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.title == "From Subagent")
+            .expect("Chat created by subagent must be a root chat");
+        assert!(from_sub.is_root_chat());
+        assert!(from_sub.can_spawn);
+        assert!(from_sub.can_create_chat);
+        assert!(!from_sub.read_only);
+        assert!(from_sub.include_rules);
+
+        // 6. Side chat /btw has can_create_chat=true by default and can create a chat.
+        let side = create_side_chat(&state.db, &root_chat.id, &CreateSideChatRequest::default())
+            .await
+            .unwrap();
+        assert!(side.can_create_chat);
+        let (_side_out, side_is_err) = exec_create_chat(
+            &state,
+            &side.id,
+            &temp_root,
+            &json!({
+                "project": projects[0].id,
+                "title": "From Side Chat",
+                "model": "gpt-5",
+                "prompt": "Hello from side chat"
+            }),
+            cancel_rx,
+            steer_rx,
+        )
+        .await
+        .expect("Side chat should be allowed to call Create_Chat");
+        assert!(!side_is_err);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_template_inherits_overrides_without_mutating_file_and_persists_denied_tools()
+    {
+        let state = setup_app_state().await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let prov_a = db::providers::create_provider(
+            &state.db,
+            "ProvA",
+            "http://127.0.0.1:9",
+            "ka",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(
+            &state.db,
+            &prov_a.id,
+            &["model-a".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let prov_b = db::providers::create_provider(
+            &state.db,
+            "ProvB",
+            "http://127.0.0.1:9",
+            "kb",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(
+            &state.db,
+            &prov_b.id,
+            &["model-b".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let tpl_dir = state.config_dir.join("subagents");
+        std::fs::create_dir_all(&tpl_dir).unwrap();
+        let tpl_path = tpl_dir.join("scout.md");
+        let tpl_content = "---\n\
+            name: scout\n\
+            description: Fast read-only scout\n\
+            provider_id: ProvA\n\
+            model: model-a\n\
+            reasoning: low\n\
+            read_only: true\n\
+            can_spawn: false\n\
+            include_rules: false\n\
+            delete: true\n\
+            wait: false\n\
+            allowed_tools:\n\
+              - Read_File\n\
+              - Grep\n\
+              - mcp__roblox_studio__*\n\
+            denied_tools:\n\
+              - mcp__roblox_studio__execute_luau\n\
+              - Powershell\n\
+            ---\n\
+            Inspect files concisely and return exact line numbers.\n";
+        std::fs::write(&tpl_path, tpl_content).unwrap();
+
+        let root_chat = create_chat(
+            &state.db,
+            Some(prov_b.id.clone()),
+            "model-b".to_string(),
+            ReasoningLevel::High,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 1. Unknown template fails cleanly with list of available templates.
+        let unknown_err = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "template": "does_not_exist",
+                "task": "Hello"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .expect_err("unknown template must fail");
+        assert!(unknown_err.contains("Unknown subagent template"));
+        assert!(unknown_err.contains("scout"));
+
+        // 2. Spawn directly from template (wait=false inherited from template -> returns immediately).
+        let (out1, is_err1) = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "template": "scout",
+                "task": "Scan backend"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .expect("spawn from template");
+        assert!(!is_err1);
+        assert!(out1.contains("@scout"));
+
+        let subs = db::subagents::list_swarm_subagents(&state.db, &root_chat.id)
+            .await
+            .unwrap();
+        let first = subs
+            .iter()
+            .find(|s| s.agent_name.as_deref() == Some("scout"))
+            .expect("scout subagent");
+        assert_eq!(first.provider_id.as_deref(), Some(prov_a.id.as_str()));
+        assert_eq!(first.model, "model-a");
+        assert_eq!(first.reasoning, ReasoningLevel::Low);
+        assert!(first.read_only);
+        assert!(!first.can_spawn);
+        assert!(!first.include_rules);
+        assert!(first.auto_delete_on_finish);
+        assert_eq!(
+            first.agent_role,
+            "Inspect files concisely and return exact line numbers."
+        );
+        assert_eq!(
+            first.allowed_tools,
+            Some(vec![
+                "Read_File".to_string(),
+                "Grep".to_string(),
+                "mcp__roblox_studio__*".to_string(),
+            ])
+        );
+        assert_eq!(
+            first.denied_tools,
+            Some(vec![
+                "mcp__roblox_studio__execute_luau".to_string(),
+                "Powershell".to_string(),
+            ])
+        );
+
+        // 3. One-off override: override model (auto-switches provider from ProvA to ProvB),
+        //    reasoning, read_only, denied_tools, name, and role without touching scout.md.
+        let (_out2, is_err2) = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "template": "scout",
+                "task": "Override test",
+                "name": "scout-override",
+                "model": "model-b",
+                "reasoning": "high",
+                "read_only": false,
+                "role": "Temporary custom role",
+                "allowed_tools": null,
+                "denied_tools": ["Delete_File"]
+            }),
+            cancel_rx,
+            steer_rx,
+        )
+        .await
+        .expect("spawn with template overrides");
+        assert!(!is_err2);
+
+        let subs_after = db::subagents::list_swarm_subagents(&state.db, &root_chat.id)
+            .await
+            .unwrap();
+        let second = subs_after
+            .iter()
+            .find(|s| s.agent_name.as_deref() == Some("scout-override"))
+            .expect("overridden subagent");
+        assert_eq!(second.provider_id.as_deref(), Some(prov_b.id.as_str()));
+        assert_eq!(second.model, "model-b");
+        assert_eq!(second.reasoning, ReasoningLevel::High);
+        assert!(!second.read_only);
+        assert!(!second.can_spawn); // still inherited from template
+        assert!(second.auto_delete_on_finish); // still inherited from template
+        assert_eq!(second.agent_role, "Temporary custom role");
+        assert!(second.allowed_tools.is_none());
+        assert_eq!(second.denied_tools, Some(vec!["Delete_File".to_string()]));
+
+        // Template file on disk must remain byte-for-byte untouched.
+        assert_eq!(std::fs::read_to_string(&tpl_path).unwrap(), tpl_content);
+
+        // Clean up temp config dir.
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

@@ -116,9 +116,17 @@ fn normalize_name(raw: &str) -> Result<String, AppError> {
 fn normalize_transport(raw: &str) -> Result<String, AppError> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "stdio" | "http" => Ok(normalized),
+        "stdio" => Ok("stdio".to_string()),
+        "http"
+        | "https"
+        | "sse"
+        | "streamable-http"
+        | "streamable_http"
+        | "streamablehttp"
+        | "http-stream"
+        | "http_stream" => Ok("http".to_string()),
         other => Err(AppError::BadRequest(format!(
-            "Unsupported MCP transport '{other}'; expected 'stdio' or 'http'"
+            "Unsupported MCP transport '{other}'; expected 'stdio', 'http', 'sse', or 'streamable-http'"
         ))),
     }
 }

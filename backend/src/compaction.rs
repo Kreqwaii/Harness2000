@@ -358,8 +358,11 @@ pub fn slice_message_blocks_from(mut msg: MessageDto, start_block_idx: usize) ->
                     content_parts.push(content.as_str());
                 }
             }
-            TurnBlock::ToolCall { image, .. } => {
+            TurnBlock::ToolCall { image, images, .. } => {
                 if let Some(img) = image {
+                    kept_image_ids.insert(img.id.as_str());
+                }
+                for img in images {
                     kept_image_ids.insert(img.id.as_str());
                 }
             }

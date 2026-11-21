@@ -55,12 +55,57 @@ pub struct SkillEntry {
     pub path: PathBuf,
 }
 
-/// Combined rules and skills loaded fresh from disk for a single turn.
+/// Parsed reusable subagent template discovered from global `config/subagents` or project `.agents/subagents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentTemplateEntry {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    pub role: Option<String>,
+    pub model: Option<String>,
+    pub provider_id: Option<String>,
+    pub reasoning: Option<String>,
+    pub read_only: Option<bool>,
+    pub can_spawn: Option<bool>,
+    pub can_create_chat: Option<bool>,
+    pub include_rules: Option<bool>,
+    pub delete: Option<bool>,
+    pub wait: Option<bool>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub denied_tools: Option<Vec<String>>,
+    pub mcp_servers: Option<Vec<String>>,
+}
+
+/// Combined rules, skills, and subagent templates loaded fresh from disk for a single turn.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LoadedCustomizations {
     pub always_on_rules: Vec<RuleEntry>,
     pub model_decision_rules: Vec<RuleEntry>,
     pub skills: Vec<SkillEntry>,
+    pub subagent_templates: Vec<SubagentTemplateEntry>,
+}
+
+/// Loads all subagent templates from project `.agents/subagents` and global `config/subagents` (cached by mtime/size).
+pub fn load_subagent_templates(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+) -> Vec<SubagentTemplateEntry> {
+    load_customizations(config_dir, project_path).subagent_templates
+}
+
+/// Finds a subagent template by name (case-insensitive, optional leading `@` stripped).
+pub fn find_subagent_template(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    name: &str,
+) -> Option<SubagentTemplateEntry> {
+    let target = name.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return None;
+    }
+    load_subagent_templates(config_dir, project_path)
+        .into_iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(target))
 }
 
 /// Loads all rules and skills from global `config_dir` and optional `project_path` with zero size limits,
@@ -130,6 +175,12 @@ fn compute_customizations_stamps(
                 &mut stamps,
                 &mut has_recent_write,
             );
+            record_rules_dir_stamps(
+                &base.join("subagents"),
+                now,
+                &mut stamps,
+                &mut has_recent_write,
+            );
         }
     }
 
@@ -142,6 +193,12 @@ fn compute_customizations_stamps(
         );
         record_skills_dir_stamps(
             &global_config.join("skills"),
+            now,
+            &mut stamps,
+            &mut has_recent_write,
+        );
+        record_rules_dir_stamps(
+            &global_config.join("subagents"),
             now,
             &mut stamps,
             &mut has_recent_write,
@@ -250,8 +307,10 @@ fn load_customizations_uncached(
     let mut seen_rule_paths = HashSet::new();
     let mut seen_skill_paths = HashSet::new();
     let mut seen_skill_names = HashSet::new();
+    let mut seen_template_paths = HashSet::new();
+    let mut seen_template_names = HashSet::new();
 
-    // Load project customizations first so project skills override global skills with the same name.
+    // Load project customizations first so project skills and subagent templates override global ones with the same name.
     if let Some(project_root) = project_path {
         load_standalone_rule(
             &project_root.join("AGENTS.md"),
@@ -275,6 +334,12 @@ fn load_customizations_uncached(
                 &mut seen_skill_names,
                 &mut out.skills,
             );
+            load_subagent_templates_dir(
+                &base.join("subagents"),
+                &mut seen_template_paths,
+                &mut seen_template_names,
+                &mut out.subagent_templates,
+            );
         }
     }
 
@@ -286,16 +351,25 @@ fn load_customizations_uncached(
             &mut seen_skill_names,
             &mut out.skills,
         );
+        load_subagent_templates_dir(
+            &global_config.join("subagents"),
+            &mut seen_template_paths,
+            &mut seen_template_names,
+            &mut out.subagent_templates,
+        );
     }
 
     out.skills
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+    out.subagent_templates
         .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
 
     tracing::debug!(
         always_on_rules = out.always_on_rules.len(),
         model_decision_rules = out.model_decision_rules.len(),
         skills = out.skills.len(),
-        "Loaded rules and skills from disk"
+        subagent_templates = out.subagent_templates.len(),
+        "Loaded rules, skills, and subagent templates from disk"
     );
 
     out
@@ -351,6 +425,68 @@ pub fn append_prompt_sections(prompt: &mut String, loaded: &LoadedCustomizations
         }
         prompt.push_str("\n</available_skills>");
     }
+}
+
+/// Appends a compact summary of available subagent templates for agents that can spawn subagents.
+pub fn append_subagent_templates_lines(prompt: &mut String, templates: &[SubagentTemplateEntry]) {
+    if templates.is_empty() {
+        return;
+    }
+
+    prompt.push_str(
+        "Subagent templates (pass `template=\"<name>\"` to `Spawn_Subagent`; explicit arguments override template defaults for that single spawn only):",
+    );
+    for tpl in templates {
+        let mut defaults = Vec::new();
+        if let Some(ref model) = tpl.model {
+            defaults.push(format!("model={model}"));
+        }
+        if let Some(ref provider) = tpl.provider_id {
+            defaults.push(format!("provider_id={provider}"));
+        }
+        if let Some(ref reasoning) = tpl.reasoning {
+            defaults.push(format!("reasoning={reasoning}"));
+        }
+        if let Some(v) = tpl.read_only {
+            defaults.push(format!("read_only={v}"));
+        }
+        if let Some(v) = tpl.can_spawn {
+            defaults.push(format!("can_spawn={v}"));
+        }
+        if let Some(v) = tpl.can_create_chat {
+            defaults.push(format!("can_create_chat={v}"));
+        }
+        if let Some(v) = tpl.include_rules {
+            defaults.push(format!("include_rules={v}"));
+        }
+        if let Some(v) = tpl.delete {
+            defaults.push(format!("delete={v}"));
+        }
+        if let Some(v) = tpl.wait {
+            defaults.push(format!("wait={v}"));
+        }
+        if let Some(ref servers) = tpl.mcp_servers {
+            defaults.push(format!("mcp_servers=[{}]", servers.join(",")));
+        }
+        if let Some(ref allowed) = tpl.allowed_tools {
+            defaults.push(format!("allowed_tools=[{}]", allowed.join(",")));
+        }
+        if let Some(ref denied) = tpl.denied_tools {
+            defaults.push(format!("denied_tools=[{}]", denied.join(",")));
+        }
+
+        let desc = collapse_whitespace(&tpl.description);
+        let path_display = display_clean_path(&tpl.path);
+        prompt.push_str(&format!("\n- `{}`", tpl.name));
+        if !desc.is_empty() {
+            prompt.push_str(&format!(": {desc}"));
+        }
+        if !defaults.is_empty() {
+            prompt.push_str(&format!(" [{}]", defaults.join(", ")));
+        }
+        prompt.push_str(&format!(" (path: {path_display})"));
+    }
+    prompt.push('\n');
 }
 
 fn load_standalone_rule(
@@ -556,6 +692,190 @@ fn load_skills_dir(
     }
 }
 
+fn load_subagent_templates_dir(
+    templates_dir: &Path,
+    seen_paths: &mut HashSet<String>,
+    seen_names: &mut HashSet<String>,
+    out_templates: &mut Vec<SubagentTemplateEntry>,
+) {
+    if !templates_dir.is_dir() {
+        return;
+    }
+
+    let mut files = Vec::new();
+    collect_markdown_files(templates_dir, &mut files);
+    files.sort_by(|a, b| {
+        a.to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.to_string_lossy().to_lowercase())
+            .then(a.cmp(b))
+    });
+
+    for file in files {
+        let key = canonical_path_key(&file);
+        if !seen_paths.insert(key) {
+            continue;
+        }
+
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!(
+                    path = %file.display(),
+                    error = %err,
+                    "Failed to read subagent template file"
+                );
+                continue;
+            }
+        };
+
+        let (scalars, lists, body) = parse_frontmatter_full(&raw);
+        let fallback_name = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let name = scalars
+            .get("name")
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+
+        if name.is_empty() {
+            tracing::warn!(
+                path = %file.display(),
+                "Skipping subagent template with empty name"
+            );
+            continue;
+        }
+
+        let name_key = name.to_lowercase();
+        if !seen_names.insert(name_key) {
+            tracing::debug!(
+                name = %name,
+                path = %file.display(),
+                "Subagent template overridden by higher-priority definition"
+            );
+            continue;
+        }
+
+        let description = scalars
+            .get("description")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let body_trimmed = body.trim();
+        let role = if !body_trimmed.is_empty() {
+            Some(body_trimmed.to_string())
+        } else {
+            scalars
+                .get("role")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        let model = non_empty_scalar(&scalars, "model");
+        let provider_id = non_empty_scalar(&scalars, "provider_id")
+            .or_else(|| non_empty_scalar(&scalars, "provider"));
+        let reasoning = non_empty_scalar(&scalars, "reasoning").map(|v| v.to_lowercase());
+
+        let read_only = parse_yaml_bool_field(&scalars, "read_only", &file);
+        let can_spawn = parse_yaml_bool_field(&scalars, "can_spawn", &file);
+        let can_create_chat = parse_yaml_bool_field(&scalars, "can_create_chat", &file);
+        let include_rules = parse_yaml_bool_field(&scalars, "include_rules", &file);
+        let delete = parse_yaml_bool_field(&scalars, "delete", &file);
+        let wait = parse_yaml_bool_field(&scalars, "wait", &file);
+
+        let allowed_tools = parse_yaml_list_field(&scalars, &lists, "allowed_tools");
+        let denied_tools = parse_yaml_list_field(&scalars, &lists, "denied_tools");
+        let mcp_servers = parse_yaml_list_field(&scalars, &lists, "mcp_servers");
+
+        out_templates.push(SubagentTemplateEntry {
+            name,
+            description,
+            path: clean_canonical_path(&file),
+            role,
+            model,
+            provider_id,
+            reasoning,
+            read_only,
+            can_spawn,
+            can_create_chat,
+            include_rules,
+            delete,
+            wait,
+            allowed_tools,
+            denied_tools,
+            mcp_servers,
+        });
+    }
+}
+
+fn non_empty_scalar(scalars: &HashMap<String, String>, key: &str) -> Option<String> {
+    scalars
+        .get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_yaml_bool_field(
+    scalars: &HashMap<String, String>,
+    key: &str,
+    path: &Path,
+) -> Option<bool> {
+    let raw = scalars.get(key)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        other => {
+            tracing::warn!(
+                path = %path.display(),
+                field = key,
+                value = other,
+                "Ignoring invalid boolean in subagent template"
+            );
+            None
+        }
+    }
+}
+
+fn parse_yaml_list_field(
+    scalars: &HashMap<String, String>,
+    lists: &HashMap<String, Vec<String>>,
+    key: &str,
+) -> Option<Vec<String>> {
+    if let Some(items) = lists.get(key) {
+        return Some(clean_list_items(items));
+    }
+    let raw = scalars.get(key)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_inline_list_items(trimmed);
+    Some(clean_list_items(&parsed))
+}
+
+fn clean_list_items(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -597,19 +917,32 @@ fn is_markdown_file(path: &Path) -> bool {
 
 /// Parses optional YAML frontmatter (`--- ... ---`), supporting single-line values, quotes, and block scalars (`>`, `>-`, `|`, `|-`).
 pub fn parse_frontmatter(raw: &str) -> (HashMap<String, String>, String) {
+    let (scalars, _, body) = parse_frontmatter_full(raw);
+    (scalars, body)
+}
+
+/// Parses optional YAML frontmatter into scalar values, list values (YAML block lists `- item` and inline `[a, b]`), and markdown body.
+pub fn parse_frontmatter_full(
+    raw: &str,
+) -> (
+    HashMap<String, String>,
+    HashMap<String, Vec<String>>,
+    String,
+) {
     let text = strip_bom(raw);
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
-        return (HashMap::new(), text.to_string());
+        return (HashMap::new(), HashMap::new(), text.to_string());
     }
 
     let Some(close_idx) = lines.iter().enumerate().skip(1).find_map(|(idx, line)| {
         (line.trim() == "---").then_some(idx)
     }) else {
-        return (HashMap::new(), text.to_string());
+        return (HashMap::new(), HashMap::new(), text.to_string());
     };
 
-    let mut meta = HashMap::new();
+    let mut scalars = HashMap::new();
+    let mut lists = HashMap::new();
     let fm_lines = &lines[1..close_idx];
     let mut i = 0;
 
@@ -633,7 +966,7 @@ pub fn parse_frontmatter(raw: &str) -> (HashMap<String, String>, String) {
         };
 
         let key = raw_key.trim().to_lowercase();
-        let val = raw_val.trim();
+        let val = strip_unquoted_yaml_comment(raw_val.trim());
         if key.is_empty() {
             i += 1;
             continue;
@@ -641,12 +974,33 @@ pub fn parse_frontmatter(raw: &str) -> (HashMap<String, String>, String) {
 
         if let Some(block_style) = parse_block_indicator(val) {
             let (block_text, next_idx) = consume_block_scalar(fm_lines, i + 1, block_style);
-            meta.insert(key, block_text);
+            scalars.insert(key, block_text);
             i = next_idx;
             continue;
         }
 
-        meta.insert(key, unquote_yaml_scalar(val));
+        if val.is_empty() {
+            let (collected, next_idx, found_list) = consume_yaml_list(fm_lines, i + 1);
+            if found_list {
+                lists.insert(key, collected);
+                i = next_idx;
+                continue;
+            }
+            scalars.insert(key, String::new());
+            i += 1;
+            continue;
+        }
+
+        if val.starts_with('[') && val.ends_with(']') {
+            let inner = &val[1..val.len() - 1];
+            let items = parse_inline_list_items(inner);
+            lists.insert(key.clone(), items);
+            scalars.insert(key, val.to_string());
+            i += 1;
+            continue;
+        }
+
+        scalars.insert(key, unquote_yaml_scalar(val));
         i += 1;
     }
 
@@ -656,7 +1010,101 @@ pub fn parse_frontmatter(raw: &str) -> (HashMap<String, String>, String) {
         String::new()
     };
 
-    (meta, body)
+    (scalars, lists, body)
+}
+
+fn strip_unquoted_yaml_comment(val: &str) -> &str {
+    if val.starts_with('"') || val.starts_with('\'') || val.starts_with('[') {
+        return val;
+    }
+    let bytes = val.as_bytes();
+    for idx in 1..bytes.len() {
+        if bytes[idx] == b'#' && (bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t') {
+            return val[..idx].trim_end();
+        }
+    }
+    val
+}
+
+fn consume_yaml_list(lines: &[&str], start: usize) -> (Vec<String>, usize, bool) {
+    let mut items = Vec::new();
+    let mut idx = start;
+    let mut found_any = false;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            found_any = true;
+            let cleaned = strip_unquoted_yaml_comment(rest.trim());
+            let item = unquote_yaml_scalar(cleaned);
+            if !item.trim().is_empty() {
+                items.push(item.trim().to_string());
+            }
+            idx += 1;
+            continue;
+        }
+        if trimmed == "-" {
+            found_any = true;
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    (items, if found_any { idx } else { start }, found_any)
+}
+
+fn parse_inline_list_items(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    current.push(ch);
+                    escaped = true;
+                } else if ch == q {
+                    current.push(ch);
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                ',' => {
+                    let token = unquote_yaml_scalar(current.trim());
+                    if !token.trim().is_empty() {
+                        out.push(token.trim().to_string());
+                    }
+                    current.clear();
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+
+    let tail = unquote_yaml_scalar(current.trim());
+    if !tail.trim().is_empty() {
+        out.push(tail.trim().to_string());
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -955,6 +1403,109 @@ mod tests {
         let loaded = load_customizations(Some(&cfg), None);
         assert_eq!(loaded.always_on_rules.len(), 1);
         assert_eq!(loaded.always_on_rules[0].body.len(), 120_000);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_subagent_templates_parses_lists_overrides_and_formats_prompt() {
+        let root = temp_test_dir("h2k_tpl");
+        let global_cfg = root.join("config");
+        let project_dir = root.join("project");
+
+        std::fs::create_dir_all(global_cfg.join("subagents")).unwrap();
+        std::fs::create_dir_all(project_dir.join(".agents").join("subagents")).unwrap();
+
+        std::fs::write(
+            global_cfg.join("subagents").join("scout.md"),
+            "---\n\
+             name: scout\n\
+             description: Global scout\n\
+             model: gemini-4-hydrogen-low\n\
+             reasoning: off\n\
+             read_only: true\n\
+             can_spawn: false\n\
+             can_create_chat: false\n\
+             include_rules: false\n\
+             delete: true\n\
+             wait: true\n\
+             allowed_tools:\n\
+               - Read_File\n\
+               - Grep\n\
+               - \"mcp__roblox_studio__*\"\n\
+             denied_tools:\n\
+               - mcp__roblox_studio__execute_luau\n\
+             ---\n\
+             Global scout role body.\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            global_cfg.join("subagents").join("disabled.mdOFF"),
+            "---\nname: disabled\n---\nIgnored",
+        )
+        .unwrap();
+
+        std::fs::write(
+            project_dir
+                .join(".agents")
+                .join("subagents")
+                .join("scout.md"),
+            "---\n\
+             name: scout\n\
+             description: Project scout override\n\
+             model: gemini-4-neon-medium\n\
+             allowed_tools: [Read_File, Find_Files, \"mcp__roblox_studio__*\"]\n\
+             denied_tools: [mcp__roblox_studio__execute_luau, Powershell]\n\
+             mcp_servers: roblox_studio\n\
+             ---\n\
+             Project scout body.\n",
+        )
+        .unwrap();
+
+        let templates = load_subagent_templates(Some(&global_cfg), Some(&project_dir));
+        assert_eq!(templates.len(), 1);
+        let tpl = &templates[0];
+        assert_eq!(tpl.name, "scout");
+        assert_eq!(tpl.description, "Project scout override");
+        assert_eq!(tpl.model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(tpl.role.as_deref(), Some("Project scout body."));
+        assert_eq!(
+            tpl.allowed_tools,
+            Some(vec![
+                "Read_File".to_string(),
+                "Find_Files".to_string(),
+                "mcp__roblox_studio__*".to_string()
+            ])
+        );
+        assert_eq!(
+            tpl.denied_tools,
+            Some(vec![
+                "mcp__roblox_studio__execute_luau".to_string(),
+                "Powershell".to_string()
+            ])
+        );
+        assert_eq!(tpl.mcp_servers, Some(vec!["roblox_studio".to_string()]));
+
+        // Case-insensitive + optional leading '@' lookup
+        assert!(find_subagent_template(Some(&global_cfg), Some(&project_dir), "@SCOUT").is_some());
+
+        // Global-only lookup returns global version
+        let global_tpl = find_subagent_template(Some(&global_cfg), None, "scout").unwrap();
+        assert_eq!(global_tpl.description, "Global scout");
+        assert_eq!(global_tpl.read_only, Some(true));
+        assert_eq!(global_tpl.can_spawn, Some(false));
+        assert_eq!(global_tpl.can_create_chat, Some(false));
+        assert_eq!(global_tpl.include_rules, Some(false));
+        assert_eq!(global_tpl.delete, Some(true));
+        assert_eq!(global_tpl.wait, Some(true));
+
+        let mut prompt = String::new();
+        append_subagent_templates_lines(&mut prompt, &templates);
+        assert!(prompt.contains("`scout`: Project scout override"));
+        assert!(prompt.contains("allowed_tools=[Read_File,Find_Files,mcp__roblox_studio__*]"));
+        assert!(prompt.contains("denied_tools=[mcp__roblox_studio__execute_luau,Powershell]"));
+        assert!(prompt.contains("mcp_servers=[roblox_studio]"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

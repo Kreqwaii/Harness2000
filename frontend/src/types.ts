@@ -47,6 +47,7 @@ export type TurnBlock =
       is_error: boolean;
       duration_ms?: number | null;
       image?: MessageImage | null;
+      images?: MessageImage[];
       truncated?: boolean;
     }
   | {
@@ -98,8 +99,11 @@ export interface ChatSummary {
   agent_role?: string;
   read_only?: boolean;
   can_spawn?: boolean;
+  can_create_chat?: boolean;
   include_rules?: boolean;
   allowed_tools?: string[] | null;
+  denied_tools?: string[] | null;
+  enabled_mcp_servers?: string[];
   spawned_on_root_seq?: number | null;
   is_side_chat?: boolean;
   auto_delete_on_finish?: boolean;
@@ -305,6 +309,7 @@ export type LiveTurnBlock =
       is_error: boolean;
       duration_ms: number | null;
       image?: MessageImage | null;
+      images?: MessageImage[];
       truncated?: boolean;
     }
   | {
@@ -354,6 +359,7 @@ export interface SseToolCallResultPayload {
   is_error: boolean;
   duration_ms: number;
   image?: MessageImage | null;
+  images?: MessageImage[];
 }
 
 export interface SseWakeupBlockPayload {

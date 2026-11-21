@@ -27,8 +27,11 @@ pub struct CreateSubagentParams {
     pub project_id: Option<String>,
     pub read_only: bool,
     pub can_spawn: bool,
+    pub can_create_chat: bool,
     pub include_rules: bool,
     pub allowed_tools: Option<Vec<String>>,
+    pub denied_tools: Option<Vec<String>>,
+    pub enabled_mcp_servers: Vec<String>,
     pub spawned_on_root_seq: Option<i64>,
     pub auto_delete_on_finish: bool,
 }
@@ -234,10 +237,43 @@ pub async fn create_subagent(
         None => None,
     };
 
+    let cleaned_denied_tools = params.denied_tools.and_then(|list| {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for item in list {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    });
+    let denied_tools_json = match cleaned_denied_tools {
+        Some(ref list) => Some(serde_json::to_string(list).map_err(|e| {
+            AppError::Internal(format!("Failed to serialize denied_tools: {e}"))
+        })?),
+        None => None,
+    };
+
+    let mut mcp_seen = HashSet::new();
+    let cleaned_mcp_servers: Vec<String> = params
+        .enabled_mcp_servers
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && mcp_seen.insert(s.clone()))
+        .collect();
+    let enabled_mcp_servers_json = serde_json::to_string(&cleaned_mcp_servers).map_err(|e| {
+        AppError::Internal(format!("Failed to serialize enabled_mcp_servers: {e}"))
+    })?;
+
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -251,8 +287,11 @@ pub async fn create_subagent(
     .bind(&role_trimmed)
     .bind(if params.read_only { 1_i64 } else { 0_i64 })
     .bind(if params.can_spawn { 1_i64 } else { 0_i64 })
+    .bind(if params.can_create_chat { 1_i64 } else { 0_i64 })
     .bind(if params.include_rules { 1_i64 } else { 0_i64 })
     .bind(&allowed_tools_json)
+    .bind(&denied_tools_json)
+    .bind(&enabled_mcp_servers_json)
     .bind(params.spawned_on_root_seq)
     .bind(if params.auto_delete_on_finish { 1_i64 } else { 0_i64 })
     .bind(&now)
@@ -276,8 +315,11 @@ pub async fn create_subagent(
         agent_role: role_trimmed,
         read_only: params.read_only,
         can_spawn: params.can_spawn,
+        can_create_chat: params.can_create_chat,
         include_rules: params.include_rules,
         allowed_tools: cleaned_tools,
+        denied_tools: cleaned_denied_tools,
+        enabled_mcp_servers: cleaned_mcp_servers,
         spawned_on_root_seq: params.spawned_on_root_seq,
         is_side_chat: false,
         auto_delete_on_finish: params.auto_delete_on_finish,
@@ -421,8 +463,8 @@ pub async fn create_side_chat(
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, context_tokens, created_at, updated_at)
-         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, NULL, NULL, 1, 0, ?, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, context_tokens, created_at, updated_at)
+         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, 1, NULL, NULL, 1, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&provider_id)
@@ -454,8 +496,11 @@ pub async fn create_side_chat(
         agent_role: String::new(),
         read_only: false,
         can_spawn: true,
+        can_create_chat: true,
         include_rules: true,
         allowed_tools: None,
+        denied_tools: None,
+        enabled_mcp_servers: Vec::new(),
         spawned_on_root_seq: None,
         is_side_chat: true,
         auto_delete_on_finish: false,
@@ -604,7 +649,6 @@ pub async fn is_strict_spawned_descendant(
 }
 
 /// Resolves an agent handle (`"main"`, `"@reverser"`, `"@btw-1"`) within `root_chat_id`.
-#[cfg(test)]
 pub async fn resolve_agent_in_swarm(
     pool: &SqlitePool,
     root_chat_id: &str,
@@ -1084,8 +1128,11 @@ mod tests {
                 project_id: None,
                 read_only: true,
                 can_spawn: false,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: Some(vec!["Read_File".to_string(), "Grep".to_string()]),
+                denied_tools: Some(vec!["Powershell".to_string()]),
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1097,6 +1144,14 @@ mod tests {
         assert!(s1.read_only);
         assert!(!s1.can_spawn);
         assert!(!s1.include_rules);
+        assert_eq!(s1.denied_tools, Some(vec!["Powershell".to_string()]));
+        let s1_reloaded = crate::db::chats::get_chat(&pool, &s1.id)
+            .await
+            .expect("reload s1");
+        assert_eq!(
+            s1_reloaded.denied_tools,
+            Some(vec!["Powershell".to_string()])
+        );
 
         let s2 = create_subagent(
             &pool,
@@ -1111,8 +1166,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: true,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1135,8 +1193,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1195,8 +1256,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
                 auto_delete_on_finish: false,
             },
@@ -1243,8 +1307,11 @@ mod tests {
                 project_id: None,
                 read_only: false,
                 can_spawn: true,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(3),
                 auto_delete_on_finish: false,
             },
@@ -1326,8 +1393,11 @@ mod tests {
                 project_id: None,
                 read_only: true,
                 can_spawn: false,
+                can_create_chat: false,
                 include_rules: false,
                 allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: None,
                 auto_delete_on_finish: true,
             },
@@ -1393,8 +1463,11 @@ mod tests {
                     project_id: None,
                     read_only: false,
                     can_spawn: false,
+                    can_create_chat: false,
                     include_rules: false,
                     allowed_tools: None,
+                    denied_tools: None,
+                    enabled_mcp_servers: Vec::new(),
                     spawned_on_root_seq: Some(1),
                     auto_delete_on_finish: false,
                 },
@@ -1529,8 +1602,11 @@ mod tests {
                             project_id: None,
                             read_only: true,
                             can_spawn: false,
+                            can_create_chat: false,
                             include_rules: false,
                             allowed_tools: None,
+                            denied_tools: None,
+                            enabled_mcp_servers: Vec::new(),
                             spawned_on_root_seq: Some(1),
                             auto_delete_on_finish: false,
                         },
@@ -1624,6 +1700,7 @@ mod tests {
                 is_error: false,
                 duration_ms: Some(10),
                 image: None,
+                images: Vec::new(),
                 truncated: None,
             },
             TurnBlock::Content {

@@ -266,6 +266,7 @@ pub enum LiveTurnPatch<'a> {
         is_error: bool,
         duration_ms: u64,
         image: Option<&'a MessageImageDto>,
+        images: &'a [MessageImageDto],
     },
     WakeupBlock {
         wakeup_source: &'a str,
@@ -574,6 +575,7 @@ impl AppState {
                         is_error: false,
                         duration_ms: None,
                         image: None,
+                        images: Vec::new(),
                         truncated: None,
                     });
                 }
@@ -583,12 +585,14 @@ impl AppState {
                     is_error,
                     duration_ms,
                     image,
+                    images,
                 } => {
                     if let Some(TurnBlock::ToolCall {
                         result: res_slot,
                         is_error: err_slot,
                         duration_ms: dur_slot,
                         image: img_slot,
+                        images: imgs_slot,
                         ..
                     }) = entry
                         .blocks
@@ -600,6 +604,11 @@ impl AppState {
                         *err_slot = is_error;
                         *dur_slot = Some(duration_ms);
                         *img_slot = image.cloned().map(Box::new);
+                        *imgs_slot = if images.len() > 1 {
+                            images.to_vec()
+                        } else {
+                            Vec::new()
+                        };
                     }
                 }
                 LiveTurnPatch::WakeupBlock {

@@ -30,6 +30,8 @@ pub(crate) struct ChatRow {
     pub can_create_chat: i64,
     pub include_rules: i64,
     pub allowed_tools_json: Option<String>,
+    pub denied_tools_json: Option<String>,
+    pub enabled_mcp_servers_json: String,
     pub spawned_on_root_seq: Option<i64>,
     pub is_side_chat: i64,
     pub auto_delete_on_finish: i64,
@@ -40,7 +42,7 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -128,6 +130,16 @@ impl From<ChatRow> for ChatSummary {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+        let denied_tools = row
+            .denied_tools_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+        let enabled_mcp_servers = serde_json::from_str::<Vec<String>>(
+            row.enabled_mcp_servers_json.trim(),
+        )
+        .unwrap_or_default();
 
         Self {
             id: row.id,
@@ -146,6 +158,8 @@ impl From<ChatRow> for ChatSummary {
             can_create_chat: row.can_create_chat != 0,
             include_rules: row.include_rules != 0,
             allowed_tools,
+            denied_tools,
+            enabled_mcp_servers,
             spawned_on_root_seq: row.spawned_on_root_seq,
             is_side_chat: row.is_side_chat != 0,
             auto_delete_on_finish: row.auto_delete_on_finish != 0,
@@ -760,6 +774,8 @@ pub async fn create_chat_with_title(
         can_create_chat: true,
         include_rules: true,
         allowed_tools: None,
+        denied_tools: None,
+        enabled_mcp_servers: Vec::new(),
         spawned_on_root_seq: None,
         is_side_chat: false,
         auto_delete_on_finish: false,
@@ -901,6 +917,57 @@ pub async fn update_chat_context_tokens(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Reads the persisted per-chat enabled MCP server IDs list (empty by default).
+pub async fn get_chat_enabled_mcp_servers(
+    pool: &SqlitePool,
+    chat_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT enabled_mcp_servers_json FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(pool)
+            .await?;
+
+    let Some(raw) = raw else {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    };
+    Ok(serde_json::from_str::<Vec<String>>(raw.trim()).unwrap_or_default())
+}
+
+/// Replaces a chat's enabled MCP server IDs list (deduplicated, order-preserving) and returns the updated summary.
+pub async fn update_chat_enabled_mcp_servers(
+    pool: &SqlitePool,
+    chat_id: &str,
+    servers: &[String],
+) -> Result<ChatSummary, AppError> {
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<String> = servers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && seen.insert((*s).to_string()))
+        .map(str::to_string)
+        .collect();
+    let encoded = serde_json::to_string(&cleaned).map_err(|e| {
+        AppError::Internal(format!("Failed to serialize enabled_mcp_servers: {e}"))
+    })?;
+    let now = Utc::now().to_rfc3339();
+    {
+        let _write_guard = crate::db::acquire_write_guard().await;
+        let res = sqlx::query(
+            "UPDATE chats SET enabled_mcp_servers_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&encoded)
+        .bind(&now)
+        .bind(chat_id)
+        .execute(pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+        }
+    }
+    get_chat(pool, chat_id).await
 }
 
 /// Inserts a context compaction checkpoint in a transaction and updates `chats.context_tokens` and `chats.updated_at`.
@@ -2178,6 +2245,7 @@ mod tests {
                 is_error: false,
                 duration_ms: Some(12),
                 image: None,
+                images: Vec::new(),
                 truncated: None,
             },
             TurnBlock::Content {
@@ -2350,6 +2418,7 @@ mod tests {
                 mime_type: tool_img.mime_type.clone(),
                 url: AttachmentStore::attachment_url(&tool_img.id),
             })),
+            images: Vec::new(),
             truncated: None,
         }];
         let asst_with_img = insert_assistant_message_with_attachments(
@@ -2437,6 +2506,7 @@ mod tests {
             is_error: false,
             duration_ms: None,
             image: None,
+            images: Vec::new(),
             truncated: None,
         }];
         let first = upsert_assistant_checkpoint(
@@ -2637,6 +2707,7 @@ mod tests {
             is_error: false,
             duration_ms: Some(120),
             image: None,
+            images: Vec::new(),
             truncated: None,
         }];
         let cp1 = upsert_assistant_checkpoint(
@@ -2794,6 +2865,7 @@ mod tests {
                 is_error: false,
                 duration_ms: Some(15),
                 image: None,
+                images: Vec::new(),
                 truncated: None,
             },
         ];

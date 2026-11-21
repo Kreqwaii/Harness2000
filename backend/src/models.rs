@@ -117,6 +117,8 @@ pub enum TurnBlock {
         duration_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<Box<MessageImageDto>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<MessageImageDto>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         truncated: Option<bool>,
     },
@@ -270,6 +272,10 @@ pub struct ChatSummary {
     pub include_rules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled_mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_on_root_seq: Option<i64>,
     #[serde(default)]
@@ -925,12 +931,14 @@ mod tests {
             is_error: false,
             duration_ms: None,
             image: None,
+            images: Vec::new(),
             truncated: None,
         };
         let tool_json = serde_json::to_value(&tool_without_extra).expect("serialize tool call");
         assert_eq!(tool_json["type"], "tool_call");
         assert!(tool_json.get("extra_content").is_none());
         assert!(tool_json.get("image").is_none());
+        assert!(tool_json.get("images").is_none());
         assert!(tool_json.get("truncated").is_none());
 
         let minimal_tool_json = serde_json::json!({
@@ -954,6 +962,7 @@ mod tests {
                 is_error: false,
                 duration_ms: None,
                 image: None,
+                images: Vec::new(),
                 truncated: None,
             }
         );

@@ -2,6 +2,7 @@ pub mod choice;
 pub mod files;
 pub mod images;
 pub mod job_object;
+pub mod mcp_control;
 pub mod powershell;
 pub mod search;
 pub mod subagents;
@@ -64,7 +65,7 @@ pub struct ToolOutcome {
     pub output: String,
     pub is_error: bool,
     pub duration_ms: u64,
-    pub image: Option<ToolImageAttachment>,
+    pub images: Vec<ToolImageAttachment>,
 }
 
 /// Returns OpenAI-compatible function tool definitions exposed to the model.
@@ -398,10 +399,14 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Spawn_Subagent",
-            "Dynamically spawn a subagent with its own model, reasoning effort, role instructions, and tool permissions. Multiple Spawn_Subagent calls in a single response run in parallel.",
+            "Dynamically spawn a subagent with its own model, reasoning effort, role instructions, and tool permissions (or from a reusable template in config/subagents/*.md). Multiple Spawn_Subagent calls in a single response run in parallel.",
             json!({
                 "type": "object",
                 "properties": {
+                    "template": {
+                        "type": "string",
+                        "description": "Optional reusable subagent template name from <agent_network> (loaded from config/subagents/*.md or project .agents/subagents/*.md). Any other explicitly passed argument overrides the template for this single spawn without modifying the template file."
+                    },
                     "name": {
                         "type": "string",
                         "description": "Short handle for the subagent (e.g. 'reverser', 'ui-coder', 'log-scout'). Auto-disambiguated if taken."
@@ -437,6 +442,11 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "default": true,
                         "description": "When true (default), allows this subagent to spawn its own child subagents."
                     },
+                    "can_create_chat": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, allows this subagent to call Create_Chat to create standalone main chats in the sidebar (default: false). Cannot be granted if you do not have Create_Chat permission yourself or when read_only is true."
+                    },
                     "include_rules": {
                         "type": "boolean",
                         "default": false,
@@ -445,7 +455,17 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                     "allowed_tools": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional explicit list of tool names to grant (Send_Agent_Message, List_Agents, and Read_Agent_Chat are always kept enabled)."
+                        "description": "Optional explicit whitelist of tool names or wildcard masks (supports '*' / '?', 'mcp:*', 'mcp:<server>', 'mcp:<server>:<pattern>', 'mcp__<server>__*'). Communication tools remain enabled unless excluded via denied_tools."
+                    },
+                    "denied_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional blacklist of tool names or wildcard masks (supports '*' / '?', 'mcp:*', 'mcp:<server>', 'mcp:<server>:<pattern>', 'mcp__<server>__*'). Always takes precedence over allowed_tools and mcp_servers."
+                    },
+                    "mcp_servers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of configured MCP server names or IDs to enable for this subagent (empty by default). Enabling a server here does NOT enable it in your own chat."
                     },
                     "wait": {
                         "type": "boolean",
@@ -686,14 +706,158 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                 "required": ["action"]
             }),
         ),
+        tool_schema(
+            "Create_Chat",
+            "Create a new standalone main chat in the sidebar bound to a project directory, set its title and model, and dispatch its first prompt. The created chat has full standard tools and permissions. Continue communicating with it via Send_Agent_Message, Read_Agent_Chat, and List_Agents using its returned chat ID. If 'project' is a directory path not yet registered (or not yet on disk), the folder is created and registered as a project automatically.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Required. Existing project ID, existing project name, or a filesystem directory path (absolute or relative). New directory paths are created on disk and added to the sidebar automatically."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Required. Short descriptive title for the new chat shown in the sidebar."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Required. Model ID for the new chat (see <agent_network> for configured models)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Required. Initial prompt/message sent to the new chat to start its first turn."
+                    },
+                    "provider_id": {
+                        "type": "string",
+                        "description": "Optional provider ID or name (auto-resolved from 'model' if omitted)."
+                    },
+                    "reasoning": {
+                        "type": "string",
+                        "enum": ["off", "low", "medium", "high"],
+                        "description": "Optional reasoning effort level (defaults to your own reasoning level)."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When false (default), returns the new chat_id immediately while the chat runs asynchronously. Set true to wait synchronously for the new chat's first turn to finish and return its output."
+                    },
+                    "notify_on_complete": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When wait=false, whether to automatically wake you with a report once the new chat finishes its first turn (default: false)."
+                    }
+                },
+                "required": ["project", "title", "model", "prompt"]
+            }),
+        ),
+        mcp_control::manage_mcp_tool_schema(),
     ]
 }
 
-/// Checks whether a specific tool is permitted under a chat's `read_only`, `can_spawn`, and `allowed_tools` settings.
+fn wildcard_match_ascii_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+fn sanitize_mcp_server_pattern(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '*' || c == '?' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Returns true when a tool-filter entry explicitly targets MCP tools (`*`, `mcp:...`, or `mcp__...`).
+pub fn is_mcp_filter_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("mcp:") || lower.starts_with("mcp__")
+}
+
+/// Matches a tool name against an exact name, wildcard mask (`*`/`?`), or MCP shorthand
+/// (`mcp:*`, `mcp:<server>`, `mcp:<server>:<tool_pattern>`), case-insensitively on ASCII.
+pub fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.eq_ignore_ascii_case("mcp:*") {
+        return crate::mcp::is_mcp_tool_name(tool_name);
+    }
+    if pat.len() >= 4 && pat[..4].eq_ignore_ascii_case("mcp:") {
+        let rest = pat[4..].trim();
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some((server_part, tool_part)) = rest.split_once(':') {
+            let server_seg = sanitize_mcp_server_pattern(server_part);
+            let tool_seg = tool_part.trim();
+            if server_seg.is_empty() || tool_seg.is_empty() {
+                return false;
+            }
+            let expanded = format!("mcp__{server_seg}__{tool_seg}");
+            return wildcard_match_ascii_ci(&expanded, tool_name);
+        }
+        let server_seg = sanitize_mcp_server_pattern(rest);
+        if server_seg.is_empty() {
+            return false;
+        }
+        let expanded = format!("mcp__{server_seg}__*");
+        return wildcard_match_ascii_ci(&expanded, tool_name);
+    }
+
+    wildcard_match_ascii_ci(pat, tool_name)
+}
+
+/// Returns true if `tool_name` is explicitly excluded by any entry in `denied_tools`.
+pub fn is_tool_denied_by_list(denied_tools: Option<&[String]>, tool_name: &str) -> bool {
+    denied_tools.is_some_and(|list| list.iter().any(|pat| tool_pattern_matches(pat, tool_name)))
+}
+
+/// Checks whether a specific tool is permitted under a chat's `read_only`, `can_spawn`, `allowed_tools`, and `denied_tools` settings.
 pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -> bool {
     let Some(chat) = chat else {
         return true;
     };
+
+    if is_tool_denied_by_list(chat.denied_tools.as_deref(), tool_name) {
+        return false;
+    }
 
     if matches!(
         tool_name,
@@ -708,6 +872,10 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
             "Spawn_Subagent" | "Stop_Subagent" | "Delete_Subagent"
         )
     {
+        return false;
+    }
+
+    if tool_name == "Create_Chat" && (!chat.can_create_chat || chat.read_only) {
         return false;
     }
 
@@ -736,31 +904,17 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
     }
 
     if crate::mcp::is_mcp_tool_name(tool_name) {
+        if chat.enabled_mcp_servers.is_empty() {
+            return false;
+        }
         if let Some(ref allowed) = chat.allowed_tools {
-            return allowed.iter().any(|item| {
-                let entry = item.trim();
-                entry.eq_ignore_ascii_case(tool_name)
-                    || entry.eq_ignore_ascii_case("mcp:*")
-                    || entry
-                        .strip_prefix("mcp:")
-                        .or_else(|| entry.strip_prefix("MCP:"))
-                        .is_some_and(|srv| {
-                            let sanitized: String = srv
-                                .trim()
-                                .chars()
-                                .map(|c| {
-                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                        c
-                                    } else {
-                                        '_'
-                                    }
-                                })
-                                .collect();
-                            tool_name
-                                .to_ascii_lowercase()
-                                .starts_with(&format!("mcp__{}__", sanitized.to_ascii_lowercase()))
-                        })
-            });
+            let has_mcp_filter = allowed.iter().any(|item| is_mcp_filter_pattern(item));
+            if !has_mcp_filter {
+                return true;
+            }
+            return allowed
+                .iter()
+                .any(|item| tool_pattern_matches(item, tool_name));
         }
         return true;
     }
@@ -768,7 +922,7 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
     if let Some(ref allowed) = chat.allowed_tools {
         return allowed
             .iter()
-            .any(|item| item.eq_ignore_ascii_case(tool_name));
+            .any(|item| tool_pattern_matches(item, tool_name));
     }
 
     true
@@ -794,12 +948,13 @@ pub fn openai_tool_definitions_for_chat_with_mcp(
         })
         .collect();
 
-    if let Some(mcp_mgr) = mcp {
-        let (read_only, allowed_tools) = match chat {
-            Some(c) => (c.read_only, c.allowed_tools.as_deref()),
-            None => (false, None),
-        };
-        defs.extend(mcp_mgr.list_openai_tool_definitions(read_only, allowed_tools));
+    if let (Some(mcp_mgr), Some(c)) = (mcp, chat) {
+        defs.extend(mcp_mgr.list_openai_tool_definitions(
+            c.read_only,
+            c.allowed_tools.as_deref(),
+            c.denied_tools.as_deref(),
+            c.enabled_mcp_servers.as_slice(),
+        ));
     }
 
     defs
@@ -863,8 +1018,8 @@ pub fn build_agent_system_prompt(
          - Timers & delayed wakeups: use `Schedule_Wakeup` (`schedule` [default], `list`, `cancel`, `cancel_all`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
          - Tasks: use `Manage_Tasks` (`list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `wait`, `resume`) to manage this chat's task checklist. Incomplete tasks ALWAYS wake you when your turn ends regardless of timers or subagents; if you intentionally need to wait for a background subagent, timer, or terminal without immediate task auto-wakeup, call `Manage_Tasks(action: \"wait\", reason: \"...\")` (auto-resumes on the next reply, timer, or message).\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
-         - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
-         - MCP tools: any connected MCP server tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
+         - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`template` loads reusable presets from `config/subagents/*.md` or `.agents/subagents/*.md`, while explicit arguments override template defaults for that single spawn; `allowed_tools` and `denied_tools` support `*`/`?` wildcards and `mcp:<server>` shortcuts, with `denied_tools` always taking precedence; `wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents; `can_create_chat=false` by default). Use `Create_Chat` (when permitted) to create a standalone main chat in the sidebar for a project (`project`, `title`, `model`, `prompt` required; auto-creates missing project folders; `wait=false` and `notify_on_complete=false` by default). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
+         - MCP tools: configured MCP servers are OFF by default in every chat and subagent to keep context small. Call `Manage_Mcp(action: \"list\")` to see available servers, or `Manage_Mcp(action: \"enable\" | \"disable\" | \"set\", servers: [...], target?: \"self\" | \"@subagent\" | \"all_subagents\")` to toggle them on demand. Changes to your own chat take effect immediately on the very next step inside the same turn. You can also enable MCP servers directly for a subagent via `Spawn_Subagent(mcp_servers: [...])` without enabling them in your own chat. Once enabled, a server's tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
          - Context window (256,000 tokens): live token usage is shown in `<context_window>` (and inline `[context_window: ...]` meters during multi-step tool loops). Proactively call `Compact` after completing a major task/milestone or whenever `<context_window>` approaches `256,000` tokens, picking a natural logical pause between subtasks rather than mid-edit.\n\
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
@@ -873,12 +1028,25 @@ pub fn build_agent_system_prompt(
         .self_chat
         .map(|chat| chat.include_rules)
         .unwrap_or(true);
-    if include_rules {
+    let can_spawn = agent_ctx
+        .self_chat
+        .map(|chat| chat.can_spawn)
+        .unwrap_or(true);
+    let subagent_templates = if include_rules {
         let loaded = crate::customizations::load_customizations(config_dir, project_path);
         crate::customizations::append_prompt_sections(&mut prompt, &loaded);
-    }
+        if can_spawn {
+            loaded.subagent_templates
+        } else {
+            Vec::new()
+        }
+    } else if can_spawn {
+        crate::customizations::load_subagent_templates(config_dir, project_path)
+    } else {
+        Vec::new()
+    };
 
-    append_agent_network_section(&mut prompt, agent_ctx);
+    append_agent_network_section(&mut prompt, agent_ctx, &subagent_templates);
     prompt
 }
 
@@ -975,8 +1143,12 @@ pub async fn enrich_providers_with_live_models(
     enriched.into_iter().map(|(_, p)| p).collect()
 }
 
-fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_>) {
-    if ctx.self_chat.is_none() && ctx.providers.is_empty() {
+fn append_agent_network_section(
+    prompt: &mut String,
+    ctx: &AgentPromptContext<'_>,
+    subagent_templates: &[crate::customizations::SubagentTemplateEntry],
+) {
+    if ctx.self_chat.is_none() && ctx.providers.is_empty() && subagent_templates.is_empty() {
         return;
     }
 
@@ -1010,10 +1182,10 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
                 chat.model,
                 chat.reasoning.as_str()
             ));
-            if chat.read_only || !chat.can_spawn {
+            if chat.read_only || !chat.can_spawn || chat.can_create_chat {
                 prompt.push_str(&format!(
-                    "Permissions: read_only={}, can_spawn={}.\n",
-                    chat.read_only, chat.can_spawn
+                    "Permissions: read_only={}, can_spawn={}, can_create_chat={}.\n",
+                    chat.read_only, chat.can_spawn, chat.can_create_chat
                 ));
             }
             if !chat.agent_role.trim().is_empty() {
@@ -1029,7 +1201,7 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
     }
 
     if !ctx.providers.is_empty() {
-        prompt.push_str("Configured providers & models available for `Spawn_Subagent`:\n");
+        prompt.push_str("Configured providers & models available for `Spawn_Subagent` and `Create_Chat`:\n");
         for prov in ctx.providers {
             let models_list = if prov.selected_models.is_empty() {
                 "(any model supported by endpoint)".to_string()
@@ -1042,6 +1214,8 @@ fn append_agent_network_section(prompt: &mut String, ctx: &AgentPromptContext<'_
             ));
         }
     }
+
+    crate::customizations::append_subagent_templates_lines(prompt, subagent_templates);
 
     prompt.push_str("</agent_network>");
 }
@@ -1435,6 +1609,26 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 }
             }
         }
+        "Create_Chat" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let mode = if wait { " (wait)" } else { "" };
+            match (title, model) {
+                (Some(t), Some(m)) => truncate_chars(&format!("\"{t}\" · {m}{mode}"), SUMMARY_MAX_CHARS),
+                (Some(t), None) => truncate_chars(&format!("\"{t}\"{mode}"), SUMMARY_MAX_CHARS),
+                (None, Some(m)) => truncate_chars(&format!("{m}{mode}"), SUMMARY_MAX_CHARS),
+                (None, None) => String::new(),
+            }
+        }
         "Send_Agent_Message" => {
             let to = args
                 .get("to")
@@ -1489,6 +1683,46 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
                 format!("@{target}")
             }
         }
+        "Manage_Mcp" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("list");
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("self"));
+            let mut servers: Vec<&str> = Vec::new();
+            if let Some(s) = args
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                servers.push(s);
+            }
+            if let Some(arr) = args.get("servers").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        servers.push(s);
+                    }
+                }
+            }
+            let mut label = action.to_string();
+            if !servers.is_empty() {
+                label.push(' ');
+                label.push_str(&servers.join(", "));
+            }
+            if let Some(t) = target {
+                label.push_str(" (");
+                label.push_str(t);
+                label.push(')');
+            }
+            truncate_chars(&label, SUMMARY_MAX_CHARS)
+        }
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => {
             let label = mcp_name
                 .strip_prefix("mcp__")
@@ -1528,22 +1762,34 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 output: err,
                 is_error: true,
                 duration_ms: started.elapsed().as_millis() as u64,
-                image: None,
+                images: Vec::new(),
             };
         }
     };
 
     if !is_tool_permitted_for_chat(ctx.chat, name) {
+        let explicitly_denied = ctx
+            .chat
+            .is_some_and(|chat| is_tool_denied_by_list(chat.denied_tools.as_deref(), name));
+        let output = if explicitly_denied {
+            format!("Tool '{name}' is denied by this chat's denied_tools policy")
+        } else if crate::mcp::is_mcp_tool_name(name) {
+            format!(
+                "Tool '{name}' is not enabled or not permitted for this chat. Call Manage_Mcp(action: \"enable\", servers: [\"<server>\"]) to enable the MCP server first."
+            )
+        } else {
+            format!("Tool '{name}' is not permitted for this subagent")
+        };
         return ToolOutcome {
-            output: format!("Tool '{name}' is not permitted for this subagent"),
+            output,
             is_error: true,
             duration_ms: started.elapsed().as_millis() as u64,
-            image: None,
+            images: Vec::new(),
         };
     }
 
     let backup_ref = ctx.snapshots.map(|s| (s, ctx.chat_id, ctx.turn_seq));
-    let mut image: Option<ToolImageAttachment> = None;
+    let mut images: Vec<ToolImageAttachment> = Vec::new();
     let (output, is_error) = match name {
         "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
         "Write_File" => {
@@ -1563,7 +1809,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 .await
             {
                 Ok(res) => {
-                    image = Some(res.attachment);
+                    images.push(res.attachment);
                     (res.output, false)
                 }
                 Err(err) => (err, true),
@@ -1702,6 +1948,22 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Err(err) => (err, true),
             },
             None => ("Subagent runtime state is unavailable".to_string(), true),
+        },
+        "Create_Chat" => match ctx.state {
+            Some(app_state) => match subagents::exec_create_chat(
+                app_state,
+                ctx.chat_id,
+                ctx.default_cwd,
+                &args,
+                ctx.cancel_rx.clone(),
+                ctx.steer_rx.clone(),
+            )
+            .await
+            {
+                Ok((out, is_err)) => (out, is_err),
+                Err(err) => (err, true),
+            },
+            None => ("Chat creation runtime state is unavailable".to_string(), true),
         },
         "Send_Agent_Message" => match ctx.state {
             Some(app_state) => match subagents::exec_send_agent_message(
@@ -1908,18 +2170,31 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
             None => ("AppState unavailable for Manage_Tasks".to_string(), true),
         },
+        "Manage_Mcp" => match ctx.state {
+            Some(app_state) => {
+                match mcp_control::exec_manage_mcp(app_state, ctx.chat_id, &args).await {
+                    Ok((out, is_err)) => (out, is_err),
+                    Err(err) => (err, true),
+                }
+            }
+            None => ("AppState unavailable for Manage_Mcp".to_string(), true),
+        },
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
             Some(app_state) => {
-                let permitted = ctx.chat.is_none_or(|chat| {
+                let permitted = ctx.chat.is_some_and(|chat| {
                     app_state.mcp.is_tool_permitted(
                         mcp_name,
                         chat.read_only,
                         chat.allowed_tools.as_deref(),
+                        chat.denied_tools.as_deref(),
+                        chat.enabled_mcp_servers.as_slice(),
                     )
                 });
                 if !permitted {
                     (
-                        format!("Tool '{mcp_name}' is not permitted for this subagent"),
+                        format!(
+                            "Tool '{mcp_name}' is not enabled or not permitted for this chat. Call Manage_Mcp(action: \"enable\", servers: [\"<server>\"]) to enable the MCP server first."
+                        ),
                         true,
                     )
                 } else {
@@ -1934,8 +2209,8 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                         )
                         .await
                     {
-                        Ok((out, is_err, mcp_img)) => {
-                            image = mcp_img;
+                        Ok((out, is_err, mcp_imgs)) => {
+                            images = mcp_imgs;
                             (out, is_err)
                         }
                         Err(err) => (err, true),
@@ -1951,7 +2226,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         output,
         is_error,
         duration_ms: started.elapsed().as_millis() as u64,
-        image,
+        images,
     }
 }
 
@@ -2008,7 +2283,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 22);
+        assert_eq!(defs.len(), 24);
 
         let names: Vec<&str> = defs
             .iter()
@@ -2039,6 +2314,8 @@ mod tests {
                 "Schedule_Wakeup",
                 "Delete_Terminal",
                 "Manage_Tasks",
+                "Create_Chat",
+                "Manage_Mcp",
             ]
         );
 
@@ -2095,6 +2372,14 @@ mod tests {
             json!(false)
         );
         assert_eq!(
+            defs[12]["function"]["parameters"]["properties"]["can_create_chat"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            defs[12]["function"]["parameters"]["properties"]["mcp_servers"]["type"],
+            json!("array")
+        );
+        assert_eq!(
             defs[13]["function"]["parameters"]["required"],
             json!(["to", "message"])
         );
@@ -2135,6 +2420,22 @@ mod tests {
             defs[21]["function"]["parameters"]["required"],
             json!(["action"])
         );
+        assert_eq!(
+            defs[22]["function"]["parameters"]["required"],
+            json!(["project", "title", "model", "prompt"])
+        );
+        assert_eq!(
+            defs[22]["function"]["parameters"]["properties"]["wait"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            defs[22]["function"]["parameters"]["properties"]["notify_on_complete"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            defs[23]["function"]["parameters"]["required"],
+            json!(["action"])
+        );
     }
 
     #[test]
@@ -2153,6 +2454,7 @@ mod tests {
             agent_role: "Scout".to_string(),
             read_only: true,
             can_spawn: false,
+            can_create_chat: false,
             include_rules: false,
             allowed_tools: Some(vec![
                 "Read_File".to_string(),
@@ -2161,6 +2463,8 @@ mod tests {
                 "Delete_File".to_string(),
                 "Ask_Choice".to_string(),
             ]),
+            denied_tools: None,
+            enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: Some(1),
             is_side_chat: false,
             auto_delete_on_finish: false,
@@ -2227,26 +2531,68 @@ mod tests {
         let mut side_chat =
             make_test_chat("side-1", Some("root-1"), Some("btw-1"), true, "idle");
         side_chat.is_side_chat = true;
+        side_chat.can_create_chat = true;
         assert!(is_tool_permitted_for_chat(Some(&side_chat), "Compact"));
         assert!(!is_tool_permitted_for_chat(Some(&side_chat), "Ask_Choice"));
+        assert!(is_tool_permitted_for_chat(Some(&side_chat), "Create_Chat"));
 
-        let root_chat = make_test_chat("root-1", None, None, true, "idle");
+        let mut root_chat = make_test_chat("root-1", None, None, true, "idle");
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Ask_Choice"));
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Create_Chat"));
+        assert!(is_tool_permitted_for_chat(Some(&root_chat), "Manage_Mcp"));
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Compact"));
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Move_File"));
         assert!(is_tool_permitted_for_chat(Some(&root_chat), "Delete_File"));
+        // MCP tools are OFF by default when enabled_mcp_servers is empty.
+        assert!(!is_tool_permitted_for_chat(
+            Some(&root_chat),
+            "mcp__github__list_issues"
+        ));
+        root_chat.enabled_mcp_servers = vec!["srv-github".to_string()];
         assert!(is_tool_permitted_for_chat(
             Some(&root_chat),
             "mcp__github__list_issues"
         ));
 
+        let sub_default = make_test_chat("sub-def", Some("root-1"), Some("w"), false, "idle");
+        assert!(!is_tool_permitted_for_chat(Some(&sub_default), "Create_Chat"));
+        assert!(is_tool_permitted_for_chat(Some(&sub_default), "Manage_Mcp"));
+
+        let mut sub_can_create = sub_default.clone();
+        sub_can_create.can_create_chat = true;
+        assert!(is_tool_permitted_for_chat(Some(&sub_can_create), "Create_Chat"));
+
+        let mut sub_ro_create = sub_can_create.clone();
+        sub_ro_create.read_only = true;
+        assert!(!is_tool_permitted_for_chat(Some(&sub_ro_create), "Create_Chat"));
+
         let mut wildcard_mcp = make_test_chat("sub-mcp", Some("root-1"), Some("mcp"), false, "idle");
         wildcard_mcp.allowed_tools = Some(vec!["mcp:*".to_string()]);
+        // Still disabled until at least one MCP server is enabled for the subagent.
+        assert!(!is_tool_permitted_for_chat(
+            Some(&wildcard_mcp),
+            "mcp__github__list_issues"
+        ));
+        wildcard_mcp.enabled_mcp_servers = vec!["srv-github".to_string()];
         assert!(is_tool_permitted_for_chat(
             Some(&wildcard_mcp),
             "mcp__github__list_issues"
         ));
         assert!(!is_tool_permitted_for_chat(Some(&wildcard_mcp), "Ask_Choice"));
+
+        // Subagent with explicit non-MCP allowed_tools + enabled_mcp_servers can still call its enabled MCP tools.
+        let mut scoped_worker =
+            make_test_chat("sub-scoped", Some("root-1"), Some("scoped"), false, "idle");
+        scoped_worker.allowed_tools = Some(vec!["Read_File".to_string()]);
+        scoped_worker.enabled_mcp_servers = vec!["srv-github".to_string()];
+        assert!(is_tool_permitted_for_chat(
+            Some(&scoped_worker),
+            "mcp__github__list_issues"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&scoped_worker),
+            "Manage_Mcp"
+        ));
     }
 
     #[test]
@@ -2547,8 +2893,11 @@ mod tests {
             agent_role: "Inspect backend".to_string(),
             read_only: false,
             can_spawn: true,
+            can_create_chat: parent_chat_id.is_none(),
             include_rules,
             allowed_tools: None,
+            denied_tools: None,
+            enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: parent_chat_id.map(|_| 1),
             is_side_chat: false,
             auto_delete_on_finish: false,
@@ -2764,5 +3113,150 @@ mod tests {
             execute_tool(&ctx, "Schedule_Wakeup", r#"{"action": "cancel_all"}"#).await;
         assert!(cancel_all_no_state.is_error);
         assert!(cancel_all_no_state.output.contains("AppState unavailable"));
+    }
+
+    #[test]
+    fn tool_pattern_matches_supports_wildcards_and_mcp_shortcuts() {
+        assert!(tool_pattern_matches("Read_File", "read_file"));
+        assert!(tool_pattern_matches("*_File", "Read_File"));
+        assert!(tool_pattern_matches("*_File", "Delete_File"));
+        assert!(!tool_pattern_matches("*_File", "Powershell"));
+        assert!(tool_pattern_matches("Read_?ile", "Read_File"));
+        assert!(!tool_pattern_matches("Read_?ile", "Read_Files"));
+
+        assert!(tool_pattern_matches(
+            "mcp__roblox_studio__*",
+            "mcp__roblox_studio__execute_luau"
+        ));
+        assert!(!tool_pattern_matches(
+            "mcp__roblox_studio__*",
+            "mcp__github__list_issues"
+        ));
+        assert!(tool_pattern_matches(
+            "mcp:*",
+            "mcp__roblox_studio__execute_luau"
+        ));
+        assert!(!tool_pattern_matches("mcp:*", "Read_File"));
+        assert!(tool_pattern_matches(
+            "mcp:roblox_studio",
+            "mcp__roblox_studio__inspect_instance"
+        ));
+        assert!(tool_pattern_matches(
+            "mcp:roblox_studio:execute_*",
+            "mcp__roblox_studio__execute_luau"
+        ));
+        assert!(!tool_pattern_matches(
+            "mcp:roblox_studio:execute_*",
+            "mcp__roblox_studio__inspect_instance"
+        ));
+        assert!(tool_pattern_matches(
+            "mcp:*:delete_*",
+            "mcp__roblox_studio__delete_part"
+        ));
+    }
+
+    #[test]
+    fn denied_tools_overrides_allowed_tools_and_supports_single_tool_exclusions() {
+        // 1. Allow full Roblox Studio MCP via wildcard, deny one specific tool.
+        let mut rbx_worker =
+            make_test_chat("sub-rbx", Some("root-1"), Some("rbx"), false, "idle");
+        rbx_worker.enabled_mcp_servers = vec!["roblox_studio".to_string()];
+        rbx_worker.allowed_tools = Some(vec![
+            "Read_File".to_string(),
+            "mcp__roblox_studio__*".to_string(),
+        ]);
+        rbx_worker.denied_tools = Some(vec!["mcp__roblox_studio__execute_luau".to_string()]);
+
+        assert!(is_tool_permitted_for_chat(Some(&rbx_worker), "Read_File"));
+        assert!(is_tool_permitted_for_chat(
+            Some(&rbx_worker),
+            "mcp__roblox_studio__inspect_instance"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&rbx_worker),
+            "mcp__roblox_studio__execute_luau"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&rbx_worker),
+            "mcp__github__list_issues"
+        ));
+        assert!(!is_tool_permitted_for_chat(Some(&rbx_worker), "Powershell"));
+
+        // 2. No allowed_tools (everything allowed), deny one built-in and one wildcard family.
+        let mut blacklist_only =
+            make_test_chat("sub-bl", Some("root-1"), Some("bl"), false, "idle");
+        blacklist_only.enabled_mcp_servers = vec!["roblox_studio".to_string()];
+        blacklist_only.denied_tools = Some(vec![
+            "Delete_File".to_string(),
+            "mcp:roblox_studio:execute_*".to_string(),
+            "Send_Agent_Message".to_string(),
+        ]);
+        assert!(is_tool_permitted_for_chat(Some(&blacklist_only), "Read_File"));
+        assert!(is_tool_permitted_for_chat(Some(&blacklist_only), "Write_File"));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&blacklist_only),
+            "Delete_File"
+        ));
+        assert!(is_tool_permitted_for_chat(
+            Some(&blacklist_only),
+            "mcp__roblox_studio__inspect_instance"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&blacklist_only),
+            "mcp__roblox_studio__execute_luau"
+        ));
+        // denied_tools even takes precedence over built-in communication tools when explicitly listed.
+        assert!(!is_tool_permitted_for_chat(
+            Some(&blacklist_only),
+            "Send_Agent_Message"
+        ));
+        assert!(is_tool_permitted_for_chat(
+            Some(&blacklist_only),
+            "List_Agents"
+        ));
+    }
+
+    #[test]
+    fn system_prompt_includes_subagent_templates_only_when_can_spawn() {
+        let base = std::env::temp_dir().join(format!(
+            "h2k_prompt_tpl_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = base.join("config");
+        std::fs::create_dir_all(cfg.join("subagents")).unwrap();
+        std::fs::write(
+            cfg.join("subagents").join("scout.md"),
+            "---\nname: scout\ndescription: Fast scout\nread_only: true\ndenied_tools: [Powershell]\n---\nInspect fast.\n",
+        )
+        .unwrap();
+
+        let spawner = make_test_chat("root-1", None, None, false, "idle");
+        let spawner_prompt = build_agent_system_prompt(
+            Some(&cfg),
+            None,
+            &base,
+            &AgentPromptContext {
+                self_chat: Some(&spawner),
+                ..Default::default()
+            },
+        );
+        assert!(spawner_prompt.contains("Subagent templates"));
+        assert!(spawner_prompt.contains("`scout`"));
+        assert!(spawner_prompt.contains("denied_tools=[Powershell]"));
+
+        let mut leaf = make_test_chat("sub-1", Some("root-1"), Some("leaf"), false, "idle");
+        leaf.can_spawn = false;
+        let leaf_prompt = build_agent_system_prompt(
+            Some(&cfg),
+            None,
+            &base,
+            &AgentPromptContext {
+                self_chat: Some(&leaf),
+                ..Default::default()
+            },
+        );
+        assert!(!leaf_prompt.contains("Subagent templates"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

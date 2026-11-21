@@ -108,10 +108,11 @@ impl Config {
         }
     }
 
-    /// Ensures the global `config/rules` and `config/skills` directories exist on disk.
+    /// Ensures the global `config/rules`, `config/skills`, and `config/subagents` directories exist on disk.
     pub fn ensure_config_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.config_dir.join("rules"))?;
         std::fs::create_dir_all(self.config_dir.join("skills"))?;
+        std::fs::create_dir_all(self.config_dir.join("subagents"))?;
         Ok(())
     }
 }
@@ -246,6 +247,7 @@ mod tests {
 
         assert!(cfg.config_dir.join("rules").is_dir());
         assert!(cfg.config_dir.join("skills").is_dir());
+        assert!(cfg.config_dir.join("subagents").is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
     }
