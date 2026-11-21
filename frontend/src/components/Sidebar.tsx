@@ -163,10 +163,6 @@ interface ChatItemRowProps {
   chat: ChatSummary;
   isSideChat?: boolean;
   inBranchContainer?: boolean;
-  sideChatCount?: number;
-  isSideBranchExpanded?: boolean;
-  hasHiddenSideUnread?: boolean;
-  hasHiddenSideGenerating?: boolean;
   isActive: boolean;
   isGenerating: boolean;
   isQueued: boolean;
@@ -177,7 +173,6 @@ interface ChatItemRowProps {
   editingTitle: string;
   editInputRef: React.RefObject<HTMLInputElement | null>;
   onSelectChat: (chat: ChatSummary) => void;
-  onToggleSideBranch?: (rootChatId: string) => void;
   onStartRename: (chat: ChatSummary) => void;
   onEditingTitleChange: (title: string) => void;
   onCommitRename: (chat: ChatSummary) => void;
@@ -191,10 +186,6 @@ const ChatItemRow = memo(function ChatItemRow({
   chat,
   isSideChat = false,
   inBranchContainer = false,
-  sideChatCount = 0,
-  isSideBranchExpanded = true,
-  hasHiddenSideUnread = false,
-  hasHiddenSideGenerating = false,
   isActive,
   isGenerating,
   isQueued,
@@ -205,7 +196,6 @@ const ChatItemRow = memo(function ChatItemRow({
   editingTitle,
   editInputRef,
   onSelectChat,
-  onToggleSideBranch,
   onStartRename,
   onEditingTitleChange,
   onCommitRename,
@@ -217,12 +207,11 @@ const ChatItemRow = memo(function ChatItemRow({
   const displayTitle = getChatDisplayTitle(chat);
   const relativeAge = formatRelativeAge(chat.updated_at || chat.created_at, nowMs);
   const isPinned = Boolean(chat.pinned_at);
-  const hasSideToggle = !isSideChat && sideChatCount > 0 && Boolean(onToggleSideBranch);
 
   return (
     <div
       role={inBranchContainer ? 'button' : 'listitem'}
-      className={`chat-item${isSideChat ? ' chat-item-side' : ''}${hasSideToggle ? ' has-side-toggle' : ''}${isActive ? ' active' : ''}`}
+      className={`chat-item${isSideChat ? ' chat-item-side' : ''}${isActive ? ' active' : ''}`}
       tabIndex={collapsed ? -1 : 0}
       aria-current={isActive ? 'page' : undefined}
       onClick={() => {
@@ -242,39 +231,6 @@ const ChatItemRow = memo(function ChatItemRow({
         }
       }}
     >
-      {hasSideToggle && (
-        <button
-          type="button"
-          className={`chat-branch-toggle${!isSideBranchExpanded && hasHiddenSideUnread ? ' has-unread' : ''}${!isSideBranchExpanded && hasHiddenSideGenerating ? ' has-generating' : ''}`}
-          title={
-            isSideBranchExpanded
-              ? 'Collapse /btw chats'
-              : `Expand /btw chats (${sideChatCount})`
-          }
-          aria-label={
-            isSideBranchExpanded
-              ? `Collapse /btw chats for ${displayTitle}`
-              : `Expand ${sideChatCount} /btw chats for ${displayTitle}`
-          }
-          aria-expanded={isSideBranchExpanded}
-          tabIndex={collapsed ? -1 : undefined}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (e.detail > 0) {
-              e.currentTarget.blur();
-            }
-            onToggleSideBranch?.(chat.id);
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          {isSideBranchExpanded ? (
-            <ChevronDown size={13} strokeWidth={2.5} aria-hidden="true" />
-          ) : (
-            <ChevronRight size={13} strokeWidth={2.5} aria-hidden="true" />
-          )}
-        </button>
-      )}
-
       {isSideChat && (
         <CornerDownRight
           size={11}
@@ -775,38 +731,68 @@ export const Sidebar = memo(function Sidebar({
         ? sideChats.slice(0, VISIBLE_SIDE_CHAT_LIMIT)
         : sideChats;
 
+    const displayTitle = getChatDisplayTitle(chat);
+
     return (
       <div
         key={chat.id}
         className={`chat-branch${isBranchExpanded ? ' expanded' : ''}`}
         role="listitem"
       >
-        <ChatItemRow
-          chat={chat}
-          inBranchContainer
-          sideChatCount={sideChats.length}
-          isSideBranchExpanded={isBranchExpanded}
-          hasHiddenSideUnread={hasHiddenSideUnread}
-          hasHiddenSideGenerating={hasHiddenSideGenerating}
-          isActive={chat.id === activeChatId}
-          isGenerating={isGenerating}
-          isQueued={isQueued}
-          isUnread={isUnread}
-          isEditing={!collapsed && editingChatId === chat.id}
-          collapsed={collapsed}
-          nowMs={nowMs}
-          editingTitle={editingTitle}
-          editInputRef={editInputRef}
-          onSelectChat={handleSelectChatRow}
-          onToggleSideBranch={handleToggleSideBranch}
-          onStartRename={startRename}
-          onEditingTitleChange={setEditingTitle}
-          onCommitRename={commitRename}
-          onCancelRename={cancelRename}
-          onPrepareDeleteDuringEdit={handlePrepareDeleteDuringEdit}
-          onTogglePinChat={onTogglePinChat}
-          onDeleteChat={handleDeleteChatRow}
-        />
+        <div className="chat-branch-row">
+          <button
+            type="button"
+            className={`chat-branch-toggle${!isBranchExpanded && hasHiddenSideUnread ? ' has-unread' : ''}${!isBranchExpanded && hasHiddenSideGenerating ? ' has-generating' : ''}`}
+            title={
+              isBranchExpanded
+                ? 'Collapse /btw chats'
+                : `Expand /btw chats (${sideChats.length})`
+            }
+            aria-label={
+              isBranchExpanded
+                ? `Collapse /btw chats for ${displayTitle}`
+                : `Expand ${sideChats.length} /btw chats for ${displayTitle}`
+            }
+            aria-expanded={isBranchExpanded}
+            tabIndex={collapsed ? -1 : undefined}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (e.detail > 0) {
+                e.currentTarget.blur();
+              }
+              handleToggleSideBranch(chat.id);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            {isBranchExpanded ? (
+              <ChevronDown size={13} strokeWidth={2.5} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={13} strokeWidth={2.5} aria-hidden="true" />
+            )}
+          </button>
+
+          <ChatItemRow
+            chat={chat}
+            inBranchContainer
+            isActive={chat.id === activeChatId}
+            isGenerating={isGenerating}
+            isQueued={isQueued}
+            isUnread={isUnread}
+            isEditing={!collapsed && editingChatId === chat.id}
+            collapsed={collapsed}
+            nowMs={nowMs}
+            editingTitle={editingTitle}
+            editInputRef={editInputRef}
+            onSelectChat={handleSelectChatRow}
+            onStartRename={startRename}
+            onEditingTitleChange={setEditingTitle}
+            onCommitRename={commitRename}
+            onCancelRename={cancelRename}
+            onPrepareDeleteDuringEdit={handlePrepareDeleteDuringEdit}
+            onTogglePinChat={onTogglePinChat}
+            onDeleteChat={handleDeleteChatRow}
+          />
+        </div>
 
         {isBranchExpanded && (
           <div className="chat-side-list" role="list" aria-label="/btw side chats">
