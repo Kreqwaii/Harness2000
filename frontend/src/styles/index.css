@@ -645,18 +645,67 @@ button:disabled {
   overflow-x: hidden;
 }
 
-@media (min-width: 769px) {
-  .main-area.has-floating-update {
-    padding-top: 46px;
-  }
+.chat-header {
+  height: 44px;
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  flex-shrink: 0;
+  min-width: 0;
+  z-index: 20;
+}
 
-  .main-area.has-floating-update .message-scroll {
-    padding-top: 10px;
-  }
+.chat-header.has-sidebar-toggle {
+  padding-left: 10px;
+}
 
-  .main-area.has-floating-update .error-banner {
-    top: 54px;
-  }
+.chat-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-header-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.chat-header-project {
+  color: var(--text-secondary);
+  font-weight: 500;
+  flex-shrink: 0;
+  max-width: min(220px, 38%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header-sep {
+  color: var(--text-muted);
+  font-weight: 400;
+  flex-shrink: 0;
+  user-select: none;
+  opacity: 0.72;
+}
+
+.chat-header-title {
+  color: var(--text-bright);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .icon-btn {
@@ -684,15 +733,13 @@ button:disabled {
 }
 
 .floating-sidebar-toggle {
-  position: absolute;
-  top: 12px;
-  left: 12px;
   width: 32px;
   height: 32px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   background: var(--glass-surface);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -701,7 +748,6 @@ button:disabled {
   box-shadow:
     0 6px 18px rgba(9, 10, 16, 0.45),
     inset 0 1px 0 var(--glass-highlight);
-  z-index: 25;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
@@ -713,7 +759,7 @@ button:disabled {
 
 .error-banner {
   position: absolute;
-  top: 14px;
+  top: 54px;
   left: 20px;
   right: 20px;
   margin: 0 auto;
@@ -3714,13 +3760,10 @@ button.composer-file-chip-main {
  * ============================================================================ */
 
 .floating-right-controls {
-  position: absolute;
-  top: 12px;
-  right: 12px;
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  z-index: 25;
+  flex-shrink: 0;
 }
 
 .floating-right-toggle {
@@ -6264,10 +6307,6 @@ button.floating-update-pill:focus-visible,
  * Touch Devices & Mobile Responsive Adaptation (<= 768px)
  * ============================================================================ */
 
-.mobile-chat-header {
-  display: none;
-}
-
 @media (hover: none), (max-width: 768px) {
   .chat-item-meta,
   .chat-item:hover .chat-item-meta,
@@ -6388,58 +6427,41 @@ button.floating-update-pill:focus-visible,
     font-size: 16px;
   }
 
-  /* Mobile Top Header Strip & Floating Controls */
+  /* Mobile Top Header Strip & Controls */
   .main-area {
-    padding-top: calc(50px + env(safe-area-inset-top));
     min-width: 0;
     max-width: 100%;
     overflow-x: hidden;
   }
 
-  .mobile-chat-header {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
+  .chat-header,
+  .chat-header.has-sidebar-toggle {
     height: calc(50px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 54px 0 54px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    padding: env(safe-area-inset-top) 10px 0 10px;
+    gap: 8px;
     background: var(--bg-app);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    z-index: 20;
-    pointer-events: none;
-    min-width: 0;
   }
 
-  .mobile-chat-header.has-subagents {
-    padding-right: 116px;
-    justify-content: flex-start;
+  .chat-header-left {
+    gap: 8px;
   }
 
-  .mobile-chat-title {
-    min-width: 0;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .chat-header-breadcrumb {
     font-size: 13.5px;
+    gap: 6px;
+  }
+
+  .chat-header-title {
     font-weight: 600;
-    color: var(--text-bright);
-    letter-spacing: -0.01em;
   }
 
   .floating-sidebar-toggle {
-    top: calc(8px + env(safe-area-inset-top));
-    left: 10px;
     width: 34px;
     height: 34px;
   }
 
   .floating-right-controls {
-    top: calc(8px + env(safe-area-inset-top));
-    right: 10px;
     gap: 6px;
   }
 

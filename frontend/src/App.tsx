@@ -1143,6 +1143,7 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
 interface AppShellSelection {
   activeChatId: string | null;
   activeProjectId: string | null;
+  activeProjectName: string | null;
   hasActiveChat: boolean;
   activeChatTitle: string;
   activeChatProviderId: string | null;
@@ -1163,6 +1164,10 @@ interface AppShellSelection {
 function selectAppShellState(s: HarnessState): AppShellSelection {
   const id = s.activeChatId;
   const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const effectiveProjectId = activeChat ? activeChat.project_id : s.activeProjectId;
+  const activeProjectName = effectiveProjectId
+    ? (s.projects.find((p) => p.id === effectiveProjectId)?.name.trim() || null)
+    : null;
   const activeSubagents = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const activeTasks = id ? (s.tasksByChat[id] ?? EMPTY_TASKS) : EMPTY_TASKS;
 
@@ -1188,6 +1193,7 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
   return {
     activeChatId: id,
     activeProjectId: s.activeProjectId,
+    activeProjectName,
     hasActiveChat: activeChat !== null,
     activeChatTitle: activeChat ? activeChat.title.trim() || 'New Chat' : 'New Chat',
     activeChatProviderId: activeChat ? activeChat.provider_id : null,
@@ -1282,6 +1288,7 @@ export function App() {
   const {
     activeChatId,
     activeProjectId,
+    activeProjectName,
     hasActiveChat,
     activeChatTitle,
     activeChatProviderId,
@@ -1870,7 +1877,7 @@ export function App() {
       />
 
       <main
-        className={`main-area${hasBackendUpdate ? ' has-floating-update' : ''}`}
+        className="main-area"
         onDragEnter={handleMainDragEnter}
         onDragOver={handleMainDragOver}
         onDragLeave={handleMainDragLeave}
@@ -1885,28 +1892,38 @@ export function App() {
           </div>
         )}
 
-        <div
-          className={`mobile-chat-header${(!rightPanelOpen && subagentsCount > 0) || hasBackendUpdate ? ' has-subagents' : ''}`}
-        >
-          <span className="mobile-chat-title" title={activeChatTitle}>
-            {activeChatTitle}
-          </span>
-        </div>
+        <header className={`chat-header${sidebarCollapsed ? ' has-sidebar-toggle' : ''}`}>
+          <div className="chat-header-left">
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                className="floating-sidebar-toggle"
+                onClick={handleShowSidebar}
+                title="Show sidebar"
+                aria-label="Show sidebar"
+              >
+                <PanelLeft size={16} aria-hidden="true" />
+              </button>
+            )}
+            <div className="chat-header-breadcrumb">
+              {activeProjectName && (
+                <>
+                  <span className="chat-header-project" title={activeProjectName}>
+                    {activeProjectName}
+                  </span>
+                  <span className="chat-header-sep" aria-hidden="true">
+                    /
+                  </span>
+                </>
+              )}
+              <span className="chat-header-title" title={activeChatTitle}>
+                {activeChatTitle}
+              </span>
+            </div>
+          </div>
 
-        {sidebarCollapsed && (
-          <button
-            type="button"
-            className="floating-sidebar-toggle"
-            onClick={handleShowSidebar}
-            title="Show sidebar"
-            aria-label="Show sidebar"
-          >
-            <PanelLeft size={16} aria-hidden="true" />
-          </button>
-        )}
-
-        {(!rightPanelOpen || hasBackendUpdate) && (
-          <div className="floating-right-controls">
+          {(!rightPanelOpen || hasBackendUpdate) && (
+            <div className="floating-right-controls">
             {hasBackendUpdate && <BackendUpdatePill />}
             {!rightPanelOpen && tasksCount > 0 && (() => {
               const allDone = completedTasksCount === tasksCount;
@@ -2015,8 +2032,9 @@ export function App() {
                 <PanelRight size={16} aria-hidden="true" />
               </button>
             )}
-          </div>
-        )}
+            </div>
+          )}
+        </header>
 
         {error !== null && (
           <div className="error-banner" role="alert">
