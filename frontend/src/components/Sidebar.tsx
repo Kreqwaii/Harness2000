@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { ChatSummary, Project } from '../types';
 import { api } from '../api/client';
-import { harnessActions, useStoreSelector } from '../state/store';
+import { useStoreSelector } from '../state/store';
 import { ConfirmModal } from './ConfirmModal';
 
 export interface SidebarProps {
@@ -418,14 +418,6 @@ export const Sidebar = memo(function Sidebar({
   );
 
   const agentActivityByChat = useStoreSelector((s) => s.agentActivityByChat);
-  const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
-  const backendRestarting = useStoreSelector((s) => s.backendRestarting);
-
-  const showUpdateCard = Boolean(
-    backendRestarting ||
-      systemUpdateStatus?.restart_pending ||
-      systemUpdateStatus?.staged_available,
-  );
 
   const renderChatRow = (chat: ChatSummary) => {
     const isGenerating = liveChatIds.has(chat.id) || chat.status === 'generating';
@@ -612,65 +604,6 @@ export const Sidebar = memo(function Sidebar({
             )}
           </div>
         </div>
-
-        {showUpdateCard && (
-          <div className="sidebar-update-card">
-            {backendRestarting ? (
-              <div className="sidebar-update-status">
-                <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                <span>Restarting backend…</span>
-              </div>
-            ) : systemUpdateStatus?.restart_pending ? (
-              <>
-                <div className="sidebar-update-status">
-                  <span>
-                    Waiting for idle ({systemUpdateStatus.active_generating_chats} active)
-                  </span>
-                </div>
-                <div className="sidebar-update-actions">
-                  <button
-                    type="button"
-                    className="sidebar-update-btn"
-                    onClick={() => void harnessActions.requestBackendRestart('cancel')}
-                    tabIndex={collapsed ? -1 : undefined}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="sidebar-update-btn sidebar-update-btn-primary"
-                    onClick={() => void harnessActions.requestBackendRestart('now')}
-                    tabIndex={collapsed ? -1 : undefined}
-                  >
-                    Restart Now
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="sidebar-update-btn sidebar-update-btn-primary sidebar-update-btn-full"
-                  onClick={() => void harnessActions.requestBackendRestart('when_idle')}
-                  tabIndex={collapsed ? -1 : undefined}
-                >
-                  Update Backend
-                </button>
-                <label className="sidebar-update-check">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
-                    onChange={(e) =>
-                      void harnessActions.setAutoRestartWhenIdle(e.target.checked)
-                    }
-                    tabIndex={collapsed ? -1 : undefined}
-                  />
-                  <span>Auto on idle</span>
-                </label>
-              </>
-            )}
-          </div>
-        )}
 
         <div className="sidebar-footer">
           <button

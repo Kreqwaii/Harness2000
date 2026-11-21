@@ -1188,6 +1188,61 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
   };
 }
 
+const BackendUpdatePill = memo(function BackendUpdatePill() {
+  const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
+  const backendRestarting = useStoreSelector((s) => s.backendRestarting);
+
+  if (backendRestarting) {
+    return (
+      <span className="floating-update-pill restarting" role="status" aria-live="polite">
+        <Loader2 size={12} className="spin" aria-hidden="true" />
+        <span>Restarting…</span>
+      </span>
+    );
+  }
+
+  if (systemUpdateStatus?.restart_pending) {
+    return (
+      <>
+        <button
+          type="button"
+          className="floating-update-pill pending"
+          onClick={() => void harnessActions.requestBackendRestart('now')}
+          title="Click to restart backend immediately"
+        >
+          <span className="tabular-nums">
+            {`Waiting for idle (${systemUpdateStatus.active_generating_chats})`}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="floating-update-cancel"
+          onClick={() => void harnessActions.requestBackendRestart('cancel')}
+          title="Cancel scheduled restart"
+          aria-label="Cancel scheduled restart"
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      </>
+    );
+  }
+
+  if (!systemUpdateStatus?.staged_available) {
+    return null;
+  }
+
+  return (
+    <button
+      type="button"
+      className="floating-update-pill"
+      onClick={() => void harnessActions.requestBackendRestart('when_idle')}
+      title="Apply staged backend update"
+    >
+      <span>Backend Update Available</span>
+    </button>
+  );
+});
+
 export function App() {
   const {
     activeChatId,
@@ -1206,6 +1261,14 @@ export function App() {
     tasksCount,
     completedTasksCount,
   } = useStoreSelector(selectAppShellState, shallowEqual);
+
+  const hasBackendUpdate = useStoreSelector((s) =>
+    Boolean(
+      s.backendRestarting ||
+        s.systemUpdateStatus?.restart_pending ||
+        s.systemUpdateStatus?.staged_available,
+    ),
+  );
 
   const [remoteSession, setRemoteSession] = useState<RemoteSessionInfo | null>(null);
   const [remoteSessionError, setRemoteSessionError] = useState<string | null>(null);
@@ -1731,7 +1794,7 @@ export function App() {
         )}
 
         <div
-          className={`mobile-chat-header${!rightPanelOpen && subagentsCount > 0 ? ' has-subagents' : ''}`}
+          className={`mobile-chat-header${(!rightPanelOpen && subagentsCount > 0) || hasBackendUpdate ? ' has-subagents' : ''}`}
         >
           <span className="mobile-chat-title" title={activeChatTitle}>
             {activeChatTitle}
@@ -1750,9 +1813,10 @@ export function App() {
           </button>
         )}
 
-        {!rightPanelOpen && (
+        {(!rightPanelOpen || hasBackendUpdate) && (
           <div className="floating-right-controls">
-            {tasksCount > 0 && (
+            {hasBackendUpdate && <BackendUpdatePill />}
+            {!rightPanelOpen && tasksCount > 0 && (
               <button
                 type="button"
                 className="floating-subagents-pill"
@@ -1765,7 +1829,7 @@ export function App() {
                 </span>
               </button>
             )}
-            {subagentsCount > 0 && (
+            {!rightPanelOpen && subagentsCount > 0 && (
               <button
                 type="button"
                 className={`floating-subagents-pill${runningSubagentsCount > 0 ? ' busy' : ''}`}
@@ -1784,15 +1848,17 @@ export function App() {
                 </span>
               </button>
             )}
-            <button
-              type="button"
-              className="floating-right-toggle"
-              onClick={handleToggleRightPanel}
-              title="Open side panel"
-              aria-label="Open side panel"
-            >
-              <PanelRight size={16} aria-hidden="true" />
-            </button>
+            {!rightPanelOpen && (
+              <button
+                type="button"
+                className="floating-right-toggle"
+                onClick={handleToggleRightPanel}
+                title="Open side panel"
+                aria-label="Open side panel"
+              >
+                <PanelRight size={16} aria-hidden="true" />
+              </button>
+            )}
           </div>
         )}
 
