@@ -885,7 +885,7 @@ function McpServerEditorPane({
   );
 }
 
-type SettingsTab = 'providers' | 'mcp' | 'remote';
+type SettingsTab = 'providers' | 'mcp' | 'remote' | 'general';
 
 export function SettingsModal({
   providers,
@@ -1030,6 +1030,15 @@ export function SettingsModal({
               >
                 Remote
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'general'}
+                className={`settings-tab${activeTab === 'general' ? ' active' : ''}`}
+                onClick={() => setActiveTab('general')}
+              >
+                General
+              </button>
             </div>
           </div>
           <button
@@ -1171,31 +1180,39 @@ export function SettingsModal({
               onServersUpdated={setMcpServers}
             />
           </div>
-        ) : (
+        ) : activeTab === 'remote' ? (
           <div className="settings-body settings-body-single">
             <TunnelSettingsPane isRemote={isRemote} onLockRemote={onLockRemote} />
           </div>
-        )}
-
-        <div className="settings-system-row">
-          <div className="settings-system-row-text">
-            <span className="settings-system-row-title">
-              Auto-update backend on idle
-            </span>
-            <span className="settings-system-row-desc">
-              Automatically apply staged backend builds when all chats are idle
-            </span>
+        ) : (
+          <div className="settings-body settings-body-single">
+            <div className="settings-editor-pane settings-general-pane">
+              <div className="settings-section">
+                <h3 className="settings-section-title">Updates</h3>
+                <label className="settings-system-row" htmlFor="auto-restart-when-idle-checkbox">
+                  <div className="settings-system-row-text">
+                    <span className="settings-system-row-title">
+                      Auto-update backend on idle
+                    </span>
+                    <span className="settings-system-row-desc">
+                      Automatically apply staged backend builds when all chats are idle
+                    </span>
+                  </div>
+                  <span className="settings-system-toggle">
+                    <input
+                      id="auto-restart-when-idle-checkbox"
+                      type="checkbox"
+                      checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
+                      onChange={(e) =>
+                        void harnessActions.setAutoRestartWhenIdle(e.target.checked)
+                      }
+                    />
+                  </span>
+                </label>
+              </div>
+            </div>
           </div>
-          <label className="settings-system-toggle">
-            <input
-              type="checkbox"
-              checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
-              onChange={(e) =>
-                void harnessActions.setAutoRestartWhenIdle(e.target.checked)
-              }
-            />
-          </label>
-        </div>
+        )}
       </div>
     </div>
   );
