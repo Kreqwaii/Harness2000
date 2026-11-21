@@ -15,10 +15,18 @@ del /F /Q "%~dp0backend\target\debug\harness2000_staged.exe.tmp" >nul 2>&1
 
 echo Building Harness2000 backend...
 pushd backend
-cargo build
+cargo build --target-dir target_stage
 if errorlevel 1 (
     popd
     echo Backend build failed.
+    pause
+    exit /b 1
+)
+if not exist "target\debug" mkdir "target\debug"
+copy /Y "target_stage\debug\harness2000.exe" "target\debug\harness2000.exe" >nul
+if errorlevel 1 (
+    popd
+    echo Failed to copy backend binary into target\debug.
     pause
     exit /b 1
 )

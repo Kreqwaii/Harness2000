@@ -56,6 +56,25 @@ try {
     Copy-Item -Path $builtExe -Destination $stagedTmp -Force
     Move-Item -Path $stagedTmp -Destination $stagedExe -Force
 
+    # Prune stale incremental session directories and older hashed binaries/PDBs so target_stage stays compact.
+    $profileDir = Join-Path $backendDir "target_stage\$profile"
+    $incDir = Join-Path $profileDir "incremental"
+    if (Test-Path $incDir) {
+        Get-ChildItem -Path $incDir -Directory -Filter "harness2000-*" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -Skip 2 |
+            ForEach-Object { Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $depsDir = Join-Path $profileDir "deps"
+    if (Test-Path $depsDir) {
+        foreach ($pattern in @("harness2000-*.pdb", "harness2000-*.exe")) {
+            Get-ChildItem -Path $depsDir -File -Filter $pattern -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -Skip 1 |
+                ForEach-Object { Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
     $info = Get-Item -Path $stagedExe
     $sizeMb = [Math]::Round($info.Length / 1MB, 2)
 

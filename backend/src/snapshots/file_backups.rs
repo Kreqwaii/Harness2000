@@ -1,7 +1,7 @@
 use std::{
     ffi::OsString,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use uuid::Uuid;
@@ -9,6 +9,74 @@ use uuid::Uuid;
 use crate::tools::job_object::strip_verbatim_prefix;
 
 use super::git_shadow::{normalize_cmp_path, remove_dir_all_force, remove_empty_parent_dirs};
+
+/// Maximum single-file size eligible for raw rewind backups (16 MiB).
+pub const MAX_BACKUP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of files backed up during a single recursive directory `Delete_File`/`Move_File`.
+pub const MAX_DIR_BACKUP_FILES: usize = 500;
+/// Maximum total bytes backed up during a single recursive directory `Delete_File`/`Move_File` (64 MiB).
+pub const MAX_DIR_BACKUP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+const SKIPPED_DIR_NAMES: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+];
+
+const SKIPPED_FILE_SUFFIXES: &[&str] = &[
+    ".pdb",
+    ".rlib",
+    ".rmeta",
+    ".ilk",
+    ".obj",
+    ".db-wal",
+    ".db-shm",
+    ".gguf",
+];
+
+/// Outcome of attempting to capture a raw pre-modification backup blob.
+pub enum BackupCapture {
+    Captured {
+        existed: bool,
+        backup_file: Option<String>,
+        bytes: u64,
+    },
+    Skipped,
+}
+
+/// Returns true for build/cache directories and heavy binary artifacts that should never bloat rewind backups.
+pub fn should_skip_backup_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        let lower = seg.to_string_lossy().to_ascii_lowercase();
+        if SKIPPED_DIR_NAMES.contains(&lower.as_str())
+            || lower.starts_with("target_")
+            || lower.starts_with("target-")
+            || lower.ends_with("_snapshots")
+            || lower.ends_with("_attachments")
+        {
+            return true;
+        }
+    }
+
+    if let Some(name) = path.file_name() {
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if SKIPPED_FILE_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+            return true;
+        }
+    }
+
+    false
+}
 
 /// Returns `(path_key, canonical_display_path)` resolving symlinks on the longest existing prefix.
 pub fn normalize_backup_target(path: &Path) -> (String, PathBuf) {
@@ -19,15 +87,21 @@ pub fn normalize_backup_target(path: &Path) -> (String, PathBuf) {
     (key, clean_path)
 }
 
-/// Copies an existing file's bytes into `backups_dir/<chat_id>/<uuid>.bin`, returning `(existed, backup_filename)`.
+/// Copies an existing file's bytes into `backups_dir/<chat_id>/<uuid>.bin`, skipping oversized files.
 pub async fn capture_backup_file(
     backups_root: &Path,
     chat_id: &str,
     target_path: &Path,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<BackupCapture, String> {
     let meta = match tokio::fs::symlink_metadata(target_path).await {
         Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((false, None)),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(BackupCapture::Captured {
+                existed: false,
+                backup_file: None,
+                bytes: 0,
+            });
+        }
         Err(err) => {
             return Err(format!(
                 "Failed to inspect '{}' before backup: {err}",
@@ -41,6 +115,18 @@ pub async fn capture_backup_file(
             "Cannot back up '{}': path is a directory",
             target_path.display()
         ));
+    }
+
+    let bytes = meta.len();
+    if bytes > MAX_BACKUP_FILE_BYTES {
+        tracing::debug!(
+            chat_id = %chat_id,
+            path = %target_path.display(),
+            bytes = bytes,
+            limit = MAX_BACKUP_FILE_BYTES,
+            "Skipping rewind backup for oversized file"
+        );
+        return Ok(BackupCapture::Skipped);
     }
 
     let chat_dir = backups_root.join(chat_id);
@@ -58,7 +144,11 @@ pub async fn capture_backup_file(
         )
     })?;
 
-    Ok((true, Some(filename)))
+    Ok(BackupCapture::Captured {
+        existed: true,
+        backup_file: Some(filename),
+        bytes,
+    })
 }
 
 /// Restores a single file from its backup entry (or deletes it if `existed == false`).
@@ -117,13 +207,25 @@ pub async fn restore_backup_entry(
         )
     })?;
     let src = backups_root.join(chat_id).join(filename);
-    let bytes = tokio::fs::read(&src).await.map_err(|e| {
-        format!(
-            "Failed to read backup file '{}' for '{}': {e}",
-            src.display(),
-            file_path.display()
-        )
-    })?;
+    let bytes = match tokio::fs::read(&src).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            tracing::warn!(
+                chat_id = %chat_id,
+                backup = %src.display(),
+                target = %file_path.display(),
+                "Backup blob missing on disk during rewind; skipping file restore"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed to read backup file '{}' for '{}': {err}",
+                src.display(),
+                file_path.display()
+            ));
+        }
+    };
 
     if let Ok(meta) = tokio::fs::symlink_metadata(file_path).await {
         if meta.file_type().is_dir() && !meta.file_type().is_symlink() {

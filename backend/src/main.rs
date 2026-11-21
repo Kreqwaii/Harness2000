@@ -56,6 +56,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Resume microphone capture before GPU Whisper preload or HTTP bind so the restart gap stays minimal.
     state.stt.restore_interrupted_recording();
     state.mcp.spawn_startup_connect();
+    state.snapshots.spawn_startup_gc();
     if config.stt_preload {
         state.stt.spawn_preload();
     }

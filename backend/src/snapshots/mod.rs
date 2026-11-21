@@ -16,6 +16,9 @@ use crate::error::AppError;
 
 const BACKUPS_SUBDIR: &str = "backups";
 const PROJECTS_SUBDIR: &str = "projects";
+const SHADOW_GC_LOOSE_THRESHOLD: usize = 300;
+
+pub use file_backups::should_skip_backup_path;
 
 #[derive(sqlx::FromRow)]
 struct TurnSnapshotRow {
@@ -320,13 +323,30 @@ impl SnapshotManager {
     }
 
     /// Saves a pre-modification backup for `Write_File` / `Edit_File` once per `(chat_id, seq, file)`.
+    /// Build/cache directories, binary build artifacts, and files above `MAX_BACKUP_FILE_BYTES` are skipped.
     pub async fn backup_file_before_modify(
         &self,
         chat_id: &str,
         seq: i64,
         resolved_path: &Path,
     ) -> Result<(), String> {
+        let _ = self
+            .backup_file_before_modify_bytes(chat_id, seq, resolved_path)
+            .await?;
+        Ok(())
+    }
+
+    async fn backup_file_before_modify_bytes(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        resolved_path: &Path,
+    ) -> Result<Option<u64>, String> {
         let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
+        if file_backups::should_skip_backup_path(&clean_path) {
+            return Ok(None);
+        }
+
         let lock = self.lock_for_backup_key(chat_id, seq, &path_key);
         let _guard = lock.lock().await;
 
@@ -341,12 +361,19 @@ impl SnapshotManager {
         .map_err(|e| format!("Failed checking file backup state: {e}"))?;
 
         if already.is_some() {
-            return Ok(());
+            return Ok(None);
         }
 
         let backups_root = self.backups_root();
-        let (existed, backup_file) =
-            file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await?;
+        let (existed, backup_file, bytes) =
+            match file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await? {
+                file_backups::BackupCapture::Captured {
+                    existed,
+                    backup_file,
+                    bytes,
+                } => (existed, backup_file, bytes),
+                file_backups::BackupCapture::Skipped => return Ok(None),
+            };
 
         let id = Uuid::new_v4().to_string();
         let file_str = clean_path.to_string_lossy().into_owned();
@@ -372,6 +399,45 @@ impl SnapshotManager {
         if res.rows_affected() == 0 {
             if let Some(fname) = backup_file {
                 file_backups::delete_backup_files(&backups_root, chat_id, &[fname]).await;
+            }
+            return Ok(None);
+        }
+
+        Ok(Some(bytes))
+    }
+
+    /// Backs up a list of files for a recursive directory operation (`Delete_File` / `Move_File`),
+    /// skipping build/cache paths and stopping cleanly if per-operation count or byte budgets are reached.
+    pub async fn backup_dir_files_before_modify(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        files: &[PathBuf],
+    ) -> Result<(), String> {
+        let mut backed_count = 0usize;
+        let mut backed_bytes = 0u64;
+
+        for file in files {
+            if backed_count >= file_backups::MAX_DIR_BACKUP_FILES
+                || backed_bytes >= file_backups::MAX_DIR_BACKUP_TOTAL_BYTES
+            {
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    seq = seq,
+                    backed_count = backed_count,
+                    backed_bytes = backed_bytes,
+                    total_files = files.len(),
+                    "Directory rewind backup budget reached; skipping remaining files"
+                );
+                break;
+            }
+
+            if let Some(bytes) = self
+                .backup_file_before_modify_bytes(chat_id, seq, file)
+                .await?
+            {
+                backed_count += 1;
+                backed_bytes = backed_bytes.saturating_add(bytes);
             }
         }
 
@@ -589,6 +655,146 @@ impl SnapshotManager {
                 git_shadow::remove_dir_all_force(&shadow_dir)
             })
             .await;
+        }
+    }
+
+    /// Spawns a non-blocking background maintenance pass on backend startup to remove
+    /// orphaned snapshot artifacts and repack/prune shadow-git repos with excessive loose objects.
+    pub fn spawn_startup_gc(&self) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.gc_all_artifacts().await;
+        });
+    }
+
+    /// Reclaims orphaned per-chat backup dirs, orphaned project shadow repos, and excess loose git objects.
+    pub async fn gc_all_artifacts(&self) {
+        self.prune_orphaned_backup_dirs().await;
+        self.gc_shadow_repos(SHADOW_GC_LOOSE_THRESHOLD).await;
+    }
+
+    async fn prune_orphaned_backup_dirs(&self) {
+        let backups_root = self.backups_root();
+        let Ok(mut entries) = tokio::fs::read_dir(&backups_root).await else {
+            return;
+        };
+
+        let active_chats: HashSet<String> = match sqlx::query_scalar::<_, String>("SELECT id FROM chats")
+            .fetch_all(&self.db)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                tracing::warn!(error = %err, "Skipping backup dir GC: failed loading chat IDs");
+                return;
+            }
+        };
+
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let chat_id = entry.file_name().to_string_lossy().into_owned();
+            if !active_chats.contains(&chat_id) {
+                tracing::info!(chat_id = %chat_id, "Pruning orphaned snapshot backup directory");
+                file_backups::delete_chat_backup_dir(&backups_root, &chat_id).await;
+            }
+        }
+    }
+
+    async fn gc_shadow_repos(&self, loose_threshold: usize) {
+        let projects_root = self.snapshots_dir.join(PROJECTS_SUBDIR);
+        let Ok(mut entries) = tokio::fs::read_dir(&projects_root).await else {
+            return;
+        };
+
+        let active_projects: HashSet<String> =
+            match sqlx::query_scalar::<_, String>("SELECT id FROM projects")
+                .fetch_all(&self.db)
+                .await
+            {
+                Ok(ids) => ids.into_iter().collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Skipping shadow-git GC: failed loading project IDs");
+                    return;
+                }
+            };
+
+        let mut project_ids = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_dir() {
+                project_ids.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+
+        for pid in project_ids {
+            if !active_projects.contains(&pid) {
+                tracing::info!(project_id = %pid, "Pruning orphaned shadow-git directory");
+                self.cleanup_project_artifacts(&pid).await;
+                continue;
+            }
+
+            let lock = self.lock_for_project(&pid);
+            let _guard = lock.lock().await;
+
+            let shadow_dir = self.shadow_repo_dir(&pid);
+            let check_dir = shadow_dir.clone();
+            let loose = tokio::task::spawn_blocking(move || {
+                git_shadow::count_loose_objects(&check_dir, loose_threshold)
+            })
+            .await
+            .unwrap_or(0);
+
+            if loose < loose_threshold {
+                continue;
+            }
+
+            let rows: Vec<(Option<String>, Option<String>)> = match sqlx::query_as(
+                "SELECT before_tree, after_tree FROM turn_snapshots WHERE project_id = ?",
+            )
+            .bind(&pid)
+            .fetch_all(&self.db)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(project_id = %pid, error = %err, "Failed querying live shadow trees for GC");
+                    continue;
+                }
+            };
+
+            let mut live_trees = Vec::new();
+            for (before, after) in rows {
+                if let Some(h) = before {
+                    live_trees.push(h);
+                }
+                if let Some(h) = after {
+                    live_trees.push(h);
+                }
+            }
+
+            let gc_dir = shadow_dir.clone();
+            match tokio::task::spawn_blocking(move || git_shadow::gc_shadow_repo(&gc_dir, &live_trees)).await {
+                Ok(Ok(anchored)) => {
+                    tracing::info!(
+                        project_id = %pid,
+                        anchored_trees = anchored,
+                        "Completed shadow-git GC"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(project_id = %pid, error = %err, "Shadow-git GC failed");
+                }
+                Err(err) => {
+                    tracing::warn!(project_id = %pid, error = %err, "Shadow-git GC task panicked");
+                }
+            }
         }
     }
 
@@ -1016,5 +1222,117 @@ mod tests {
         assert!(!project_dir.join("nested").join("sub").exists());
         assert!(!project_dir.join("nested").exists());
         assert!(project_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn backup_skips_build_dirs_artifacts_and_shadow_gc_preserves_live_trees() {
+        let env = TestEnv::new().await;
+        let project_dir = env.root.join("proj_bloat_guard");
+        std::fs::create_dir_all(project_dir.join("backend").join("target_verify").join("debug"))
+            .unwrap();
+        std::fs::create_dir_all(project_dir.join("backend").join("target-test")).unwrap();
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+
+        let src_file = project_dir.join("src").join("app.rs");
+        let env_file = project_dir.join(".env");
+        let pdb_file = project_dir.join("src").join("debug.pdb");
+        let target_verify_file = project_dir
+            .join("backend")
+            .join("target_verify")
+            .join("debug")
+            .join("artifact.bin");
+        let target_dash_file = project_dir
+            .join("backend")
+            .join("target-test")
+            .join("obj.o");
+
+        std::fs::write(&src_file, "fn main() {}\n").unwrap();
+        std::fs::write(&env_file, "KEY=1\n").unwrap();
+        std::fs::write(&pdb_file, "fake pdb").unwrap();
+        std::fs::write(&target_verify_file, "huge artifact").unwrap();
+        std::fs::write(&target_dash_file, "huge obj").unwrap();
+
+        let proj = db::projects::create_or_get_project(
+            &env.pool,
+            &project_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .unwrap();
+        let chat = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .unwrap();
+
+        // 1. Layer 2 skips target_verify, target-test, and *.pdb, while keeping src and .env.
+        env.snapshots
+            .backup_dir_files_before_modify(
+                &chat.id,
+                1,
+                &[
+                    src_file.clone(),
+                    env_file.clone(),
+                    pdb_file.clone(),
+                    target_verify_file.clone(),
+                    target_dash_file.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let backed_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT file_path FROM turn_file_backups WHERE chat_id = ? ORDER BY file_path ASC",
+        )
+        .bind(&chat.id)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(backed_paths.len(), 2);
+        assert!(backed_paths.iter().any(|p| p.ends_with("app.rs")));
+        assert!(backed_paths.iter().any(|p| p.ends_with(".env")));
+
+        // 2. Shadow-git excludes target_verify/, target-test/, and *.pdb even after stale exclude file.
+        let shadow_dir = env.snapshots.shadow_repo_dir(&proj.id);
+        std::fs::create_dir_all(shadow_dir.join("info")).unwrap();
+        std::fs::write(shadow_dir.join("info").join("exclude"), "target/\n").unwrap();
+
+        env.snapshots
+            .begin_turn_snapshot(&chat.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+        std::fs::write(&src_file, "fn main() { println!(\"v2\"); }\n").unwrap();
+        env.snapshots
+            .finalize_or_refresh_turn_snapshot(&chat.id, 1)
+            .await;
+
+        let exclude_now = std::fs::read_to_string(shadow_dir.join("info").join("exclude")).unwrap();
+        assert!(exclude_now.contains("target_*/"));
+        assert!(exclude_now.contains("target-*/"));
+        assert!(exclude_now.contains("*.pdb"));
+
+        // 3. Create an unreachable tree from a deleted chat, run GC with threshold 1,
+        //    and verify live chat rewind still restores app.rs cleanly.
+        let temp_chat = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .unwrap();
+        env.snapshots
+            .begin_turn_snapshot(&temp_chat.id, 1, Some(&proj.id), Some(&project_dir))
+            .await;
+        db::chats::delete_chat(&env.pool, &temp_chat.id).await.unwrap();
+
+        env.snapshots.gc_shadow_repos(1).await;
+
+        env.snapshots.restore_for_rewind(&chat.id, 1).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&src_file).unwrap(), "fn main() {}\n");
     }
 }

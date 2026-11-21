@@ -16,6 +16,8 @@ const SHADOW_EXCLUDE_CONTENT: &str = "\
 .git/
 .git
 target/
+target_*/
+target-*/
 node_modules/
 .venv/
 venv/
@@ -27,6 +29,13 @@ build/
 *.db-wal
 *.db-shm
 *_snapshots/
+*_attachments/
+OldVer/
+*.pdb
+*.rlib
+*.rmeta
+*.ilk
+*.gguf
 ";
 
 const GIT_CONFIG_PAIRS: &[(&str, &str)] = &[
@@ -266,13 +275,137 @@ fn ensure_shadow_repo(shadow_dir: &Path) -> Result<(), String> {
         format!("Failed to create shadow info dir '{}': {e}", info_dir.display())
     })?;
     let exclude_path = info_dir.join("exclude");
-    if !exclude_path.is_file() {
+    let needs_write = match std::fs::read_to_string(&exclude_path) {
+        Ok(existing) => existing != SHADOW_EXCLUDE_CONTENT,
+        Err(_) => true,
+    };
+    if needs_write {
         std::fs::write(&exclude_path, SHADOW_EXCLUDE_CONTENT).map_err(|e| {
             format!("Failed to write shadow exclude file '{}': {e}", exclude_path.display())
         })?;
     }
 
     Ok(())
+}
+
+/// Counts loose git objects under `objects/00..ff`, stopping early once `stop_at` is reached.
+pub fn count_loose_objects(shadow_dir: &Path, stop_at: usize) -> usize {
+    let objects_dir = shadow_dir.join("objects");
+    let Ok(entries) = std::fs::read_dir(&objects_dir) else {
+        return 0;
+    };
+
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.len() != 2 || !name_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(sub_entries) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for sub in sub_entries.flatten() {
+            if sub.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                count += 1;
+                if count >= stop_at {
+                    return count;
+                }
+            }
+        }
+    }
+
+    count
+}
+
+/// Anchors all `live_trees` under `refs/harness-keep/*` and runs `git gc --prune=now`
+/// so unreferenced loose objects from deleted chats or rewound turns are reclaimed.
+pub fn gc_shadow_repo(shadow_dir: &Path, live_trees: &[String]) -> Result<usize, String> {
+    if !shadow_dir.join("HEAD").is_file() {
+        return Ok(0);
+    }
+
+    ensure_shadow_repo(shadow_dir)?;
+
+    let stale_lock = shadow_dir.join("index.lock");
+    if stale_lock.exists() {
+        let _ = clear_readonly_and_remove_file(&stale_lock);
+    }
+
+    // Clear stale keep refs before anchoring the current DB-referenced trees.
+    let keep_refs_dir = shadow_dir.join("refs").join("harness-keep");
+    if keep_refs_dir.exists() {
+        let _ = remove_dir_all_force(&keep_refs_dir);
+    }
+
+    let mut unique_trees: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in live_trees {
+        let trimmed = raw.trim();
+        if trimmed.len() == 40
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+            && seen.insert(trimmed)
+        {
+            unique_trees.push(trimmed);
+        }
+    }
+
+    let mut anchored = 0usize;
+    if !unique_trees.is_empty() {
+        let mut check_input = Vec::new();
+        for hash in &unique_trees {
+            check_input.extend_from_slice(hash.as_bytes());
+            check_input.push(b'\n');
+        }
+
+        let check_out = run_git(
+            shadow_dir,
+            None,
+            &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            None,
+            Some(&check_input),
+        )?;
+        if !check_out.status.success() {
+            return Err(format_git_err("git cat-file --batch-check", &check_out));
+        }
+
+        let mut update_input = Vec::new();
+        for line in String::from_utf8_lossy(&check_out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            if kind == "tree" || kind == "commit" {
+                update_input.extend_from_slice(
+                    format!("update refs/harness-keep/{oid} {oid}\n").as_bytes(),
+                );
+                anchored += 1;
+            }
+        }
+
+        if !update_input.is_empty() {
+            let ref_out = run_git(
+                shadow_dir,
+                None,
+                &["update-ref", "--stdin"],
+                None,
+                Some(&update_input),
+            )?;
+            if !ref_out.status.success() {
+                return Err(format_git_err("git update-ref --stdin", &ref_out));
+            }
+        }
+    }
+
+    let gc_out = run_git(shadow_dir, None, &["gc", "--prune=now", "--quiet"], None, None)?;
+    if !gc_out.status.success() {
+        return Err(format_git_err("git gc --prune=now", &gc_out));
+    }
+
+    Ok(anchored)
 }
 
 fn list_tree_paths(shadow_dir: &Path, tree: &str) -> Result<HashSet<String>, String> {

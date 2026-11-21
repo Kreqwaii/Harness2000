@@ -338,21 +338,23 @@ pub async fn exec_move_file(
         };
 
         if let Some((snapshots, chat_id, turn_seq)) = backup {
-            for src_file in &src_files {
-                let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
-                    format!("Failed to compute relative path for '{}': {e}", src_file.display())
-                })?;
-                let dst_file = dst_resolved.join(rel);
+            if !crate::snapshots::should_skip_backup_path(&src_resolved)
+                || !crate::snapshots::should_skip_backup_path(&dst_resolved)
+            {
+                let mut targets = Vec::with_capacity(src_files.len() * 2 + existing_dst_files.len());
+                for src_file in &src_files {
+                    let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
+                        format!(
+                            "Failed to compute relative path for '{}': {e}",
+                            src_file.display()
+                        )
+                    })?;
+                    targets.push(src_file.clone());
+                    targets.push(dst_resolved.join(rel));
+                }
+                targets.extend(existing_dst_files.iter().cloned());
                 snapshots
-                    .backup_file_before_modify(chat_id, turn_seq, src_file)
-                    .await?;
-                snapshots
-                    .backup_file_before_modify(chat_id, turn_seq, &dst_file)
-                    .await?;
-            }
-            for dst_file in &existing_dst_files {
-                snapshots
-                    .backup_file_before_modify(chat_id, turn_seq, dst_file)
+                    .backup_dir_files_before_modify(chat_id, turn_seq, &targets)
                     .await?;
             }
         }
@@ -435,13 +437,18 @@ pub async fn exec_delete_file(
             ));
         }
 
-        let files = collect_files_recursive(&resolved).await?;
+        let skip_backup = crate::snapshots::should_skip_backup_path(&resolved);
+        let files = if skip_backup {
+            Vec::new()
+        } else {
+            collect_files_recursive(&resolved).await?
+        };
         let count = files.len();
 
-        if let Some((snapshots, chat_id, turn_seq)) = backup {
-            for file in &files {
+        if !skip_backup {
+            if let Some((snapshots, chat_id, turn_seq)) = backup {
                 snapshots
-                    .backup_file_before_modify(chat_id, turn_seq, file)
+                    .backup_dir_files_before_modify(chat_id, turn_seq, &files)
                     .await?;
             }
         }
@@ -450,6 +457,9 @@ pub async fn exec_delete_file(
             .await
             .map_err(|e| format!("Failed to delete directory '{display_path}': {e}"))?;
 
+        if skip_backup {
+            return Ok(format!("Deleted directory {display_path}"));
+        }
         return Ok(format!(
             "Deleted directory {display_path} ({count} file(s))"
         ));
