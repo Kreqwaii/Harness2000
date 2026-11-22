@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import { harnessActions, useStoreSelector } from '../state/store';
@@ -9,6 +9,7 @@ import type {
   McpTransport,
   Provider,
   SaveMcpServerInput,
+  SystemSettings,
   UpdateProviderRequest,
 } from '../types';
 
@@ -887,6 +888,177 @@ function McpServerEditorPane({
 
 type SettingsTab = 'providers' | 'mcp' | 'remote' | 'general';
 
+function GeneralSettingsPane() {
+  const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
+  const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [draftLimit, setDraftLimit] = useState('8');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const savedTimerRef = useRef<number | null>(null);
+
+  const scheduleClearStatus = useCallback(() => {
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+    }
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      setStatusMessage(null);
+    }, 2500);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api
+      .getSystemSettings(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setSettings(res);
+        setDraftLimit(String(res.max_concurrent_subagents));
+        setErrorMessage(null);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to load settings.');
+        setLoading(false);
+      });
+    return () => {
+      controller.abort();
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const minLimit = settings?.min_concurrent_subagents ?? 1;
+  const maxLimit = settings?.max_concurrent_subagents_limit ?? 256;
+  const defaultLimit = settings?.default_max_concurrent_subagents ?? 8;
+  const currentSaved = settings?.max_concurrent_subagents ?? defaultLimit;
+
+  const commitLimit = useCallback(
+    async (nextValue: number) => {
+      setErrorMessage(null);
+      setStatusMessage(null);
+      if (!Number.isInteger(nextValue) || nextValue < minLimit || nextValue > maxLimit) {
+        setErrorMessage(`Enter a whole number between ${minLimit} and ${maxLimit}.`);
+        return;
+      }
+      setSaving(true);
+      try {
+        const updated = await api.updateSystemSettings({
+          max_concurrent_subagents: nextValue,
+        });
+        setSettings(updated);
+        setDraftLimit(String(updated.max_concurrent_subagents));
+        setStatusMessage('Saved.');
+        scheduleClearStatus();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to save settings.');
+      } finally {
+        setSaving(false);
+      }
+    },
+    [maxLimit, minLimit, scheduleClearStatus],
+  );
+
+  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const parsed = Number(draftLimit.trim());
+    void commitLimit(parsed);
+  };
+
+  const parsedDraft = Number(draftLimit.trim());
+  const isDirty =
+    draftLimit.trim() !== String(currentSaved) ||
+    !Number.isInteger(parsedDraft) ||
+    parsedDraft !== currentSaved;
+
+  return (
+    <div className="settings-body settings-body-single">
+      <div className="settings-editor-pane settings-general-pane">
+        <div className="settings-section">
+          <h3 className="settings-section-title">Subagents</h3>
+          <form className="settings-system-row settings-system-row-static" onSubmit={handleSubmit}>
+            <div className="settings-system-row-text">
+              <label
+                className="settings-system-row-title"
+                htmlFor="max-concurrent-subagents-input"
+              >
+                Max parallel subagents
+              </label>
+              <span className="settings-system-row-desc">
+                Concurrent subagent LLM requests (default {defaultLimit}). Editable in{' '}
+                <code>config/settings.json</code>.
+              </span>
+              {errorMessage && <span className="settings-inline-error">{errorMessage}</span>}
+              {statusMessage && <span className="settings-inline-status">{statusMessage}</span>}
+            </div>
+            <div className="settings-number-control">
+              <input
+                id="max-concurrent-subagents-input"
+                type="number"
+                className="settings-number-input"
+                min={minLimit}
+                max={maxLimit}
+                step={1}
+                value={draftLimit}
+                disabled={loading || saving}
+                onChange={(e) => {
+                  setDraftLimit(e.target.value);
+                  setErrorMessage(null);
+                  setStatusMessage(null);
+                }}
+              />
+              {currentSaved !== defaultLimit && (
+                <button
+                  type="button"
+                  className="btn btn-secondary settings-compact-btn"
+                  disabled={loading || saving}
+                  onClick={() => void commitLimit(defaultLimit)}
+                  title={`Reset to default (${defaultLimit})`}
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn btn-primary settings-compact-btn"
+                disabled={loading || saving || !isDirty}
+              >
+                {saving ? <Loader2 size={13} className="spin" aria-hidden="true" /> : 'Save'}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div className="settings-section">
+          <h3 className="settings-section-title">Updates</h3>
+          <label className="settings-system-row" htmlFor="auto-restart-when-idle-checkbox">
+            <div className="settings-system-row-text">
+              <span className="settings-system-row-title">Auto-update backend on idle</span>
+              <span className="settings-system-row-desc">
+                Automatically apply staged backend builds when all chats are idle
+              </span>
+            </div>
+            <span className="settings-system-toggle">
+              <input
+                id="auto-restart-when-idle-checkbox"
+                type="checkbox"
+                checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
+                onChange={(e) =>
+                  void harnessActions.setAutoRestartWhenIdle(e.target.checked)
+                }
+              />
+            </span>
+          </label>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SettingsModal({
   providers,
   onClose,
@@ -895,7 +1067,6 @@ export function SettingsModal({
   onLockRemote,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('providers');
-  const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
   const [selectedId, setSelectedId] = useState<string | null>(() => providers[0]?.id ?? null);
   const [isCreating, setIsCreating] = useState<boolean>(() => providers.length === 0);
   const [busy, setBusy] = useState(false);
@@ -1185,33 +1356,7 @@ export function SettingsModal({
             <TunnelSettingsPane isRemote={isRemote} onLockRemote={onLockRemote} />
           </div>
         ) : (
-          <div className="settings-body settings-body-single">
-            <div className="settings-editor-pane settings-general-pane">
-              <div className="settings-section">
-                <h3 className="settings-section-title">Updates</h3>
-                <label className="settings-system-row" htmlFor="auto-restart-when-idle-checkbox">
-                  <div className="settings-system-row-text">
-                    <span className="settings-system-row-title">
-                      Auto-update backend on idle
-                    </span>
-                    <span className="settings-system-row-desc">
-                      Automatically apply staged backend builds when all chats are idle
-                    </span>
-                  </div>
-                  <span className="settings-system-toggle">
-                    <input
-                      id="auto-restart-when-idle-checkbox"
-                      type="checkbox"
-                      checked={Boolean(systemUpdateStatus?.auto_restart_when_idle)}
-                      onChange={(e) =>
-                        void harnessActions.setAutoRestartWhenIdle(e.target.checked)
-                      }
-                    />
-                  </span>
-                </label>
-              </div>
-            </div>
-          </div>
+          <GeneralSettingsPane />
         )}
       </div>
     </div>

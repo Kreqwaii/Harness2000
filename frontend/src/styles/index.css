@@ -1349,6 +1349,65 @@ button:disabled {
   cursor: pointer;
 }
 
+.settings-system-row-static {
+  cursor: default;
+}
+
+.settings-system-row-desc code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+.settings-number-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-number-input {
+  width: 72px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(15, 17, 25, 0.55);
+  color: var(--text-bright);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  outline: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.settings-number-input:focus {
+  border-color: var(--blue);
+  background: rgba(15, 17, 25, 0.8);
+}
+
+.settings-compact-btn {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.settings-inline-error {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--red);
+}
+
+.settings-inline-status {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--green);
+}
+
 /* ============================================================================
  * Markdown Body
  * ============================================================================ */

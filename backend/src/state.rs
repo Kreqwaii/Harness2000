@@ -19,7 +19,7 @@ use crate::{
     mcp::McpManager,
     models::{
         append_turn_text_block, AgentActivityEntry, FileChangeDto, GlobalEvent, LiveTurnSnapshot,
-        MessageImageDto, StageName, StageTiming, SystemUpdateStatus, TurnBlock,
+        MessageImageDto, StageName, StageTiming, SystemSettings, SystemUpdateStatus, TurnBlock,
     },
     snapshots::SnapshotManager,
     tools::{
@@ -38,8 +38,9 @@ const GLOBAL_EVENTS_CAPACITY: usize = 16384;
 
 /// Default maximum number of concurrently executing subagents before queueing.
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 8;
-const MIN_CONCURRENT_SUBAGENTS: usize = 1;
-const MAX_CONCURRENT_SUBAGENTS: usize = 64;
+pub const MIN_CONCURRENT_SUBAGENTS: usize = 1;
+pub const MAX_CONCURRENT_SUBAGENTS: usize = 256;
+pub const SETTINGS_FILENAME: &str = "settings.json";
 const MAX_CONCURRENT_SUBAGENTS_ENV: &str = "HARNESS_MAX_CONCURRENT_SUBAGENTS";
 
 /// Process exit code signaling the supervisor launcher to swap staged binary and restart.
@@ -179,15 +180,9 @@ impl Drop for SubagentSlotPermit {
     }
 }
 
-fn release_subagent_slot(pool: &Arc<Mutex<SubagentSlotPool>>) {
-    let mut guard = pool
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn pop_next_waiter_locked(guard: &mut SubagentSlotPool) -> Option<SlotWaiter> {
     loop {
-        let Some(root_id) = guard.wait_order.pop_front() else {
-            guard.in_use = guard.in_use.saturating_sub(1);
-            return;
-        };
+        let root_id = guard.wait_order.pop_front()?;
         let next_waiter = guard
             .waiters_by_root
             .get_mut(&root_id)
@@ -201,9 +196,21 @@ fn release_subagent_slot(pool: &Arc<Mutex<SubagentSlotPool>>) {
         } else {
             guard.wait_order.push_back(root_id);
         }
-        let Some(waiter) = next_waiter else {
-            continue;
-        };
+        if let Some(waiter) = next_waiter {
+            return Some(waiter);
+        }
+    }
+}
+
+fn release_subagent_slot(pool: &Arc<Mutex<SubagentSlotPool>>) {
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.in_use > guard.max_slots {
+        guard.in_use = guard.in_use.saturating_sub(1);
+        return;
+    }
+    while let Some(waiter) = pop_next_waiter_locked(&mut guard) {
         let permit = SubagentSlotPermit {
             pool: Arc::clone(pool),
             armed: true,
@@ -217,6 +224,7 @@ fn release_subagent_slot(pool: &Arc<Mutex<SubagentSlotPool>>) {
             }
         }
     }
+    guard.in_use = guard.in_use.saturating_sub(1);
 }
 
 fn remove_slot_waiter(pool: &Arc<Mutex<SubagentSlotPool>>, root_chat_id: &str, entry_id: u64) {
@@ -521,7 +529,9 @@ impl AppState {
         let mcp = McpManager::new(db.clone(), http.clone());
         let remote = Arc::new(crate::remote::RemoteManager::disabled());
 
-        let max_concurrent_subagents = resolve_max_concurrent_subagents();
+        let max_concurrent_subagents =
+            read_max_concurrent_subagents_from_file(&config_dir.join(SETTINGS_FILENAME))
+                .unwrap_or_else(resolve_max_concurrent_subagents);
 
         let state = Self {
             db,
@@ -1989,10 +1999,97 @@ impl AppState {
         guard.get(chat_id).cloned()
     }
 
+    /// Returns the path to `config/settings.json`.
+    pub fn settings_file_path(&self) -> PathBuf {
+        self.config_dir.join(SETTINGS_FILENAME)
+    }
+
+    /// Updates the live subagent concurrency ceiling, immediately waking round-robin waiters
+    /// if capacity grew. Excess in-flight slots drain naturally on drop when capacity shrinks.
+    pub fn apply_max_concurrent_subagents(&self, value: usize) -> usize {
+        let clamped = value.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS);
+        let mut guard = self
+            .subagent_slot_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.max_slots = clamped;
+        while guard.in_use < guard.max_slots {
+            let Some(waiter) = pop_next_waiter_locked(&mut guard) else {
+                break;
+            };
+            let permit = SubagentSlotPermit {
+                pool: Arc::clone(&self.subagent_slot_pool),
+                armed: true,
+            };
+            match waiter.tx.send(permit) {
+                Ok(()) => {
+                    guard.in_use += 1;
+                }
+                Err(mut returned) => {
+                    returned.armed = false;
+                    drop(returned);
+                }
+            }
+        }
+        clamped
+    }
+
+    /// Hot-reloads `max_concurrent_subagents` from `config/settings.json` if present and valid.
+    pub fn sync_subagent_settings_from_disk(&self) -> usize {
+        if let Some(from_disk) = read_max_concurrent_subagents_from_file(&self.settings_file_path())
+        {
+            return self.apply_max_concurrent_subagents(from_disk);
+        }
+        self.subagent_slot_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_slots
+    }
+
+    /// Returns the current runtime settings after syncing any external edits from `config/settings.json`.
+    pub fn get_system_settings(&self) -> SystemSettings {
+        let current = self.sync_subagent_settings_from_disk();
+        SystemSettings {
+            max_concurrent_subagents: current,
+            default_max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+            min_concurrent_subagents: MIN_CONCURRENT_SUBAGENTS,
+            max_concurrent_subagents_limit: MAX_CONCURRENT_SUBAGENTS,
+            settings_path: self.settings_file_path().to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Validates, atomically persists to `config/settings.json`, and applies `max_concurrent_subagents` live.
+    pub fn update_max_concurrent_subagents(
+        &self,
+        value: usize,
+    ) -> Result<SystemSettings, AppError> {
+        if !(MIN_CONCURRENT_SUBAGENTS..=MAX_CONCURRENT_SUBAGENTS).contains(&value) {
+            return Err(AppError::BadRequest(format!(
+                "max_concurrent_subagents must be between {MIN_CONCURRENT_SUBAGENTS} and {MAX_CONCURRENT_SUBAGENTS}"
+            )));
+        }
+        let path = self.settings_file_path();
+        write_max_concurrent_subagents_to_file(&path, value).map_err(|err| {
+            AppError::Internal(format!(
+                "Failed to write settings file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        let applied = self.apply_max_concurrent_subagents(value);
+        Ok(SystemSettings {
+            max_concurrent_subagents: applied,
+            default_max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
+            min_concurrent_subagents: MIN_CONCURRENT_SUBAGENTS,
+            max_concurrent_subagents_limit: MAX_CONCURRENT_SUBAGENTS,
+            settings_path: path.to_string_lossy().into_owned(),
+        })
+    }
+
     /// Non-blocking attempt to acquire a subagent LLM concurrency slot when capacity is free
     /// and no other waiters are queued.
     #[cfg(test)]
     pub fn try_acquire_subagent_slot(&self) -> Option<SubagentSlotPermit> {
+        self.sync_subagent_settings_from_disk();
         let mut guard = self
             .subagent_slot_pool
             .lock()
@@ -2024,6 +2121,7 @@ impl AppState {
         mut cancel_rx: Option<watch::Receiver<bool>>,
         mut steer_rx: Option<watch::Receiver<bool>>,
     ) -> Option<SubagentSlotPermit> {
+        self.sync_subagent_settings_from_disk();
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
             || steer_rx.as_ref().is_some_and(|rx| *rx.borrow())
         {
@@ -2773,6 +2871,50 @@ fn resolve_max_concurrent_subagents() -> usize {
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .map(|val| val.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS))
         .unwrap_or(DEFAULT_MAX_CONCURRENT_SUBAGENTS)
+}
+
+fn read_max_concurrent_subagents_from_file(path: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val = parsed.get("max_concurrent_subagents")?.as_u64()?;
+    let val = usize::try_from(val).ok()?;
+    Some(val.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS))
+}
+
+fn write_max_concurrent_subagents_to_file(path: &Path, value: usize) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut map = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(
+        "max_concurrent_subagents".to_string(),
+        serde_json::json!(value),
+    );
+    let mut body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .map_err(std::io::Error::other)?;
+    body.push('\n');
+
+    let tmp_name = format!("{SETTINGS_FILENAME}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, body)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Writes default `config/settings.json` if it does not already exist on disk.
+pub fn ensure_default_settings_file(config_dir: &Path) -> std::io::Result<()> {
+    let path = config_dir.join(SETTINGS_FILENAME);
+    if path.exists() {
+        return Ok(());
+    }
+    write_max_concurrent_subagents_to_file(&path, resolve_max_concurrent_subagents())
 }
 
 fn resolve_staged_exe_path() -> Option<PathBuf> {
@@ -3547,5 +3689,144 @@ mod tests {
             other => panic!("expected SystemUpdateChanged, got {other:?}"),
         }
         assert!(!state.should_exit_for_restart());
+    }
+
+    #[tokio::test]
+    async fn subagent_slot_dynamic_resize_wakes_waiters_and_drains_on_shrink() {
+        let state = test_state().await;
+        assert_eq!(state.apply_max_concurrent_subagents(2), 2);
+
+        let p1 = state.try_acquire_subagent_slot().expect("slot 1");
+        let p2 = state.try_acquire_subagent_slot().expect("slot 2");
+        assert!(state.try_acquire_subagent_slot().is_none());
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handles = Vec::new();
+        for idx in 0..3 {
+            let st = state.clone();
+            let tx = done_tx.clone();
+            handles.push(tokio::spawn(async move {
+                let permit = st
+                    .acquire_subagent_slot_for_root(
+                        &format!("sub-{idx}"),
+                        &format!("root-{idx}"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("waiter should acquire slot");
+                let _ = tx.send(idx);
+                permit
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.is_subagent_queued("sub-0")
+                || !state.is_subagent_queued("sub-1")
+                || !state.is_subagent_queued("sub-2")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all 3 waiters should queue while 2/2 slots are held");
+
+        // Growing ceiling 2 -> 4 immediately wakes 2 waiters while keeping 3rd queued.
+        assert_eq!(state.apply_max_concurrent_subagents(4), 4);
+        let first = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("waiter 1 should wake on resize")
+            .expect("channel open");
+        let second = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("waiter 2 should wake on resize")
+            .expect("channel open");
+        assert_ne!(first, second);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), done_rx.recv())
+                .await
+                .is_err(),
+            "3rd waiter must stay queued at 4/4 capacity"
+        );
+
+        // Shrinking ceiling 4 -> 1 while 4 permits are held must drain excess before waking the 3rd waiter.
+        assert_eq!(state.apply_max_concurrent_subagents(1), 1);
+        drop(p1);
+        drop(p2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), done_rx.recv())
+                .await
+                .is_err(),
+            "dropping 2 of 4 permits while max_slots=1 must still leave 2 in_use > 1"
+        );
+
+        // Drop the 2 awakened permits so in_use drops 2 -> 1 -> wakes 3rd waiter.
+        let mut active_waiters = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            if i == first || i == second {
+                let p = h.await.expect("join awakened waiter");
+                drop(p);
+            } else {
+                active_waiters.push(h);
+            }
+        }
+        let third = tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+            .await
+            .expect("3rd waiter should wake once in_use drops below shrunk max_slots")
+            .expect("channel open");
+        assert!(third != first && third != second);
+        for h in active_waiters {
+            let p = h.await.expect("join 3rd waiter");
+            drop(p);
+        }
+        let final_p = state
+            .try_acquire_subagent_slot()
+            .expect("1 slot available after drain");
+        assert!(
+            state.try_acquire_subagent_slot().is_none(),
+            "limit must remain 1"
+        );
+        drop(final_p);
+    }
+
+    #[tokio::test]
+    async fn subagent_settings_hot_reloads_from_disk_and_persists_atomically() {
+        let state = test_state().await;
+        let path = state.settings_file_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Direct agent JSON edit on disk hot-reloads without restart.
+        std::fs::write(
+            &path,
+            r#"{"max_concurrent_subagents": 14, "custom_note": "keep-me"}"#,
+        )
+        .unwrap();
+        let synced = state.get_system_settings();
+        assert_eq!(synced.max_concurrent_subagents, 14);
+        assert_eq!(synced.default_max_concurrent_subagents, DEFAULT_MAX_CONCURRENT_SUBAGENTS);
+
+        // Programmatic API update persists atomically and preserves unrelated keys.
+        let updated = state
+            .update_max_concurrent_subagents(24)
+            .expect("valid update");
+        assert_eq!(updated.max_concurrent_subagents, 24);
+        let disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk["max_concurrent_subagents"], 24);
+        assert_eq!(disk["custom_note"], "keep-me");
+
+        // Out-of-bounds values are rejected with 400 BadRequest.
+        assert!(matches!(
+            state.update_max_concurrent_subagents(0),
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            state.update_max_concurrent_subagents(MAX_CONCURRENT_SUBAGENTS + 1),
+            Err(AppError::BadRequest(_))
+        ));
+
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

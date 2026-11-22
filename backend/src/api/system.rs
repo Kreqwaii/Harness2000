@@ -2,7 +2,10 @@ use axum::{extract::State, Json};
 
 use crate::{
     error::AppError,
-    models::{SystemActivityResponse, SystemRestartRequest, SystemUpdateStatus},
+    models::{
+        SystemActivityResponse, SystemRestartRequest, SystemSettings, SystemUpdateStatus,
+        UpdateSystemSettingsRequest,
+    },
     state::AppState,
 };
 
@@ -41,6 +44,21 @@ pub async fn get_activity(State(state): State<AppState>) -> Json<SystemActivityR
     Json(SystemActivityResponse {
         generating: state.list_generating_activity(),
     })
+}
+
+/// `GET /api/system/settings` — returns runtime settings (hot-reloaded from `config/settings.json`).
+pub async fn get_settings(State(state): State<AppState>) -> Json<SystemSettings> {
+    Json(state.get_system_settings())
+}
+
+/// `PUT /api/system/settings` — validates, saves to `config/settings.json`, and applies live.
+pub async fn put_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateSystemSettingsRequest>,
+) -> Result<Json<SystemSettings>, AppError> {
+    Ok(Json(
+        state.update_max_concurrent_subagents(req.max_concurrent_subagents)?,
+    ))
 }
 
 #[cfg(test)]
@@ -155,5 +173,46 @@ mod tests {
         );
         assert!(state.should_exit_for_restart());
         assert!(state.system_update_status().restarting);
+    }
+
+    #[tokio::test]
+    async fn get_and_put_settings_persist_validate_and_hot_reload() {
+        let state = test_state().await;
+
+        let Json(initial) = get_settings(State(state.clone())).await;
+        assert_eq!(
+            initial.max_concurrent_subagents,
+            crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS
+        );
+
+        let err_zero = put_settings(
+            State(state.clone()),
+            Json(UpdateSystemSettingsRequest {
+                max_concurrent_subagents: 0,
+            }),
+        )
+        .await
+        .expect_err("0 should fail with 400");
+        assert!(matches!(err_zero, AppError::BadRequest(_)));
+
+        let Json(saved) = put_settings(
+            State(state.clone()),
+            Json(UpdateSystemSettingsRequest {
+                max_concurrent_subagents: 20,
+            }),
+        )
+        .await
+        .expect("valid save");
+        assert_eq!(saved.max_concurrent_subagents, 20);
+        assert!(std::path::Path::new(&saved.settings_path).is_file());
+
+        // Editing settings.json directly on disk is reflected immediately by GET.
+        std::fs::write(&saved.settings_path, "{\n  \"max_concurrent_subagents\": 12\n}\n").unwrap();
+        let Json(reloaded) = get_settings(State(state.clone())).await;
+        assert_eq!(reloaded.max_concurrent_subagents, 12);
+
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

@@ -909,6 +909,22 @@ pub struct SystemActivityResponse {
     pub generating: Vec<AgentActivityEntry>,
 }
 
+/// Editable runtime settings persisted in `config/settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSettings {
+    pub max_concurrent_subagents: usize,
+    pub default_max_concurrent_subagents: usize,
+    pub min_concurrent_subagents: usize,
+    pub max_concurrent_subagents_limit: usize,
+    pub settings_path: String,
+}
+
+/// Request payload for `PUT /api/system/settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSystemSettingsRequest {
+    pub max_concurrent_subagents: usize,
+}
+
 /// Request payload for updating watched chat IDs on a selective `/api/events` SSE subscription.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateEventsWatchRequest {

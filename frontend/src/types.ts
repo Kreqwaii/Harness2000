@@ -617,3 +617,15 @@ export interface AgentActivityEntry {
 export interface SystemActivityResponse {
   generating: AgentActivityEntry[];
 }
+
+export interface SystemSettings {
+  max_concurrent_subagents: number;
+  default_max_concurrent_subagents: number;
+  min_concurrent_subagents: number;
+  max_concurrent_subagents_limit: number;
+  settings_path: string;
+}
+
+export interface UpdateSystemSettingsRequest {
+  max_concurrent_subagents: number;
+}

@@ -9589,6 +9589,57 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 f"upd={upd_code}:{upd_body} on={rst_on_code}:{rst_on_body} off={rst_off_code}:{rst_off_body} cancel={rst_cancel_code}:{rst_cancel_body} bad={rst_bad_code}:{rst_bad_body} act={sys_act_code}:{sys_act_entry}",
             )
 
+            # Test 4b: system_settings_json_and_hot_reload
+            set_get1_code, set_get1 = http_json(base_url, "GET", "/api/system/settings")
+            settings_disk_path = os.path.join(test_config_dir, "settings.json")
+            set_bad0_code, _ = http_json(
+                base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 0}
+            )
+            set_bad_hi_code, _ = http_json(
+                base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 999}
+            )
+            set_put_code, set_put = http_json(
+                base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 16}
+            )
+            disk_after_put = {}
+            if os.path.isfile(settings_disk_path):
+                with open(settings_disk_path, "r", encoding="utf-8") as f:
+                    disk_after_put = json.load(f)
+            # Simulate direct agent edit to config/settings.json -> live hot-reload without restart
+            with open(settings_disk_path, "w", encoding="utf-8") as f:
+                json.dump({"max_concurrent_subagents": 11, "agent_note": "ok"}, f, indent=2)
+            set_hot_code, set_hot = http_json(base_url, "GET", "/api/system/settings")
+            # Reset back to default 8 so later tests run with default concurrency
+            set_reset_code, set_reset = http_json(
+                base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 8}
+            )
+            disk_after_reset = {}
+            if os.path.isfile(settings_disk_path):
+                with open(settings_disk_path, "r", encoding="utf-8") as f:
+                    disk_after_reset = json.load(f)
+            logger.check(
+                "system_settings_json_and_hot_reload: default 8 in config/settings.json, PUT validates/persists, disk edits hot-reload live",
+                os.path.isfile(settings_disk_path)
+                and set_get1_code == 200
+                and isinstance(set_get1, dict)
+                and set_get1.get("max_concurrent_subagents") == 8
+                and set_get1.get("default_max_concurrent_subagents") == 8
+                and set_bad0_code == 400
+                and set_bad_hi_code == 400
+                and set_put_code == 200
+                and isinstance(set_put, dict)
+                and set_put.get("max_concurrent_subagents") == 16
+                and disk_after_put.get("max_concurrent_subagents") == 16
+                and set_hot_code == 200
+                and isinstance(set_hot, dict)
+                and set_hot.get("max_concurrent_subagents") == 11
+                and set_reset_code == 200
+                and isinstance(set_reset, dict)
+                and set_reset.get("max_concurrent_subagents") == 8
+                and disk_after_reset.get("agent_note") == "ok",
+                f"get1={set_get1_code}:{set_get1} bad=({set_bad0_code},{set_bad_hi_code}) put={set_put_code}:{set_put} hot={set_hot_code}:{set_hot} reset={set_reset_code}:{set_reset} disk={disk_after_reset}",
+            )
+
             # Test 5: btw_auto_title_and_base64_sanitize
             _, btw_parent = http_json(
                 base_url,

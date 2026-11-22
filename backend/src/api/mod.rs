@@ -62,6 +62,10 @@ fn api_router(state: AppState) -> Router {
         .route("/api/system/update-status", get(system::get_update_status))
         .route("/api/system/restart", post(system::post_restart))
         .route("/api/system/activity", get(system::get_activity))
+        .route(
+            "/api/system/settings",
+            get(system::get_settings).put(system::put_settings),
+        )
         .route("/api/remote/session", get(remote::get_session))
         .route("/api/remote/auth", post(remote::auth_pin))
         .route("/api/remote/logout", post(remote::logout))

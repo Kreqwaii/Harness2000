@@ -108,11 +108,13 @@ impl Config {
         }
     }
 
-    /// Ensures the global `config/rules`, `config/skills`, and `config/subagents` directories exist on disk.
+    /// Ensures the global `config/rules`, `config/skills`, `config/subagents` directories
+    /// and default `config/settings.json` exist on disk.
     pub fn ensure_config_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.config_dir.join("rules"))?;
         std::fs::create_dir_all(self.config_dir.join("skills"))?;
         std::fs::create_dir_all(self.config_dir.join("subagents"))?;
+        crate::state::ensure_default_settings_file(&self.config_dir)?;
         Ok(())
     }
 }
@@ -248,6 +250,10 @@ mod tests {
         assert!(cfg.config_dir.join("rules").is_dir());
         assert!(cfg.config_dir.join("skills").is_dir());
         assert!(cfg.config_dir.join("subagents").is_dir());
+        let settings_path = cfg.config_dir.join(crate::state::SETTINGS_FILENAME);
+        assert!(settings_path.is_file());
+        let raw = std::fs::read_to_string(&settings_path).expect("read default settings.json");
+        assert!(raw.contains("\"max_concurrent_subagents\""));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -41,12 +41,14 @@ import type {
   SubagentSwarmResponse,
   SystemActivityResponse,
   SystemRestartRequest,
+  SystemSettings,
   SystemUpdateStatus,
   TerminalSummary,
   ToolCallDetailResponse,
   TurnBlock,
   UpdateChatRequest,
   UpdateProviderRequest,
+  UpdateSystemSettingsRequest,
 } from '../types';
 import { buildFilePreviewUrl } from '../utils/filePaths';
 
@@ -1119,6 +1121,17 @@ export const api = {
 
   getSystemActivity(): Promise<SystemActivityResponse> {
     return request<SystemActivityResponse>('/system/activity');
+  },
+
+  getSystemSettings(signal?: AbortSignal): Promise<SystemSettings> {
+    return request<SystemSettings>('/system/settings', signal ? { signal } : undefined);
+  },
+
+  updateSystemSettings(body: UpdateSystemSettingsRequest): Promise<SystemSettings> {
+    return request<SystemSettings>('/system/settings', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
   },
 
   async subscribeGlobalEvents(
