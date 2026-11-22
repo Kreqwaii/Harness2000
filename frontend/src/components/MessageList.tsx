@@ -1931,6 +1931,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           .join('\n\n')
       : '');
   const fallbackThinkingSpoilerId = `thinking:${msg.id}:fallback`;
+  const fileChangesSpoilerId = `file_changes:${msg.id}`;
   const extraImages = useMemo(() => {
     if (!Array.isArray(msg.images) || msg.images.length === 0) return [];
     const textParts: string[] = [msg.content];
@@ -2056,6 +2057,9 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           files={msg.file_changes}
           projectPath={projectPath}
           onOpenFile={onOpenFile}
+          spoilerId={fileChangesSpoilerId}
+          persistedOpen={isSpoilerOpen ? isSpoilerOpen(fileChangesSpoilerId) : undefined}
+          onToggleSpoiler={onToggleSpoiler}
         />
       )}
       {msg.stopped && <span className="stopped-badge">Stopped</span>}

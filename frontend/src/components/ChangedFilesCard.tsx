@@ -10,6 +10,9 @@ export interface ChangedFilesCardProps {
   onOpenFile: (req: OpenFileRequest) => void;
   variant?: 'inline' | 'docked';
   defaultExpanded?: boolean;
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
 }
 
 export const ChangedFilesCard = memo(function ChangedFilesCard({
@@ -18,9 +21,22 @@ export const ChangedFilesCard = memo(function ChangedFilesCard({
   onOpenFile,
   variant = 'inline',
   defaultExpanded,
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
 }: ChangedFilesCardProps) {
   const isDocked = variant === 'docked';
-  const [expanded, setExpanded] = useState(defaultExpanded ?? !isDocked);
+  const [localExpanded, setLocalExpanded] = useState<boolean | null>(null);
+  const expanded =
+    localExpanded !== null ? localExpanded : (persistedOpen ?? defaultExpanded ?? false);
+
+  const handleToggle = () => {
+    const nextExpanded = !expanded;
+    setLocalExpanded(nextExpanded);
+    if (spoilerId && onToggleSpoiler) {
+      onToggleSpoiler(spoilerId, nextExpanded);
+    }
+  };
 
   if (files.length === 0) {
     return null;
@@ -45,7 +61,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard({
       <button
         type="button"
         className="changed-files-header"
-        onClick={() => setExpanded((prev) => !prev)}
+        onClick={handleToggle}
         aria-expanded={expanded}
       >
         <span className="changed-files-header-left">
