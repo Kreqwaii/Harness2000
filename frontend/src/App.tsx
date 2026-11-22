@@ -175,6 +175,12 @@ const handleOpenSubagentTab = (subId: string) => {
   void harnessActions.openSubagentSideChat(subId);
 };
 const handleOpenFile = (req: OpenFileRequest) => harnessActions.openFileTab(req);
+const handleOpenBrowser = () => harnessActions.openBrowserTab();
+const handleOpenBrowserUrl = (url: string) => harnessActions.openBrowserTab(url);
+const handleUpdateBrowserTab = (
+  tabId: string,
+  patch: { url?: string; viewport?: 'desktop' | 'mobile' },
+) => harnessActions.updateBrowserTab(tabId, patch);
 const handleUpdateTaskAction = (
   chatId: string,
   taskId: string,
@@ -492,6 +498,7 @@ const MainChatPane = memo(function MainChatPane({
       onAskBtw={onAskBtw}
       onPreviewImages={onPreviewImages}
       onOpenFile={handleOpenFile}
+      onOpenBrowserUrl={handleOpenBrowserUrl}
       onOpenAgentByHandle={handleOpenMainAgentByHandle}
       hasProviders={hasProviders}
       onOpenSettings={onOpenSettings}
@@ -1190,6 +1197,9 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
       onCopy={onCopy}
       onPreviewImages={onPreviewImages}
       onOpenFile={handleOpenFile}
+      onOpenBrowser={handleOpenBrowser}
+      onOpenBrowserUrl={handleOpenBrowserUrl}
+      onUpdateBrowserTab={handleUpdateBrowserTab}
       onOpenSettings={onOpenSettings}
       isRemote={isRemote}
     />

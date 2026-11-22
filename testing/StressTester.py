@@ -10185,6 +10185,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     os.remove(tpl_guard_path)
 
             test_turn_file_changes_and_viewer(base_url, provider_id, logger)
+            test_localhost_browser_proxy(base_url, logger)
 
             # Delete provider leaves chat intact with null provider_id
             p_del_code, _ = http_json(base_url, "DELETE", f"/api/providers/{provider_id}")
@@ -10747,6 +10748,209 @@ def test_turn_file_changes_and_viewer(
             if proj_id:
                 http_json(base_url, "DELETE", f"/api/projects/{proj_id}")
 
+def test_localhost_browser_proxy(base_url: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Localhost Browser Port Discovery & Reverse Proxy E2E ===")
+
+    class _DemoLocalHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                cookie = self.headers.get("Cookie", "")
+                html = (
+                    "<!doctype html><html><head>"
+                    '<link rel="stylesheet" href="/style.css">'
+                    '<script type="module" src="/app.js"></script>'
+                    "</head><body>"
+                    f'<a href="/sub">Sub</a><span id="ck">{cookie}</span>'
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+                self.send_header(
+                    "Set-Cookie",
+                    "demo_sid=xyz; Domain=localhost; Path=/; Secure; SameSite=Strict",
+                )
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            elif self.path == "/style.css":
+                css = b"body { background: url('/bg.png'); }"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/css; charset=utf-8")
+                self.send_header("Content-Length", str(len(css)))
+                self.end_headers()
+                self.wfile.write(css)
+            elif self.path == "/app.js":
+                js = b'import "/chunk.js"; export const ok = true;'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(js)))
+                self.end_headers()
+                self.wfile.write(js)
+            elif self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/landing?from=redir")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            payload = json.dumps({"echo": raw}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def _raw_req(
+        method: str,
+        rel_path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(
+            f"{base_url}{rel_path}", data=body, headers=headers or {}, method=method
+        )
+        try:
+            with opener.open(req, timeout=10) as resp:
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, resp.read()
+        except urllib.error.HTTPError as e:
+            hdrs = {k.lower(): v for k, v in e.headers.items()}
+            return e.code, hdrs, e.read()
+
+    demo_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DemoLocalHandler)
+    demo_port = demo_server.server_address[1]
+    demo_thread = threading.Thread(target=demo_server.serve_forever, daemon=True)
+    demo_thread.start()
+    harness_port = urllib.parse.urlparse(base_url).port or 0
+    prefix = f"/api/browser/proxy/http/127.0.0.1/{demo_port}"
+
+    try:
+        # 1. Port discovery detects live Python server and excludes Harness's own port
+        ports_code, ports_data = http_json(base_url, "GET", "/api/browser/ports")
+        found = (
+            next((p for p in ports_data if isinstance(p, dict) and p.get("port") == demo_port), None)
+            if isinstance(ports_data, list)
+            else None
+        )
+        has_harness_port = (
+            any(isinstance(p, dict) and p.get("port") == harness_port for p in ports_data)
+            if isinstance(ports_data, list)
+            else True
+        )
+        logger.check(
+            "browser: GET /api/browser/ports discovers live local server and hides Harness port",
+            ports_code == 200
+            and found is not None
+            and found.get("url") == f"http://localhost:{demo_port}"
+            and not has_harness_port,
+            f"code={ports_code} found={found} harness_port={harness_port}",
+        )
+
+        # 2. No-slash GET redirects to trailing slash
+        ns_code, ns_hdrs, _ = _raw_req("GET", prefix)
+        logger.check(
+            "browser: proxy redirects no-slash root GET with 307 to trailing slash",
+            ns_code == 307 and ns_hdrs.get("location") == f"{prefix}/",
+            f"code={ns_code} loc={ns_hdrs.get('location')}",
+        )
+
+        # 3. Proxied HTML strips XFO/CSP, strips h2k_session, scopes Set-Cookie, rewrites links & injects shim
+        h_code, h_hdrs, h_body = _raw_req(
+            "GET",
+            f"{prefix}/",
+            {"Cookie": "h2k_session=tunnel_secret; keep_me=1"},
+        )
+        h_text = h_body.decode("utf-8", errors="replace")
+        set_cookie = h_hdrs.get("set-cookie", "")
+        logger.check(
+            "browser: proxy HTML rewrites URLs, injects shim, strips XFO/CSP/h2k_session, and scopes Set-Cookie",
+            h_code == 200
+            and "x-frame-options" not in h_hdrs
+            and "content-security-policy" not in h_hdrs
+            and f"Path={prefix}/" in set_cookie
+            and "Secure" not in set_cookie
+            and "Domain=" not in set_cookie
+            and "keep_me=1" in h_text
+            and "tunnel_secret" not in h_text
+            and f'href="{prefix}/style.css"' in h_text
+            and f'src="{prefix}/app.js"' in h_text
+            and f'href="{prefix}/sub"' in h_text
+            and 'data-h2k-proxy-shim="1"' in h_text,
+            f"code={h_code} hdrs={h_hdrs} body={h_text[:300]}",
+        )
+
+        # 4. CSS and JS ES-module imports rewritten under proxy prefix
+        css_code, _, css_body = _raw_req("GET", f"{prefix}/style.css")
+        js_code, _, js_body = _raw_req("GET", f"{prefix}/app.js")
+        logger.check(
+            "browser: proxy rewrites CSS url() and JS ESM root imports",
+            css_code == 200
+            and f"url('{prefix}/bg.png')" in css_body.decode("utf-8", errors="replace")
+            and js_code == 200
+            and f'import "{prefix}/chunk.js"' in js_body.decode("utf-8", errors="replace"),
+            f"css={css_code}/{css_body!r} js={js_code}/{js_body!r}",
+        )
+
+        # 5. POST body forwarding and 302 Location rewriting
+        p_code, _, p_body = _raw_req(
+            "POST",
+            f"{prefix}/api/ping",
+            {"Content-Type": "text/plain"},
+            b"ping-from-phone",
+        )
+        r_code, r_hdrs, _ = _raw_req("GET", f"{prefix}/redir")
+        logger.check(
+            "browser: proxy forwards POST payload and rewrites 302 Location header",
+            p_code == 200
+            and json.loads(p_body.decode("utf-8")).get("echo") == "ping-from-phone"
+            and r_code == 302
+            and r_hdrs.get("location") == f"{prefix}/landing?from=redir",
+            f"post={p_code}/{p_body!r} redir={r_code}/{r_hdrs.get('location')}",
+        )
+
+        # 6. Security guards: SSRF, subdomain spoof, self-port block, loop header, unreachable 502 HTML
+        s1_code, _, _ = _raw_req("GET", "/api/browser/proxy/https/example.com/443/")
+        s2_code, _, _ = _raw_req("GET", "/api/browser/proxy/http/localhost.evil.com/80/")
+        s3_code, _, _ = _raw_req("GET", f"/api/browser/proxy/http/localhost/{harness_port}/")
+        l_code, _, _ = _raw_req("GET", f"{prefix}/", {"X-Harness-Browser-Proxy": "1"})
+        logger.check(
+            "browser: proxy rejects SSRF, spoofed hosts, Harness self-port, and loop headers",
+            s1_code == 400 and s2_code == 400 and s3_code == 400 and l_code == 508,
+            f"ssrf={s1_code} spoof={s2_code} self={s3_code} loop={l_code}",
+        )
+    finally:
+        demo_server.shutdown()
+        demo_server.server_close()
+
+    # 7. Unreachable local port returns 502 with styled HTML error page
+    dead_code, dead_hdrs, dead_body = _raw_req(
+        "GET", f"{prefix}/", {"Accept": "text/html,application/xhtml+xml"}
+    )
+    logger.check(
+        "browser: proxy returns 502 HTML error page when local server is offline",
+        dead_code == 502
+        and "text/html" in dead_hdrs.get("content-type", "")
+        and "Could not reach local server" in dead_body.decode("utf-8", errors="replace"),
+        f"code={dead_code} ct={dead_hdrs.get('content-type')}",
+    )
+
+
 
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
     logger.info("\n=== Frontend Store HMR Handoff ===")
@@ -10761,6 +10965,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -10883,6 +11088,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11117,6 +11323,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11263,6 +11470,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11396,6 +11604,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11573,6 +11782,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11815,6 +12025,7 @@ def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"

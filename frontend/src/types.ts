@@ -219,6 +219,14 @@ export interface SseFilesChangedPayload {
   paths: string[];
 }
 
+export interface LocalPortInfo {
+  port: number;
+  host: string;
+  url: string;
+  pid: number;
+  process_name: string;
+}
+
 export type RightPanelTab =
   | { id: 'graph'; kind: 'graph' }
   | { id: 'tasks'; kind: 'tasks' }
@@ -231,6 +239,12 @@ export type RightPanelTab =
       lineStart?: number | null;
       lineEnd?: number | null;
       focusSeq?: number;
+    }
+  | {
+      id: string;
+      kind: 'browser';
+      url: string;
+      viewport?: 'desktop' | 'mobile';
     };
 
 export interface CreateSideChatRequest {

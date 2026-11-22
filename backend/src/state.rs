@@ -351,6 +351,7 @@ pub struct AppState {
     pub remote: Arc<crate::remote::RemoteManager>,
     pub file_changes: Arc<crate::db::file_changes::TurnFileTracker>,
     pub config_dir: PathBuf,
+    pub server_port: u16,
 }
 
 /// Control channels and FIFO handoff queue for a single chat's active turn.
@@ -476,6 +477,7 @@ impl AppState {
             remote,
             file_changes: Arc::new(crate::db::file_changes::TurnFileTracker::new()),
             config_dir,
+            server_port: 0,
         };
 
         let _ = self_cell.set(state.clone());
@@ -491,6 +493,12 @@ impl AppState {
     /// Replaces the remote tunnel manager instance.
     pub fn with_remote(mut self, remote: Arc<crate::remote::RemoteManager>) -> Self {
         self.remote = remote;
+        self
+    }
+
+    /// Sets the local HTTP port this backend instance listens on (used to guard the localhost browser proxy).
+    pub fn with_server_port(mut self, port: u16) -> Self {
+        self.server_port = port;
         self
     }
 

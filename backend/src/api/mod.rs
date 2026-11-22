@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod browser;
 pub mod chat_stream;
 pub mod chats;
 pub mod events;
@@ -73,6 +74,22 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/api/files/preview/*file_path",
             get(files::serve_file_preview),
+        )
+        .route("/api/browser/ports", get(browser::list_local_ports))
+        .route(
+            "/api/browser/proxy/:scheme/:host/:port",
+            axum::routing::any(browser::proxy_localhost_no_slash)
+                .layer(DefaultBodyLimit::max(browser::MAX_PROXY_REQ_BODY_BYTES)),
+        )
+        .route(
+            "/api/browser/proxy/:scheme/:host/:port/",
+            axum::routing::any(browser::proxy_localhost_slash)
+                .layer(DefaultBodyLimit::max(browser::MAX_PROXY_REQ_BODY_BYTES)),
+        )
+        .route(
+            "/api/browser/proxy/:scheme/:host/:port/*rest",
+            axum::routing::any(browser::proxy_localhost_path)
+                .layer(DefaultBodyLimit::max(browser::MAX_PROXY_REQ_BODY_BYTES)),
         )
         .route("/api/events", get(events::stream_events))
         .route(

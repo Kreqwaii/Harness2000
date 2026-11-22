@@ -17,8 +17,9 @@ import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
-import { Check, Copy, ZoomIn } from 'lucide-react';
+import { Check, Copy, Globe, ZoomIn } from 'lucide-react';
 import type { LightboxImage, OpenFileRequest } from '../types';
+import { isLocalhostUrl } from '../utils/browserUrls';
 import { parseFileLinkHref, splitFilePath } from '../utils/filePaths';
 import { highlightCodeBlockHtml } from '../utils/syntaxHighlight';
 import { FileTypeIcon } from './FileTypeIcon';
@@ -28,10 +29,12 @@ export interface MarkdownRendererProps {
   streaming?: boolean;
   onPreviewImages?: (images: LightboxImage[], index: number) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
 }
 
 interface MarkdownRenderContextValue {
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
   streaming: boolean;
 }
 
@@ -205,7 +208,7 @@ function MarkdownLink({
   children,
   ...rest
 }: AnchorHTMLAttributes<HTMLAnchorElement>) {
-  const { onOpenFile } = useContext(MarkdownRenderContext);
+  const { onOpenFile, onOpenBrowserUrl } = useContext(MarkdownRenderContext);
 
   if (href && onOpenFile) {
     const parsed = parseFileLinkHref(href);
@@ -235,6 +238,27 @@ function MarkdownLink({
         </a>
       );
     }
+  }
+
+  if (href && onOpenBrowserUrl && isLocalhostUrl(href)) {
+    return (
+      <a
+        href={href}
+        className="md-browser-link"
+        title={`Open in Browser (${href})`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenBrowserUrl(href);
+        }}
+      >
+        <Globe size={13} className="md-browser-link-icon" />
+        <span className="md-browser-link-label">{children}</span>
+      </a>
+    );
   }
 
   return (
@@ -492,6 +516,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   streaming = false,
   onPreviewImages,
   onOpenFile,
+  onOpenBrowserUrl,
 }: MarkdownRendererProps) {
   const instanceId = useId();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -501,8 +526,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   }, [onPreviewImages]);
 
   const renderContextValue = useMemo<MarkdownRenderContextValue>(
-    () => ({ onOpenFile, streaming }),
-    [onOpenFile, streaming],
+    () => ({ onOpenFile, onOpenBrowserUrl, streaming }),
+    [onOpenFile, onOpenBrowserUrl, streaming],
   );
 
   const handleImageClick = useCallback(

@@ -9,6 +9,7 @@ import type {
   FileChange,
   FileReadResponse,
   LiveTurnSnapshot,
+  LocalPortInfo,
   McpServerDto,
   Message,
   Project,
@@ -856,6 +857,10 @@ export const api = {
 
   listMcpServers(): Promise<McpServerDto[]> {
     return request<McpServerDto[]>('/mcp-servers');
+  },
+
+  listLocalPorts(): Promise<LocalPortInfo[]> {
+    return request<LocalPortInfo[]>('/browser/ports');
   },
 
   createMcpServer(input: SaveMcpServerInput): Promise<McpServerDto> {

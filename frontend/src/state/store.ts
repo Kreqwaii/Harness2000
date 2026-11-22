@@ -49,6 +49,7 @@ import {
   toWireSegments,
 } from '../utils/segments';
 import { makeFileTabId, normalizeFilePathKey } from '../utils/filePaths';
+import { makeBrowserTabId, parseLocalhostUrl } from '../utils/browserUrls';
 
 export interface NativeSttSnapshot {
   status: SttStatusResponse;
@@ -129,7 +130,13 @@ const COMPOSER_DRAFT_STORAGE_PREFIX = 'harness2000.composerDraft:';
 const COMPOSER_DRAFT_DEBOUNCE_MS = 120;
 
 function isChatRightTabId(tabId: string | null | undefined): tabId is string {
-  return Boolean(tabId && tabId !== 'graph' && tabId !== 'tasks' && !tabId.startsWith('file:'));
+  return Boolean(
+    tabId &&
+      tabId !== 'graph' &&
+      tabId !== 'tasks' &&
+      !tabId.startsWith('file:') &&
+      !tabId.startsWith('browser:'),
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -279,6 +286,23 @@ function readPersistedRightPanelTabsByRoot(): Record<string, RightPanelTab[]> {
               path: item.path,
               ...(typeof item.lineStart === 'number' ? { lineStart: item.lineStart } : {}),
               ...(typeof item.lineEnd === 'number' ? { lineEnd: item.lineEnd } : {}),
+            });
+          }
+        } else if (
+          item.kind === 'browser' &&
+          item.id.startsWith('browser:') &&
+          typeof item.url === 'string'
+        ) {
+          const normalizedUrl = item.url.trim() === '' ? '' : parseLocalhostUrl(item.url);
+          if (normalizedUrl !== null) {
+            seen.add(item.id);
+            tabs.push({
+              id: item.id,
+              kind: 'browser',
+              url: normalizedUrl,
+              ...(item.viewport === 'desktop' || item.viewport === 'mobile'
+                ? { viewport: item.viewport }
+                : {}),
             });
           }
         }
@@ -4973,7 +4997,14 @@ export const harnessActions = {
         if (existingTabs && existingTabs.length > 0) {
           let tabsChanged = false;
           const reconciledTabs = existingTabs.map((tab) => {
-            if (tab.kind === 'graph' || tab.kind === 'tasks' || tab.kind === 'file') return tab;
+            if (
+              tab.kind === 'graph' ||
+              tab.kind === 'tasks' ||
+              tab.kind === 'file' ||
+              tab.kind === 'browser'
+            ) {
+              return tab;
+            }
             const resolvedKind: 'side_chat' | 'subagent' = sideIds.has(tab.chatId)
               ? 'side_chat'
               : subIds.has(tab.chatId)
@@ -5163,6 +5194,98 @@ export const harnessActions = {
           ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
           : prev.activeSubagentIdByRoot,
         fileRevisionByPath: nextRevisions,
+      };
+    });
+  },
+
+  openBrowserTab(rawUrl?: string): void {
+    const hasExplicitUrl = rawUrl !== undefined && rawUrl.trim() !== '';
+    const normalized = hasExplicitUrl ? parseLocalhostUrl(rawUrl) : '';
+    if (hasExplicitUrl && !normalized) return;
+
+    setState((prev) => {
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+      const existingTabs = prev.rightPanelTabsByRoot[rootKey] ?? [];
+
+      if (hasExplicitUrl && normalized) {
+        const existing = existingTabs.find((t) => t.kind === 'browser' && t.url === normalized);
+        if (existing) {
+          return {
+            ...prev,
+            rightPanelOpen: true,
+            rightPanelView: 'subagents',
+            activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: existing.id },
+            activeSubagentIdByRoot: prev.activeChatId
+              ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+              : prev.activeSubagentIdByRoot,
+          };
+        }
+      }
+
+      const tabId = makeBrowserTabId();
+      const nextTabs: RightPanelTab[] = [
+        ...existingTabs,
+        {
+          id: tabId,
+          kind: 'browser',
+          url: normalized || '',
+          viewport: 'desktop',
+        },
+      ];
+      return {
+        ...prev,
+        rightPanelOpen: true,
+        rightPanelView: 'subagents',
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
+        activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootKey]: tabId },
+        activeSubagentIdByRoot: prev.activeChatId
+          ? { ...prev.activeSubagentIdByRoot, [prev.activeChatId]: null }
+          : prev.activeSubagentIdByRoot,
+      };
+    });
+  },
+
+  updateBrowserTab(tabId: string, patch: { url?: string; viewport?: 'desktop' | 'mobile' }): void {
+    let nextUrl: string | undefined;
+    if (patch.url !== undefined) {
+      if (patch.url.trim() === '') {
+        nextUrl = '';
+      } else {
+        const parsed = parseLocalhostUrl(patch.url);
+        if (parsed !== null) {
+          nextUrl = parsed;
+        }
+      }
+    }
+
+    const nextViewport =
+      patch.viewport === 'desktop' || patch.viewport === 'mobile' ? patch.viewport : undefined;
+
+    if (nextUrl === undefined && nextViewport === undefined) return;
+
+    setState((prev) => {
+      const rootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
+      const existingTabs = prev.rightPanelTabsByRoot[rootKey] ?? [];
+      const idx = existingTabs.findIndex((t) => t.id === tabId && t.kind === 'browser');
+      if (idx === -1) return prev;
+
+      const current = existingTabs[idx];
+      if (current.kind !== 'browser') return prev;
+
+      const updated: RightPanelTab = {
+        ...current,
+        ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+        ...(nextViewport !== undefined ? { viewport: nextViewport } : {}),
+      };
+      if (updated.url === current.url && updated.viewport === current.viewport) {
+        return prev;
+      }
+
+      const nextTabs = existingTabs.slice();
+      nextTabs[idx] = updated;
+      return {
+        ...prev,
+        rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootKey]: nextTabs },
       };
     });
   },
@@ -5430,7 +5553,7 @@ export const harnessActions = {
       harnessActions.openTasksTab();
       return;
     }
-    if (tab.kind === 'file') {
+    if (tab.kind === 'file' || tab.kind === 'browser') {
       setState((prev) => {
         const currentRootKey = prev.activeChatId ?? LANDING_RIGHT_PANEL_KEY;
         return {

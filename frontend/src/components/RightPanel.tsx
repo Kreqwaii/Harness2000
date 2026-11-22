@@ -7,6 +7,7 @@ import {
   Clock,
   FileUp,
   GitFork,
+  Globe,
   ListChecks,
   Loader2,
   MessageSquare,
@@ -52,6 +53,8 @@ import { TasksPanelView } from './TasksPanelView';
 import { ChangedFilesCard } from './ChangedFilesCard';
 import { FileTypeIcon } from './FileTypeIcon';
 import { FileViewerTab } from './FileViewerTab';
+import { BrowserTab } from './BrowserTab';
+import { formatBrowserTabLabel } from '../utils/browserUrls';
 import {
   computeHtmlAssetRevision,
   isHtmlFilePath,
@@ -128,6 +131,9 @@ export interface RightPanelProps {
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenFile: (req: OpenFileRequest) => void;
+  onOpenBrowser: () => void;
+  onOpenBrowserUrl: (url: string) => void;
+  onUpdateBrowserTab: (tabId: string, patch: { url?: string; viewport?: 'desktop' | 'mobile' }) => void;
   onOpenSettings: () => void;
   isRemote?: boolean;
 }
@@ -213,6 +219,9 @@ export const RightPanel = memo(function RightPanel({
   onCopy,
   onPreviewImages,
   onOpenFile,
+  onOpenBrowser,
+  onOpenBrowserUrl,
+  onUpdateBrowserTab,
   onOpenSettings,
   isRemote = false,
 }: RightPanelProps) {
@@ -340,7 +349,13 @@ export const RightPanel = memo(function RightPanel({
   }, [tabsBarEl, activeTabIdForScroll, tabs.length]);
 
   const activeChatItem = useMemo(() => {
-    if (!activeTab || activeTab.kind === 'graph' || activeTab.kind === 'tasks' || activeTab.kind === 'file') {
+    if (
+      !activeTab ||
+      activeTab.kind === 'graph' ||
+      activeTab.kind === 'tasks' ||
+      activeTab.kind === 'file' ||
+      activeTab.kind === 'browser'
+    ) {
       return null;
     }
     if (activeTab.kind === 'side_chat') {
@@ -453,6 +468,24 @@ export const RightPanel = memo(function RightPanel({
       tasks.some((t) => t.content.toLowerCase().includes(q))
     );
   }, [searchQuery, tasks]);
+
+  const browserTabCount = useMemo(
+    () => tabs.filter((t) => t.kind === 'browser').length,
+    [tabs],
+  );
+
+  const showBrowserLauncherItem = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      'browser'.includes(q) ||
+      'localhost'.includes(q) ||
+      '127.0.0.1'.includes(q) ||
+      'web'.includes(q) ||
+      'port'.includes(q) ||
+      'preview'.includes(q)
+    );
+  }, [searchQuery]);
 
   useEffect(() => {
     setConfirmClearTasksChatId(null);
@@ -875,6 +908,10 @@ export const RightPanel = memo(function RightPanel({
                 label = fileName || tab.path;
                 tabTitle = displayPath;
                 kindIcon = <FileTypeIcon fileName={label} size={12} />;
+              } else if (tab.kind === 'browser') {
+                label = formatBrowserTabLabel(tab.url);
+                tabTitle = tab.url || 'Browser';
+                kindIcon = <Globe size={12} className="right-panel-tab-icon" />;
               } else {
                 const sub = subagents.find((s) => s.id === tab.chatId);
                 label = sub ? `@${getHandle(sub)}` : '@agent';
@@ -953,7 +990,7 @@ export const RightPanel = memo(function RightPanel({
               name="right-panel-search"
               aria-label="Search workspace"
               className="right-panel-search-input"
-              placeholder="Search tasks, side chats, or subagents..."
+              placeholder="Search workspace..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -1011,6 +1048,23 @@ export const RightPanel = memo(function RightPanel({
                     {runningSubagentCount > 0
                       ? `${runningSubagentCount} active`
                       : subagents.length}
+                  </span>
+                )}
+                <ChevronRight size={14} className="right-panel-menu-chevron" />
+              </button>
+            )}
+
+            {showBrowserLauncherItem && (
+              <button
+                type="button"
+                className="right-panel-menu-item"
+                onClick={onOpenBrowser}
+              >
+                <Globe size={15} className="right-panel-menu-icon" />
+                <span className="right-panel-menu-label">Browser</span>
+                {browserTabCount > 0 && (
+                  <span className="right-panel-count-pill tabular-nums">
+                    {browserTabCount}
                   </span>
                 )}
                 <ChevronRight size={14} className="right-panel-menu-chevron" />
@@ -1233,6 +1287,17 @@ export const RightPanel = memo(function RightPanel({
         />
       )}
 
+      {!showLauncher && activeTab?.kind === 'browser' && (
+        <BrowserTab
+          key={activeTab.id}
+          tabId={activeTab.id}
+          url={activeTab.url}
+          viewport={activeTab.viewport ?? 'desktop'}
+          isRemote={Boolean(isRemote)}
+          onUpdateTab={(patch) => onUpdateBrowserTab(activeTab.id, patch)}
+        />
+      )}
+
       {!showLauncher && activeChatItem && (
         <div
           className="right-panel-sidechat"
@@ -1297,6 +1362,7 @@ export const RightPanel = memo(function RightPanel({
             onAskBtw={onAskBtw}
             onPreviewImages={onPreviewImages}
             onOpenFile={onOpenFile}
+            onOpenBrowserUrl={onOpenBrowserUrl}
             onOpenAgentByHandle={handleOpenAgentByHandle}
             hasProviders={providers.length > 0}
             onOpenSettings={onOpenSettings}

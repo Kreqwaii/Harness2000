@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let remote = std::sync::Arc::new(
         remote::RemoteManager::init(&state.db, &config.config_dir).await?,
     );
-    let state = state.with_remote(remote.clone());
+    let state = state.with_remote(remote.clone()).with_server_port(config.port);
     // Resume microphone capture before GPU Whisper preload or HTTP bind so the restart gap stays minimal.
     state.stt.restore_interrupted_recording();
     state.mcp.spawn_startup_connect();

@@ -90,6 +90,7 @@ export interface MessageListProps {
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: (handle: string) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
   hasProviders: boolean;
   onOpenSettings: () => void;
 }
@@ -1204,6 +1205,7 @@ interface WakeupNoticeBlockProps {
   content: string;
   onOpenAgentByHandle?: (handle: string) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
 }
 
 const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
@@ -1214,6 +1216,7 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
   content,
   onOpenAgentByHandle,
   onOpenFile,
+  onOpenBrowserUrl,
 }: WakeupNoticeBlockProps) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
@@ -1258,7 +1261,11 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
         </div>
         {isOpen && (
           <div className="agent-wakeup-body">
-            <MarkdownRenderer content={body} onOpenFile={onOpenFile} />
+            <MarkdownRenderer
+              content={body}
+              onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
+            />
           </div>
         )}
       </div>
@@ -1305,7 +1312,11 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
         </div>
         {isOpen && (
           <div className="agent-wakeup-body">
-            <MarkdownRenderer content={body} onOpenFile={onOpenFile} />
+            <MarkdownRenderer
+              content={body}
+              onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
+            />
           </div>
         )}
       </div>
@@ -1529,12 +1540,14 @@ const CompactedDivider = memo(function CompactedDivider({
   persistedOpen,
   onToggleSpoiler,
   onOpenFile,
+  onOpenBrowserUrl,
 }: {
   compaction: Compaction;
   spoilerId?: string;
   persistedOpen?: boolean;
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
 }) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
@@ -1566,7 +1579,11 @@ const CompactedDivider = memo(function CompactedDivider({
       <span className="compacted-divider-line" aria-hidden="true" />
       {isOpen && compaction.summary.trim().length > 0 && (
         <div className="compacted-body">
-          <MarkdownRenderer content={compaction.summary} onOpenFile={onOpenFile} />
+          <MarkdownRenderer
+            content={compaction.summary}
+            onOpenFile={onOpenFile}
+            onOpenBrowserUrl={onOpenBrowserUrl}
+          />
         </div>
       )}
     </div>
@@ -1583,6 +1600,7 @@ function renderPersistedBlocks(
   isSpoilerOpen?: (spoilerId: string) => boolean,
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void,
   onOpenFile?: (req: OpenFileRequest) => void,
+  onOpenBrowserUrl?: (url: string) => void,
 ) {
   const hasCompactions = Boolean(midTurnCompactions && midTurnCompactions.length > 0);
   const leadingCompactions = hasCompactions
@@ -1601,6 +1619,7 @@ function renderPersistedBlocks(
             persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
             onToggleSpoiler={onToggleSpoiler}
             onOpenFile={onOpenFile}
+            onOpenBrowserUrl={onOpenBrowserUrl}
           />
         );
       })}
@@ -1674,6 +1693,7 @@ function renderPersistedBlocks(
               content={block.content}
               onOpenAgentByHandle={onOpenAgentByHandle}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         } else if (block.content.length > 0) {
@@ -1683,6 +1703,7 @@ function renderPersistedBlocks(
               content={block.content}
               onPreviewImages={onPreviewImages}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         }
@@ -1714,6 +1735,7 @@ function renderPersistedBlocks(
                   persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
                   onToggleSpoiler={onToggleSpoiler}
                   onOpenFile={onOpenFile}
+                  onOpenBrowserUrl={onOpenBrowserUrl}
                 />
               );
             })}
@@ -1732,6 +1754,7 @@ function renderLiveBlocks(
   liveCompactions?: Compaction[],
   onOpenAgentByHandle?: (handle: string) => void,
   onOpenFile?: (req: OpenFileRequest) => void,
+  onOpenBrowserUrl?: (url: string) => void,
 ) {
   let lastThinkingIdx = -1;
   let lastContentIdx = -1;
@@ -1750,7 +1773,12 @@ function renderLiveBlocks(
   return (
     <>
       {leadingCompactions.map((c) => (
-        <CompactedDivider key={c.id} compaction={c} onOpenFile={onOpenFile} />
+        <CompactedDivider
+          key={c.id}
+          compaction={c}
+          onOpenFile={onOpenFile}
+          onOpenBrowserUrl={onOpenBrowserUrl}
+        />
       ))}
       {blocks.map((block, idx) => {
         let blockNode = null;
@@ -1811,6 +1839,7 @@ function renderLiveBlocks(
               content={block.content}
               onOpenAgentByHandle={onOpenAgentByHandle}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         } else if (block.displayedContent.length > 0) {
@@ -1821,6 +1850,7 @@ function renderLiveBlocks(
               streaming={idx === lastContentIdx}
               onPreviewImages={onPreviewImages}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         }
@@ -1848,7 +1878,12 @@ function renderLiveBlocks(
           >
             {blockNode}
             {afterThisBlockCompactions.map((c) => (
-              <CompactedDivider key={c.id} compaction={c} onOpenFile={onOpenFile} />
+              <CompactedDivider
+          key={c.id}
+          compaction={c}
+          onOpenFile={onOpenFile}
+          onOpenBrowserUrl={onOpenBrowserUrl}
+        />
             ))}
           </div>
         );
@@ -1866,6 +1901,7 @@ interface AssistantMessageRowProps {
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: (handle: string) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
   isSpoilerOpen?: (spoilerId: string) => boolean;
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
 }
@@ -1879,6 +1915,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   onPreviewImages,
   onOpenAgentByHandle,
   onOpenFile,
+  onOpenBrowserUrl,
   isSpoilerOpen,
   onToggleSpoiler,
 }: AssistantMessageRowProps) {
@@ -1944,6 +1981,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           isSpoilerOpen,
           onToggleSpoiler,
           onOpenFile,
+          onOpenBrowserUrl,
         )
       ) : (
         <>
@@ -1959,6 +1997,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
                   persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
                   onToggleSpoiler={onToggleSpoiler}
                   onOpenFile={onOpenFile}
+                  onOpenBrowserUrl={onOpenBrowserUrl}
                 />
               );
             })}
@@ -1979,6 +2018,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
               content={msg.content}
               onPreviewImages={onPreviewImages}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           )}
           {midTurnCompactions
@@ -1993,6 +2033,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
                   persistedOpen={isSpoilerOpen ? isSpoilerOpen(compactionSpoilerId) : undefined}
                   onToggleSpoiler={onToggleSpoiler}
                   onOpenFile={onOpenFile}
+                  onOpenBrowserUrl={onOpenBrowserUrl}
                 />
               );
             })}
@@ -2189,6 +2230,7 @@ interface MessageHistoryProps {
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: (handle: string) => void;
   onOpenFile?: (req: OpenFileRequest) => void;
+  onOpenBrowserUrl?: (url: string) => void;
 }
 
 const MessageHistory = memo(function MessageHistory({
@@ -2212,6 +2254,7 @@ const MessageHistory = memo(function MessageHistory({
   onPreviewImages,
   onOpenAgentByHandle,
   onOpenFile,
+  onOpenBrowserUrl,
 }: MessageHistoryProps) {
   const isVirtualized = messages.length > VIRTUALIZATION_THRESHOLD;
   const [measureVersion, setMeasureVersion] = useState<number>(0);
@@ -2389,6 +2432,7 @@ const MessageHistory = memo(function MessageHistory({
             content={msg.content}
             onOpenAgentByHandle={onOpenAgentByHandle}
             onOpenFile={onOpenFile}
+            onOpenBrowserUrl={onOpenBrowserUrl}
           />
         );
       } else {
@@ -2416,6 +2460,7 @@ const MessageHistory = memo(function MessageHistory({
           onPreviewImages={onPreviewImages}
           onOpenAgentByHandle={onOpenAgentByHandle}
           onOpenFile={onOpenFile}
+          onOpenBrowserUrl={onOpenBrowserUrl}
           isSpoilerOpen={isSpoilerOpen}
           onToggleSpoiler={onToggleSpoiler}
         />
@@ -2438,6 +2483,7 @@ const MessageHistory = memo(function MessageHistory({
               persistedOpen={isSpoilerOpen(compactionSpoilerId)}
               onToggleSpoiler={onToggleSpoiler}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         })}
@@ -2459,6 +2505,7 @@ const MessageHistory = memo(function MessageHistory({
                     persistedOpen={isSpoilerOpen(compactionSpoilerId)}
                     onToggleSpoiler={onToggleSpoiler}
                     onOpenFile={onOpenFile}
+                    onOpenBrowserUrl={onOpenBrowserUrl}
                   />
                 );
               })}
@@ -2475,6 +2522,7 @@ const MessageHistory = memo(function MessageHistory({
               persistedOpen={isSpoilerOpen(compactionSpoilerId)}
               onToggleSpoiler={onToggleSpoiler}
               onOpenFile={onOpenFile}
+              onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
         })}
@@ -2628,6 +2676,7 @@ const MessageHistory = memo(function MessageHistory({
                 persistedOpen={isSpoilerOpen(compactionSpoilerId)}
                 onToggleSpoiler={onToggleSpoiler}
                 onOpenFile={onOpenFile}
+                onOpenBrowserUrl={onOpenBrowserUrl}
               />
             );
           })}
@@ -2662,6 +2711,7 @@ const MessageHistory = memo(function MessageHistory({
                   persistedOpen={isSpoilerOpen(compactionSpoilerId)}
                   onToggleSpoiler={onToggleSpoiler}
                   onOpenFile={onOpenFile}
+                  onOpenBrowserUrl={onOpenBrowserUrl}
                 />
               );
             })}
@@ -2713,6 +2763,7 @@ export const MessageList = memo(function MessageList({
   onPreviewImages,
   onOpenAgentByHandle,
   onOpenFile,
+  onOpenBrowserUrl,
   hasProviders,
   onOpenSettings,
 }: MessageListProps) {
@@ -3293,6 +3344,7 @@ export const MessageList = memo(function MessageList({
             onPreviewImages={onPreviewImages}
             onOpenAgentByHandle={onOpenAgentByHandle}
             onOpenFile={onOpenFile}
+            onOpenBrowserUrl={onOpenBrowserUrl}
           />
 
           {liveStream && (
@@ -3306,6 +3358,7 @@ export const MessageList = memo(function MessageList({
                   liveTurnCompactions,
                   onOpenAgentByHandle,
                   onOpenFile,
+                  onOpenBrowserUrl,
                 )
               ) : (
                 <>
@@ -3330,10 +3383,16 @@ export const MessageList = memo(function MessageList({
                       streaming
                       onPreviewImages={onPreviewImages}
                       onOpenFile={onOpenFile}
+                      onOpenBrowserUrl={onOpenBrowserUrl}
                     />
                   )}
                   {liveTurnCompactions.map((c) => (
-                    <CompactedDivider key={c.id} compaction={c} onOpenFile={onOpenFile} />
+                    <CompactedDivider
+          key={c.id}
+          compaction={c}
+          onOpenFile={onOpenFile}
+          onOpenBrowserUrl={onOpenBrowserUrl}
+        />
                   ))}
                 </>
               )}
