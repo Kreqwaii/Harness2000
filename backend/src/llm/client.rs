@@ -25,6 +25,9 @@ const THINKING_ONLY_ERROR_MSG: &str =
     "Model ended turn after thinking without response text or tool calls";
 const EMPTY_DONE_ERROR_MSG: &str =
     "Model returned an empty response without text or tool calls";
+pub const UPSTREAM_FILTER_BLOCKED_PREFIX: &str = "Upstream content filter blocked response";
+const FILTER_STUB_MAX_BYTES: usize = 800;
+const MAX_FILTER_BLOCK_STEP_RETRIES: usize = 2;
 const IMAGE_PART_ESTIMATED_TOKENS: u64 = 1_000;
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 /// Maximum number of inline image/media payloads kept in a single LLM request.
@@ -577,6 +580,8 @@ struct StreamProgress {
     emitted_content: bool,
     emitted_images: bool,
     last_finish_reason: Option<String>,
+    content_preview: String,
+    content_bytes_total: usize,
 }
 
 enum DoneOutcome {
@@ -585,11 +590,112 @@ enum DoneOutcome {
     Stop,
 }
 
+/// Detects known upstream safety/content-filter placeholder stubs returned as HTTP 200 text.
+/// Bounded by byte length and strict prefix/template rules so normal replies quoting filter
+/// text never trigger false positives.
+pub fn detect_upstream_filter_stub(content: &str) -> Option<&'static str> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.len() > FILTER_STUB_MAX_BYTES {
+        return None;
+    }
+
+    let normalized = trimmed
+        .replace(['\u{2019}', '\u{2018}'], "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    const GEMINI_FILTER_PREFIXES: &[&str] = &[
+        "this request was blocked by gemini's filters",
+        "this response was blocked by gemini's filters",
+        "your request was blocked by gemini's filters",
+    ];
+    if GEMINI_FILTER_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return Some("Gemini content filter");
+    }
+
+    // Matches the official Google AI Studio filter stub even if a short persona marker
+    // (such as "[P]") was prepended before the upstream replaced the response.
+    if normalized.contains("this request was blocked by gemini's filters")
+        && (normalized.contains("aistudio.google.com/docs/troubleshooting")
+            || normalized.contains("policies.google.com/terms/generative-ai"))
+    {
+        return Some("Gemini content filter");
+    }
+
+    const SAFETY_BLOCK_PREFIXES: &[&str] = &[
+        "request was blocked due to safety",
+        "response was blocked due to safety",
+        "candidate was blocked due to",
+    ];
+    if SAFETY_BLOCK_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return Some("upstream safety filter");
+    }
+
+    if normalized.starts_with("the response was blocked due to")
+        && (normalized.contains("safety")
+            || normalized.contains("prohibited_content")
+            || normalized.contains("recitation")
+            || normalized.contains("blocklist")
+            || normalized.contains("content filter")
+            || normalized.contains("policy"))
+    {
+        return Some("upstream safety filter");
+    }
+
+    const GENERIC_FILTER_PREFIXES: &[&str] = &[
+        "content blocked by safety filters",
+        "blocked by safety filters",
+        "blocked by content filter",
+        "blocked by content filters",
+    ];
+    if GENERIC_FILTER_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return Some("upstream content filter");
+    }
+
+    if normalized.starts_with("this content was blocked by")
+        && (normalized.contains("filter")
+            || normalized.contains("safety")
+            || normalized.contains("policy"))
+    {
+        return Some("upstream content filter");
+    }
+
+    None
+}
+
+fn is_content_filter_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "content_filter" | "safety" | "prohibited_content" | "blocklist" | "spii" | "recitation"
+    )
+}
+
 fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
     let has_tool_calls = !progress.tool_builders.is_empty();
     let has_output = progress.emitted_content || progress.emitted_images;
+    if !has_tool_calls && progress.content_bytes_total <= FILTER_STUB_MAX_BYTES {
+        if let Some(label) = detect_upstream_filter_stub(&progress.content_preview) {
+            return Some(format!("{UPSTREAM_FILTER_BLOCKED_PREFIX}: {label}"));
+        }
+    }
     if let Some(reason) = progress.last_finish_reason.as_deref() {
         let lower = reason.trim().to_ascii_lowercase();
+        if !has_tool_calls && is_content_filter_finish_reason(&lower) {
+            return Some(format!(
+                "{UPSTREAM_FILTER_BLOCKED_PREFIX} (finish_reason: {reason})"
+            ));
+        }
         if !has_tool_calls && lower.contains("malformed_function_call") {
             return Some(format!(
                 "Upstream returned finish_reason={reason} without tool calls"
@@ -635,7 +741,14 @@ async fn evaluate_done_outcome(
         return DoneOutcome::Finish;
     };
 
-    if *attempt < STREAM_RETRY_DELAYS_MS.len() {
+    let is_filter_block = reason.starts_with(UPSTREAM_FILTER_BLOCKED_PREFIX);
+    let max_retries = if is_filter_block {
+        MAX_FILTER_BLOCK_STEP_RETRIES.min(STREAM_RETRY_DELAYS_MS.len())
+    } else {
+        STREAM_RETRY_DELAYS_MS.len()
+    };
+
+    if *attempt < max_retries {
         let delay_ms = STREAM_RETRY_DELAYS_MS[*attempt];
         *attempt += 1;
         if progress.emitted_any_payload
@@ -1469,6 +1582,19 @@ async fn process_frame(
     if let Some(content) = delta.content {
         if !content.trim().is_empty() {
             progress.emitted_content = true;
+        }
+        progress.content_bytes_total = progress.content_bytes_total.saturating_add(content.len());
+        if progress.content_preview.len() <= FILTER_STUB_MAX_BYTES {
+            let remaining = (FILTER_STUB_MAX_BYTES + 1).saturating_sub(progress.content_preview.len());
+            if content.len() <= remaining {
+                progress.content_preview.push_str(&content);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                progress.content_preview.push_str(&content[..end]);
+            }
         }
         progress.emitted_any_payload = true;
         if progress.active_stage != Some(StageName::Streaming) {
@@ -3067,6 +3193,63 @@ mod tests {
         }
         assert_eq!(stages, vec![StageName::Streaming]);
         assert_eq!(images, vec!["data:image/png;base64,iVBORw0K"]);
+    }
+
+    #[test]
+    fn detect_upstream_filter_stub_matches_gemini_and_avoids_false_positives() {
+        let exact_gemini = "This request was blocked by Gemini's filters. They can occasionally trigger by mistake on safe coding, security, or biology-related queries. Please try rephrasing your prompt. You can [send feedback](https://aistudio.google.com/docs/troubleshooting#file-bug) or read more about [our policies here](https://policies.google.com/terms/generative-ai/use-policy).";
+        assert_eq!(
+            detect_upstream_filter_stub(exact_gemini),
+            Some("Gemini content filter")
+        );
+
+        let curly_quote = "  This request was blocked by Gemini\u{2019}s filters. Please try rephrasing your prompt.  ";
+        assert_eq!(
+            detect_upstream_filter_stub(curly_quote),
+            Some("Gemini content filter")
+        );
+
+        let prefixed_official = format!("[P] {exact_gemini}");
+        assert_eq!(
+            detect_upstream_filter_stub(&prefixed_official),
+            Some("Gemini content filter")
+        );
+
+        assert_eq!(
+            detect_upstream_filter_stub("The response was blocked due to PROHIBITED_CONTENT."),
+            Some("upstream safety filter")
+        );
+
+        // Normal replies discussing or quoting the filter string must NOT match.
+        let quoted_discussion =
+            "[P] Added \"This request was blocked by Gemini's filters\" to the Tasks Autopilot blacklist.";
+        assert_eq!(detect_upstream_filter_stub(quoted_discussion), None);
+
+        let long_discussion = format!("{exact_gemini}\n\n{}", "normal explanation ".repeat(60));
+        assert_eq!(detect_upstream_filter_stub(&long_discussion), None);
+    }
+
+    #[tokio::test]
+    async fn incomplete_step_reason_flags_gemini_filter_stub_and_content_filter_finish_reason() {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut stub_progress = StreamProgress::default();
+        let stub_frame = r#"{"choices":[{"delta":{"content":"This request was blocked by Gemini's filters. Please try rephrasing your prompt."},"finish_reason":"stop"}]}"#;
+        assert!(matches!(
+            process_frame(stub_frame, &mut stub_progress, &tx).await,
+            FrameOutcome::Continue
+        ));
+        let stub_reason = incomplete_step_reason(&stub_progress).expect("stub must trigger retry/failure");
+        assert!(stub_reason.starts_with(UPSTREAM_FILTER_BLOCKED_PREFIX));
+
+        let mut cf_progress = StreamProgress::default();
+        let cf_frame = r#"{"choices":[{"delta":{"content":"Partial text"},"finish_reason":"content_filter"}]}"#;
+        assert!(matches!(
+            process_frame(cf_frame, &mut cf_progress, &tx).await,
+            FrameOutcome::Continue
+        ));
+        let cf_reason = incomplete_step_reason(&cf_progress).expect("content_filter finish_reason must trigger");
+        assert!(cf_reason.starts_with(UPSTREAM_FILTER_BLOCKED_PREFIX));
+        assert!(cf_reason.contains("content_filter"));
     }
 
     #[test]

@@ -49,6 +49,12 @@ EXPECTED_MARKDOWN_CYRILLIC = (
     "# Test Heading\n\n- **Bold** item and `inline_code`\n\n" + CYRILLIC_SAMPLE
 )
 EXPECTED_AUTO_TITLE = "Markdown UTF8 Demo"
+GEMINI_FILTER_BLOCK_STUB = (
+    "This request was blocked by Gemini's filters. They can occasionally trigger by mistake "
+    "on safe coding, security, or biology-related queries. Please try rephrasing your prompt. "
+    "You can [send feedback](https://aistudio.google.com/docs/troubleshooting#file-bug) or "
+    "read more about [our policies here](https://policies.google.com/terms/generative-ai/use-policy)."
+)
 CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 
 
@@ -452,10 +458,56 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_auto_compact_312k()
             elif last_user.startswith("[Final Verification]\n"):
                 self._stream_final_verification_wakeup(last_user, tool_msgs)
+            elif (
+                "[CASE:TASK_GEMINI_FILTER_EXHAUST_5]" in last_user
+                or (
+                    last_user.startswith("[Task Recovery]\n")
+                    and "[TASK_GEMINI_FILTER_EXHAUST_5]" in last_user
+                )
+            ):
+                self._stream_simple_text(GEMINI_FILTER_BLOCK_STUB)
             elif last_user.startswith("[Task Recovery]\n"):
                 self._stream_task_recovery_wakeup(tool_msgs)
             elif last_user.startswith("[Task Verification]\n"):
                 self._stream_task_verification_wakeup(last_user, tool_msgs, messages)
+            elif "[CASE:TASK_MID_TURN_WAKEUP_CLEARS_WAIT]" in last_user:
+                self._stream_task_mid_turn_wakeup_clears_wait(tool_msgs)
+            elif (
+                "[Background Terminal Finished]" in last_user
+                and "MID_TURN_WAIT_CLEAR_TERM" in last_user
+            ):
+                self._stream_simple_text("MID_TURN_WAKEUP_CONSUMED_NO_COMPLETE")
+            elif (
+                "[CASE:NO_TASK_FILTER_EXHAUST_3]" in last_user
+                or (
+                    last_user.startswith("[Content Filter Recovery]\n")
+                    and any(
+                        "[CASE:NO_TASK_FILTER_EXHAUST_3]" in str(m.get("content", ""))
+                        for m in messages
+                        if m.get("role") == "user"
+                    )
+                )
+            ):
+                self._stream_simple_text(GEMINI_FILTER_BLOCK_STUB)
+            elif last_user.startswith("[Content Filter Recovery]\n"):
+                self._stream_simple_text("NO_TASK_FILTER_RECOVERY_OK")
+            elif "[CASE:NO_TASK_FILTER_RECOVER_ONCE]" in last_user:
+                self._stream_simple_text(GEMINI_FILTER_BLOCK_STUB)
+            elif "[CASE:TASK_GEMINI_FILTER_AFTER_WAIT]" in last_user:
+                self._stream_task_gemini_filter_after_wait(tool_msgs)
+            elif "[CASE:GEMINI_FILTER_GLITCH_ONCE]" in last_user:
+                glitch_try = self.server.state.next_mid_waiting_drop_attempt(
+                    "GEMINI_FILTER_GLITCH_ONCE"
+                )
+                if glitch_try == 1:
+                    self._stream_simple_text(GEMINI_FILTER_BLOCK_STUB)
+                else:
+                    self._stream_simple_text("GEMINI_GLITCH_RECOVERED_OK")
+            elif "[CASE:GEMINI_FILTER_QUOTED_SAFE]" in last_user:
+                self.server.state.next_mid_waiting_drop_attempt("GEMINI_FILTER_QUOTED_SAFE")
+                self._stream_simple_text(
+                    'Added "This request was blocked by Gemini\'s filters" to the blacklist.'
+                )
             elif "[CASE:TASK_WAIT_COUNTDOWN_GATING]" in last_user:
                 self._stream_task_wait_countdown_case(last_user, tool_msgs)
             elif "[CASE:TASKS_WAIT_ESCAPE_HATCH]" in last_user:
@@ -1577,6 +1629,59 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         self._write_flush(_sse_chunk_bytes({"content": "INITIAL_TASK_AND_LONG_TIMER_SET"}))
         self._write_flush(b"data: [DONE]\n\n")
 
+    def _stream_task_mid_turn_wakeup_clears_wait(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_mtw_bg_term",
+                    name="Background_Terminal",
+                    arguments=json.dumps(
+                        {
+                            "command": "Write-Output MID_TURN_WAIT_CLEAR_TERM",
+                            "wake_on_exit": True,
+                        }
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        if len(tool_msgs) == 1:
+            # Wait long enough for the fast background terminal to finish and enqueue
+            # its wakeup notice while this LLM step is still thinking, reproducing the
+            # race where Manage_Tasks(wait) runs right before mid-turn wakeup drain.
+            time.sleep(1.2)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_mtw_wait",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "wait", "reason": "Waiting for bg term"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._stream_simple_text("MID_TURN_WAKEUP_FALLBACK")
+
+    def _stream_task_gemini_filter_after_wait(self, tool_msgs: list[dict]) -> None:
+        if len(tool_msgs) == 0:
+            time.sleep(0.02)
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_gf_wait",
+                    name="Manage_Tasks",
+                    arguments=json.dumps({"action": "wait", "reason": "Waiting on worker"}),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._stream_simple_text(GEMINI_FILTER_BLOCK_STUB)
+
     def _stream_schedule_wakeup_list_and_cancel(self, tool_msgs: list[dict]) -> None:
         n = len(tool_msgs)
         if n == 0:
@@ -2107,6 +2212,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
         env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,150,150,150,150"
+        env["HARNESS_FILTER_WAKEUP_DELAY_MS"] = "200"
         env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
         env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
 
@@ -9414,6 +9520,338 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and len(tweh_tasks_final) == 1
                 and tweh_tasks_final[0].get("completed") is True,
                 f"armed={tweh_armed} stayed_paused={tweh_stayed_paused} (mid_status={tweh_mid_status} mid_msgs={len(tweh_mid_msgs)}/{tweh_armed_msg_count}) saw_short_timer={tweh_saw_short_timer} resumed={tweh_resumed} tasks={tweh_tasks_final}",
+            )
+
+            # Test 1b: tasks_mid_turn_wakeup_clears_wait
+            # Reproduces race where background wakeup arrives before Manage_Tasks(wait),
+            # drains mid-turn into the same turn, and the agent ends without re-arming wait.
+            _, mtw_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            mtw_id = mtw_chat["id"]
+            http_json(
+                base_url,
+                "POST",
+                f"/api/chats/{mtw_id}/tasks",
+                {"content": "[TASK_MID_TURN_WAIT_CLEAR]"},
+            )
+            mtw_code, _, mtw_err = http_sse(
+                base_url,
+                f"/api/chats/{mtw_id}/send",
+                {"content": "[CASE:TASK_MID_TURN_WAKEUP_CLEARS_WAIT] Run bg term then wait"},
+                timeout=20.0,
+            )
+            mtw_verified = False
+            mtw_state = None
+            mtw_msgs = []
+            mtw_deadline = time.perf_counter() + 10.0
+            while time.perf_counter() < mtw_deadline:
+                _, mtw_st_now = http_json(base_url, "GET", f"/api/chats/{mtw_id}/tasks/state")
+                _, mtw_det = http_json(base_url, "GET", f"/api/chats/{mtw_id}")
+                mtw_state = mtw_st_now
+                mtw_msgs = mtw_det.get("messages", []) if isinstance(mtw_det, dict) else []
+                if (
+                    isinstance(mtw_st_now, dict)
+                    and mtw_st_now.get("phase") == "verified"
+                    and isinstance(mtw_det, dict)
+                    and mtw_det.get("chat", {}).get("status") == "idle"
+                ):
+                    mtw_verified = True
+                    break
+                time.sleep(0.12)
+            _, mtw_tasks_final = http_json(base_url, "GET", f"/api/chats/{mtw_id}/tasks")
+            mtw_consumed_mid_turn = any(
+                m.get("role") == "assistant"
+                and "MID_TURN_WAKEUP_CONSUMED_NO_COMPLETE" in str(m.get("content", ""))
+                for m in mtw_msgs
+            )
+            logger.check(
+                "tasks_mid_turn_wakeup_clears_wait: mid-turn wakeup clears Waiting so Tasks Autopilot wakes and verifies open task",
+                mtw_code == 200
+                and mtw_err is None
+                and mtw_consumed_mid_turn
+                and mtw_verified
+                and isinstance(mtw_tasks_final, list)
+                and len(mtw_tasks_final) == 1
+                and mtw_tasks_final[0].get("completed") is True,
+                f"code={mtw_code} err={mtw_err} consumed={mtw_consumed_mid_turn} verified={mtw_verified} state={mtw_state} tasks={mtw_tasks_final}",
+            )
+
+            # Test 1c: tasks_gemini_filter_stub_auto_recovery_and_cap
+            gf_sse_sub = GlobalEventsSubscriber(base_url)
+            gf_sse_sub.start()
+            try:
+                gf_sse_sub.wait_for(
+                    lambda n, p: n == "active_turns_sync" and isinstance(p, dict),
+                    timeout=3.0,
+                )
+                # F1: Manage_Tasks(wait) + HTTP 200 Gemini filter stub -> wait cleared + Task Recovery -> verified (no stub saved)
+                _, gf1_chat = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+                )
+                gf1_id = gf1_chat["id"]
+                http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{gf1_id}/tasks",
+                    {"content": "[TASK_GEMINI_FILTER_RECOVER]"},
+                )
+                http_sse(
+                    base_url,
+                    f"/api/chats/{gf1_id}/send",
+                    {"content": "[CASE:TASK_GEMINI_FILTER_AFTER_WAIT] Arm wait then return Gemini filter stub"},
+                    timeout=20.0,
+                )
+                gf1_verified = False
+                gf1_state = None
+                gf1_msgs = []
+                gf1_deadline = time.perf_counter() + 12.0
+                while time.perf_counter() < gf1_deadline:
+                    _, gf1_st_now = http_json(base_url, "GET", f"/api/chats/{gf1_id}/tasks/state")
+                    _, gf1_det = http_json(base_url, "GET", f"/api/chats/{gf1_id}")
+                    gf1_state = gf1_st_now
+                    gf1_msgs = gf1_det.get("messages", []) if isinstance(gf1_det, dict) else []
+                    if (
+                        isinstance(gf1_st_now, dict)
+                        and gf1_st_now.get("phase") == "verified"
+                        and isinstance(gf1_det, dict)
+                        and gf1_det.get("chat", {}).get("status") == "idle"
+                    ):
+                        gf1_verified = True
+                        break
+                    time.sleep(0.12)
+                gf1_stub_leaked = any(
+                    m.get("role") == "assistant"
+                    and "blocked by Gemini's filters" in str(m.get("content", ""))
+                    for m in gf1_msgs
+                )
+                gf1_saw_retrying = any(
+                    ev[0] == "chat_tasks_updated"
+                    and isinstance(ev[1], dict)
+                    and ev[1].get("chat_id") == gf1_id
+                    and isinstance(ev[1].get("state"), dict)
+                    and ev[1]["state"].get("phase") == "retrying"
+                    for ev in gf_sse_sub.snapshot()
+                )
+
+                # F2: One-shot Gemini filter glitch recovers seamlessly inside the same step without leaking stub text
+                _, gf2_chat = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+                )
+                gf2_id = gf2_chat["id"]
+                gf2_code, _, gf2_err = http_sse(
+                    base_url,
+                    f"/api/chats/{gf2_id}/send",
+                    {"content": "[CASE:GEMINI_FILTER_GLITCH_ONCE] Single transient filter stub"},
+                    timeout=20.0,
+                )
+                _, gf2_det = http_json(base_url, "GET", f"/api/chats/{gf2_id}")
+                gf2_msgs = gf2_det.get("messages", []) if isinstance(gf2_det, dict) else []
+                gf2_asst = [m for m in gf2_msgs if m.get("role") == "assistant"]
+                gf2_clean_ok = (
+                    gf2_code == 200
+                    and gf2_err is None
+                    and len(gf2_asst) == 1
+                    and "GEMINI_GLITCH_RECOVERED_OK" in str(gf2_asst[0].get("content", ""))
+                    and "blocked by Gemini's filters" not in str(gf2_asst[0].get("content", ""))
+                )
+
+                # F3: Persistent Gemini filter stub exhausts 5 Task Recovery attempts and pauses cleanly
+                _, gf3_chat = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+                )
+                gf3_id = gf3_chat["id"]
+                http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{gf3_id}/tasks",
+                    {"content": "[TASK_GEMINI_FILTER_EXHAUST_5]"},
+                )
+                http_sse(
+                    base_url,
+                    f"/api/chats/{gf3_id}/send",
+                    {"content": "[CASE:TASK_GEMINI_FILTER_EXHAUST_5] Always return filter stub"},
+                    timeout=20.0,
+                )
+                gf3_paused = False
+                gf3_state = None
+                gf3_deadline = time.perf_counter() + 18.0
+                while time.perf_counter() < gf3_deadline:
+                    _, gf3_st_now = http_json(base_url, "GET", f"/api/chats/{gf3_id}/tasks/state")
+                    _, gf3_det = http_json(base_url, "GET", f"/api/chats/{gf3_id}")
+                    gf3_state = gf3_st_now
+                    if (
+                        isinstance(gf3_st_now, dict)
+                        and gf3_st_now.get("phase") == "paused"
+                        and isinstance(gf3_det, dict)
+                        and gf3_det.get("chat", {}).get("status") == "idle"
+                    ):
+                        gf3_paused = True
+                        break
+                    time.sleep(0.12)
+                gf3_attempts = sorted(
+                    {
+                        ev[1]["state"].get("retry_attempt")
+                        for ev in gf_sse_sub.snapshot()
+                        if ev[0] == "chat_tasks_updated"
+                        and isinstance(ev[1], dict)
+                        and ev[1].get("chat_id") == gf3_id
+                        and isinstance(ev[1].get("state"), dict)
+                        and ev[1]["state"].get("phase") == "retrying"
+                    }
+                )
+
+                # F4: Quoting the Gemini filter phrase inside a normal reply must NOT trigger false positive retries
+                _, gf4_chat = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+                )
+                gf4_id = gf4_chat["id"]
+                gf4_code, _, gf4_err = http_sse(
+                    base_url,
+                    f"/api/chats/{gf4_id}/send",
+                    {"content": "[CASE:GEMINI_FILTER_QUOTED_SAFE] Quote filter text safely"},
+                    timeout=15.0,
+                )
+                _, gf4_det = http_json(base_url, "GET", f"/api/chats/{gf4_id}")
+                gf4_msgs = gf4_det.get("messages", []) if isinstance(gf4_det, dict) else []
+                gf4_asst = [m for m in gf4_msgs if m.get("role") == "assistant"]
+                gf4_tries = mock_state.mid_waiting_drop_counts.get("GEMINI_FILTER_QUOTED_SAFE", 0)
+                gf4_safe_ok = (
+                    gf4_code == 200
+                    and gf4_err is None
+                    and gf4_tries == 1
+                    and len(gf4_asst) == 1
+                    and "blocked by Gemini's filters" in str(gf4_asst[0].get("content", ""))
+                )
+
+                logger.check(
+                    "tasks_gemini_filter_stub_auto_recovery_and_cap: Gemini filter stub clears wait & triggers Task Recovery, one-shot glitch recovers in-step, persistent stub caps at 5 retries, quoted text stays safe",
+                    gf1_verified
+                    and gf1_saw_retrying
+                    and not gf1_stub_leaked
+                    and gf2_clean_ok
+                    and gf3_paused
+                    and gf3_attempts == [1, 2, 3, 4, 5]
+                    and isinstance(gf3_state, dict)
+                    and gf3_state.get("verify_status") == "blocked"
+                    and gf4_safe_ok,
+                    f"f1=(ver={gf1_verified},retrying={gf1_saw_retrying},leaked={gf1_stub_leaked},st={gf1_state}) f2={gf2_clean_ok} f3=(paused={gf3_paused},attempts={gf3_attempts},st={gf3_state}) f4=(ok={gf4_safe_ok},tries={gf4_tries})",
+                )
+            finally:
+                gf_sse_sub.stop()
+
+            # Test 1d: no_task_gemini_filter_wakeup_rate_limit_3_per_min
+            # Even when a chat has ZERO tasks, a Gemini filter stub wakes the agent automatically,
+            # strictly capped at 3 wakeups within 60 seconds so persistent blocks stop spamming.
+            _, nt1_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            nt1_id = nt1_chat["id"]
+            http_sse(
+                base_url,
+                f"/api/chats/{nt1_id}/send",
+                {"content": "[CASE:NO_TASK_FILTER_RECOVER_ONCE] Trigger filter stub without tasks"},
+                timeout=20.0,
+            )
+            nt1_recovered = False
+            nt1_msgs = []
+            nt1_deadline = time.perf_counter() + 10.0
+            while time.perf_counter() < nt1_deadline:
+                _, nt1_det = http_json(base_url, "GET", f"/api/chats/{nt1_id}")
+                nt1_msgs = nt1_det.get("messages", []) if isinstance(nt1_det, dict) else []
+                if (
+                    isinstance(nt1_det, dict)
+                    and nt1_det.get("chat", {}).get("status") == "idle"
+                    and any(
+                        m.get("role") == "assistant"
+                        and "NO_TASK_FILTER_RECOVERY_OK" in str(m.get("content", ""))
+                        for m in nt1_msgs
+                    )
+                ):
+                    nt1_recovered = True
+                    break
+                time.sleep(0.1)
+            nt1_wakeup_count = sum(
+                1
+                for m in nt1_msgs
+                if m.get("role") == "user"
+                and str(m.get("content", "")).startswith("[Content Filter Recovery]\n")
+            )
+
+            _, nt2_chat = http_json(
+                base_url,
+                "POST",
+                "/api/chats",
+                {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "low"},
+            )
+            nt2_id = nt2_chat["id"]
+            http_sse(
+                base_url,
+                f"/api/chats/{nt2_id}/send",
+                {"content": "[CASE:NO_TASK_FILTER_EXHAUST_3] Always return filter stub without tasks"},
+                timeout=20.0,
+            )
+            nt2_msgs = []
+            nt2_deadline = time.perf_counter() + 15.0
+            nt2_reached_3 = False
+            while time.perf_counter() < nt2_deadline:
+                _, nt2_det = http_json(base_url, "GET", f"/api/chats/{nt2_id}")
+                nt2_msgs = nt2_det.get("messages", []) if isinstance(nt2_det, dict) else []
+                cnt = sum(
+                    1
+                    for m in nt2_msgs
+                    if m.get("role") == "user"
+                    and str(m.get("content", "")).startswith("[Content Filter Recovery]\n")
+                )
+                if (
+                    cnt >= 3
+                    and isinstance(nt2_det, dict)
+                    and nt2_det.get("chat", {}).get("status") == "idle"
+                ):
+                    nt2_reached_3 = True
+                    break
+                time.sleep(0.12)
+            # Wait longer than the retry delay to confirm no 4th wakeup fires inside the 60s window
+            time.sleep(1.2)
+            _, nt2_det_later = http_json(base_url, "GET", f"/api/chats/{nt2_id}")
+            nt2_msgs_later = nt2_det_later.get("messages", []) if isinstance(nt2_det_later, dict) else []
+            nt2_wakeup_count = sum(
+                1
+                for m in nt2_msgs_later
+                if m.get("role") == "user"
+                and str(m.get("content", "")).startswith("[Content Filter Recovery]\n")
+            )
+            nt2_stub_leaked = any(
+                m.get("role") == "assistant"
+                and "blocked by Gemini's filters" in str(m.get("content", ""))
+                for m in nt2_msgs_later
+            )
+            logger.check(
+                "no_task_gemini_filter_wakeup_rate_limit_3_per_min: no-task chat auto-wakes on filter stub and caps at 3 wakeups per 60s",
+                nt1_recovered
+                and nt1_wakeup_count == 1
+                and nt2_reached_3
+                and nt2_wakeup_count == 3
+                and not nt2_stub_leaked,
+                f"nt1=(rec={nt1_recovered},wakeups={nt1_wakeup_count}) nt2=(reached3={nt2_reached_3},wakeups={nt2_wakeup_count},leaked={nt2_stub_leaked})",
             )
 
             # Test 2: schedule_wakeup_list_and_cancel

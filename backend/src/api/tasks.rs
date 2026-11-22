@@ -413,9 +413,67 @@ pub async fn schedule_transient_task_retry(state: &AppState, chat_id: &str, raw_
     state.schedule_task_retry(chat_id, delay_ms, next_attempt, Some(short_err));
 }
 
+/// Clears `Waiting` state both in memory and in persisted `chat_task_states` (broadcasting SSE),
+/// returning whether in-memory waiting was active. Used by `Manage_Tasks(action: "resume")`,
+/// mid-turn external wakeups, and upstream content-filter recovery.
+pub async fn resume_tasks_from_waiting(state: &AppState, chat_id: &str) -> Result<bool, AppError> {
+    let was_waiting = state.clear_task_waiting(chat_id);
+    state.cancel_task_retry(chat_id);
+
+    let existing_tasks = db::tasks::list_chat_tasks(&state.db, chat_id).await?;
+    if existing_tasks.is_empty() {
+        return Ok(was_waiting);
+    }
+
+    let stored = db::tasks::get_chat_task_state(&state.db, chat_id).await?;
+    let needs_db_sync = was_waiting
+        || stored
+            .as_ref()
+            .is_some_and(|s| s.phase == PHASE_WAITING || s.waiting_reason.is_some());
+    if !needs_db_sync {
+        return Ok(false);
+    }
+
+    let mut next = stored.unwrap_or_else(|| default_chat_task_state(chat_id));
+    next.waiting_reason = None;
+    let incomplete = existing_tasks.iter().filter(|t| !t.completed).count();
+    let any_reopened = existing_tasks.iter().any(|t| !t.completed && t.reopened);
+    if incomplete == 0 && next.verify_status == VERIFY_PASSED {
+        next.phase = PHASE_VERIFIED.to_string();
+    } else if incomplete == 0 && next.verify_status == VERIFY_RUNNING {
+        next.phase = PHASE_VERIFYING.to_string();
+    } else if any_reopened {
+        next.phase = PHASE_REOPENED.to_string();
+        next.detail = existing_tasks
+            .iter()
+            .find(|t| !t.completed && t.reopened)
+            .and_then(|t| t.reopen_note.clone());
+    } else {
+        next.phase = PHASE_WORKING.to_string();
+        next.detail = None;
+    }
+
+    db::tasks::upsert_chat_task_state(&state.db, &next).await?;
+    let _ = broadcast_tasks_snapshot(state, chat_id).await?;
+    Ok(was_waiting)
+}
+
+/// Returns true when a turn error represents an upstream content/safety filter block
+/// (including Gemini's HTTP 200 filter placeholder stub and `finish_reason: content_filter`).
+pub fn is_upstream_filter_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("upstream content filter blocked response")
+        || lower.contains("blocked by gemini's filters")
+        || lower.contains("finish_reason: content_filter")
+}
+
 /// Classifies whether a turn failure error is transient (safe for automatic backoff retry)
 /// or fatal (auth, invalid model, bad request, quota — must pause immediately).
 pub fn is_transient_task_error(error: &str) -> bool {
+    if is_upstream_filter_error(error) {
+        return true;
+    }
+
     let lower = error.to_ascii_lowercase();
 
     // Explicit fatal errors fail closed immediately.
@@ -627,6 +685,15 @@ mod tests {
         ));
         assert!(is_transient_task_error(
             "Upstream SSE stream ended prematurely before [DONE]"
+        ));
+        assert!(is_upstream_filter_error(
+            "Upstream content filter blocked response: Gemini content filter"
+        ));
+        assert!(is_transient_task_error(
+            "Upstream content filter blocked response: Gemini content filter"
+        ));
+        assert!(is_transient_task_error(
+            "Upstream content filter blocked response (finish_reason: content_filter)"
         ));
 
         assert!(!is_transient_task_error("Upstream HTTP 401: Invalid API key"));

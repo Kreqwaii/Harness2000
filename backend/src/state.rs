@@ -109,6 +109,16 @@ pub struct TaskVerificationNotice {
     pub retry_error: Option<String>,
 }
 
+/// Automatic recovery wakeup fired when an upstream content filter blocks a response
+/// in a chat without active checklist tasks (rate-limited to 3 wakeups per 60s).
+#[derive(Debug, Clone)]
+pub struct FilterRecoveryNotice {
+    pub notice_id: String,
+    pub attempt: usize,
+    pub max_attempts: usize,
+    pub error: String,
+}
+
 /// Unified wakeup item queued when a chat is busy or idle.
 #[derive(Debug, Clone)]
 pub enum WakeupNotice {
@@ -116,6 +126,7 @@ pub enum WakeupNotice {
     Agent(AgentInboxNotice),
     Timer(ScheduledWakeupNotice),
     TaskVerification(TaskVerificationNotice),
+    FilterRecovery(FilterRecoveryNotice),
 }
 
 /// Active background timer entry tracked while counting down.
@@ -421,6 +432,8 @@ pub struct AppState {
     pub idle_task_wakeup_streaks: Arc<Mutex<HashMap<String, usize>>>,
     pub task_waiting_chats: Arc<Mutex<HashMap<String, String>>>,
     pub task_retry_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub filter_retry_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub filter_wakeup_timestamps: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     pub turn_task_progress: Arc<Mutex<HashSet<String>>>,
     turn_activity: Arc<Mutex<HashMap<String, TurnActivity>>>,
     pub chat_consecutive_failures: Arc<Mutex<HashMap<String, (u32, String)>>>,
@@ -549,6 +562,8 @@ impl AppState {
             idle_task_wakeup_streaks: Arc::new(Mutex::new(HashMap::new())),
             task_waiting_chats: Arc::new(Mutex::new(HashMap::new())),
             task_retry_cancels: Arc::new(Mutex::new(HashMap::new())),
+            filter_retry_cancels: Arc::new(Mutex::new(HashMap::new())),
+            filter_wakeup_timestamps: Arc::new(Mutex::new(HashMap::new())),
             turn_task_progress: Arc::new(Mutex::new(HashSet::new())),
             turn_activity: Arc::new(Mutex::new(HashMap::new())),
             chat_consecutive_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -659,6 +674,17 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.get_mut(chat_id).filter(|e| e.run_id == run_id) {
             entry.checkpoint_message_id = Some(message_id.to_string());
+        }
+    }
+
+    /// Clears the live turn's checkpoint `messages.id` when an empty rolled-back checkpoint is deleted.
+    pub fn clear_live_turn_checkpoint_message_id(&self, chat_id: &str, run_id: &str) {
+        let mut guard = self
+            .active_turn_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(chat_id).filter(|e| e.run_id == run_id) {
+            entry.checkpoint_message_id = None;
         }
     }
 
@@ -1214,6 +1240,7 @@ impl AppState {
 
         self.clear_task_waiting(chat_id);
         self.cancel_task_retry(chat_id);
+        self.cancel_filter_recovery(chat_id);
         self.cancel_queued_subagent(chat_id);
         let _ = self.cancel_all_scheduled_wakeups(chat_id);
     }
@@ -1290,6 +1317,125 @@ impl AppState {
         }
     }
 
+    /// Maximum automatic no-task content-filter recovery wakeups allowed per sliding 60s window.
+    pub const MAX_FILTER_WAKEUPS_PER_WINDOW: usize = 3;
+
+    /// Records a filter-recovery wakeup attempt in a sliding `window` and returns the 1-based
+    /// count within the window, or `None` if `MAX_FILTER_WAKEUPS_PER_WINDOW` (3) was already reached.
+    pub fn try_record_filter_wakeup_at(
+        &self,
+        chat_id: &str,
+        now: Instant,
+        window: Duration,
+    ) -> Option<usize> {
+        let mut guard = self
+            .filter_wakeup_timestamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = guard.entry(chat_id.to_string()).or_default();
+        while let Some(&oldest) = entries.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entries.len() >= Self::MAX_FILTER_WAKEUPS_PER_WINDOW {
+            return None;
+        }
+        entries.push_back(now);
+        Some(entries.len())
+    }
+
+    /// Arms a cancellable automatic recovery wakeup for a chat without active tasks after an
+    /// upstream content-filter block. Rate-limited to at most 3 wakeups per 60 seconds per chat.
+    pub fn schedule_filter_recovery_wakeup(&self, chat_id: &str, error: String) -> Option<usize> {
+        let window_ms = std::env::var("HARNESS_FILTER_WAKEUP_WINDOW_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 100)
+            .unwrap_or(60_000);
+        let delay_ms = std::env::var("HARNESS_FILTER_WAKEUP_DELAY_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 50)
+            .unwrap_or(2_000);
+
+        let attempt = self.try_record_filter_wakeup_at(
+            chat_id,
+            Instant::now(),
+            Duration::from_millis(window_ms),
+        )?;
+
+        self.cancel_filter_recovery(chat_id);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .filter_retry_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(chat_id.to_string(), cancel_tx);
+        }
+
+        let state_clone = self.clone();
+        let cid = chat_id.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => return,
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
+
+            {
+                let mut guard = state_clone
+                    .filter_retry_cancels
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&cid);
+            }
+
+            if state_clone.is_chat_manually_stopped(&cid) || state_clone.is_generating(&cid) {
+                return;
+            }
+
+            let notice = WakeupNotice::FilterRecovery(FilterRecoveryNotice {
+                notice_id: format!("flt-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                attempt,
+                max_attempts: Self::MAX_FILTER_WAKEUPS_PER_WINDOW,
+                error,
+            });
+            crate::api::chat_stream::handle_wakeup_batch(state_clone, cid, vec![notice]).await;
+        });
+
+        Some(attempt)
+    }
+
+    /// Cancels any pending automatic content-filter recovery timer for `chat_id`.
+    pub fn cancel_filter_recovery(&self, chat_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .filter_retry_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(chat_id)
+        };
+        if let Some(cancel_tx) = removed {
+            let _ = cancel_tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears sliding-window filter-recovery timestamps for a deleted chat.
+    pub fn clear_filter_wakeup_history(&self, chat_id: &str) {
+        let mut guard = self
+            .filter_wakeup_timestamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(chat_id);
+    }
+
     /// Clears the per-turn task progress marker at the start of a turn.
     pub fn clear_task_progress_in_turn(&self, chat_id: &str) {
         let mut guard = self
@@ -1346,6 +1492,7 @@ impl AppState {
 
     /// Marks `chat_id` as manually stopped so post-turn task verification does not auto-wake it until resumed.
     pub fn mark_chat_manually_stopped(&self, chat_id: &str) {
+        self.cancel_filter_recovery(chat_id);
         let mut guard = self
             .manually_stopped_chats
             .lock()
@@ -1386,6 +1533,8 @@ impl AppState {
         self.reset_task_wakeup_streak(chat_id);
         self.clear_task_waiting(chat_id);
         self.cancel_task_retry(chat_id);
+        self.cancel_filter_recovery(chat_id);
+        self.clear_filter_wakeup_history(chat_id);
         self.clear_task_progress_in_turn(chat_id);
         self.clear_chat_turn_failure(chat_id);
     }
@@ -1433,7 +1582,7 @@ impl AppState {
                         (Some(cutoff), Some(origin)) => origin < cutoff,
                         _ => false,
                     },
-                    WakeupNotice::TaskVerification(_) => false,
+                    WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_) => false,
                 });
                 if list.is_empty() {
                     guard.remove(chat_id);
@@ -3824,6 +3973,46 @@ mod tests {
             state.update_max_concurrent_subagents(MAX_CONCURRENT_SUBAGENTS + 1),
             Err(AppError::BadRequest(_))
         ));
+
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_wakeup_rate_limit_allows_three_per_minute_then_blocks_until_window_expires() {
+        let state = test_state().await;
+        let window = Duration::from_secs(60);
+        let t0 = Instant::now();
+
+        assert_eq!(state.try_record_filter_wakeup_at("c-flt", t0, window), Some(1));
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-flt", t0 + Duration::from_secs(10), window),
+            Some(2)
+        );
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-flt", t0 + Duration::from_secs(20), window),
+            Some(3)
+        );
+        // 4th trigger inside the same 60s window must be suppressed to stop spamming.
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-flt", t0 + Duration::from_secs(30), window),
+            None
+        );
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-flt", t0 + Duration::from_secs(59), window),
+            None
+        );
+        // Once the oldest timestamp ages past 60s, a new wakeup is allowed again.
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-flt", t0 + Duration::from_secs(60), window),
+            Some(3)
+        );
+        // Separate chat has an independent window.
+        assert_eq!(
+            state.try_record_filter_wakeup_at("c-other", t0 + Duration::from_secs(30), window),
+            Some(1)
+        );
 
         if let Some(parent) = state.config_dir.parent() {
             let _ = std::fs::remove_dir_all(parent);

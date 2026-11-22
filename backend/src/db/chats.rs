@@ -1606,6 +1606,27 @@ pub async fn upsert_assistant_checkpoint(
     })
 }
 
+/// Deletes an in-flight assistant checkpoint message when a step rollback leaves the turn empty
+/// (e.g. an upstream content-filter placeholder stub rolled back before completion).
+pub async fn delete_assistant_checkpoint(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<bool, AppError> {
+    if message_id.trim().is_empty() {
+        return Ok(false);
+    }
+    let _write_guard = crate::db::acquire_write_guard().await;
+    let res = sqlx::query(
+        "DELETE FROM messages WHERE id = ? AND chat_id = ? AND role = 'assistant'",
+    )
+    .bind(message_id)
+    .bind(chat_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 /// Finalizes any in-flight assistant messages left unclosed by a previous unexpected process exit.
 pub async fn recover_interrupted_assistant_messages(pool: &SqlitePool) -> Result<usize, AppError> {
     let rows = sqlx::query_as::<_, InterruptedAssistantRow>(

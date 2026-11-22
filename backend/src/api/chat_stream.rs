@@ -478,6 +478,7 @@ pub async fn send_message(
     state.clear_chat_manually_stopped(&chat_id);
     state.clear_task_waiting(&chat_id);
     state.cancel_task_retry(&chat_id);
+    state.cancel_filter_recovery(&chat_id);
     state.clear_task_progress_in_turn(&chat_id);
     state.clear_chat_turn_failure(&chat_id);
     state.reset_task_wakeup_streak(&chat_id);
@@ -554,7 +555,8 @@ pub async fn send_message(
                 WakeupNotice::Agent(a) => Some(a.clone()),
                 WakeupNotice::Terminal(_)
                 | WakeupNotice::Timer(_)
-                | WakeupNotice::TaskVerification(_) => None,
+                | WakeupNotice::TaskVerification(_)
+                | WakeupNotice::FilterRecovery(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &agent_notices);
@@ -588,7 +590,7 @@ pub async fn send_message(
                     notice.timer_id,
                     None,
                 ),
-                WakeupNotice::TaskVerification(_) => continue,
+                WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_) => continue,
             };
             if let Ok(wakeup_msg) = db::chats::insert_message_with_origin(
                 &state.db,
@@ -997,10 +999,12 @@ pub fn handle_wakeup_batch(
         if notices.is_empty() {
             return;
         }
-        if notices
-            .iter()
-            .any(|item| !matches!(item, WakeupNotice::TaskVerification(_)))
-        {
+        if notices.iter().any(|item| {
+            !matches!(
+                item,
+                WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_)
+            )
+        }) {
             state.clear_task_waiting(&chat_id);
         }
 
@@ -1026,16 +1030,25 @@ pub fn handle_wakeup_batch(
             }
         };
 
-        if notices
-            .iter()
-            .any(|item| !matches!(item, WakeupNotice::TaskVerification(_)))
-        {
+        if notices.iter().any(|item| {
+            !matches!(
+                item,
+                WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_)
+            )
+        }) {
             state.clear_task_waiting(&chat_id);
             state.cancel_task_retry(&chat_id);
+            state.cancel_filter_recovery(&chat_id);
         }
 
-        if state.is_chat_manually_stopped(&chat_id) || state.task_waiting_reason(&chat_id).is_some()
-        {
+        if state.is_chat_manually_stopped(&chat_id) {
+            notices.retain(|item| {
+                !matches!(
+                    item,
+                    WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_)
+                )
+            });
+        } else if state.task_waiting_reason(&chat_id).is_some() {
             notices.retain(|item| !matches!(item, WakeupNotice::TaskVerification(_)));
         }
         if notices
@@ -1121,7 +1134,8 @@ pub fn handle_wakeup_batch(
                 WakeupNotice::Agent(a) => Some(a.clone()),
                 WakeupNotice::Terminal(_)
                 | WakeupNotice::Timer(_)
-                | WakeupNotice::TaskVerification(_) => None,
+                | WakeupNotice::TaskVerification(_)
+                | WakeupNotice::FilterRecovery(_) => None,
             })
             .collect();
         state.attach_agent_notices_to_turn(&chat_id, &initial_agent_notices);
@@ -1246,6 +1260,11 @@ pub fn handle_wakeup_batch(
                 WakeupNotice::TaskVerification(notice) => (
                     format_task_verification_wakeup_text(&notice),
                     task_wakeup_source(&notice),
+                    None,
+                ),
+                WakeupNotice::FilterRecovery(notice) => (
+                    format_filter_recovery_wakeup_text(&notice),
+                    filter_recovery_wakeup_source(&notice),
                     None,
                 ),
             };
@@ -1445,6 +1464,19 @@ fn task_wakeup_source(notice: &crate::state::TaskVerificationNotice) -> String {
     }
 }
 
+fn filter_recovery_wakeup_source(notice: &crate::state::FilterRecoveryNotice) -> String {
+    format!("filter:retry:{}:{}", notice.attempt.max(1), notice.notice_id)
+}
+
+fn format_filter_recovery_wakeup_text(notice: &crate::state::FilterRecoveryNotice) -> String {
+    let err_summary = crate::api::tasks::short_error_summary(&notice.error);
+    format!(
+        "[Content Filter Recovery]\nAttempt #{}/{} — The previous response was mistakenly blocked by an upstream content filter ({err_summary}).\n\nContinue your response from where you left off. Use tool calls if needed or slightly rephrase your wording so the upstream filter does not trigger again.",
+        notice.attempt.max(1),
+        notice.max_attempts.max(1),
+    )
+}
+
 fn detect_task_wakeup_kind(
     is_wakeup: bool,
     user_prompt: &str,
@@ -1496,14 +1528,19 @@ fn format_task_verification_wakeup_text(
                 .retry_error
                 .as_deref()
                 .unwrap_or("transient upstream/network interruption");
+            let filter_hint = if crate::api::tasks::is_upstream_filter_error(err_summary) {
+                "\nNote: The upstream content filter mistakenly blocked the last response. Continue via tool calls or slightly rephrase your response to avoid re-triggering the filter."
+            } else {
+                ""
+            };
             if notice.tasks.is_empty() {
                 format!(
-                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).\n\nAll tasks are checked off and awaiting Final Verification. Inspect current workspace/tool state, verify build and tests, then call `Manage_Tasks` with `action: \"verify_pass\"` (or `action: \"reopen\"` on any specific broken item)."
+                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).{filter_hint}\n\nAll tasks are checked off and awaiting Final Verification. Inspect current workspace/tool state, verify build and tests, then call `Manage_Tasks` with `action: \"verify_pass\"` (or `action: \"reopen\"` on any specific broken item)."
                 )
             } else {
                 let list = format_task_bullets(&notice.tasks);
                 format!(
-                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).\n\nInspect current workspace state and continue working through the remaining tasks:\n{list}\n\nKeep `Manage_Tasks` updated as you complete items."
+                    "[Task Recovery]\nAttempt #{attempt} — The previous turn was interrupted by a transient error ({err_summary}).{filter_hint}\n\nInspect current workspace state and continue working through the remaining tasks:\n{list}\n\nKeep `Manage_Tasks` updated as you complete items."
                 )
             }
         }
@@ -2447,6 +2484,10 @@ async fn flush_assistant_checkpoint(
     abort_reason: Option<&str>,
 ) -> Result<Option<MessageDto>, AppError> {
     if thinking_buf.is_empty() && content_buf.is_empty() && blocks.is_empty() {
+        if let Some(existing_id) = checkpoint_msg_id.take() {
+            let _ = db::chats::delete_assistant_checkpoint(&state.db, chat_id, &existing_id).await;
+            state.clear_live_turn_checkpoint_message_id(chat_id, run_id);
+        }
         return Ok(None);
     }
 
@@ -2876,6 +2917,14 @@ async fn run_turn_stream(
             return;
         }
 
+        // If the turn aborted on an upstream safety/content-filter stub, force-clear any
+        // prior Manage_Tasks(wait) so Tasks Autopilot wakes the agent instead of sleeping.
+        if let TurnRunResult::Failed { error, .. } = &outcome {
+            if crate::api::tasks::is_upstream_filter_error(error) {
+                let _ = crate::api::tasks::resume_tasks_from_waiting(&state, &chat_id).await;
+            }
+        }
+
         let eligible_for_autopilot = (chat.is_root_chat() || chat.is_side_chat)
             && !state.is_chat_manually_stopped(&chat_id)
             && state.task_waiting_reason(&chat_id).is_none();
@@ -2883,40 +2932,63 @@ async fn run_turn_stream(
         if eligible_for_autopilot {
             match &outcome {
                 TurnRunResult::Failed { error, .. } => {
-                    if let Ok(all_tasks) = db::tasks::list_chat_tasks(&state.db, &chat_id).await {
-                        if !all_tasks.is_empty() {
-                            let stored_state = db::tasks::get_chat_task_state(&state.db, &chat_id)
-                                .await
-                                .ok()
-                                .flatten();
-                            let all_done = all_tasks.iter().all(|t| t.completed);
-                            let already_verified = all_done
-                                && stored_state.as_ref().is_some_and(|s| {
-                                    s.verify_status == db::tasks::VERIFY_PASSED
-                                });
+                    let all_tasks = db::tasks::list_chat_tasks(&state.db, &chat_id)
+                        .await
+                        .unwrap_or_default();
+                    let stored_state = if all_tasks.is_empty() {
+                        None
+                    } else {
+                        db::tasks::get_chat_task_state(&state.db, &chat_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    let all_done = !all_tasks.is_empty() && all_tasks.iter().all(|t| t.completed);
+                    let already_verified = all_done
+                        && stored_state
+                            .as_ref()
+                            .is_some_and(|s| s.verify_status == db::tasks::VERIFY_PASSED);
 
-                            if !already_verified {
-                                if crate::api::tasks::is_transient_task_error(error) {
-                                    crate::api::tasks::schedule_transient_task_retry(
-                                        &state, &chat_id, error,
-                                    )
-                                    .await;
-                                } else {
-                                    let short_err = crate::api::tasks::short_error_summary(error);
-                                    let streak = stored_state
-                                        .as_ref()
-                                        .map(|s| s.no_progress_wakeups)
-                                        .unwrap_or(0);
-                                    crate::api::tasks::mark_tasks_paused(
-                                        &state,
-                                        &chat_id,
-                                        short_err.clone(),
-                                        Some("Paused after non-retryable upstream error".to_string()),
-                                        Some(short_err),
-                                        streak,
-                                    )
-                                    .await;
-                                }
+                    if !all_tasks.is_empty() && !already_verified {
+                        if crate::api::tasks::is_transient_task_error(error) {
+                            crate::api::tasks::schedule_transient_task_retry(
+                                &state, &chat_id, error,
+                            )
+                            .await;
+                        } else {
+                            let short_err = crate::api::tasks::short_error_summary(error);
+                            let streak = stored_state
+                                .as_ref()
+                                .map(|s| s.no_progress_wakeups)
+                                .unwrap_or(0);
+                            crate::api::tasks::mark_tasks_paused(
+                                &state,
+                                &chat_id,
+                                short_err.clone(),
+                                Some("Paused after non-retryable upstream error".to_string()),
+                                Some(short_err),
+                                streak,
+                            )
+                            .await;
+                        }
+                    } else if crate::api::tasks::is_upstream_filter_error(error) {
+                        // Even without active tasks, wake the agent after a false-positive
+                        // upstream filter stub — strictly capped at 3 wakeups per 60s.
+                        match state.schedule_filter_recovery_wakeup(&chat_id, error.clone()) {
+                            Some(attempt) => {
+                                tracing::info!(
+                                    chat_id = %chat_id,
+                                    attempt = attempt,
+                                    max_attempts = crate::state::AppState::MAX_FILTER_WAKEUPS_PER_WINDOW,
+                                    "Scheduled no-task content-filter recovery wakeup"
+                                );
+                            }
+                            None => {
+                                tracing::warn!(
+                                    chat_id = %chat_id,
+                                    max_attempts = crate::state::AppState::MAX_FILTER_WAKEUPS_PER_WINDOW,
+                                    "Suppressed no-task content-filter recovery wakeup: per-minute rate limit reached"
+                                );
                             }
                         }
                     }
@@ -4053,14 +4125,56 @@ async fn run_turn_stream_inner(
                     break StepOutcome::Finished { stopped };
                 }
                 LlmStreamEvent::Failed(err_msg) => {
-                    let tail = inline_sanitizer.flush();
-                    if !tail.is_empty() {
-                        if needs_content_separator && !content_buf.is_empty() {
-                            content_buf.push_str("\n\n");
+                    if crate::api::tasks::is_upstream_filter_error(&err_msg) {
+                        // Discard the blocked step's filter stub so it neither remains in the live
+                        // stream nor pollutes history on the subsequent Task Recovery turn.
+                        inline_sanitizer.clear();
+                        materialized_data_urls.clear();
+                        let rollback_from =
+                            step_base_attachment_len.max(committed_attachment_count);
+                        if turn_tool_attachments.len() > rollback_from {
+                            let discarded: Vec<PreparedImage> =
+                                turn_tool_attachments.drain(rollback_from..).collect();
+                            for item in &discarded {
+                                image_data_urls.remove(&item.id);
+                            }
+                            state.attachments.cleanup_pending_and_files(&discarded).await;
                         }
-                        content_buf.push_str(&tail);
-                        iter_content.push_str(&tail);
-                        append_turn_text_block(&mut blocks, false, &tail);
+                        thinking_buf.truncate(step_base_thinking_len);
+                        content_buf.truncate(step_base_content_len);
+                        blocks = step_base_blocks.clone();
+                        iter_thinking.clear();
+                        iter_content.clear();
+                        pending_calls = None;
+                        step_usage_total = None;
+
+                        sink.emit_event(
+                            "step_reset",
+                            &json!({
+                                "thinking": &thinking_buf,
+                                "content": &content_buf,
+                                "blocks": &blocks,
+                                "attempt": 0,
+                                "delay_ms": 0,
+                                "reason": &err_msg,
+                            }),
+                            LiveTurnPatch::ResetStep {
+                                thinking: &thinking_buf,
+                                content: &content_buf,
+                                blocks: &blocks,
+                            },
+                        )
+                        .await;
+                    } else {
+                        let tail = inline_sanitizer.flush();
+                        if !tail.is_empty() {
+                            if needs_content_separator && !content_buf.is_empty() {
+                                content_buf.push_str("\n\n");
+                            }
+                            content_buf.push_str(&tail);
+                            iter_content.push_str(&tail);
+                            append_turn_text_block(&mut blocks, false, &tail);
+                        }
                     }
                     state.cancel_title_generation(&chat_id);
                     let timings = tracker.finish();
@@ -4893,13 +5007,26 @@ async fn run_turn_stream_inner(
                     let queued = state.take_pending_wakeups(&chat_id);
                     let had_wakeups = !queued.is_empty();
                     if had_wakeups {
+                        // External wakeups (subagent/terminal/timer) delivered mid-turn must clear
+                        // any active Manage_Tasks(wait) state so the turn does not end stuck in
+                        // Waiting unless the agent explicitly re-arms wait on a subsequent step.
+                        if queued.iter().any(|item| {
+                            !matches!(
+                                item,
+                                WakeupNotice::TaskVerification(_) | WakeupNotice::FilterRecovery(_)
+                            )
+                        }) {
+                            let _ =
+                                crate::api::tasks::resume_tasks_from_waiting(state, &chat_id).await;
+                        }
                         let mid_agent_notices: Vec<AgentInboxNotice> = queued
                             .iter()
                             .filter_map(|item| match item {
                                 WakeupNotice::Agent(a) => Some(a.clone()),
                                 WakeupNotice::Terminal(_)
                                 | WakeupNotice::Timer(_)
-                                | WakeupNotice::TaskVerification(_) => None,
+                                | WakeupNotice::TaskVerification(_)
+                                | WakeupNotice::FilterRecovery(_) => None,
                             })
                             .collect();
                         state.attach_agent_notices_to_turn(&chat_id, &mid_agent_notices);
@@ -4941,6 +5068,11 @@ async fn run_turn_stream_inner(
                                 WakeupNotice::TaskVerification(notice) => (
                                     format_task_verification_wakeup_text(&notice),
                                     task_wakeup_source(&notice),
+                                    None,
+                                ),
+                                WakeupNotice::FilterRecovery(notice) => (
+                                    format_filter_recovery_wakeup_text(&notice),
+                                    filter_recovery_wakeup_source(&notice),
                                     None,
                                 ),
                             };

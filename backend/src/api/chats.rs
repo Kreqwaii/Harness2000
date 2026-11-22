@@ -587,6 +587,7 @@ pub async fn rewind_chat(
             continue;
         }
         state.cancel_task_retry(target_cid);
+        state.cancel_filter_recovery(target_cid);
         state.clear_chat_manually_stopped(target_cid);
         state.clear_task_waiting(target_cid);
         state.reset_task_wakeup_streak(target_cid);

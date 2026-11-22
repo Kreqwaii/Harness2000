@@ -203,32 +203,18 @@ pub async fn exec_manage_tasks(
             ))
         }
         "resume" => {
-            let was_waiting = state.clear_task_waiting(chat_id);
-            let existing_tasks = db::tasks::list_chat_tasks(&state.db, chat_id)
+            let was_waiting = crate::api::tasks::resume_tasks_from_waiting(state, chat_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            let (tasks, st) = if existing_tasks.is_empty() {
-                (existing_tasks, None)
+            let tasks = db::tasks::list_chat_tasks(&state.db, chat_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let st = if tasks.is_empty() {
+                None
             } else {
-                let mut next = load_or_default_state(state, chat_id).await?;
-                next.waiting_reason = None;
-                let incomplete = existing_tasks.iter().filter(|t| !t.completed).count();
-                let any_reopened = existing_tasks.iter().any(|t| !t.completed && t.reopened);
-                if incomplete == 0 && next.verify_status == VERIFY_PASSED {
-                    next.phase = PHASE_VERIFIED.to_string();
-                } else if incomplete == 0 && next.verify_status == VERIFY_RUNNING {
-                    next.phase = PHASE_VERIFYING.to_string();
-                } else if any_reopened {
-                    next.phase = PHASE_REOPENED.to_string();
-                    next.detail = existing_tasks
-                        .iter()
-                        .find(|t| !t.completed && t.reopened)
-                        .and_then(|t| t.reopen_note.clone());
-                } else {
-                    next.phase = PHASE_WORKING.to_string();
-                    next.detail = None;
-                }
-                save_state_and_broadcast(state, chat_id, Some(next)).await?
+                db::tasks::get_chat_task_state(&state.db, chat_id)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
 
             let header = if was_waiting {
