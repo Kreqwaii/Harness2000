@@ -211,7 +211,7 @@ const ChatItemRow = memo(function ChatItemRow({
   return (
     <div
       role={inBranchContainer ? 'button' : 'listitem'}
-      className={`chat-item${isSideChat ? ' chat-item-side' : ''}${isActive ? ' active' : ''}`}
+      className={`chat-item${isSideChat ? ' chat-item-side' : ''}${isActive ? ' active' : ''}${isPinned ? ' pinned' : ''}`}
       tabIndex={collapsed ? -1 : 0}
       aria-current={isActive ? 'page' : undefined}
       onClick={() => {
@@ -290,6 +290,15 @@ const ChatItemRow = memo(function ChatItemRow({
           />
         ) : (
           <span className="chat-item-age">{relativeAge}</span>
+        )}
+
+        {isPinned && (
+          <Pin
+            size={isSideChat ? 10 : 11}
+            strokeWidth={2.1}
+            className="chat-item-pin-indicator"
+            aria-hidden="true"
+          />
         )}
 
         <div className="chat-item-actions">

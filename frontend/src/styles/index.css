@@ -467,9 +467,26 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  gap: 5px;
   min-width: 22px;
   height: 20px;
   flex-shrink: 0;
+}
+
+.chat-item-pin-indicator {
+  flex-shrink: 0;
+  color: var(--blue);
+  opacity: 0.72;
+  transform: rotate(45deg);
+  transition: opacity 110ms ease, color 110ms ease;
+}
+
+.chat-item.active .chat-item-pin-indicator {
+  opacity: 0.92;
+}
+
+.chat-item.pinned .chat-item-unread-dot {
+  margin-right: 0;
 }
 
 .chat-item-age,
@@ -535,6 +552,8 @@ button:disabled {
   min-width: 42px;
 }
 
+.chat-item:hover .chat-item-pin-indicator,
+.chat-item:focus-within .chat-item-pin-indicator,
 .chat-item:hover .chat-item-age,
 .chat-item:focus-within .chat-item-age,
 .chat-item:hover .chat-item-spinner,
@@ -6419,6 +6438,10 @@ button.floating-update-pill:focus-visible,
   .chat-item:focus-within .activity-tag.queued {
     opacity: 1;
     pointer-events: auto;
+  }
+
+  .chat-item-pin-indicator {
+    display: none;
   }
 
   .chat-item-unread-dot {
