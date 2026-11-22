@@ -5628,7 +5628,10 @@ export const harnessActions = {
     sendImages?: ComposerImage[];
     config?: CreateSideChatRequest & { project_id?: string | null };
   }): Promise<ChatSummary | null> {
-    let sourceId = options?.sourceChatId ?? state.activeChatId;
+    let sourceId =
+      options && options.sourceChatId !== undefined
+        ? options.sourceChatId
+        : state.activeChatId;
     if (!sourceId) {
       const createdRoot = await harnessActions.createNewChat(options?.config);
       if (!createdRoot) return null;
@@ -5655,10 +5658,12 @@ export const harnessActions = {
             ? { ...prev.composerDraftByChat, [sideChat.id]: options.initialDraft }
             : prev.composerDraftByChat;
 
+        const isViewingTargetRoot = prev.activeChatId === rootId;
+
         return {
           ...prev,
-          rightPanelOpen: true,
-          rightPanelView: 'subagents',
+          rightPanelOpen: isViewingTargetRoot ? true : prev.rightPanelOpen,
+          rightPanelView: isViewingTargetRoot ? 'subagents' : prev.rightPanelView,
           sideChatsByRoot: upsertSubagentInMap(prev.sideChatsByRoot, sideChat, false),
           rightPanelTabsByRoot: { ...prev.rightPanelTabsByRoot, [rootId]: nextTabs },
           activeRightTabIdByRoot: { ...prev.activeRightTabIdByRoot, [rootId]: sideChat.id },
@@ -5674,8 +5679,10 @@ export const harnessActions = {
                 : (prev.contextTokensByChat[sourceId] ?? 0),
           },
           composerDraftByChat: nextDrafts,
-          sideChatFocusSeq: prev.sideChatFocusSeq + 1,
-          loadingSubagentMessages: false,
+          sideChatFocusSeq: isViewingTargetRoot
+            ? prev.sideChatFocusSeq + 1
+            : prev.sideChatFocusSeq,
+          loadingSubagentMessages: isViewingTargetRoot ? false : prev.loadingSubagentMessages,
           errorsByChat: withChatError(prev.errorsByChat, sourceId, null),
         };
       });
@@ -5919,12 +5926,18 @@ export const harnessActions = {
       deletedChatIds.delete(created.id);
       touchViewedChat(created.id);
       setState((prev) => {
-        const landingTabs =
-          prev.activeChatId === null ? prev.rightPanelTabsByRoot[LANDING_RIGHT_PANEL_KEY] : undefined;
-        const landingActiveTab =
-          prev.activeChatId === null
-            ? prev.activeRightTabIdByRoot[LANDING_RIGHT_PANEL_KEY]
-            : undefined;
+        // Only switch the active view to the newly created chat if the user is still
+        // on the same New Chat landing screen; otherwise let it run in the background
+        // without yanking focus away from the chat/project they switched to.
+        const shouldActivate =
+          prev.activeChatId === null &&
+          (prev.activeProjectId ?? null) === (created.project_id ?? null);
+        const landingTabs = shouldActivate
+          ? prev.rightPanelTabsByRoot[LANDING_RIGHT_PANEL_KEY]
+          : undefined;
+        const landingActiveTab = shouldActivate
+          ? prev.activeRightTabIdByRoot[LANDING_RIGHT_PANEL_KEY]
+          : undefined;
         let nextTabsByRoot = prev.rightPanelTabsByRoot;
         let nextActiveTabByRoot = prev.activeRightTabIdByRoot;
         if (landingTabs && landingTabs.length > 0) {
@@ -5939,8 +5952,8 @@ export const harnessActions = {
         return {
           ...prev,
           chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
-          activeChatId: created.id,
-          activeProjectId: created.project_id ?? null,
+          activeChatId: shouldActivate ? created.id : prev.activeChatId,
+          activeProjectId: shouldActivate ? (created.project_id ?? null) : prev.activeProjectId,
           subagentsByRoot: {
             ...prev.subagentsByRoot,
             [created.id]: [],
@@ -5974,7 +5987,7 @@ export const harnessActions = {
                 ? Math.max(0, Math.round(created.context_tokens))
                 : 0,
           },
-          loadingMessages: false,
+          loadingMessages: shouldActivate ? false : prev.loadingMessages,
         };
       });
       return created;
@@ -6441,7 +6454,7 @@ export const harnessActions = {
     const normalizedSegments = normalizeComposerSegments(segments);
     const compactCmd = extractCompactCommandSegments(normalizedSegments);
     if (compactCmd.matched) {
-      const targetChatId = chatId ?? state.activeChatId;
+      const targetChatId = chatId;
       if (!targetChatId) {
         setState((prev) => ({
           ...prev,
@@ -6490,7 +6503,7 @@ export const harnessActions = {
     const trimmed =
       wireSegments.length > 0 ? '' : segmentsToPlainText(normalizedSegments).trim();
 
-    let resolvedChatId = chatId ?? state.activeChatId;
+    let resolvedChatId = chatId;
     let createdForFirstSend: ChatSummary | null = null;
     if (!resolvedChatId) {
       if (creatingChat) return;
@@ -7163,6 +7176,18 @@ export const harnessActions = {
     }
   },
 
+  getComposerDraft(chatId: string): ComposerSegment[] {
+    return state.composerDraftByChat[chatId] ?? [];
+  },
+
+  getComposerImages(chatId: string): ComposerImage[] {
+    return state.composerImagesByChat[chatId] ?? [];
+  },
+
+  isChatDeleted(chatId: string): boolean {
+    return deletedChatIds.has(chatId);
+  },
+
   setComposerDraft(chatId: string, segments: ComposerSegment[]): void {
     const normalized = normalizeComposerSegments(segments);
     setState((prev) => {
@@ -7543,6 +7568,10 @@ export function useStoreSelector<T>(
   };
 
   return useSyncExternalStore(subscribe, getSelection, getSelection);
+}
+
+export function subscribeStore(listener: () => void): () => void {
+  return subscribe(listener);
 }
 
 export function useHarnessStore(): HarnessState {

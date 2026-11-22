@@ -27,10 +27,16 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
-import { transcribeRemoteWav } from '../api/remote';
 import { harnessActions, useStoreSelector } from '../state/store';
-import { BrowserAudioRecorder } from '../utils/audioWav';
+import {
+  isVoiceSessionOwner,
+  NEW_CHAT_STT_OWNER_KEY,
+  useVoiceSession,
+  voiceSessionActions,
+  type VoicePhase,
+  type VoiceSurface,
+  type VoiceTarget,
+} from '../state/voiceSession';
 import {
   CONTEXT_WINDOW_LIMIT_TOKENS,
   type ComposerImage,
@@ -67,8 +73,6 @@ import {
   sliceSegments,
 } from '../utils/segments';
 
-const NEW_CHAT_STT_OWNER_KEY = '__new_chat__';
-
 export interface ComposerHandle {
   insertQuote: (text: string) => void;
   focus: () => void;
@@ -76,6 +80,10 @@ export interface ComposerHandle {
 
 export interface ComposerProps {
   draftKey: string;
+  chatId?: string | null;
+  projectId?: string | null;
+  btwSourceChatId?: string | null;
+  surface?: VoiceSurface;
   draft: ComposerSegment[];
   images: ComposerImage[];
   isDraggingFiles?: boolean;
@@ -156,19 +164,8 @@ interface InspectedQuote {
 }
 
 type OpenMenu = 'provider' | 'model' | 'reasoning' | null;
-type MicState = 'idle' | 'recording' | 'transcribing';
 
 let gComposerInstanceSeq = 0;
-let gActiveMicOwnerId: number | null = null;
-const gMicOwnerListeners = new Set<() => void>();
-
-function setGlobalMicOwner(ownerId: number | null): void {
-  if (gActiveMicOwnerId === ownerId) return;
-  gActiveMicOwnerId = ownerId;
-  for (const listener of gMicOwnerListeners) {
-    listener();
-  }
-}
 
 function formatRecordingDuration(elapsedMs: number): string {
   const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
@@ -181,28 +178,6 @@ const MODEL_SEARCH_THRESHOLD = 6;
 const MAX_UNDO_HISTORY = 100;
 const TYPING_UNDO_GROUP_MS = 650;
 const SEGMENT_CLIPBOARD_MIME = 'application/x-harness2000-segments';
-const NATIVE_STT_RETRY_ATTEMPTS = 8;
-const NATIVE_STT_RETRY_DELAY_MS = 400;
-
-function isRetryableBackendRestartError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const status = (err as { status?: unknown }).status;
-  if (status === 502 || status === 503 || status === 504) {
-    return true;
-  }
-  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-  return (
-    msg.includes('failed to fetch') ||
-    msg.includes('networkerror') ||
-    msg.includes('network error') ||
-    msg.includes('load failed') ||
-    msg.includes('bad gateway')
-  );
-}
-
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
 
 const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }> = [
   { value: 'off', label: 'Off' },
@@ -249,6 +224,10 @@ export const Composer = memo(
   forwardRef<ComposerHandle, ComposerProps>(function Composer(
     {
       draftKey,
+      chatId,
+      projectId = null,
+      btwSourceChatId,
+      surface = 'main',
       draft,
       images,
       isDraggingFiles = false,
@@ -278,32 +257,19 @@ export const Composer = memo(
     const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
     const [modelSearch, setModelSearch] = useState('');
     const [inspectedQuote, setInspectedQuote] = useState<InspectedQuote | null>(null);
-    const [micState, setMicState] = useState<MicState>('idle');
     const [recordingElapsedMs, setRecordingElapsedMs] = useState(0);
-    const [micError, setMicError] = useState<string | null>(null);
 
     const instanceIdRef = useRef<number>(0);
     if (instanceIdRef.current === 0) {
       instanceIdRef.current = ++gComposerInstanceSeq;
     }
-    const [otherComposerMicBusy, setOtherComposerMicBusy] = useState<boolean>(
-      () => gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current,
-    );
     const nativeSttSnapshot = useStoreSelector((s) => s.nativeSttSnapshot);
+    const voiceSession = useVoiceSession();
 
     const editorRef = useRef<HTMLDivElement | null>(null);
     const selectorsRef = useRef<HTMLDivElement | null>(null);
     const quotePreviewRef = useRef<HTMLDivElement | null>(null);
     const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
-    const micStateRef = useRef<MicState>('idle');
-    const startReqPromiseRef = useRef<Promise<unknown> | null>(null);
-    const micOpSeqRef = useRef<number>(0);
-    const recordStartMsRef = useRef<number>(0);
-    const lastLocalMicActionAtMsRef = useRef<number>(0);
-    const isMountedRef = useRef<boolean>(true);
-    const pendingSendAfterTranscribeRef = useRef<boolean>(false);
-    const browserRecorderRef = useRef<BrowserAudioRecorder | null>(null);
-    const usingBrowserMicRef = useRef<boolean>(false);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const shouldUseBrowserMic =
       useBrowserMic ||
@@ -312,28 +278,67 @@ export const Composer = memo(
         window.location.hostname !== 'localhost' &&
         window.location.hostname !== '127.0.0.1' &&
         window.location.hostname !== '[::1]');
+    const resolvedChatId = chatId !== undefined ? chatId : draftKey || null;
+    const resolvedProjectId = projectId ?? null;
+    const resolvedBtwSourceChatId =
+      btwSourceChatId !== undefined ? btwSourceChatId : resolvedChatId;
     const sttOwnerKey = draftKey || NEW_CHAT_STT_OWNER_KEY;
+    const isVoiceOwner = isVoiceSessionOwner(
+      voiceSession,
+      draftKey,
+      resolvedProjectId,
+      surface,
+    );
+    const micState: VoicePhase = isVoiceOwner ? voiceSession.phase : 'idle';
+    const micError =
+      voiceSession.error && voiceSession.error.draftKey === draftKey
+        ? voiceSession.error.message
+        : null;
+    const otherSessionMicBusy = voiceSession.phase !== 'idle' && !isVoiceOwner;
     const otherBackendMicBusy =
       !shouldUseBrowserMic &&
       micState === 'idle' &&
       Boolean(
-        nativeSttSnapshot?.status.recording &&
+        (nativeSttSnapshot?.status.recording || nativeSttSnapshot?.status.transcribing) &&
           nativeSttSnapshot.status.owner_key &&
           nativeSttSnapshot.status.owner_key !== sttOwnerKey,
       );
-    const effectiveOtherComposerMicBusy = otherComposerMicBusy || otherBackendMicBusy;
-    const onSendRef = useRef(onSend);
-    onSendRef.current = onSend;
-    const imagesRef = useRef(images);
-    imagesRef.current = images;
+    const effectiveOtherComposerMicBusy = otherSessionMicBusy || otherBackendMicBusy;
+    const otherMicBusyTitle =
+      voiceSession.phase === 'transcribing' || nativeSttSnapshot?.status.transcribing
+        ? 'Transcribing in another chat'
+        : 'Recording in another chat';
     const selectedProvider = useMemo(
       () => providers.find((p) => p.id === selectedProviderId) ?? null,
       [providers, selectedProviderId],
     );
     const hasValidModel = selectedProvider !== null && selectedModel.trim().length > 0;
-    const hasValidModelRef = useRef(hasValidModel);
-    hasValidModelRef.current = hasValidModel;
+    const micStateRef = useRef<VoicePhase>(micState);
     micStateRef.current = micState;
+    const voiceTargetMetaRef = useRef({
+      draftKey,
+      sttOwnerKey,
+      chatId: resolvedChatId,
+      btwSourceChatId: resolvedBtwSourceChatId,
+      projectId: resolvedProjectId,
+      surface,
+      selectedProviderId,
+      selectedModel,
+      selectedReasoning,
+      hasValidModel,
+    });
+    voiceTargetMetaRef.current = {
+      draftKey,
+      sttOwnerKey,
+      chatId: resolvedChatId,
+      btwSourceChatId: resolvedBtwSourceChatId,
+      projectId: resolvedProjectId,
+      surface,
+      selectedProviderId,
+      selectedModel,
+      selectedReasoning,
+      hasValidModel,
+    };
 
     const isComposingRef = useRef(false);
     const draftRef = useRef(draft);
@@ -470,143 +475,46 @@ export const Composer = memo(
       [commitSegmentsChange, getActiveOrSavedSelection, pushUndoSnapshot],
     );
 
-    const insertVoiceTextAtCursor = useCallback(
-      (rawText: string): ComposerSegment[] => {
-        const cleaned = rawText.replace(/\r\n/g, '\n').trim();
-        if (!cleaned) return draftRef.current;
-
-        const currentSegments = draftRef.current;
-        const sel = getActiveOrSavedSelection();
-        pushUndoSnapshot(currentSegments, sel);
-
-        let needLeadingSpace = false;
-        if (sel.start > 0 && !/^\s/.test(cleaned)) {
-          const kindBefore = getTokenKindBeforeOffset(currentSegments, sel.start);
-          if (kindBefore === 'quote') {
-            needLeadingSpace = true;
-          } else if (kindBefore === 'text') {
-            const beforeSlice = sliceSegments(currentSegments, sel.start - 1, sel.start);
-            const prevChar = beforeSlice[0]?.type === 'text' ? beforeSlice[0].text : '';
-            if (prevChar.length > 0 && !/\s/.test(prevChar)) {
-              needLeadingSpace = true;
-            }
-          }
-        }
-
-        let needTrailingSpace = false;
-        if (!/\s$/.test(cleaned)) {
-          const kindAfter = getTokenKindAfterOffset(currentSegments, sel.end);
-          if (kindAfter === 'quote') {
-            needTrailingSpace = true;
-          } else if (kindAfter === 'text') {
-            const afterSlice = sliceSegments(currentSegments, sel.end, sel.end + 1);
-            const nextChar = afterSlice[0]?.type === 'text' ? afterSlice[0].text : '';
-            if (nextChar.length > 0 && !/\s/.test(nextChar)) {
-              needTrailingSpace = true;
-            }
-          }
-        }
-
-        const textToInsert = `${needLeadingSpace ? ' ' : ''}${cleaned}${needTrailingSpace ? ' ' : ''}`;
-        const { segments: nextSegments, caretOffset } = replaceRangeInSegments(
-          currentSegments,
-          sel.start,
-          sel.end,
-          [{ type: 'text', text: textToInsert }],
-        );
-        const normalized = normalizeComposerSegments(nextSegments);
-        draftRef.current = normalized;
-        commitSegmentsChange(normalized, caretOffset, caretOffset, true);
-        return normalized;
+    const buildVoiceTarget = useCallback(
+      (selectionOverride?: SavedRange | null): VoiceTarget => {
+        const meta = voiceTargetMetaRef.current;
+        return {
+          draftKey: meta.draftKey,
+          sttOwnerKey: meta.sttOwnerKey,
+          chatId: meta.chatId,
+          btwSourceChatId: meta.btwSourceChatId,
+          projectId: meta.projectId,
+          surface: meta.surface,
+          config: {
+            provider_id: meta.selectedProviderId,
+            model: meta.selectedModel,
+            reasoning: meta.selectedReasoning,
+            project_id: meta.projectId,
+          },
+          hasValidModel: meta.hasValidModel,
+          selection:
+            selectionOverride !== undefined
+              ? selectionOverride
+              : getActiveOrSavedSelection(),
+        };
       },
-      [commitSegmentsChange, getActiveOrSavedSelection, pushUndoSnapshot],
+      [getActiveOrSavedSelection],
     );
 
     const handleStartRecording = useCallback(async () => {
-      if (
-        micStateRef.current !== 'idle' ||
-        effectiveOtherComposerMicBusy ||
-        (gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current)
-      ) {
+      if (micStateRef.current !== 'idle' || effectiveOtherComposerMicBusy) {
         return;
       }
-      getActiveOrSavedSelection();
+      const sel = getActiveOrSavedSelection();
       if (editorRef.current && document.activeElement !== editorRef.current) {
         focusEditorAtEnd();
       }
-      pendingSendAfterTranscribeRef.current = false;
-      const opSeq = ++micOpSeqRef.current;
-      const now = Date.now();
-      const ownerKey = draftKeyRef.current || NEW_CHAT_STT_OWNER_KEY;
-      lastLocalMicActionAtMsRef.current = now;
-      micStateRef.current = 'recording';
-      setMicError(null);
-      setGlobalMicOwner(instanceIdRef.current);
-      recordStartMsRef.current = now;
-      setRecordingElapsedMs(0);
-      setMicState('recording');
-
-      const useBrowser = shouldUseBrowserMic;
-      usingBrowserMicRef.current = useBrowser;
-      let req: Promise<unknown>;
-      if (useBrowser) {
-        const recorder = new BrowserAudioRecorder();
-        browserRecorderRef.current = recorder;
-        req = recorder.start();
-      } else {
-        browserRecorderRef.current = null;
-        harnessActions.setNativeSttSnapshot({
-          recording: true,
-          recording_ms: 0,
-          owner_key: ownerKey,
-          transcribing: false,
-        });
-        req = api.startSttRecording(ownerKey);
-      }
-      startReqPromiseRef.current = req;
-      try {
-        await req;
-        if (micOpSeqRef.current !== opSeq) {
-          if (useBrowser) {
-            browserRecorderRef.current?.cancel();
-            browserRecorderRef.current = null;
-          } else {
-            harnessActions.setNativeSttSnapshot({
-              recording: false,
-              recording_ms: 0,
-              owner_key: null,
-              transcribing: false,
-            });
-            void api.cancelSttRecording().catch(() => {});
-          }
-        }
-      } catch (err: unknown) {
-        if (useBrowser) {
-          browserRecorderRef.current?.cancel();
-          browserRecorderRef.current = null;
-        } else {
-          harnessActions.setNativeSttSnapshot({
-            recording: false,
-            recording_ms: 0,
-            owner_key: null,
-            transcribing: false,
-          });
-        }
-        if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
-        pendingSendAfterTranscribeRef.current = false;
-        micStateRef.current = 'idle';
-        setMicState('idle');
-        if (gActiveMicOwnerId === instanceIdRef.current) {
-          setGlobalMicOwner(null);
-        }
-        const msg = err instanceof Error ? err.message : 'Microphone unavailable';
-        setMicError(msg || 'Microphone unavailable');
-      } finally {
-        if (startReqPromiseRef.current === req) {
-          startReqPromiseRef.current = null;
-        }
-      }
+      await voiceSessionActions.startRecording(
+        buildVoiceTarget(sel),
+        shouldUseBrowserMic,
+      );
     }, [
+      buildVoiceTarget,
       effectiveOtherComposerMicBusy,
       focusEditorAtEnd,
       getActiveOrSavedSelection,
@@ -615,154 +523,18 @@ export const Composer = memo(
 
     const handleStopRecording = useCallback(
       async (sendAfter = false) => {
-        if (micStateRef.current === 'transcribing') {
-          if (sendAfter) {
-            pendingSendAfterTranscribeRef.current = true;
-          }
+        if (micStateRef.current !== 'recording' && micStateRef.current !== 'transcribing') {
           return;
         }
-        if (micStateRef.current !== 'recording') return;
-        if (sendAfter) {
-          pendingSendAfterTranscribeRef.current = true;
-        }
-        const opSeq = ++micOpSeqRef.current;
-        lastLocalMicActionAtMsRef.current = Date.now();
-        micStateRef.current = 'transcribing';
-        setMicState('transcribing');
-        setMicError(null);
-
-        try {
-          if (startReqPromiseRef.current) {
-            await startReqPromiseRef.current;
-          }
-          let res: { text: string };
-          if (usingBrowserMicRef.current && browserRecorderRef.current) {
-            const recorder = browserRecorderRef.current;
-            browserRecorderRef.current = null;
-            const wavBase64 = await recorder.stop();
-            if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
-            res = await transcribeRemoteWav(wavBase64);
-          } else {
-            harnessActions.setNativeSttSnapshot({
-              recording: false,
-              transcribing: true,
-            });
-            let stopResult: { text: string } | null = null;
-            let lastErr: unknown = null;
-            for (let attempt = 0; attempt < NATIVE_STT_RETRY_ATTEMPTS; attempt++) {
-              try {
-                stopResult = await api.stopSttRecording();
-                break;
-              } catch (err: unknown) {
-                lastErr = err;
-                if (
-                  attempt + 1 >= NATIVE_STT_RETRY_ATTEMPTS ||
-                  !isRetryableBackendRestartError(err) ||
-                  micOpSeqRef.current !== opSeq ||
-                  !isMountedRef.current
-                ) {
-                  throw err;
-                }
-                await sleepMs(NATIVE_STT_RETRY_DELAY_MS);
-              }
-            }
-            if (!stopResult) {
-              throw lastErr ?? new Error('Voice transcription failed');
-            }
-            res = stopResult;
-            harnessActions.setNativeSttSnapshot({
-              recording: false,
-              recording_ms: 0,
-              owner_key: null,
-              transcribing: false,
-            });
-          }
-          if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
-          micStateRef.current = 'idle';
-          setMicState('idle');
-          if (gActiveMicOwnerId === instanceIdRef.current) {
-            setGlobalMicOwner(null);
-          }
-          let finalSegments = draftRef.current;
-          if (res && typeof res.text === 'string' && res.text.trim().length > 0) {
-            finalSegments = insertVoiceTextAtCursor(res.text);
-          }
-          const shouldSend = sendAfter || pendingSendAfterTranscribeRef.current;
-          pendingSendAfterTranscribeRef.current = false;
-          if (
-            shouldSend &&
-            hasValidModelRef.current &&
-            (hasSendableDraftContent(finalSegments) || imagesRef.current.length > 0)
-          ) {
-            onSendRef.current(finalSegments);
-          }
-        } catch (err: unknown) {
-          if (!usingBrowserMicRef.current) {
-            harnessActions.setNativeSttSnapshot({
-              recording: false,
-              recording_ms: 0,
-              owner_key: null,
-              transcribing: false,
-            });
-          }
-          if (micOpSeqRef.current !== opSeq || !isMountedRef.current) return;
-          pendingSendAfterTranscribeRef.current = false;
-          micStateRef.current = 'idle';
-          setMicState('idle');
-          if (gActiveMicOwnerId === instanceIdRef.current) {
-            setGlobalMicOwner(null);
-          }
-          const msg = err instanceof Error ? err.message : 'Voice transcription failed';
-          setMicError(msg || 'Voice transcription failed');
-        }
+        await voiceSessionActions.stopRecording(buildVoiceTarget(), sendAfter);
       },
-      [insertVoiceTextAtCursor],
+      [buildVoiceTarget],
     );
 
     const handleCancelRecording = useCallback(async () => {
       if (micStateRef.current !== 'recording') return;
-      ++micOpSeqRef.current;
-      lastLocalMicActionAtMsRef.current = Date.now();
-      pendingSendAfterTranscribeRef.current = false;
-      micStateRef.current = 'idle';
-      setMicState('idle');
-      setMicError(null);
-      if (gActiveMicOwnerId === instanceIdRef.current) {
-        setGlobalMicOwner(null);
-      }
-      try {
-        if (startReqPromiseRef.current) {
-          await startReqPromiseRef.current.catch(() => {});
-        }
-        if (usingBrowserMicRef.current) {
-          browserRecorderRef.current?.cancel();
-          browserRecorderRef.current = null;
-        } else {
-          harnessActions.setNativeSttSnapshot({
-            recording: false,
-            recording_ms: 0,
-            owner_key: null,
-            transcribing: false,
-          });
-          for (let attempt = 0; attempt < NATIVE_STT_RETRY_ATTEMPTS; attempt++) {
-            try {
-              await api.cancelSttRecording();
-              break;
-            } catch (err: unknown) {
-              if (
-                attempt + 1 >= NATIVE_STT_RETRY_ATTEMPTS ||
-                !isRetryableBackendRestartError(err)
-              ) {
-                break;
-              }
-              await sleepMs(NATIVE_STT_RETRY_DELAY_MS);
-            }
-          }
-        }
-      } catch {
-        // Ignore cancel errors
-      }
-    }, []);
+      await voiceSessionActions.cancelRecording(buildVoiceTarget(null));
+    }, [buildVoiceTarget]);
 
     useImperativeHandle(
       ref,
@@ -774,38 +546,45 @@ export const Composer = memo(
     );
 
     useEffect(() => {
-      const syncOwner = () => {
-        setOtherComposerMicBusy(
-          gActiveMicOwnerId !== null && gActiveMicOwnerId !== instanceIdRef.current,
-        );
-      };
-      gMicOwnerListeners.add(syncOwner);
-      syncOwner();
-      return () => {
-        gMicOwnerListeners.delete(syncOwner);
-      };
-    }, []);
+      const instanceId = instanceIdRef.current;
+      return voiceSessionActions.registerComposerBridge(instanceId, {
+        getTargetIdentity: () => ({
+          draftKey: voiceTargetMetaRef.current.draftKey,
+          projectId: voiceTargetMetaRef.current.projectId,
+          surface: voiceTargetMetaRef.current.surface,
+        }),
+        getLiveSelection: () => getActiveOrSavedSelection(),
+        onVoiceTextInserted: (
+          targetKey,
+          prevSegments,
+          prevSelection,
+          nextSegments,
+          caretOffset,
+        ) => {
+          if (draftKeyRef.current !== targetKey) {
+            harnessActions.setComposerDraft(targetKey, nextSegments);
+            return;
+          }
+          pushUndoSnapshot(prevSegments, prevSelection);
+          draftRef.current = nextSegments;
+          commitSegmentsChange(nextSegments, caretOffset, caretOffset, true);
+        },
+      });
+    }, [commitSegmentsChange, getActiveOrSavedSelection, pushUndoSnapshot]);
 
     useEffect(() => {
       if (micState !== 'recording') {
         setRecordingElapsedMs(0);
         return;
       }
+      const startedAt = voiceSession.startedAtMs;
       const updateElapsed = () => {
-        setRecordingElapsedMs(Math.max(0, Date.now() - recordStartMsRef.current));
+        setRecordingElapsedMs(Math.max(0, Date.now() - startedAt));
       };
       updateElapsed();
       const intervalId = window.setInterval(updateElapsed, 100);
       return () => window.clearInterval(intervalId);
-    }, [micState]);
-
-    useEffect(() => {
-      if (!micError) return;
-      const timerId = window.setTimeout(() => {
-        setMicError(null);
-      }, 5000);
-      return () => window.clearTimeout(timerId);
-    }, [micError]);
+    }, [micState, voiceSession.startedAtMs]);
 
     useEffect(() => {
       if (shouldUseBrowserMic) return;
@@ -813,59 +592,19 @@ export const Composer = memo(
     }, [shouldUseBrowserMic]);
 
     useEffect(() => {
-      if (shouldUseBrowserMic || usingBrowserMicRef.current || !nativeSttSnapshot) return;
-      const st = nativeSttSnapshot.status;
-      if (st.recording) {
-        const ownerMatches = st.owner_key
-          ? st.owner_key === sttOwnerKey
-          : gActiveMicOwnerId === null || gActiveMicOwnerId === instanceIdRef.current;
-        if (!ownerMatches) return;
-
-        const derivedStartMs = nativeSttSnapshot.syncedAtMs - Math.max(0, st.recording_ms || 0);
-        if (micStateRef.current === 'idle') {
-          usingBrowserMicRef.current = false;
-          recordStartMsRef.current = derivedStartMs;
-          setRecordingElapsedMs(Math.max(0, Date.now() - derivedStartMs));
-          setGlobalMicOwner(instanceIdRef.current);
-          micStateRef.current = 'recording';
-          setMicState('recording');
-        } else if (
-          micStateRef.current === 'recording' &&
-          Math.abs(recordStartMsRef.current - derivedStartMs) > 1500
-        ) {
-          recordStartMsRef.current = derivedStartMs;
-          setRecordingElapsedMs(Math.max(0, Date.now() - derivedStartMs));
-        }
-      } else if (
-        !st.transcribing &&
-        micStateRef.current === 'recording' &&
-        !startReqPromiseRef.current &&
-        nativeSttSnapshot.requestedAtMs > lastLocalMicActionAtMsRef.current
-      ) {
-        micStateRef.current = 'idle';
-        setMicState('idle');
-        if (gActiveMicOwnerId === instanceIdRef.current) {
-          setGlobalMicOwner(null);
-        }
-      }
-    }, [sttOwnerKey, nativeSttSnapshot, shouldUseBrowserMic]);
-
-    useEffect(() => {
-      isMountedRef.current = true;
-      const instanceId = instanceIdRef.current;
-      return () => {
-        isMountedRef.current = false;
-        // Only cancel browser-owned MediaStream on unmount. Native PC recording lives on the backend
-        // so Vite HMR or page reloads reattach seamlessly without losing any spoken audio.
-        if (micStateRef.current === 'recording' && usingBrowserMicRef.current) {
-          browserRecorderRef.current?.cancel();
-          browserRecorderRef.current = null;
-        }
-        if (gActiveMicOwnerId === instanceId) {
-          setGlobalMicOwner(null);
-        }
-      };
-    }, []);
+      voiceSessionActions.syncNativeSttSnapshot(
+        nativeSttSnapshot,
+        buildVoiceTarget(null),
+        shouldUseBrowserMic,
+      );
+    }, [
+      sttOwnerKey,
+      resolvedProjectId,
+      surface,
+      nativeSttSnapshot,
+      shouldUseBrowserMic,
+      buildVoiceTarget,
+    ]);
 
     // Sync external draft updates (initial mount, chat switch, quote insert, rewind, send clear, undo)
     // without disturbing native DOM typing when `onInput` already updated the DOM.
@@ -931,8 +670,18 @@ export const Composer = memo(
     }, [draft, draftKey, inspectedQuote]);
 
     useEffect(() => {
-      pendingSendAfterTranscribeRef.current = false;
       setInspectedQuote(null);
+      const remoteCaret = voiceSessionActions.consumeRemoteCaretOffset(draftKey);
+      if (remoteCaret !== null) {
+        const len = getSegmentsLogicalLength(draftRef.current);
+        const clamped = Math.max(0, Math.min(len, remoteCaret));
+        lastSelectionByChatRef.current[draftKey] = {
+          start: clamped,
+          end: clamped,
+          anchor: clamped,
+          focus: clamped,
+        };
+      }
     }, [draftKey]);
 
     useEffect(() => {
@@ -1050,12 +799,8 @@ export const Composer = memo(
     const showStopButton = isGenerating && !hasSendableInput && micState === 'idle';
 
     const handleTriggerSend = useCallback(() => {
-      if (micStateRef.current === 'recording') {
+      if (micStateRef.current === 'recording' || micStateRef.current === 'transcribing') {
         void handleStopRecording(true);
-        return;
-      }
-      if (micStateRef.current === 'transcribing') {
-        pendingSendAfterTranscribeRef.current = true;
         return;
       }
       if (canSend) {
@@ -1070,7 +815,11 @@ export const Composer = memo(
         const target = e.target;
         if (
           target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement
+          target instanceof HTMLTextAreaElement ||
+          (target instanceof HTMLElement &&
+            target.isContentEditable &&
+            editorRef.current !== null &&
+            !editorRef.current.contains(target))
         ) {
           return;
         }
@@ -2058,7 +1807,7 @@ export const Composer = memo(
                   }}
                   onClick={() => void handleStartRecording()}
                   disabled={effectiveOtherComposerMicBusy}
-                  title={effectiveOtherComposerMicBusy ? 'Microphone in use' : 'Voice input'}
+                  title={effectiveOtherComposerMicBusy ? otherMicBusyTitle : 'Voice input'}
                   aria-label="Voice input"
                 >
                   <Mic size={15} aria-hidden="true" />
@@ -2099,7 +1848,7 @@ export const Composer = memo(
                 type="button"
                 className="composer-mic-error-close"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => setMicError(null)}
+                onClick={() => voiceSessionActions.clearError(draftKey)}
                 title="Dismiss"
                 aria-label="Dismiss"
               >

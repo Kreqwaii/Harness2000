@@ -782,8 +782,9 @@ export const RightPanel = memo(function RightPanel({
   const handleSideRewind = useCallback((seq: number) => {
     const { activeChatItem: currentItem, onRewindChat: rewind } = latestSideRef.current;
     if (!currentItem || !currentItem.is_side_chat) return;
-    void rewind(currentItem.id, seq).then((ok) => {
-      if (ok) {
+    const targetId = currentItem.id;
+    void rewind(targetId, seq).then((ok) => {
+      if (ok && latestSideRef.current.activeChatItem?.id === targetId) {
         setFocusTrigger((n) => n + 1);
         sideComposerRef.current?.focus();
       }
@@ -1418,6 +1419,10 @@ export const RightPanel = memo(function RightPanel({
             <Composer
               ref={sideComposerRef}
               draftKey={activeChatItem.id}
+              chatId={activeChatItem.id}
+              projectId={activeChatItem.project_id ?? null}
+              btwSourceChatId={rootChat?.id ?? activeChatItem.root_chat_id ?? activeChatItem.id}
+              surface="side"
               draft={draft}
               images={draftImages}
               onDraftChange={handleSideDraftChange}

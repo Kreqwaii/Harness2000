@@ -872,6 +872,10 @@ const MainComposerPane = memo(function MainComposerPane({
     <Composer
       ref={composerRef}
       draftKey={draftKey}
+      chatId={activeChatId}
+      projectId={activeProjectId}
+      btwSourceChatId={activeChatId}
+      surface="main"
       draft={draft}
       images={draftImages}
       isDraggingFiles={isDraggingFiles}
@@ -1760,7 +1764,7 @@ export function App() {
     const cid = latestShellRef.current.activeChatId;
     if (!cid) return;
     void harnessActions.rewindToMessage(cid, seq).then((ok) => {
-      if (ok) {
+      if (ok && latestShellRef.current.activeChatId === cid) {
         setFocusTrigger((n) => n + 1);
       }
     });
