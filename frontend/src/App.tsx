@@ -650,7 +650,6 @@ const MainComposerPane = memo(function MainComposerPane({
     isGenerating,
   } = useStoreSelector(selectMainComposerState, shallowEqual);
 
-  const landingSendInFlightRef = useRef(false);
   const draftKey = activeChatId ?? '';
 
   const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
@@ -829,28 +828,12 @@ const MainComposerPane = memo(function MainComposerPane({
       return;
     }
 
-    if (landingSendInFlightRef.current) return;
-    landingSendInFlightRef.current = true;
-    harnessActions.setComposerDraft('', EMPTY_COMPOSER_SEGMENTS);
-    harnessActions.setComposerImages('', []);
-
-    void (async () => {
-      try {
-        const created = await harnessActions.createNewChat({
-          provider_id: provId,
-          model,
-          reasoning,
-          project_id: pid,
-        });
-        if (!created) {
-          harnessActions.restoreComposerDraftIfEmpty('', contentSegments, imagesToSend);
-          return;
-        }
-        await harnessActions.sendMessage(created.id, contentSegments, imagesToSend);
-      } finally {
-        landingSendInFlightRef.current = false;
-      }
-    })();
+    void harnessActions.sendMessage(null, contentSegments, imagesToSend, {
+      provider_id: provId,
+      model,
+      reasoning,
+      project_id: pid,
+    });
   }, []);
 
   const handleStop = useCallback(() => {
@@ -1733,18 +1716,13 @@ export function App() {
         selectedReasoning: reasoning,
       } = latestShellRef.current;
       const targetProjectId = projectId !== undefined ? projectId : pid;
-      void harnessActions
-        .createNewChat({
-          provider_id: provId,
-          model,
-          reasoning,
-          project_id: targetProjectId,
-        })
-        .then((created) => {
-          if (created) {
-            setFocusTrigger((n) => n + 1);
-          }
-        });
+      setPendingConfig({
+        providerId: provId,
+        model,
+        reasoning,
+      });
+      harnessActions.newChat(targetProjectId);
+      setFocusTrigger((n) => n + 1);
     },
     [closeMobileSidebar],
   );

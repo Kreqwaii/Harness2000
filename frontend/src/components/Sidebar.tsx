@@ -855,7 +855,8 @@ export const Sidebar = memo(function Sidebar({
         <div className="sidebar-header">
           <button
             type="button"
-            className="new-chat-btn"
+            className={`new-chat-btn${activeChatId === null ? ' active' : ''}`}
+            aria-current={activeChatId === null ? 'page' : undefined}
             onClick={() => handleNewChat(activeProjectId)}
             tabIndex={collapsed ? -1 : undefined}
           >

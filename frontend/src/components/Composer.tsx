@@ -62,6 +62,8 @@ import {
   sliceSegments,
 } from '../utils/segments';
 
+const NEW_CHAT_STT_OWNER_KEY = '__new_chat__';
+
 export interface ComposerHandle {
   insertQuote: (text: string) => void;
   focus: () => void;
@@ -304,13 +306,14 @@ export const Composer = memo(
         window.location.hostname !== 'localhost' &&
         window.location.hostname !== '127.0.0.1' &&
         window.location.hostname !== '[::1]');
+    const sttOwnerKey = draftKey || NEW_CHAT_STT_OWNER_KEY;
     const otherBackendMicBusy =
       !shouldUseBrowserMic &&
       micState === 'idle' &&
       Boolean(
         nativeSttSnapshot?.status.recording &&
           nativeSttSnapshot.status.owner_key &&
-          nativeSttSnapshot.status.owner_key !== draftKey,
+          nativeSttSnapshot.status.owner_key !== sttOwnerKey,
       );
     const effectiveOtherComposerMicBusy = otherComposerMicBusy || otherBackendMicBusy;
     const onSendRef = useRef(onSend);
@@ -528,7 +531,7 @@ export const Composer = memo(
       pendingSendAfterTranscribeRef.current = false;
       const opSeq = ++micOpSeqRef.current;
       const now = Date.now();
-      const ownerKey = draftKeyRef.current;
+      const ownerKey = draftKeyRef.current || NEW_CHAT_STT_OWNER_KEY;
       lastLocalMicActionAtMsRef.current = now;
       micStateRef.current = 'recording';
       setMicError(null);
@@ -808,7 +811,7 @@ export const Composer = memo(
       const st = nativeSttSnapshot.status;
       if (st.recording) {
         const ownerMatches = st.owner_key
-          ? st.owner_key === draftKey
+          ? st.owner_key === sttOwnerKey
           : gActiveMicOwnerId === null || gActiveMicOwnerId === instanceIdRef.current;
         if (!ownerMatches) return;
 
@@ -839,7 +842,7 @@ export const Composer = memo(
           setGlobalMicOwner(null);
         }
       }
-    }, [draftKey, nativeSttSnapshot, shouldUseBrowserMic]);
+    }, [sttOwnerKey, nativeSttSnapshot, shouldUseBrowserMic]);
 
     useEffect(() => {
       isMountedRef.current = true;

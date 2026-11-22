@@ -119,6 +119,7 @@ const MAX_INACTIVE_CACHED_CHATS_DESKTOP = 8;
 const MAX_INACTIVE_CACHED_CHATS_MOBILE = 4;
 const MOBILE_MEDIA_QUERY = '(max-width: 768px)';
 const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
+const ACTIVE_PROJECT_STORAGE_KEY = 'harness2000.activeProjectId';
 const UNREAD_COMPLETED_CHATS_STORAGE_KEY = 'harness2000.unreadCompletedChats';
 const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
 const RIGHT_PANEL_TABS_STORAGE_KEY = 'harness2000.rightPanelTabs';
@@ -150,6 +151,27 @@ function persistActiveChatId(chatId: string | null): void {
   try {
     if (typeof window === 'undefined') return;
     window.sessionStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId ?? '');
+  } catch {
+    // Ignore storage errors (e.g. privacy mode / disabled storage)
+  }
+}
+
+function readPersistedActiveProjectId(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.sessionStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistActiveProjectId(projectId: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.sessionStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId ?? '');
   } catch {
     // Ignore storage errors (e.g. privacy mode / disabled storage)
   }
@@ -621,6 +643,7 @@ if (typeof document !== 'undefined') {
 }
 
 const initialStoredSelection = readPersistedActiveChatSelection();
+const initialStoredProjectId = readPersistedActiveProjectId();
 const initialRightPanelTabsByRoot = readPersistedRightPanelTabsByRoot();
 const initialActiveRightTabIdByRoot = readPersistedActiveRightTabByRoot(
   initialRightPanelTabsByRoot,
@@ -645,7 +668,7 @@ const initialViewedSideChatId = (() => {
 let state: HarnessState = {
   providers: [],
   projects: [],
-  activeProjectId: null,
+  activeProjectId: initialStoredProjectId,
   chats: [],
   activeChatId: initialActiveChatId,
   subagentsByRoot: {},
@@ -1342,6 +1365,9 @@ function commitStateUpdate(updater: (prev: HarnessState) => HarnessState): boole
 
   if (next.activeChatId !== prevState.activeChatId) {
     persistActiveChatId(next.activeChatId);
+  }
+  if (next.activeProjectId !== prevState.activeProjectId) {
+    persistActiveProjectId(next.activeProjectId);
   }
   if (next.unreadCompletedChatIds !== prevState.unreadCompletedChatIds) {
     persistUnreadCompletedChats(next.unreadCompletedChatIds);
@@ -4735,6 +4761,7 @@ export const harnessActions = {
         let refreshExistingActive = false;
         const storedSelection =
           readPersistedActiveChatSelection() ?? initialStoredSelection;
+        const storedProjectId = readPersistedActiveProjectId() ?? initialStoredProjectId;
 
         setState((prev) => {
           const visibleChats = chats.filter((c) => !deletedChatIds.has(c.id));
@@ -4837,10 +4864,24 @@ export const harnessActions = {
             }
           }
 
+          const activeChatSummary =
+            nextActiveChatId !== null
+              ? (mergedChats.find((c) => c.id === nextActiveChatId) ?? null)
+              : null;
+          const candidateProjectId =
+            nextActiveChatId !== null
+              ? (activeChatSummary ? (activeChatSummary.project_id ?? null) : prev.activeProjectId)
+              : (prev.activeProjectId ?? storedProjectId);
+          const nextActiveProjectId =
+            candidateProjectId && projects.some((p) => p.id === candidateProjectId)
+              ? candidateProjectId
+              : null;
+
           return {
             ...prev,
             providers,
             projects,
+            activeProjectId: nextActiveProjectId,
             chats: mergedChats,
             sideChatsByRoot: nextSideChatsByRoot,
             activeChatId: nextActiveChatId,
@@ -4853,6 +4894,7 @@ export const harnessActions = {
         });
 
         persistActiveChatId(state.activeChatId);
+        persistActiveProjectId(state.activeProjectId);
 
         if (chatToOpen !== null) {
           if (refreshExistingActive) {
@@ -5723,15 +5765,22 @@ export const harnessActions = {
 
   newChat(projectId?: string | null): void {
     persistActiveChatId(null);
+    const nextProjectId = projectId !== undefined ? projectId : state.activeProjectId;
+    persistActiveProjectId(nextProjectId);
     setState((prev) => {
-      const nextProjectId = projectId !== undefined ? projectId : prev.activeProjectId;
-      if (prev.activeChatId === null && prev.activeProjectId === nextProjectId && !prev.loadingMessages) {
+      const targetProjectId = projectId !== undefined ? projectId : prev.activeProjectId;
+      if (
+        prev.activeChatId === null &&
+        prev.activeProjectId === targetProjectId &&
+        !prev.loadingMessages &&
+        prev.error === null
+      ) {
         return prev;
       }
       return {
         ...prev,
         activeChatId: null,
-        activeProjectId: nextProjectId,
+        activeProjectId: targetProjectId,
         loadingMessages: false,
         error: null,
       };
@@ -5818,12 +5867,16 @@ export const harnessActions = {
     if (deletedChatIds.has(id)) return;
     touchViewedChat(id);
     const reqSeq = ++selectRequestSeq;
-    setState((prev) => ({
-      ...prev,
-      activeChatId: id,
-      loadingMessages: prev.messagesByChat[id] === undefined,
-      error: null,
-    }));
+    setState((prev) => {
+      const summary = prev.chats.find((c) => c.id === id);
+      return {
+        ...prev,
+        activeChatId: id,
+        activeProjectId: summary ? (summary.project_id ?? null) : prev.activeProjectId,
+        loadingMessages: prev.messagesByChat[id] === undefined,
+        error: null,
+      };
+    });
 
     void harnessActions.loadChatSubagents(id);
     void harnessActions.loadChatTasks(id);
@@ -6315,10 +6368,34 @@ export const harnessActions = {
       wireSegments.length > 0 ? '' : segmentsToPlainText(normalizedSegments).trim();
 
     let resolvedChatId = chatId ?? state.activeChatId;
+    let createdForFirstSend: ChatSummary | null = null;
     if (!resolvedChatId) {
+      if (creatingChat) return;
+      if (chatId === null) {
+        setState((prev) => {
+          const nextDrafts = { ...prev.composerDraftByChat };
+          const nextDraftImages = { ...prev.composerImagesByChat };
+          delete nextDrafts[''];
+          delete nextDraftImages[''];
+          return {
+            ...prev,
+            composerDraftByChat: nextDrafts,
+            composerImagesByChat: nextDraftImages,
+          };
+        });
+      }
       const created = await harnessActions.createNewChat(initialConfig);
-      if (!created) return;
+      if (!created) {
+        if (chatId === null) {
+          setState((prev) => ({
+            ...prev,
+            ...withRestoredComposerDraftIfEmpty(prev, '', normalizedSegments, images),
+          }));
+        }
+        return;
+      }
       resolvedChatId = created.id;
+      createdForFirstSend = created;
     }
 
     const targetChat = findChatOrSubagent(state, resolvedChatId);
@@ -6558,6 +6635,105 @@ export const harnessActions = {
       const serverAccepted =
         userSavedReceived || directServerRunId !== undefined || streamOpened;
       const transientDrop = isTransientStreamDropError(err);
+
+      // If this chat was just materialized for the first prompt and the backend
+      // rejected/failed before accepting the message, roll back so no empty chat
+      // lingers in the sidebar or database.
+      if (
+        !serverAccepted &&
+        createdForFirstSend !== null &&
+        !deletedChatIds.has(resolvedChatId) &&
+        (state.messagesByChat[resolvedChatId]?.length ?? 0) === 0
+      ) {
+        const failedChatId = resolvedChatId;
+        const rollbackProjectId = createdForFirstSend.project_id ?? null;
+        const errMsg = toErrorMessage(err);
+        deletedChatIds.add(failedChatId);
+        viewedChatLru.delete(failedChatId);
+        unwatchedStubChatIds.delete(failedChatId);
+        streamRunIds.delete(failedChatId);
+        clearServerRunTracking(failedChatId);
+        pendingDoneByChat.delete(failedChatId);
+        void api.deleteChat(failedChatId).catch(() => {});
+
+        setState((prev) => {
+          const nextMessages = { ...prev.messagesByChat };
+          const nextCompactions = { ...prev.compactionsByChat };
+          const nextContextTokens = { ...prev.contextTokensByChat };
+          const nextQueued = { ...prev.queuedSteersByChat };
+          const nextLive = { ...prev.liveStreamsByChat };
+          const nextTasks = { ...prev.tasksByChat };
+          const nextTaskStates = { ...prev.taskStateByChat };
+          const nextSubsByRoot = { ...prev.subagentsByRoot };
+          const nextSideByRoot = { ...prev.sideChatsByRoot };
+          const nextAgentMsgs = { ...prev.agentMessagesByRoot };
+          const nextActiveSub = { ...prev.activeSubagentIdByRoot };
+          const nextTabsByRoot = { ...prev.rightPanelTabsByRoot };
+          const nextActiveTabByRoot = { ...prev.activeRightTabIdByRoot };
+
+          delete nextMessages[failedChatId];
+          delete nextCompactions[failedChatId];
+          delete nextContextTokens[failedChatId];
+          delete nextQueued[failedChatId];
+          delete nextLive[failedChatId];
+          delete nextTasks[failedChatId];
+          delete nextTaskStates[failedChatId];
+          delete nextSubsByRoot[failedChatId];
+          delete nextSideByRoot[failedChatId];
+          delete nextAgentMsgs[failedChatId];
+          delete nextActiveSub[failedChatId];
+
+          const migratedTabs = nextTabsByRoot[failedChatId];
+          const migratedActiveTab = nextActiveTabByRoot[failedChatId];
+          delete nextTabsByRoot[failedChatId];
+          delete nextActiveTabByRoot[failedChatId];
+
+          const stillViewingFailed = prev.activeChatId === failedChatId;
+          if (stillViewingFailed && migratedTabs && migratedTabs.length > 0) {
+            nextTabsByRoot[LANDING_RIGHT_PANEL_KEY] = migratedTabs;
+            nextActiveTabByRoot[LANDING_RIGHT_PANEL_KEY] =
+              migratedActiveTab ?? migratedTabs[0].id;
+          }
+
+          const restoredDraft = withRestoredComposerDraftIfEmpty(
+            prev,
+            '',
+            normalizedSegments,
+            images,
+          );
+          const nextDrafts = { ...(restoredDraft.composerDraftByChat ?? prev.composerDraftByChat) };
+          const nextDraftImages = {
+            ...(restoredDraft.composerImagesByChat ?? prev.composerImagesByChat),
+          };
+          delete nextDrafts[failedChatId];
+          delete nextDraftImages[failedChatId];
+
+          return {
+            ...prev,
+            chats: prev.chats.filter((c) => c.id !== failedChatId),
+            activeChatId: stillViewingFailed ? null : prev.activeChatId,
+            activeProjectId: stillViewingFailed ? rollbackProjectId : prev.activeProjectId,
+            error: stillViewingFailed ? errMsg : prev.error,
+            errorsByChat: withoutChatErrors(prev.errorsByChat, [failedChatId]),
+            subagentsByRoot: nextSubsByRoot,
+            sideChatsByRoot: nextSideByRoot,
+            agentMessagesByRoot: nextAgentMsgs,
+            tasksByChat: nextTasks,
+            taskStateByChat: nextTaskStates,
+            activeSubagentIdByRoot: nextActiveSub,
+            rightPanelTabsByRoot: nextTabsByRoot,
+            activeRightTabIdByRoot: nextActiveTabByRoot,
+            messagesByChat: nextMessages,
+            compactionsByChat: nextCompactions,
+            contextTokensByChat: nextContextTokens,
+            queuedSteersByChat: nextQueued,
+            liveStreamsByChat: nextLive,
+            composerDraftByChat: nextDrafts,
+            composerImagesByChat: nextDraftImages,
+          };
+        });
+        return;
+      }
 
       if (!serverAccepted && !deletedChatIds.has(resolvedChatId)) {
         setState((prev) => ({
