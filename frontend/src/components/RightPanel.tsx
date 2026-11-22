@@ -51,7 +51,12 @@ import { ConfirmModal } from './ConfirmModal';
 import { TasksPanelView } from './TasksPanelView';
 import { FileTypeIcon } from './FileTypeIcon';
 import { FileViewerTab } from './FileViewerTab';
-import { normalizeFilePathKey, splitFilePath } from '../utils/filePaths';
+import {
+  computeHtmlAssetRevision,
+  isHtmlFilePath,
+  normalizeFilePathKey,
+  splitFilePath,
+} from '../utils/filePaths';
 import { deriveTasksPhaseMeta } from '../utils/tasks';
 
 export interface RightPanelProps {
@@ -477,6 +482,7 @@ export const RightPanel = memo(function RightPanel({
     };
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
+    document.body.classList.add('is-resizing-panel');
   };
 
   useEffect(() => {
@@ -501,6 +507,7 @@ export const RightPanel = memo(function RightPanel({
       resizingRef.current = null;
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      document.body.classList.remove('is-resizing-panel');
     };
 
     window.addEventListener('mousemove', handleMouseMove);
@@ -508,6 +515,7 @@ export const RightPanel = memo(function RightPanel({
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      document.body.classList.remove('is-resizing-panel');
     };
   }, []);
 
@@ -1214,6 +1222,11 @@ export const RightPanel = memo(function RightPanel({
           lineEnd={activeTab.lineEnd}
           focusSeq={activeTab.focusSeq}
           revision={fileRevisionByPath[normalizeFilePathKey(activeTab.path)] ?? 0}
+          assetRevision={
+            isHtmlFilePath(activeTab.path)
+              ? computeHtmlAssetRevision(activeTab.path, fileRevisionByPath, projectPath)
+              : 0
+          }
           onOpenFile={onOpenFile}
           onPreviewImages={onPreviewImages}
         />

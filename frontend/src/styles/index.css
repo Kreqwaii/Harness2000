@@ -7479,6 +7479,30 @@ button.floating-update-pill:focus-visible,
   overflow: auto;
 }
 
+.file-viewer-body.file-viewer-body-iframe {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.file-viewer-html-frame {
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
+  border: none;
+  display: block;
+  background: #ffffff;
+}
+
+body.is-resizing-panel .file-viewer-html-frame {
+  pointer-events: none;
+}
+
+.file-viewer-open-link {
+  text-decoration: none;
+}
+
 .file-viewer-markdown {
   padding: 16px 20px 28px;
   max-width: 100%;

@@ -198,6 +198,7 @@ export interface FileReadResponse {
   line_count: number;
   language: string;
   is_markdown: boolean;
+  is_html?: boolean;
   error?: string | null;
 }
 

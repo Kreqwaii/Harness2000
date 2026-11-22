@@ -47,6 +47,7 @@ import type {
   UpdateChatRequest,
   UpdateProviderRequest,
 } from '../types';
+import { buildFilePreviewUrl } from '../utils/filePaths';
 
 const API_BASE = '/api';
 
@@ -585,6 +586,13 @@ export const api = {
     const params = new URLSearchParams({ path });
     if (chatId) params.set('chat_id', chatId);
     return request<FileReadResponse>(`/files/read?${params.toString()}`);
+  },
+
+  filePreviewUrl(
+    absPath: string,
+    options?: { root?: string | null; rev?: number | null },
+  ): string {
+    return buildFilePreviewUrl(absPath, options);
   },
 
   listProviders(): Promise<Provider[]> {

@@ -1,8 +1,23 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Check, Copy, FileArchive, FileX2, Folder, Loader2 } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  ExternalLink,
+  FileArchive,
+  FileX2,
+  Folder,
+  Loader2,
+  RotateCw,
+} from 'lucide-react';
 import type { FileReadResponse, LightboxImage, OpenFileRequest } from '../types';
 import { api } from '../api/client';
-import { formatByteSize, splitFilePath } from '../utils/filePaths';
+import {
+  formatByteSize,
+  isHtmlFilePath,
+  normalizeFilePathKey,
+  splitFilePath,
+} from '../utils/filePaths';
 import { highlightCodeLines } from '../utils/syntaxHighlight';
 import { FileTypeIcon } from './FileTypeIcon';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -15,6 +30,7 @@ export interface FileViewerTabProps {
   lineEnd?: number | null;
   focusSeq?: number;
   revision: number;
+  assetRevision?: number;
   onOpenFile: (req: OpenFileRequest) => void;
   onPreviewImages?: (images: LightboxImage[], index: number) => void;
 }
@@ -30,13 +46,15 @@ export const FileViewerTab = memo(function FileViewerTab({
   lineEnd,
   focusSeq,
   revision,
+  assetRevision = 0,
   onOpenFile,
   onPreviewImages,
 }: FileViewerTabProps) {
   const [data, setData] = useState<FileReadResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showSpinner, setShowSpinner] = useState(false);
-  const [mdMode, setMdMode] = useState<'preview' | 'raw'>(lineStart != null ? 'raw' : 'preview');
+  const [viewMode, setViewMode] = useState<'preview' | 'raw'>(lineStart != null ? 'raw' : 'preview');
+  const [iframeReloadNonce, setIframeReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
   const [retryCounter, setRetryCounter] = useState(0);
 
@@ -61,9 +79,10 @@ export const FileViewerTab = memo(function FileViewerTab({
   useEffect(() => {
     if (prevPathRef.current !== path) {
       prevPathRef.current = path;
-      setMdMode(lineStart != null ? 'raw' : 'preview');
+      setViewMode(lineStart != null ? 'raw' : 'preview');
+      setIframeReloadNonce(0);
     } else if (lineStart != null) {
-      setMdMode('raw');
+      setViewMode('raw');
     }
   }, [path, lineStart, focusSeq]);
 
@@ -134,9 +153,55 @@ export const FileViewerTab = memo(function FileViewerTab({
     }
   }, [data]);
 
-  const isMarkdownPreview = Boolean(data?.is_markdown && mdMode === 'preview');
-  const isPlaintext = data?.status === 'ok' && !isMarkdownPreview && data.language === 'plaintext';
-  const isCodeView = data?.status === 'ok' && !isMarkdownPreview && data.language !== 'plaintext';
+  const isMarkdownDoc = Boolean(data?.status === 'ok' && data.is_markdown);
+  const isHtmlDoc = Boolean(
+    data?.status === 'ok' && (data.is_html ?? isHtmlFilePath(data.path)),
+  );
+  const hasPreviewMode = isMarkdownDoc || isHtmlDoc;
+  const isMarkdownPreview = isMarkdownDoc && viewMode === 'preview';
+  const isHtmlPreview = isHtmlDoc && viewMode === 'preview';
+  const isPlaintext =
+    data?.status === 'ok' &&
+    !isMarkdownPreview &&
+    !isHtmlPreview &&
+    data.language === 'plaintext';
+  const isCodeView =
+    data?.status === 'ok' &&
+    !isMarkdownPreview &&
+    !isHtmlPreview &&
+    data.language !== 'plaintext';
+
+  const previewRoot = useMemo(() => {
+    if (!isHtmlDoc || !data || !projectPath || !projectPath.trim()) {
+      return null;
+    }
+    const fileKey = normalizeFilePathKey(data.path);
+    const projKey = normalizeFilePathKey(projectPath);
+    if (!projKey) {
+      return null;
+    }
+    const projPrefix = projKey.endsWith('/') ? projKey : `${projKey}/`;
+    return fileKey.startsWith(projPrefix) ? projectPath.trim() : null;
+  }, [isHtmlDoc, data, projectPath]);
+
+  const previewBaseUrl = useMemo(() => {
+    if (!isHtmlDoc || !data) {
+      return null;
+    }
+    return api.filePreviewUrl(data.path, { root: previewRoot });
+  }, [isHtmlDoc, data, previewRoot]);
+
+  const effectivePreviewRev = revision + assetRevision + iframeReloadNonce;
+
+  const iframeSrc = useMemo(() => {
+    if (!isHtmlDoc || !data) {
+      return null;
+    }
+    return api.filePreviewUrl(data.path, {
+      root: previewRoot,
+      rev: effectivePreviewRev > 0 ? effectivePreviewRev : null,
+    });
+  }, [isHtmlDoc, data, previewRoot, effectivePreviewRev]);
 
   const highlightedLines = useMemo(() => {
     if (!isCodeView || !data) return null;
@@ -153,14 +218,22 @@ export const FileViewerTab = memo(function FileViewerTab({
 
   useEffect(() => {
     if (lineStart == null || data?.status !== 'ok') return;
-    if (data.is_markdown && mdMode === 'preview') return;
+    if (isMarkdownPreview || isHtmlPreview) return;
     const container = bodyRef.current;
     if (!container) return;
     const target = container.querySelector<HTMLElement>(`[data-line="${lineStart}"]`);
     if (target) {
       target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
-  }, [data?.path, data?.status, data?.is_markdown, mdMode, lineStart, lineEnd, focusSeq]);
+  }, [
+    data?.path,
+    data?.status,
+    isMarkdownPreview,
+    isHtmlPreview,
+    lineStart,
+    lineEnd,
+    focusSeq,
+  ]);
 
   const handleCopy = useCallback(() => {
     if (data?.status !== 'ok' || data.content == null) return;
@@ -178,6 +251,11 @@ export const FileViewerTab = memo(function FileViewerTab({
 
   const handleRetry = useCallback(() => {
     loadedKeyRef.current = null;
+    setRetryCounter((c) => c + 1);
+  }, []);
+
+  const handleReloadPreview = useCallback(() => {
+    setIframeReloadNonce((n) => n + 1);
     setRetryCounter((c) => c + 1);
   }, []);
 
@@ -203,27 +281,56 @@ export const FileViewerTab = memo(function FileViewerTab({
         </div>
 
         <div className="file-viewer-header-actions">
-          {data?.is_markdown && data.status === 'ok' && (
-            <div className="file-viewer-mode-toggle" role="tablist" aria-label="Markdown view mode">
+          {hasPreviewMode && (
+            <div
+              className="file-viewer-mode-toggle"
+              role="tablist"
+              aria-label={isHtmlDoc ? 'HTML view mode' : 'Markdown view mode'}
+            >
               <button
                 type="button"
                 role="tab"
-                aria-selected={mdMode === 'preview'}
-                className={`file-viewer-mode-btn${mdMode === 'preview' ? ' active' : ''}`}
-                onClick={() => setMdMode('preview')}
+                aria-selected={viewMode === 'preview'}
+                className={`file-viewer-mode-btn${viewMode === 'preview' ? ' active' : ''}`}
+                onClick={() => setViewMode('preview')}
               >
                 Preview
               </button>
               <button
                 type="button"
                 role="tab"
-                aria-selected={mdMode === 'raw'}
-                className={`file-viewer-mode-btn${mdMode === 'raw' ? ' active' : ''}`}
-                onClick={() => setMdMode('raw')}
+                aria-selected={viewMode === 'raw'}
+                className={`file-viewer-mode-btn${viewMode === 'raw' ? ' active' : ''}`}
+                onClick={() => setViewMode('raw')}
               >
                 Raw
               </button>
             </div>
+          )}
+
+          {isHtmlPreview && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleReloadPreview}
+              title="Reload preview"
+              aria-label="Reload preview"
+            >
+              <RotateCw size={13} />
+            </button>
+          )}
+
+          {isHtmlDoc && previewBaseUrl && (
+            <a
+              href={previewBaseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="icon-btn file-viewer-open-link"
+              title="Open in new tab"
+              aria-label="Open in new tab"
+            >
+              <ExternalLink size={13} />
+            </a>
           )}
 
           {data?.status === 'ok' && data.content != null && (
@@ -240,7 +347,10 @@ export const FileViewerTab = memo(function FileViewerTab({
         </div>
       </div>
 
-      <div className="file-viewer-body" ref={bodyRef}>
+      <div
+        className={`file-viewer-body${isHtmlPreview ? ' file-viewer-body-iframe' : ''}`}
+        ref={bodyRef}
+      >
         {showSpinner && !data && !loadError && (
           <div className="file-viewer-state">
             <Loader2 size={20} className="spin" />
@@ -308,6 +418,15 @@ export const FileViewerTab = memo(function FileViewerTab({
               onPreviewImages={onPreviewImages}
             />
           </div>
+        )}
+
+        {isHtmlPreview && iframeSrc && (
+          <iframe
+            src={iframeSrc}
+            title={fileName}
+            className="file-viewer-html-frame"
+            allow="fullscreen; clipboard-read; clipboard-write"
+          />
         )}
 
         {isPlaintext && data && plainLines === null && (

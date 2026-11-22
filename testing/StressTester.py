@@ -10468,6 +10468,139 @@ def test_turn_file_changes_and_viewer(
                 f"rc={rc_bin} rv={rv_bin}",
             )
 
+            # HTML Preview E2E: /api/files/read is_html + /api/files/preview/* assets/MIME/no-store/Range/redirect
+            site_dir = os.path.join(proj_dir, "site")
+            os.makedirs(os.path.join(site_dir, "css"), exist_ok=True)
+            os.makedirs(os.path.join(site_dir, "js"), exist_ok=True)
+            os.makedirs(os.path.join(site_dir, "assets"), exist_ok=True)
+            os.makedirs(os.path.join(site_dir, "sub"), exist_ok=True)
+            html_file = os.path.join(site_dir, "index.html")
+            css_file = os.path.join(site_dir, "css", "style.css")
+            mjs_file = os.path.join(site_dir, "js", "app.mjs")
+            png_file = os.path.join(site_dir, "assets", "logo.png")
+            sub_dir = os.path.join(site_dir, "sub")
+            with open(html_file, "w", encoding="utf-8") as hf:
+                hf.write(
+                    '<!doctype html><html><head>'
+                    '<link rel="stylesheet" href="/css/style.css">'
+                    '<script type="module" src="./js/app.mjs"></script>'
+                    '</head><body><script>const raw = \'<img src="/assets/logo.png">\';</script></body></html>'
+                )
+            with open(css_file, "w", encoding="utf-8") as cf:
+                cf.write("body { background: url('/assets/logo.png'); color: #222; }\n")
+            with open(mjs_file, "w", encoding="utf-8") as jf:
+                jf.write("export const answer = 42;\n")
+            with open(png_file, "wb") as pf:
+                pf.write(b"\x89PNG\r\n\x1a\nPREVIEWPNG")
+            with open(os.path.join(sub_dir, "index.html"), "w", encoding="utf-8") as sf:
+                sf.write("<h1>Subpage</h1>")
+
+            rc_html_read, rv_html_read = _read_viewer("site/index.html", chat_id)
+            logger.check(
+                "file_viewer: GET /api/files/read detects HTML files with is_html=True and language=xml",
+                rc_html_read == 200
+                and isinstance(rv_html_read, dict)
+                and rv_html_read.get("status") == "ok"
+                and rv_html_read.get("language") == "xml"
+                and rv_html_read.get("is_markdown") is False
+                and rv_html_read.get("is_html") is True,
+                f"rc={rc_html_read} rv={rv_html_read}",
+            )
+
+            def _preview_url_for(abs_path: str) -> str:
+                norm = abs_path.replace("\\", "/").lstrip("/")
+                parts = norm.split("/")
+                encoded = []
+                for idx, seg in enumerate(parts):
+                    if not seg:
+                        continue
+                    if idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":":
+                        encoded.append(seg)
+                    else:
+                        encoded.append(urllib.parse.quote(seg, safe="-._~"))
+                return "/api/files/preview/" + "/".join(encoded)
+
+            class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    return None
+
+            _no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler)
+
+            def _fetch_preview(rel_url: str, extra_headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+                req = urllib.request.Request(f"{base_url}{rel_url}", headers=extra_headers or {})
+                try:
+                    with _no_redirect_opener.open(req, timeout=10) as resp:
+                        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                        return resp.status, hdrs, resp.read()
+                except urllib.error.HTTPError as e:
+                    hdrs = {k.lower(): v for k, v in e.headers.items()}
+                    return e.code, hdrs, e.read()
+
+            html_preview_url = _preview_url_for(html_file)
+            css_preview_url = _preview_url_for(css_file)
+            mjs_preview_url = _preview_url_for(mjs_file)
+            png_preview_url = _preview_url_for(png_file)
+            sub_preview_url = _preview_url_for(sub_dir)
+
+            p_code, p_hdrs, p_body = _fetch_preview(html_preview_url)
+            p_text = p_body.decode("utf-8", errors="replace")
+            logger.check(
+                "file_viewer: GET /api/files/preview serves HTML with no-store, rewritten root-relative CSS, and intact JS",
+                p_code == 200
+                and p_hdrs.get("content-type") == "text/html; charset=utf-8"
+                and "no-store" in p_hdrs.get("cache-control", "")
+                and css_preview_url in p_text
+                and 'src="./js/app.mjs"' in p_text
+                and 'const raw = \'<img src="/assets/logo.png">\';' in p_text,
+                f"code={p_code} hdrs={p_hdrs} body={p_text[:300]}",
+            )
+
+            c_code_css, c_hdrs_css, c_body_css = _fetch_preview(
+                css_preview_url, {"Referer": f"{base_url}{html_preview_url}"}
+            )
+            c_text_css = c_body_css.decode("utf-8", errors="replace")
+            logger.check(
+                "file_viewer: GET /api/files/preview serves CSS with text/css MIME and Referer root-relative url()",
+                c_code_css == 200
+                and c_hdrs_css.get("content-type") == "text/css; charset=utf-8"
+                and "no-store" in c_hdrs_css.get("cache-control", "")
+                and png_preview_url in c_text_css,
+                f"code={c_code_css} hdrs={c_hdrs_css} body={c_text_css[:200]}",
+            )
+
+            j_code, j_hdrs, j_body = _fetch_preview(mjs_preview_url)
+            logger.check(
+                "file_viewer: GET /api/files/preview serves ES module .mjs with strict text/javascript MIME",
+                j_code == 200
+                and j_hdrs.get("content-type") == "text/javascript; charset=utf-8"
+                and "no-store" in j_hdrs.get("cache-control", "")
+                and b"export const answer = 42;" in j_body,
+                f"code={j_code} hdrs={j_hdrs}",
+            )
+
+            img_code, img_hdrs, img_body = _fetch_preview(png_preview_url, {"Range": "bytes=0-3"})
+            logger.check(
+                "file_viewer: GET /api/files/preview supports Range 206 Partial Content and exact image/png MIME",
+                img_code == 206
+                and img_hdrs.get("content-type") == "image/png"
+                and img_body == b"\x89PNG",
+                f"code={img_code} hdrs={img_hdrs} body={img_body!r}",
+            )
+
+            r_code, r_hdrs, _ = _fetch_preview(sub_preview_url)
+            s_code, s_hdrs, s_body = _fetch_preview(f"{sub_preview_url}/")
+            m_code, m_hdrs, _ = _fetch_preview(_preview_url_for(os.path.join(site_dir, "missing.js")))
+            logger.check(
+                "file_viewer: GET /api/files/preview redirects dir index (307->200) and returns 404 no-store on missing",
+                r_code == 307
+                and r_hdrs.get("location") == f"{sub_preview_url}/"
+                and s_code == 200
+                and s_body == b"<h1>Subpage</h1>"
+                and m_code == 404
+                and "no-store" in m_hdrs.get("cache-control", ""),
+                f"r={r_code}/{r_hdrs.get('location')} s={s_code} m={m_code}",
+            )
+
             # Turn 2: Edit app.rs (+1 -2), Spawn_Subagent(wait=True) writing sub_helper.ts (5 lines), Delete README.md (+0 -4)
             sub_helper_content = (
                 "export function helper(n: number): number {\n"

@@ -70,6 +70,10 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/api/open-rules-folder", post(open_rules_folder))
         .route("/api/files/read", get(files::read_file_for_viewer))
+        .route(
+            "/api/files/preview/*file_path",
+            get(files::serve_file_preview),
+        )
         .route("/api/events", get(events::stream_events))
         .route(
             "/api/events/watch",

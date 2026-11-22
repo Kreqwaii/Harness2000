@@ -298,3 +298,75 @@ export function formatByteSize(bytes: number): string {
   const formatted = value >= 100 ? value.toFixed(0) : value.toFixed(1).replace(/\.0$/, '');
   return `${formatted} ${units[unitIndex]}`;
 }
+
+const HTML_EXTENSION_RE = /\.html?$/i;
+
+export function isHtmlFilePath(rawPath: string): boolean {
+  const cleaned = rawPath.trim().split(/[?#]/, 1)[0] ?? '';
+  return HTML_EXTENSION_RE.test(cleaned);
+}
+
+export function buildFilePreviewUrl(
+  absPath: string,
+  options?: { root?: string | null; rev?: number | null },
+): string {
+  let normalized = absPath.trim().replace(/\\/g, '/').replace(EXTENDED_PREFIX_RE, '');
+  if (LEADING_SLASH_WINDOWS_DRIVE_RE.test(normalized)) {
+    normalized = normalized.slice(1);
+  }
+
+  const isUnc = normalized.startsWith('//');
+  const body = isUnc ? normalized.slice(2).replace(/^\/+/, '') : normalized.replace(/^\/+/, '');
+  const segments: string[] = isUnc ? ['unc'] : [];
+
+  const parts = body.split('/');
+  for (let i = 0; i < parts.length; i += 1) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const isDrive = !isUnc && i === 0 && /^[A-Za-z]:$/.test(seg);
+    segments.push(isDrive ? seg : encodeURIComponent(seg));
+  }
+
+  const base = `/api/files/preview/${segments.join('/')}`;
+  const params = new URLSearchParams();
+  if (options?.root && options.root.trim()) {
+    params.set('root', options.root.trim());
+  }
+  if (options?.rev != null && options.rev > 0) {
+    params.set('_h2k_rev', String(options.rev));
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function computeHtmlAssetRevision(
+  htmlPath: string,
+  fileRevisionByPath: Record<string, number>,
+  projectPath?: string | null,
+): number {
+  const htmlKey = normalizeFilePathKey(htmlPath);
+  const lastSlash = htmlKey.lastIndexOf('/');
+  const dirPrefix = lastSlash >= 0 ? htmlKey.slice(0, lastSlash + 1) : '';
+
+  let projPrefix = '';
+  if (projectPath && projectPath.trim()) {
+    const projKey = normalizeFilePathKey(projectPath);
+    if (projKey) {
+      projPrefix = projKey.endsWith('/') ? projKey : `${projKey}/`;
+    }
+  }
+
+  const watchPrefix =
+    projPrefix && (!dirPrefix || htmlKey.startsWith(projPrefix)) ? projPrefix : dirPrefix;
+  if (!watchPrefix) {
+    return 0;
+  }
+
+  let total = 0;
+  for (const [key, rev] of Object.entries(fileRevisionByPath)) {
+    if (key !== htmlKey && key.startsWith(watchPrefix)) {
+      total += rev;
+    }
+  }
+  return total;
+}

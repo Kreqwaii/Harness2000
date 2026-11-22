@@ -175,6 +175,8 @@ pub struct FileReadResponse {
     pub line_count: usize,
     pub language: String,
     pub is_markdown: bool,
+    #[serde(default)]
+    pub is_html: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
