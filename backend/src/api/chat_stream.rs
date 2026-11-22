@@ -3174,6 +3174,20 @@ async fn build_effective_chat_history(
     combined
 }
 
+fn uses_subagent_llm_slot(chat: &ChatSummary) -> bool {
+    !chat.is_root_chat() && !chat.is_side_chat
+}
+
+fn live_agent_status_label(state: &AppState, chat_id: &str) -> String {
+    if state.is_subagent_queued(chat_id) {
+        "queued".to_string()
+    } else if state.is_generating(chat_id) {
+        "generating".to_string()
+    } else {
+        "idle".to_string()
+    }
+}
+
 async fn load_swarm_prompt_inputs(
     state: &AppState,
     chat: &ChatSummary,
@@ -3196,11 +3210,7 @@ async fn load_swarm_prompt_inputs(
         .into_iter()
         .filter(|c| c.id != root_id && c.root_chat_id.as_deref() != Some(root_id))
         .map(|mut c| {
-            c.status = if state.is_generating(&c.id) {
-                "generating".to_string()
-            } else {
-                "idle".to_string()
-            };
+            c.status = live_agent_status_label(state, &c.id);
             c
         })
         .collect();
@@ -3210,19 +3220,11 @@ async fn load_swarm_prompt_inputs(
     if let Ok(peers) = list_root_session_peers(&state.db, root_id).await {
         if !peers.is_empty() || !chat.is_root_chat() || !external_chats.is_empty() {
             if let Ok(mut root_row) = db::chats::get_chat(&state.db, root_id).await {
-                root_row.status = if state.is_generating(&root_row.id) {
-                    "generating".to_string()
-                } else {
-                    "idle".to_string()
-                };
+                root_row.status = live_agent_status_label(state, &root_row.id);
                 swarm_roster.push(root_row);
             }
             for mut p in peers {
-                p.status = if state.is_generating(&p.id) {
-                    "generating".to_string()
-                } else {
-                    "idle".to_string()
-                };
+                p.status = live_agent_status_label(state, &p.id);
                 if chat.parent_chat_id.as_deref() == Some(p.id.as_str()) {
                     parent_handle_owned = Some(agent_handle_of(&p));
                 }
@@ -3475,99 +3477,117 @@ async fn run_turn_stream_inner(
         );
         if active_for_compaction.iter().any(|m| m.role != "system") {
             let auto_focus = "Automatic emergency compaction triggered at 312,000 tokens. Preserve all active task context, file paths, findings, live resources, and immediate next steps.".to_string();
-            let comp_result = compaction::generate_compaction_handoff(
-                CompactionRunParams {
-                    http: state.http.clone(),
-                    base_url: provider.base_url.clone(),
-                    api_key: provider.api_key.clone(),
-                    model: model.to_string(),
-                    reasoning: chat.reasoning,
-                    session_id: Some(chat_id.clone()),
-                    active_messages: active_for_compaction,
-                    tools_for_token_estimate: Some(tools_schema.clone()),
-                    focus: auto_focus.clone(),
-                },
-                permit.subscribe_llm_cancel(),
-                |_| {},
-            )
-            .await;
-
-            match comp_result {
-                Ok(comp_out) if !comp_out.stopped => {
-                    if comp_out.tokens_after >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
-                        auto_compact_failed_in_turn = true;
-                    }
-                    let covering_up_to_seq = last_own_seq.max(*current_turn_seq);
-                    match db::chats::insert_compaction(
-                        &state.db,
+            let maybe_compact_slot = if uses_subagent_llm_slot(chat) {
+                state
+                    .acquire_subagent_slot_for_root(
                         &chat_id,
-                        covering_up_to_seq,
-                        None,
-                        &auto_focus,
-                        &comp_out.summary,
-                        comp_out.tokens_before,
-                        comp_out.tokens_after,
+                        root_id,
+                        Some(permit.subscribe()),
+                        Some(permit.subscribe_steer()),
                     )
                     .await
-                    {
-                        Ok(compaction_dto) => {
-                            let (rebuilt_msgs, rebuilt_tokens) = build_llm_messages_with_tasks(
-                                history,
-                                Some(&compaction_dto),
-                                Some(state.config_dir.as_path()),
-                                project_path,
-                                active_cwd,
-                                &image_data_urls,
-                                &attachment_paths,
-                                &agent_prompt_ctx,
-                                chat_tasks_tail.as_deref(),
-                                Some(tools_schema.as_slice()),
-                                true,
-                                expand_generated_images,
-                            );
-                            llm_messages = rebuilt_msgs;
-                            current_context_tokens = rebuilt_tokens;
-                            if current_context_tokens >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
-                                auto_compact_failed_in_turn = true;
-                            }
-                            sink.emit_event(
-                                "compacted",
-                                &SseCompactedPayload {
-                                    compaction: compaction_dto,
-                                    context_tokens: current_context_tokens,
-                                    context_window: chat.context_window(),
-                                },
-                                LiveTurnPatch::ContextTokens(current_context_tokens),
-                            )
-                            .await;
-                            persist_and_emit_context_usage(
-                                state,
-                                sink,
-                                chat,
-                                current_context_tokens,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                chat_id = %chat_id,
-                                error = %err,
-                                "Failed to save start-of-turn emergency compaction checkpoint"
-                            );
+            } else {
+                None
+            };
+            if !uses_subagent_llm_slot(chat) || maybe_compact_slot.is_some() {
+                if maybe_compact_slot.is_some() {
+                    state.touch_turn_activity(&chat_id);
+                }
+                let comp_result = compaction::generate_compaction_handoff(
+                    CompactionRunParams {
+                        http: state.http.clone(),
+                        base_url: provider.base_url.clone(),
+                        api_key: provider.api_key.clone(),
+                        model: model.to_string(),
+                        reasoning: chat.reasoning,
+                        session_id: Some(chat_id.clone()),
+                        active_messages: active_for_compaction,
+                        tools_for_token_estimate: Some(tools_schema.clone()),
+                        focus: auto_focus.clone(),
+                    },
+                    permit.subscribe_llm_cancel(),
+                    |_| {},
+                )
+                .await;
+                drop(maybe_compact_slot);
+
+                match comp_result {
+                    Ok(comp_out) if !comp_out.stopped => {
+                        if comp_out.tokens_after >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
                             auto_compact_failed_in_turn = true;
                         }
+                        let covering_up_to_seq = last_own_seq.max(*current_turn_seq);
+                        match db::chats::insert_compaction(
+                            &state.db,
+                            &chat_id,
+                            covering_up_to_seq,
+                            None,
+                            &auto_focus,
+                            &comp_out.summary,
+                            comp_out.tokens_before,
+                            comp_out.tokens_after,
+                        )
+                        .await
+                        {
+                            Ok(compaction_dto) => {
+                                let (rebuilt_msgs, rebuilt_tokens) = build_llm_messages_with_tasks(
+                                    history,
+                                    Some(&compaction_dto),
+                                    Some(state.config_dir.as_path()),
+                                    project_path,
+                                    active_cwd,
+                                    &image_data_urls,
+                                    &attachment_paths,
+                                    &agent_prompt_ctx,
+                                    chat_tasks_tail.as_deref(),
+                                    Some(tools_schema.as_slice()),
+                                    true,
+                                    expand_generated_images,
+                                );
+                                llm_messages = rebuilt_msgs;
+                                current_context_tokens = rebuilt_tokens;
+                                if current_context_tokens >= AUTO_COMPACT_HARD_LIMIT_TOKENS {
+                                    auto_compact_failed_in_turn = true;
+                                }
+                                sink.emit_event(
+                                    "compacted",
+                                    &SseCompactedPayload {
+                                        compaction: compaction_dto,
+                                        context_tokens: current_context_tokens,
+                                        context_window: chat.context_window(),
+                                    },
+                                    LiveTurnPatch::ContextTokens(current_context_tokens),
+                                )
+                                .await;
+                                persist_and_emit_context_usage(
+                                    state,
+                                    sink,
+                                    chat,
+                                    current_context_tokens,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    chat_id = %chat_id,
+                                    error = %err,
+                                    "Failed to save start-of-turn emergency compaction checkpoint"
+                                );
+                                auto_compact_failed_in_turn = true;
+                            }
+                        }
                     }
-                }
-                Ok(_) => {
-                    auto_compact_failed_in_turn = true;
-                }
-                Err(err_msg) => {
-                    tracing::warn!(
-                        chat_id = %chat_id,
-                        error = %err_msg,
-                        "Start-of-turn emergency auto-compaction failed; continuing turn without compaction"
-                    );
-                    auto_compact_failed_in_turn = true;
+                    Ok(_) => {
+                        auto_compact_failed_in_turn = true;
+                    }
+                    Err(err_msg) => {
+                        tracing::warn!(
+                            chat_id = %chat_id,
+                            error = %err_msg,
+                            "Start-of-turn emergency auto-compaction failed; continuing turn without compaction"
+                        );
+                        auto_compact_failed_in_turn = true;
+                    }
                 }
             }
         }
@@ -3609,23 +3629,50 @@ async fn run_turn_stream_inner(
         }
         step_idx += 1;
 
-        let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
         let cancel_rx = permit.subscribe();
         let steer_rx = permit.subscribe_steer();
         let llm_cancel_rx = permit.subscribe_llm_cancel();
 
-        tokio::spawn(client::stream_chat_with_tools_and_session(
-            state.http.clone(),
-            provider.base_url.clone(),
-            provider.api_key.clone(),
-            model.to_string(),
-            chat.reasoning,
-            llm_messages.clone(),
-            Some(tools_schema.clone()),
-            Some(chat_id.clone()),
-            llm_cancel_rx.clone(),
-            llm_tx,
-        ));
+        // Subagents acquire an LLM concurrency slot ONLY for the upstream HTTP stream
+        // and drop it before executing any tools, eliminating nested Matryoshka deadlocks.
+        let subagent_llm_slot = if uses_subagent_llm_slot(chat) {
+            match state
+                .acquire_subagent_slot_for_root(
+                    &chat_id,
+                    root_id,
+                    Some(cancel_rx.clone()),
+                    Some(steer_rx.clone()),
+                )
+                .await
+            {
+                Some(slot) => {
+                    state.touch_turn_activity(&chat_id);
+                    Some(slot)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let cancelled_while_queued =
+            uses_subagent_llm_slot(chat) && subagent_llm_slot.is_none();
+
+        let (llm_tx, mut llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
+        if !cancelled_while_queued {
+            tokio::spawn(client::stream_chat_with_tools_and_session(
+                state.http.clone(),
+                provider.base_url.clone(),
+                provider.api_key.clone(),
+                model.to_string(),
+                chat.reasoning,
+                llm_messages.clone(),
+                Some(tools_schema.clone()),
+                Some(chat_id.clone()),
+                llm_cancel_rx.clone(),
+                llm_tx,
+            ));
+        }
 
         let step_base_thinking_len = thinking_buf.len();
         let step_base_content_len = content_buf.len();
@@ -3640,7 +3687,10 @@ async fn run_turn_stream_inner(
         let mut generated_image_idx: usize = turn_tool_attachments.len();
         let mut materialized_data_urls: HashMap<String, String> = HashMap::new();
 
-        let step_outcome = loop {
+        let step_outcome = if cancelled_while_queued {
+            StepOutcome::Finished { stopped: true }
+        } else {
+            loop {
             let event = tokio::select! {
                 biased;
                 maybe_event = llm_rx.recv() => maybe_event,
@@ -4057,7 +4107,12 @@ async fn run_turn_stream_inner(
                     };
                 }
             }
+            }
         };
+
+        // Release the LLM slot immediately after the upstream response completes,
+        // before running any tools (Spawn_Subagent, Send_Agent_Message, Powershell, etc.).
+        drop(subagent_llm_slot);
 
         let mut stopped = match step_outcome {
             StepOutcome::Finished { stopped } => stopped,
@@ -4533,22 +4588,51 @@ async fn run_turn_stream_inner(
                                 push_tool_images_message(&mut active_for_compaction, &step_images, &[]);
 
                                 let compact_started = Instant::now();
-                                let comp_result = compaction::generate_compaction_handoff(
-                                    CompactionRunParams {
-                                        http: state.http.clone(),
-                                        base_url: provider.base_url.clone(),
-                                        api_key: provider.api_key.clone(),
-                                        model: model.to_string(),
-                                        reasoning: chat.reasoning,
-                                        session_id: Some(chat_id.clone()),
-                                        active_messages: active_for_compaction,
-                                        tools_for_token_estimate: Some(tools_schema.clone()),
-                                        focus: focus.clone(),
-                                    },
-                                    llm_cancel_rx.clone(),
-                                    |_| {},
-                                )
-                                .await;
+                                let maybe_compact_slot = if uses_subagent_llm_slot(chat) {
+                                    state
+                                        .acquire_subagent_slot_for_root(
+                                            &chat_id,
+                                            root_id,
+                                            Some(cancel_rx.clone()),
+                                            Some(steer_rx.clone()),
+                                        )
+                                        .await
+                                } else {
+                                    None
+                                };
+                                let comp_result =
+                                    if uses_subagent_llm_slot(chat) && maybe_compact_slot.is_none()
+                                    {
+                                        Ok(compaction::CompactionRunOutput {
+                                            thinking: String::new(),
+                                            summary: String::new(),
+                                            tokens_before: current_context_tokens,
+                                            tokens_after: current_context_tokens,
+                                            stopped: true,
+                                        })
+                                    } else {
+                                        if maybe_compact_slot.is_some() {
+                                            state.touch_turn_activity(&chat_id);
+                                        }
+                                        let res = compaction::generate_compaction_handoff(
+                                            CompactionRunParams {
+                                                http: state.http.clone(),
+                                                base_url: provider.base_url.clone(),
+                                                api_key: provider.api_key.clone(),
+                                                model: model.to_string(),
+                                                reasoning: chat.reasoning,
+                                                session_id: Some(chat_id.clone()),
+                                                active_messages: active_for_compaction,
+                                                tools_for_token_estimate: Some(tools_schema.clone()),
+                                                focus: focus.clone(),
+                                            },
+                                            llm_cancel_rx.clone(),
+                                            |_| {},
+                                        )
+                                        .await;
+                                        drop(maybe_compact_slot);
+                                        res
+                                    };
                                 let compact_dur_ms = compact_started.elapsed().as_millis() as u64;
 
                                 match comp_result {
@@ -4963,22 +5047,50 @@ async fn run_turn_stream_inner(
                                 None
                             };
                             let auto_focus = "Automatic emergency compaction triggered at 312,000 tokens. Preserve all active task context, file paths, findings, live resources, and immediate next steps.".to_string();
-                            let comp_result = compaction::generate_compaction_handoff(
-                                CompactionRunParams {
-                                    http: state.http.clone(),
-                                    base_url: provider.base_url.clone(),
-                                    api_key: provider.api_key.clone(),
-                                    model: model.to_string(),
-                                    reasoning: chat.reasoning,
-                                    session_id: Some(chat_id.clone()),
-                                    active_messages: llm_messages.clone(),
-                                    tools_for_token_estimate: Some(tools_schema.clone()),
-                                    focus: auto_focus.clone(),
-                                },
-                                llm_cancel_rx.clone(),
-                                |_| {},
-                            )
-                            .await;
+                            let maybe_compact_slot = if uses_subagent_llm_slot(chat) {
+                                state
+                                    .acquire_subagent_slot_for_root(
+                                        &chat_id,
+                                        root_id,
+                                        Some(cancel_rx.clone()),
+                                        Some(steer_rx.clone()),
+                                    )
+                                    .await
+                            } else {
+                                None
+                            };
+                            let comp_result =
+                                if uses_subagent_llm_slot(chat) && maybe_compact_slot.is_none() {
+                                    Ok(compaction::CompactionRunOutput {
+                                        thinking: String::new(),
+                                        summary: String::new(),
+                                        tokens_before: current_context_tokens,
+                                        tokens_after: current_context_tokens,
+                                        stopped: true,
+                                    })
+                                } else {
+                                    if maybe_compact_slot.is_some() {
+                                        state.touch_turn_activity(&chat_id);
+                                    }
+                                    let res = compaction::generate_compaction_handoff(
+                                        CompactionRunParams {
+                                            http: state.http.clone(),
+                                            base_url: provider.base_url.clone(),
+                                            api_key: provider.api_key.clone(),
+                                            model: model.to_string(),
+                                            reasoning: chat.reasoning,
+                                            session_id: Some(chat_id.clone()),
+                                            active_messages: llm_messages.clone(),
+                                            tools_for_token_estimate: Some(tools_schema.clone()),
+                                            focus: auto_focus.clone(),
+                                        },
+                                        llm_cancel_rx.clone(),
+                                        |_| {},
+                                    )
+                                    .await;
+                                    drop(maybe_compact_slot);
+                                    res
+                                };
 
                             match comp_result {
                                 Ok(comp_out) if comp_out.stopped => {

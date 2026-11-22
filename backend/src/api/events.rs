@@ -935,6 +935,14 @@ mod tests {
         assert!(first_text.contains("active_turns_sync"));
         assert!(first_text.contains("subscriber_id"));
 
+        let second = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("initial system_update_changed frame should arrive promptly")
+            .expect("SSE stream should yield initial update status")
+            .expect("second SSE chunk should be valid");
+        let second_text = String::from_utf8_lossy(&second);
+        assert!(second_text.contains("system_update_changed"));
+
         assert_eq!(
             state
                 .event_subscribers

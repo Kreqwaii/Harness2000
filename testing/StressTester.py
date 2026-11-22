@@ -1155,10 +1155,11 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     def _stream_rw_script(self, last_user: str, after_user_msgs: list[dict]) -> None:
         params = _extract_case_json(last_user, "[CASE:RW_SCRIPT]")
         steps = params.get("steps") or []
+        delay_s = max(0.005, float(params.get("delay_ms", 15)) / 1000.0)
         round_idx = sum(1 for m in after_user_msgs if m.get("role") == "assistant")
         if round_idx < len(steps):
             batch = steps[round_idx]
-            time.sleep(0.015)
+            time.sleep(delay_s)
             if round_idx == 0 and params.get("step_thinking"):
                 self._write_flush(_sse_chunk_bytes({"reasoning_content": str(params["step_thinking"])}))
             if round_idx == 0 and params.get("step_content"):
@@ -1175,7 +1176,7 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 )
             self._write_flush(b"data: [DONE]\n\n")
             return
-        time.sleep(0.015)
+        time.sleep(delay_s)
         self._write_flush(_sse_chunk_bytes({"content": str(params.get("reply", "Script done."))}))
         self._write_flush(b"data: [DONE]\n\n")
 
@@ -10185,6 +10186,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     os.remove(tpl_guard_path)
 
             test_turn_file_changes_and_viewer(base_url, provider_id, logger)
+            test_subagent_matryoshka_and_slot_fairness(base_url, provider_id, logger)
             test_localhost_browser_proxy(base_url, logger)
 
             # Delete provider leaves chat intact with null provider_id
@@ -10748,6 +10750,223 @@ def test_turn_file_changes_and_viewer(
             if proj_id:
                 http_json(base_url, "DELETE", f"/api/projects/{proj_id}")
 
+
+def test_subagent_matryoshka_and_slot_fairness(
+    base_url: str,
+    provider_id: str,
+    logger: SuiteLogger,
+) -> None:
+    logger.info("\n=== Subagent Matryoshka Deadlock Immunity & Cross-Chat Slot Fairness E2E ===")
+    heavy_chat_id: str | None = None
+    peer_chat_id: str | None = None
+    try:
+        c1_code, c1 = http_json(
+            base_url,
+            "POST",
+            "/api/chats",
+            {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "off"},
+        )
+        c2_code, c2 = http_json(
+            base_url,
+            "POST",
+            "/api/chats",
+            {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "off"},
+        )
+        heavy_chat_id = c1.get("id") if isinstance(c1, dict) else None
+        peer_chat_id = c2.get("id") if isinstance(c2, dict) else None
+        if not (c1_code in (200, 201) and c2_code in (200, 201) and heavy_chat_id and peer_chat_id):
+            logger.check(
+                "matryoshka_e2e: created heavy and peer root chats",
+                False,
+                f"c1={c1_code} c2={c2_code}",
+            )
+            return
+
+        # 10 parallel parents (> default 8 slots) each synchronously spawning a delete=true leaf child.
+        parent_count = 10
+        leaf_spec = {
+            "delay_ms": 40,
+            "steps": [],
+            "reply": "MATRYOSHKA_LEAF_OK",
+        }
+        parent_calls = []
+        for idx in range(parent_count):
+            parent_spec = {
+                "delay_ms": 40,
+                "steps": [
+                    [
+                        {
+                            "name": "Spawn_Subagent",
+                            "args": {
+                                "name": f"leaf-{idx}",
+                                "task": "[CASE:RW_SCRIPT] " + json.dumps(leaf_spec),
+                                "wait": True,
+                                "can_spawn": False,
+                                "include_rules": False,
+                                "delete": True,
+                            },
+                        }
+                    ]
+                ],
+                "reply": f"MATRYOSHKA_PARENT_DONE_{idx}",
+            }
+            parent_calls.append(
+                {
+                    "name": "Spawn_Subagent",
+                    "args": {
+                        "name": f"mat-parent-{idx}",
+                        "task": "[CASE:RW_SCRIPT] " + json.dumps(parent_spec),
+                        "wait": True,
+                        "can_spawn": True,
+                        "include_rules": False,
+                        "delete": False,
+                    },
+                }
+            )
+        heavy_root_spec = {
+            "delay_ms": 15,
+            "steps": [parent_calls],
+            "reply": "MATRYOSHKA_ROOT_DONE",
+        }
+
+        peer_worker_spec = {
+            "delay_ms": 40,
+            "steps": [],
+            "reply": "PEER_WORKER_OK",
+        }
+        peer_root_spec = {
+            "delay_ms": 15,
+            "steps": [
+                [
+                    {
+                        "name": "Spawn_Subagent",
+                        "args": {
+                            "name": "peer-worker-0",
+                            "task": "[CASE:RW_SCRIPT] " + json.dumps(peer_worker_spec),
+                            "wait": True,
+                            "can_spawn": False,
+                            "include_rules": False,
+                            "delete": True,
+                        },
+                    },
+                    {
+                        "name": "Spawn_Subagent",
+                        "args": {
+                            "name": "peer-worker-1",
+                            "task": "[CASE:RW_SCRIPT] " + json.dumps(peer_worker_spec),
+                            "wait": True,
+                            "can_spawn": False,
+                            "include_rules": False,
+                            "delete": True,
+                        },
+                    },
+                ]
+            ],
+            "reply": "PEER_ROOT_DONE",
+        }
+
+        results: dict[str, tuple[int, list[tuple[str, object]], str | None, float]] = {}
+
+        def _run_root(key: str, target_chat_id: str, spec: dict) -> None:
+            t0 = time.monotonic()
+            st, evs, err = http_sse(
+                base_url,
+                f"/api/chats/{target_chat_id}/send",
+                {"content": "[CASE:RW_SCRIPT] " + json.dumps(spec)},
+                timeout=25.0,
+            )
+            results[key] = (st, evs, err, time.monotonic() - t0)
+
+        t_heavy = threading.Thread(
+            target=_run_root, args=("heavy", heavy_chat_id, heavy_root_spec), daemon=True
+        )
+        t_peer = threading.Thread(
+            target=_run_root, args=("peer", peer_chat_id, peer_root_spec), daemon=True
+        )
+        t_heavy.start()
+        time.sleep(0.06)
+        t_peer.start()
+        t_heavy.join(timeout=30.0)
+        t_peer.join(timeout=30.0)
+
+        heavy_res = results.get("heavy")
+        peer_res = results.get("peer")
+        heavy_ok = False
+        peer_ok = False
+        heavy_tool_count = 0
+        peer_tool_count = 0
+        if heavy_res:
+            h_st, h_ev, h_err, _ = heavy_res
+            h_tool_res = [
+                p for n, p in h_ev if n == "tool_call_result" and isinstance(p, dict)
+            ]
+            heavy_tool_count = len(h_tool_res)
+            h_text = "".join(
+                str(p.get("delta", ""))
+                for n, p in h_ev
+                if n == "content" and isinstance(p, dict)
+            )
+            heavy_ok = (
+                h_st == 200
+                and h_err is None
+                and "MATRYOSHKA_ROOT_DONE" in h_text
+                and len(h_tool_res) == parent_count
+                and all(
+                    not p.get("is_error") and "MATRYOSHKA_PARENT_DONE_" in str(p.get("result", ""))
+                    for p in h_tool_res
+                )
+            )
+        if peer_res:
+            p_st, p_ev, p_err, _ = peer_res
+            p_tool_res = [
+                p for n, p in p_ev if n == "tool_call_result" and isinstance(p, dict)
+            ]
+            peer_tool_count = len(p_tool_res)
+            p_text = "".join(
+                str(p.get("delta", ""))
+                for n, p in p_ev
+                if n == "content" and isinstance(p, dict)
+            )
+            peer_ok = (
+                p_st == 200
+                and p_err is None
+                and "PEER_ROOT_DONE" in p_text
+                and len(p_tool_res) == 2
+                and all(
+                    not p.get("is_error") and "PEER_WORKER_OK" in str(p.get("result", ""))
+                    for p in p_tool_res
+                )
+            )
+
+        _, heavy_subs = http_json(base_url, "GET", f"/api/chats/{heavy_chat_id}/subagents")
+        _, peer_subs = http_json(base_url, "GET", f"/api/chats/{peer_chat_id}/subagents")
+        heavy_sub_list = heavy_subs.get("subagents", []) if isinstance(heavy_subs, dict) else []
+        peer_sub_list = peer_subs.get("subagents", []) if isinstance(peer_subs, dict) else []
+
+        _, activity = http_json(base_url, "GET", "/api/system/activity")
+        generating_list = activity.get("generating", []) if isinstance(activity, dict) else None
+        active_count = len(generating_list) if isinstance(generating_list, list) else -1
+
+        heavy_dur = f"{heavy_res[3]:.2f}s" if heavy_res else "timeout"
+        peer_dur = f"{peer_res[3]:.2f}s" if peer_res else "timeout"
+        logger.check(
+            "matryoshka_e2e: 10 nested parents (>8 slots) + parallel peer root chat finish without deadlock or zombie leaves",
+            heavy_ok
+            and peer_ok
+            and len(heavy_sub_list) == parent_count
+            and len(peer_sub_list) == 0
+            and active_count == 0,
+            f"heavy_ok={heavy_ok}(tools={heavy_tool_count},dur={heavy_dur}) "
+            f"peer_ok={peer_ok}(tools={peer_tool_count},dur={peer_dur}) "
+            f"heavy_subs={len(heavy_sub_list)} peer_subs={len(peer_sub_list)} active_count={active_count}",
+        )
+    finally:
+        if heavy_chat_id:
+            http_json(base_url, "DELETE", f"/api/chats/{heavy_chat_id}")
+        if peer_chat_id:
+            http_json(base_url, "DELETE", f"/api/chats/{peer_chat_id}")
+
+
 def test_localhost_browser_proxy(base_url: str, logger: SuiteLogger) -> None:
     logger.info("\n=== Localhost Browser Port Discovery & Reverse Proxy E2E ===")
 
@@ -10951,7 +11170,6 @@ def test_localhost_browser_proxy(base_url: str, logger: SuiteLogger) -> None:
     )
 
 
-
 def run_frontend_hmr_check(logger: SuiteLogger) -> None:
     logger.info("\n=== Frontend Store HMR Handoff ===")
     store_path = os.path.join(ROOT, "frontend", "src", "state", "store.ts")
@@ -10964,7 +11182,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -11087,7 +11305,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -11322,7 +11540,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -11469,7 +11687,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -11603,7 +11821,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -11781,7 +11999,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
@@ -12024,7 +12242,7 @@ def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'react';/, 'const { useRef, useSyncExternalStore } = globalThis.__mockReact;')"
         "  .replace(/import\\s+\\{[^}]+\\}\\s+from\\s+'\\.\\.\\/api\\/client';/, 'const { api } = globalThis.__mockClient;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"

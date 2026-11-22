@@ -1,9 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 use chrono::{Duration, Utc};
@@ -22,7 +19,7 @@ use crate::{
         },
     },
     models::{ChatSummary, GlobalEvent, ProjectDto, ProviderDto, ReasoningLevel, TurnBlock},
-    state::{AgentInboxNotice, AgentWaitOutcome, AppState, WakeupNotice},
+    state::{AgentInboxNotice, AgentWaitOutcome, AppState},
 };
 
 const RECENT_MESSAGES_LIMIT: usize = 15;
@@ -46,34 +43,6 @@ fn format_agent_status_with_telemetry(state: &AppState, chat_id: &str) -> String
         return status;
     }
     "idle".to_string()
-}
-
-fn spawn_queued_subagent_turn(
-    state: AppState,
-    sub_chat_id: String,
-    notice: AgentInboxNotice,
-    cancelled_while_queued: Option<Arc<AtomicBool>>,
-) {
-    tokio::spawn(async move {
-        let Some(_slot_permit) = state.acquire_subagent_slot(&sub_chat_id).await else {
-            if let Some(flag) = cancelled_while_queued {
-                flag.store(true, Ordering::Release);
-            }
-            if let Some(reply_tx) = notice.reply_tx {
-                if let Ok(mut guard) = reply_tx.lock() {
-                    let _ = guard.take();
-                }
-            }
-            return;
-        };
-        crate::api::chat_stream::handle_wakeup_batch(
-            state,
-            sub_chat_id,
-            vec![WakeupNotice::Agent(notice)],
-        )
-        .await;
-        drop(_slot_permit);
-    });
 }
 
 async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
@@ -536,7 +505,7 @@ pub async fn exec_spawn_subagent(
             notify_sender_on_finish: true,
             reply_tx: None,
         };
-        spawn_queued_subagent_turn(state.clone(), subagent.id.clone(), notice, None);
+        crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
         let delete_note = if auto_delete_on_finish {
             " (auto-deletes after reporting)"
         } else {
@@ -559,7 +528,6 @@ pub async fn exec_spawn_subagent(
 
     let (tx, mut rx) = oneshot::channel::<AgentWaitOutcome>();
     let shared_tx = Arc::new(Mutex::new(Some(tx)));
-    let cancelled_while_queued = Arc::new(AtomicBool::new(false));
     let notice = AgentInboxNotice {
         sender_chat_id: caller.id.clone(),
         sender_name: caller_handle.clone(),
@@ -570,12 +538,7 @@ pub async fn exec_spawn_subagent(
         notify_sender_on_finish: false,
         reply_tx: Some(Arc::clone(&shared_tx)),
     };
-    spawn_queued_subagent_turn(
-        state.clone(),
-        subagent.id.clone(),
-        notice,
-        Some(Arc::clone(&cancelled_while_queued)),
-    );
+    crate::api::chat_stream::deliver_agent_wakeup(state.clone(), notice);
 
     let outcome = tokio::select! {
         biased;
@@ -627,9 +590,6 @@ pub async fn exec_spawn_subagent(
             match res {
                 Ok(out) => out,
                 Err(_) => {
-                    if cancelled_while_queued.load(Ordering::Acquire) {
-                        return Ok(("Subagent was cancelled while queued.".to_string(), true));
-                    }
                     return Ok((
                         format!(
                             "Subagent '@{sub_handle}' (id: {}) stopped before producing a reply.",
@@ -1557,11 +1517,7 @@ pub async fn exec_read_agent_chat(
         all_messages.iter().skip(skip).collect()
     };
 
-    let live_status = if state.is_generating(&target.id) {
-        "generating"
-    } else {
-        "idle"
-    };
+    let live_status = format_agent_status_with_telemetry(state, &target.id);
     let kind = if target.is_root_chat() {
         "main chat".to_string()
     } else if target.is_side_chat {
@@ -2486,6 +2442,450 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tpl_path).unwrap(), tpl_content);
 
         // Clean up temp config dir.
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn matryoshka_nested_subagents_never_deadlock_when_saturating_all_slots() {
+        use axum::{
+            extract::Json as AxumJson,
+            http::header::CONTENT_TYPE,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
+
+        async fn mock_models() -> AxumJson<serde_json::Value> {
+            AxumJson(json!({ "data": [{ "id": "mock-matryoshka" }] }))
+        }
+
+        async fn mock_completions(AxumJson(body): AxumJson<serde_json::Value>) -> impl IntoResponse {
+            let messages = body
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let has_tool_result = messages
+                .iter()
+                .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"));
+            let all_text = messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+            let sse = if has_tool_result {
+                let chunk = json!({
+                    "choices": [{
+                        "delta": { "content": "PARENT_DONE" },
+                        "finish_reason": null
+                    }]
+                });
+                let done = json!({
+                    "choices": [{
+                        "delta": {},
+                        "finish_reason": "stop"
+                    }]
+                });
+                format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+            } else if all_text.contains("MATRYOSHKA_CHILD") {
+                let chunk = json!({
+                    "choices": [{
+                        "delta": { "content": "CHILD_OK" },
+                        "finish_reason": null
+                    }]
+                });
+                let done = json!({
+                    "choices": [{
+                        "delta": {},
+                        "finish_reason": "stop"
+                    }]
+                });
+                format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+            } else {
+                let args_str = serde_json::to_string(&json!({
+                    "name": "leaf",
+                    "task": "MATRYOSHKA_CHILD",
+                    "wait": true,
+                    "can_spawn": false,
+                    "delete": true
+                }))
+                .unwrap();
+                let tc = json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_child_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "Spawn_Subagent",
+                                    "arguments": args_str
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                let done = json!({
+                    "choices": [{
+                        "delta": {},
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                format!("data: {tc}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+            };
+
+            ([(CONTENT_TYPE, "text/event-stream")], sse)
+        }
+
+        let app = Router::new()
+            .route("/v1/models", get(mock_models))
+            .route("/v1/chat/completions", post(mock_completions));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = setup_app_state().await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let prov = db::providers::create_provider(
+            &state.db,
+            "MockMatryoshka",
+            &format!("http://{addr}/v1"),
+            "test-key",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(
+            &state.db,
+            &prov.id,
+            &["mock-matryoshka".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let root_chat = create_chat(
+            &state.db,
+            Some(prov.id.clone()),
+            "mock-matryoshka".to_string(),
+            ReasoningLevel::Off,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let parent_count = crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS;
+        let mut join_set = tokio::task::JoinSet::new();
+        for i in 0..parent_count {
+            let st = state.clone();
+            let root_id = root_chat.id.clone();
+            let c_rx = cancel_rx.clone();
+            let s_rx = steer_rx.clone();
+            join_set.spawn(async move {
+                (
+                    i,
+                    exec_spawn_subagent(
+                        &st,
+                        &root_id,
+                        &json!({
+                            "name": format!("parent-{i}"),
+                            "task": "MATRYOSHKA_PARENT",
+                            "wait": true,
+                            "can_spawn": true,
+                            "include_rules": false,
+                            "delete": false
+                        }),
+                        c_rx,
+                        s_rx,
+                    )
+                    .await,
+                )
+            });
+        }
+
+        let results = tokio::time::timeout(std::time::Duration::from_secs(6), async move {
+            let mut out = Vec::with_capacity(parent_count);
+            while let Some(joined) = join_set.join_next().await {
+                out.push(joined.expect("parent task panicked"));
+            }
+            out
+        })
+        .await
+        .expect("Nested Matryoshka subagents deadlocked waiting for semaphore slots");
+
+        assert_eq!(results.len(), parent_count);
+        for (idx, res) in results {
+            let (output, is_err) = res.unwrap_or_else(|e| panic!("parent-{idx} failed: {e}"));
+            assert!(!is_err, "parent-{idx} returned error: {output}");
+            assert!(
+                output.contains("PARENT_DONE"),
+                "parent-{idx} missing PARENT_DONE: {output}"
+            );
+        }
+
+        // All auto-delete leaf children must have been cleaned up.
+        let remaining = db::subagents::list_swarm_subagents(&state.db, &root_chat.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining.len(),
+            parent_count,
+            "expected only the {parent_count} parent subagents to remain, found {}",
+            remaining.len()
+        );
+
+        server.abort();
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_llm_slot_caps_parallel_requests_and_cleans_up_stopped_queued_auto_delete() {
+        use axum::{
+            extract::{Json as AxumJson, State as AxumState},
+            http::header::CONTENT_TYPE,
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct ConcurrencyMockState {
+            in_flight: Arc<AtomicUsize>,
+            peak_in_flight: Arc<AtomicUsize>,
+        }
+
+        async fn mock_models() -> AxumJson<serde_json::Value> {
+            AxumJson(json!({ "data": [{ "id": "mock-cap" }] }))
+        }
+
+        async fn mock_completions(
+            AxumState(mock): AxumState<ConcurrencyMockState>,
+            AxumJson(_body): AxumJson<serde_json::Value>,
+        ) -> impl IntoResponse {
+            let current = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = mock.peak_in_flight.load(Ordering::SeqCst);
+            while current > prev {
+                match mock.peak_in_flight.compare_exchange(
+                    prev,
+                    current,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            mock.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+            let chunk = json!({
+                "choices": [{
+                    "delta": { "content": "CAP_OK" },
+                    "finish_reason": null
+                }]
+            });
+            let done = json!({
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            });
+            let sse = format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+            ([(CONTENT_TYPE, "text/event-stream")], sse)
+        }
+
+        let mock_state = ConcurrencyMockState {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            peak_in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let app = Router::new()
+            .route("/v1/models", get(mock_models))
+            .route("/v1/chat/completions", post(mock_completions))
+            .with_state(mock_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = setup_app_state().await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let prov = db::providers::create_provider(
+            &state.db,
+            "MockCap",
+            &format!("http://{addr}/v1"),
+            "test-key",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(&state.db, &prov.id, &["mock-cap".to_string()])
+            .await
+            .unwrap();
+
+        let root_chat = create_chat(
+            &state.db,
+            Some(prov.id.clone()),
+            "mock-cap".to_string(),
+            ReasoningLevel::Off,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Phase 1: 14 concurrent subagents must stay capped at DEFAULT_MAX_CONCURRENT_SUBAGENTS (8)
+        // active upstream LLM requests while still executing in parallel.
+        let total_workers = crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS + 6;
+        let mut join_set = tokio::task::JoinSet::new();
+        for i in 0..total_workers {
+            let st = state.clone();
+            let root_id = root_chat.id.clone();
+            let c_rx = cancel_rx.clone();
+            let s_rx = steer_rx.clone();
+            join_set.spawn(async move {
+                exec_spawn_subagent(
+                    &st,
+                    &root_id,
+                    &json!({
+                        "name": format!("cap-worker-{i}"),
+                        "task": "Return CAP_OK",
+                        "wait": true,
+                        "can_spawn": false,
+                        "include_rules": false,
+                        "delete": true
+                    }),
+                    c_rx,
+                    s_rx,
+                )
+                .await
+            });
+        }
+
+        let results = tokio::time::timeout(std::time::Duration::from_secs(6), async move {
+            let mut out = Vec::with_capacity(total_workers);
+            while let Some(joined) = join_set.join_next().await {
+                out.push(joined.expect("cap worker panicked"));
+            }
+            out
+        })
+        .await
+        .expect("14 parallel subagents timed out");
+
+        for (idx, res) in results.into_iter().enumerate() {
+            let (output, is_err) = res.unwrap_or_else(|e| panic!("worker-{idx} failed: {e}"));
+            assert!(!is_err, "worker-{idx} returned error: {output}");
+            assert!(
+                output.contains("CAP_OK"),
+                "worker-{idx} missing CAP_OK: {output}"
+            );
+        }
+
+        let peak = mock_state.peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            (2..=crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS).contains(&peak),
+            "expected peak concurrent subagent LLM requests in 2..={}, got {peak}",
+            crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS
+        );
+
+        // Phase 2: Hold all slots, spawn an async delete=true subagent, verify queued telemetry,
+        // stop it while queued, and confirm it auto-deletes from DB with zero slot leaks.
+        let mut held_permits = Vec::with_capacity(crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS);
+        for _ in 0..crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS {
+            held_permits.push(
+                state
+                    .try_acquire_subagent_slot()
+                    .expect("all slots should be free after Phase 1"),
+            );
+        }
+
+        let (spawn_out, spawn_err) = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "name": "queued-zombie-check",
+                "task": "Wait in queue",
+                "wait": false,
+                "can_spawn": false,
+                "include_rules": false,
+                "delete": true
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!spawn_err, "async spawn failed: {spawn_out}");
+
+        let subs = db::subagents::list_swarm_subagents(&state.db, &root_chat.id)
+            .await
+            .unwrap();
+        let queued_sub = subs
+            .iter()
+            .find(|s| s.agent_name.as_deref() == Some("queued-zombie-check"))
+            .expect("queued-zombie-check subagent should exist before stop");
+        let queued_sub_id = queued_sub.id.clone();
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !state.is_subagent_queued(&queued_sub_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("subagent never entered queued state while all slots were held");
+
+        assert_eq!(
+            format_agent_status_with_telemetry(&state, &queued_sub_id),
+            "queued"
+        );
+        let activity = state.list_generating_activity();
+        let activity_entry = activity
+            .iter()
+            .find(|entry| entry.chat_id == queued_sub_id)
+            .expect("queued subagent should appear in generating activity");
+        assert!(
+            activity_entry.queued,
+            "activity entry must report queued=true while waiting for LLM slot"
+        );
+
+        assert!(state.stop_turn(&queued_sub_id));
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while db::chats::get_chat(&state.db, &queued_sub_id)
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("stopped queued delete=true subagent left a zombie row in DB");
+
+        drop(held_permits);
+        let mut reacquired = Vec::with_capacity(crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS);
+        for _ in 0..crate::state::DEFAULT_MAX_CONCURRENT_SUBAGENTS {
+            reacquired.push(
+                state
+                    .try_acquire_subagent_slot()
+                    .expect("no subagent slots should leak after stopping a queued worker"),
+            );
+        }
+        drop(reacquired);
+
+        server.abort();
         if let Some(parent) = state.config_dir.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }

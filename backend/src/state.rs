@@ -9,7 +9,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{broadcast, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{broadcast, oneshot, watch, Notify},
     task::AbortHandle,
 };
 
@@ -149,6 +149,91 @@ struct QueuedSubagentEntry {
     cancel_tx: watch::Sender<bool>,
     queued_since: Instant,
     queued_at_ms: i64,
+}
+
+struct SlotWaiter {
+    entry_id: u64,
+    tx: oneshot::Sender<SubagentSlotPermit>,
+}
+
+struct SubagentSlotPool {
+    max_slots: usize,
+    in_use: usize,
+    wait_order: VecDeque<String>,
+    waiters_by_root: HashMap<String, VecDeque<SlotWaiter>>,
+}
+
+/// RAII concurrency slot held only while a subagent executes an upstream LLM request
+/// (never held across tool execution or synchronous inter-agent waits).
+pub struct SubagentSlotPermit {
+    pool: Arc<Mutex<SubagentSlotPool>>,
+    armed: bool,
+}
+
+impl Drop for SubagentSlotPermit {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        release_subagent_slot(&self.pool);
+    }
+}
+
+fn release_subagent_slot(pool: &Arc<Mutex<SubagentSlotPool>>) {
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        let Some(root_id) = guard.wait_order.pop_front() else {
+            guard.in_use = guard.in_use.saturating_sub(1);
+            return;
+        };
+        let next_waiter = guard
+            .waiters_by_root
+            .get_mut(&root_id)
+            .and_then(VecDeque::pop_front);
+        if guard
+            .waiters_by_root
+            .get(&root_id)
+            .is_some_and(VecDeque::is_empty)
+        {
+            guard.waiters_by_root.remove(&root_id);
+        } else {
+            guard.wait_order.push_back(root_id);
+        }
+        let Some(waiter) = next_waiter else {
+            continue;
+        };
+        let permit = SubagentSlotPermit {
+            pool: Arc::clone(pool),
+            armed: true,
+        };
+        match waiter.tx.send(permit) {
+            Ok(()) => return,
+            Err(mut returned) => {
+                // Disarm before dropping so Drop never re-locks `pool` recursively.
+                returned.armed = false;
+                drop(returned);
+            }
+        }
+    }
+}
+
+fn remove_slot_waiter(pool: &Arc<Mutex<SubagentSlotPool>>, root_chat_id: &str, entry_id: u64) {
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut became_empty = false;
+    if let Some(queue) = guard.waiters_by_root.get_mut(root_chat_id) {
+        queue.retain(|w| w.entry_id != entry_id);
+        if queue.is_empty() {
+            became_empty = true;
+        }
+    }
+    if became_empty {
+        guard.waiters_by_root.remove(root_chat_id);
+        guard.wait_order.retain(|r| r != root_chat_id);
+    }
 }
 
 type UpdateStatusKey = (bool, Option<u64>, bool, bool, bool, usize, bool);
@@ -331,7 +416,7 @@ pub struct AppState {
     pub turn_task_progress: Arc<Mutex<HashSet<String>>>,
     turn_activity: Arc<Mutex<HashMap<String, TurnActivity>>>,
     pub chat_consecutive_failures: Arc<Mutex<HashMap<String, (u32, String)>>>,
-    pub subagent_semaphore: Arc<Semaphore>,
+    subagent_slot_pool: Arc<Mutex<SubagentSlotPool>>,
     queued_subagents: Arc<Mutex<HashMap<String, QueuedSubagentEntry>>>,
     queued_subagent_seq: Arc<AtomicU64>,
     provider_live_models: Arc<Mutex<LiveModelsCache>>,
@@ -457,7 +542,12 @@ impl AppState {
             turn_task_progress: Arc::new(Mutex::new(HashSet::new())),
             turn_activity: Arc::new(Mutex::new(HashMap::new())),
             chat_consecutive_failures: Arc::new(Mutex::new(HashMap::new())),
-            subagent_semaphore: Arc::new(Semaphore::new(max_concurrent_subagents)),
+            subagent_slot_pool: Arc::new(Mutex::new(SubagentSlotPool {
+                max_slots: max_concurrent_subagents,
+                in_use: 0,
+                wait_order: VecDeque::new(),
+                waiters_by_root: HashMap::new(),
+            })),
             queued_subagents: Arc::new(Mutex::new(HashMap::new())),
             queued_subagent_seq: Arc::new(AtomicU64::new(1)),
             provider_live_models: Arc::new(Mutex::new(HashMap::new())),
@@ -1745,10 +1835,11 @@ impl AppState {
         };
 
         if should_broadcast {
+            let queued = self.is_subagent_queued(chat_id);
             self.broadcast_event(GlobalEvent::AgentActivity {
                 chat_id: chat_id.to_string(),
                 last_activity_at_ms: now_ms,
-                queued: false,
+                queued,
             });
         }
     }
@@ -1807,38 +1898,48 @@ impl AppState {
                 .collect()
         };
 
-        let queued_entries: Vec<(String, u64, i64)> = {
+        let queued_map: HashMap<String, (u64, i64)> = {
             let guard = self
                 .queued_subagents
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .iter()
-                .filter(|(id, _)| !active_set.contains(*id))
                 .map(|(id, entry)| {
                     (
                         id.clone(),
-                        entry.queued_since.elapsed().as_secs(),
-                        entry.queued_at_ms,
+                        (entry.queued_since.elapsed().as_secs(), entry.queued_at_ms),
                     )
                 })
                 .collect()
         };
 
-        let mut entries = Vec::with_capacity(active_ids.len() + queued_entries.len());
+        let mut entries = Vec::with_capacity(active_ids.len() + queued_map.len());
         for chat_id in active_ids {
-            let (silent_secs, last_activity_at_ms) = active_timings
-                .get(&chat_id)
-                .copied()
-                .unwrap_or((0, now_ms));
-            entries.push(AgentActivityEntry {
-                chat_id,
-                silent_secs,
-                last_activity_at_ms,
-                queued: false,
-            });
+            if let Some(&(silent_secs, last_activity_at_ms)) = queued_map.get(&chat_id) {
+                entries.push(AgentActivityEntry {
+                    chat_id,
+                    silent_secs,
+                    last_activity_at_ms,
+                    queued: true,
+                });
+            } else {
+                let (silent_secs, last_activity_at_ms) = active_timings
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or((0, now_ms));
+                entries.push(AgentActivityEntry {
+                    chat_id,
+                    silent_secs,
+                    last_activity_at_ms,
+                    queued: false,
+                });
+            }
         }
-        for (chat_id, silent_secs, last_activity_at_ms) in queued_entries {
+        for (chat_id, (silent_secs, last_activity_at_ms)) in queued_map {
+            if active_set.contains(&chat_id) {
+                continue;
+            }
             entries.push(AgentActivityEntry {
                 chat_id,
                 silent_secs,
@@ -1888,17 +1989,79 @@ impl AppState {
         guard.get(chat_id).cloned()
     }
 
-    /// Acquires a concurrency slot from `subagent_semaphore`, registering `chat_id` in the queue
-    /// while waiting so `stop_turn` / `cancel_queued_subagent` can cancel it immediately.
-    pub async fn acquire_subagent_slot(&self, chat_id: &str) -> Option<OwnedSemaphorePermit> {
-        if let Ok(permit) = self.subagent_semaphore.clone().try_acquire_owned() {
-            return Some(permit);
+    /// Non-blocking attempt to acquire a subagent LLM concurrency slot when capacity is free
+    /// and no other waiters are queued.
+    #[cfg(test)]
+    pub fn try_acquire_subagent_slot(&self) -> Option<SubagentSlotPermit> {
+        let mut guard = self
+            .subagent_slot_pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.in_use < guard.max_slots && guard.wait_order.is_empty() {
+            guard.in_use += 1;
+            Some(SubagentSlotPermit {
+                pool: Arc::clone(&self.subagent_slot_pool),
+                armed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Acquires a concurrency slot for `chat_id`, registering it in `queued_subagents` while waiting.
+    #[cfg(test)]
+    pub async fn acquire_subagent_slot(&self, chat_id: &str) -> Option<SubagentSlotPermit> {
+        self.acquire_subagent_slot_for_root(chat_id, chat_id, None, None)
+            .await
+    }
+
+    /// Acquires a concurrency slot using fair round-robin scheduling across `root_chat_id`,
+    /// returning `None` immediately if cancelled via `cancel_queued_subagent`, `cancel_rx`, or `steer_rx`.
+    pub async fn acquire_subagent_slot_for_root(
+        &self,
+        chat_id: &str,
+        root_chat_id: &str,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
+        mut steer_rx: Option<watch::Receiver<bool>>,
+    ) -> Option<SubagentSlotPermit> {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+            || steer_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            return None;
         }
 
         let entry_id = self.queued_subagent_seq.fetch_add(1, Ordering::Relaxed);
+        let slot_rx = {
+            let mut guard = self
+                .subagent_slot_pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.in_use < guard.max_slots && guard.wait_order.is_empty() {
+                guard.in_use += 1;
+                return Some(SubagentSlotPermit {
+                    pool: Arc::clone(&self.subagent_slot_pool),
+                    armed: true,
+                });
+            }
+            let (slot_tx, slot_rx) = oneshot::channel::<SubagentSlotPermit>();
+            let root_queue = guard
+                .waiters_by_root
+                .entry(root_chat_id.to_string())
+                .or_default();
+            let was_empty = root_queue.is_empty();
+            root_queue.push_back(SlotWaiter {
+                entry_id,
+                tx: slot_tx,
+            });
+            if was_empty {
+                guard.wait_order.push_back(root_chat_id.to_string());
+            }
+            slot_rx
+        };
+
         let now = Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (q_cancel_tx, mut q_cancel_rx) = watch::channel(false);
 
         let previous = {
             let mut guard = self
@@ -1909,7 +2072,7 @@ impl AppState {
                 chat_id.to_string(),
                 QueuedSubagentEntry {
                     id: entry_id,
-                    cancel_tx,
+                    cancel_tx: q_cancel_tx,
                     queued_since: now,
                     queued_at_ms: now_ms,
                 },
@@ -1929,6 +2092,7 @@ impl AppState {
         struct QueuedSlotCleanup {
             state: AppState,
             chat_id: String,
+            root_chat_id: String,
             entry_id: u64,
             armed: bool,
         }
@@ -1938,7 +2102,14 @@ impl AppState {
                 if !self.armed {
                     return;
                 }
-                let removed = self.state.remove_queued_subagent_if_id(&self.chat_id, self.entry_id);
+                remove_slot_waiter(
+                    &self.state.subagent_slot_pool,
+                    &self.root_chat_id,
+                    self.entry_id,
+                );
+                let removed = self
+                    .state
+                    .remove_queued_subagent_if_id(&self.chat_id, self.entry_id);
                 if removed {
                     self.state.broadcast_event(GlobalEvent::AgentActivity {
                         chat_id: self.chat_id.clone(),
@@ -1955,17 +2126,21 @@ impl AppState {
         let mut cleanup = QueuedSlotCleanup {
             state: self.clone(),
             chat_id: chat_id.to_string(),
+            root_chat_id: root_chat_id.to_string(),
             entry_id,
             armed: true,
         };
 
         let permit = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel_rx) => None,
-            acquired = self.subagent_semaphore.clone().acquire_owned() => acquired.ok(),
+            _ = wait_for_cancel(&mut q_cancel_rx) => None,
+            _ = wait_optional_cancel(&mut cancel_rx) => None,
+            _ = wait_optional_cancel(&mut steer_rx) => None,
+            acquired = slot_rx => acquired.ok(),
         };
 
         cleanup.armed = false;
+        remove_slot_waiter(&self.subagent_slot_pool, root_chat_id, entry_id);
         let removed = self.remove_queued_subagent_if_id(chat_id, entry_id);
         if removed {
             self.broadcast_event(GlobalEvent::AgentActivity {
@@ -2495,6 +2670,13 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+async fn wait_optional_cancel(opt: &mut Option<watch::Receiver<bool>>) {
+    match opt {
+        Some(rx) => wait_for_cancel(rx).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 impl TurnPermit {
@@ -3109,9 +3291,9 @@ mod tests {
     #[tokio::test]
     async fn subagent_slot_queues_and_cancels_cleanly() {
         let state = test_state().await;
-        // Saturate all semaphore permits.
+        // Saturate all concurrency slots.
         let mut held = Vec::new();
-        while let Ok(p) = state.subagent_semaphore.clone().try_acquire_owned() {
+        while let Some(p) = state.try_acquire_subagent_slot() {
             held.push(p);
         }
 
@@ -3145,6 +3327,132 @@ mod tests {
         let slot = state.acquire_subagent_slot("sub-q2").await;
         assert!(slot.is_some());
         assert!(!state.is_subagent_queued("sub-q2"));
+    }
+
+    #[tokio::test]
+    async fn subagent_slot_pool_is_fair_round_robin_across_root_chats() {
+        let state = test_state().await;
+        let mut held = Vec::new();
+        while let Some(p) = state.try_acquire_subagent_slot() {
+            held.push(p);
+        }
+
+        let granted_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+
+        // Queue 3 subagents under root-A, then 1 subagent under root-B.
+        for (cid, root) in [
+            ("sub-a1", "root-a"),
+            ("sub-a2", "root-a"),
+            ("sub-a3", "root-a"),
+            ("sub-b1", "root-b"),
+        ] {
+            let st = state.clone();
+            let order = Arc::clone(&granted_order);
+            handles.push(tokio::spawn(async move {
+                let permit = st
+                    .acquire_subagent_slot_for_root(cid, root, None, None)
+                    .await
+                    .expect("slot granted");
+                order.lock().unwrap().push(cid.to_string());
+                permit
+            }));
+            for _ in 0..40 {
+                if state.is_subagent_queued(cid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(state.is_subagent_queued(cid));
+        }
+
+        // Release 2 slots one by one: first goes to root-a (sub-a1), second must go to root-b (sub-b1)!
+        drop(held.pop());
+        for _ in 0..40 {
+            if !granted_order.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held.pop());
+        for _ in 0..40 {
+            if granted_order.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let first_two = granted_order.lock().unwrap().clone();
+        assert_eq!(first_two, vec!["sub-a1".to_string(), "sub-b1".to_string()]);
+
+        drop(held);
+        for h in handles {
+            let _ = h.await.expect("waiter finished");
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_slot_reports_queued_during_active_turn_and_exits_on_steer() {
+        let state = test_state().await;
+        let mut held = Vec::new();
+        while let Some(p) = state.try_acquire_subagent_slot() {
+            held.push(p);
+        }
+
+        let turn_permit = state.try_begin_turn("sub-active").expect("begin turn");
+        let cancel_rx = turn_permit.subscribe();
+        let steer_rx = turn_permit.subscribe_steer();
+
+        let waiter_state = state.clone();
+        let handle = tokio::spawn(async move {
+            waiter_state
+                .acquire_subagent_slot_for_root(
+                    "sub-active",
+                    "root-1",
+                    Some(cancel_rx),
+                    Some(steer_rx),
+                )
+                .await
+        });
+
+        for _ in 0..40 {
+            if state.is_subagent_queued("sub-active") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Even while `sub-active` holds an active TurnPermit, activity API must report queued=true.
+        let activity = state.list_generating_activity();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].chat_id, "sub-active");
+        assert!(activity[0].queued);
+
+        // Steering `sub-active` must immediately break it out of the slot queue.
+        let steer_state = state.clone();
+        let steer_fut = tokio::spawn(async move {
+            steer_state.acquire_turn_with_steer("sub-active").await
+        });
+
+        let slot_res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("steer must wake queued subagent promptly")
+            .expect("join waiter");
+        assert!(slot_res.is_none());
+        assert!(!state.is_subagent_queued("sub-active"));
+
+        drop(turn_permit);
+        let (handed_permit, steered) = steer_fut.await.expect("join steer").expect("steer ok");
+        assert!(steered);
+        drop(handed_permit);
+        drop(held);
+
+        // Verify zero slot leak: all slots can be re-acquired.
+        let mut reacquired = Vec::new();
+        while let Some(p) = state.try_acquire_subagent_slot() {
+            reacquired.push(p);
+        }
+        assert_eq!(reacquired.len(), DEFAULT_MAX_CONCURRENT_SUBAGENTS);
     }
 
     #[tokio::test]
