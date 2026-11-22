@@ -13,6 +13,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { ChangedFilesCard } from './components/ChangedFilesCard';
 import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
@@ -42,6 +43,7 @@ import type {
   Compaction,
   ComposerImage,
   ComposerSegment,
+  FileChange,
   LightboxImage,
   LiveStreamState,
   Message,
@@ -80,6 +82,7 @@ const EMPTY_COMPOSER_IMAGES: ComposerImage[] = [];
 const EMPTY_COMPOSER_SEGMENTS: ComposerSegment[] = [];
 const EMPTY_PROVIDERS: Provider[] = [];
 const EMPTY_TERMINALS: TerminalSummary[] = [];
+const EMPTY_FILE_CHANGES: FileChange[] = [];
 const EMPTY_STRING_SET = new Set<string>();
 const EMPTY_LIVE_STREAMS: Record<string, LiveStreamState> = {};
 const EMPTY_FILE_REVISIONS: Record<string, number> = {};
@@ -524,6 +527,52 @@ const ConnectedTerminalBar = memo(function ConnectedTerminalBar() {
       onKillOrDismiss={handleKillTerminalAction}
       onSendStdin={handleSendStdinAction}
     />
+  );
+});
+
+interface LiveChangedFilesSelection {
+  files: FileChange[];
+  projectPath: string | null;
+  turnKey: string | null;
+}
+
+function selectLiveChangedFiles(s: HarnessState): LiveChangedFilesSelection {
+  const id = s.activeChatId;
+  const live = id ? s.liveStreamsByChat[id] : null;
+  const files =
+    live?.fileChanges && live.fileChanges.length > 0 ? live.fileChanges : EMPTY_FILE_CHANGES;
+  if (files.length === 0) {
+    return {
+      files: EMPTY_FILE_CHANGES,
+      projectPath: null,
+      turnKey: null,
+    };
+  }
+  const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
+  const project =
+    activeChat?.project_id != null
+      ? (s.projects.find((p) => p.id === activeChat.project_id) ?? null)
+      : null;
+  return {
+    files,
+    projectPath: project?.path ?? null,
+    turnKey: live ? `${id}:${live.totalStartedAtMs}` : null,
+  };
+}
+
+const ConnectedLiveChangedFilesBar = memo(function ConnectedLiveChangedFilesBar() {
+  const { files, projectPath, turnKey } = useStoreSelector(selectLiveChangedFiles, shallowEqual);
+  if (files.length === 0) return null;
+  return (
+    <div className="changed-files-dock-wrap">
+      <ChangedFilesCard
+        key={turnKey ?? 'live'}
+        files={files}
+        projectPath={projectPath}
+        onOpenFile={handleOpenFile}
+        variant="docked"
+      />
+    </div>
   );
 });
 
@@ -2089,6 +2138,8 @@ export function App() {
         />
 
         <ConnectedTerminalBar />
+
+        <ConnectedLiveChangedFilesBar />
 
         <MainComposerPane
           composerRef={composerRef}

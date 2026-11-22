@@ -49,6 +49,7 @@ import { MessageList } from './MessageList';
 import { SubagentGraph } from './SubagentGraph';
 import { ConfirmModal } from './ConfirmModal';
 import { TasksPanelView } from './TasksPanelView';
+import { ChangedFilesCard } from './ChangedFilesCard';
 import { FileTypeIcon } from './FileTypeIcon';
 import { FileViewerTab } from './FileViewerTab';
 import {
@@ -1302,6 +1303,17 @@ export const RightPanel = memo(function RightPanel({
           />
 
           <div className="sidechat-composer-shell">
+            {activeTabLiveStream?.fileChanges && activeTabLiveStream.fileChanges.length > 0 && (
+              <div className="changed-files-dock-wrap sidechat">
+                <ChangedFilesCard
+                  key={`${activeChatItem.id}:${activeTabLiveStream.totalStartedAtMs}`}
+                  files={activeTabLiveStream.fileChanges}
+                  projectPath={projectPath}
+                  onOpenFile={onOpenFile}
+                  variant="docked"
+                />
+              </div>
+            )}
             <Composer
               ref={sideComposerRef}
               draftKey={activeChatItem.id}

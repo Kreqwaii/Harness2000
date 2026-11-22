@@ -3337,13 +3337,6 @@ export const MessageList = memo(function MessageList({
                   ))}
                 </>
               )}
-              {onOpenFile && liveStream.fileChanges && liveStream.fileChanges.length > 0 && (
-                <ChangedFilesCard
-                  files={liveStream.fileChanges}
-                  projectPath={projectPath}
-                  onOpenFile={onOpenFile}
-                />
-              )}
               <StageTimer live={liveStream} />
             </div>
           )}

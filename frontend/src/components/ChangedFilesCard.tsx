@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { FileChange, OpenFileRequest } from '../types';
 import { splitFilePath } from '../utils/filePaths';
 import { FileTypeIcon } from './FileTypeIcon';
@@ -8,14 +8,19 @@ export interface ChangedFilesCardProps {
   files: FileChange[];
   projectPath?: string | null;
   onOpenFile: (req: OpenFileRequest) => void;
+  variant?: 'inline' | 'docked';
+  defaultExpanded?: boolean;
 }
 
 export const ChangedFilesCard = memo(function ChangedFilesCard({
   files,
   projectPath,
   onOpenFile,
+  variant = 'inline',
+  defaultExpanded,
 }: ChangedFilesCardProps) {
-  const [expanded, setExpanded] = useState(true);
+  const isDocked = variant === 'docked';
+  const [expanded, setExpanded] = useState(defaultExpanded ?? !isDocked);
 
   if (files.length === 0) {
     return null;
@@ -36,7 +41,7 @@ export const ChangedFilesCard = memo(function ChangedFilesCard({
   const showHeaderDel = totalRemoved > 0;
 
   return (
-    <div className="changed-files-card">
+    <div className={`changed-files-card${isDocked ? ' docked' : ''}`}>
       <button
         type="button"
         className="changed-files-header"
@@ -54,10 +59,17 @@ export const ChangedFilesCard = memo(function ChangedFilesCard({
             </span>
           )}
         </span>
-        <ChevronDown
-          size={13}
-          className={`changed-files-chevron${expanded ? '' : ' collapsed'}`}
-        />
+        {isDocked ? (
+          <ChevronUp
+            size={13}
+            className={`changed-files-chevron${expanded ? ' flipped' : ''}`}
+          />
+        ) : (
+          <ChevronDown
+            size={13}
+            className={`changed-files-chevron${expanded ? '' : ' collapsed'}`}
+          />
+        )}
       </button>
 
       {expanded && (
