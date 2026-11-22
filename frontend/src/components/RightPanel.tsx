@@ -602,29 +602,64 @@ export const RightPanel = memo(function RightPanel({
     sideComposerRef.current?.insertQuote(text);
   }, []);
 
-  const handleOpenAgentByHandle = useCallback((handle: string) => {
-    const {
-      sideChats: curSideChats,
-      subagents: curSubagents,
-      onFocusMainChat: focusMain,
-      onOpenSideChat: openSide,
-      onOpenSubagent: openSub,
-    } = latestSideRef.current;
-    const clean = handle.replace(/^@/, '').trim().toLowerCase();
-    if (clean === 'main' || clean === 'root') {
-      focusMain();
-      return;
-    }
-    const sideMatch = curSideChats.find((s) => getHandle(s).toLowerCase() === clean);
-    if (sideMatch) {
-      openSide(sideMatch.id);
-      return;
-    }
-    const subMatch = curSubagents.find((s) => getHandle(s).toLowerCase() === clean);
-    if (subMatch) {
-      openSub(subMatch.id);
-    }
-  }, []);
+  const handleOpenAgentByHandle = useCallback(
+    (handle: string, fallbackHandle?: string): boolean => {
+      const {
+        sideChats: curSideChats,
+        subagents: curSubagents,
+        onFocusMainChat: focusMain,
+        onOpenSideChat: openSide,
+        onOpenSubagent: openSub,
+      } = latestSideRef.current;
+      const tryResolve = (ref?: string): boolean => {
+        const clean = ref?.replace(/^@/, '').trim().toLowerCase() ?? '';
+        if (!clean) return false;
+        if (clean === 'main' || clean === 'root') {
+          focusMain();
+          return true;
+        }
+        const sideById = curSideChats.find((s) => s.id.toLowerCase() === clean);
+        if (sideById) {
+          openSide(sideById.id);
+          return true;
+        }
+        const subById = curSubagents.find((s) => s.id.toLowerCase() === clean);
+        if (subById) {
+          openSub(subById.id);
+          return true;
+        }
+        const sideMatch = curSideChats.find(
+          (s) => getHandle(s).replace(/^@/, '').toLowerCase() === clean,
+        );
+        if (sideMatch) {
+          openSide(sideMatch.id);
+          return true;
+        }
+        const subMatch = curSubagents.find(
+          (s) => getHandle(s).replace(/^@/, '').toLowerCase() === clean,
+        );
+        if (subMatch) {
+          openSub(subMatch.id);
+          return true;
+        }
+        if (clean.length >= 6) {
+          const sidePrefix = curSideChats.find((s) => s.id.toLowerCase().startsWith(clean));
+          if (sidePrefix) {
+            openSide(sidePrefix.id);
+            return true;
+          }
+          const subPrefix = curSubagents.find((s) => s.id.toLowerCase().startsWith(clean));
+          if (subPrefix) {
+            openSub(subPrefix.id);
+            return true;
+          }
+        }
+        return false;
+      };
+      return tryResolve(handle) || tryResolve(fallbackHandle);
+    },
+    [],
+  );
 
   const handleSideAddImages = useCallback(
     (files: File[], totalDroppedCount?: number) => {

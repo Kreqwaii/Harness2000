@@ -70,6 +70,8 @@ import { ChangedFilesCard } from './ChangedFilesCard';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { StageTimer } from './StageTimer';
 
+type OpenAgentHandler = (handle: string, fallbackHandle?: string) => boolean | void;
+
 export interface MessageListProps {
   chatId?: string | null;
   projectPath?: string | null;
@@ -88,7 +90,7 @@ export interface MessageListProps {
   onQuoteText: (text: string) => void;
   onAskBtw?: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
-  onOpenAgentByHandle?: (handle: string) => void;
+  onOpenAgentByHandle?: OpenAgentHandler;
   onOpenFile?: (req: OpenFileRequest) => void;
   onOpenBrowserUrl?: (url: string) => void;
   hasProviders: boolean;
@@ -1044,6 +1046,91 @@ const ChoiceToolCard = memo(function ChoiceToolCard({
   );
 });
 
+const AGENT_LINK_TOOLS = new Set([
+  'Spawn_Subagent',
+  'Send_Agent_Message',
+  'Read_Agent_Chat',
+  'Stop_Subagent',
+  'Manage_Mcp',
+]);
+
+interface ToolAgentSummaryLink {
+  before: string;
+  label: string;
+  after: string;
+  ref: string;
+  fallbackRef?: string;
+}
+
+function extractToolAgentSummaryLink(
+  name: string,
+  summary: string,
+  result?: string | null,
+): ToolAgentSummaryLink | null {
+  if (!summary || !AGENT_LINK_TOOLS.has(name)) {
+    return null;
+  }
+  if (name === 'Spawn_Subagent') {
+    const m = summary.match(/^(@[^\s·]+)(.*)$/);
+    if (!m) return null;
+    const handleFromSummary = m[1].slice(1);
+    const idMatch = result?.match(
+      /(?:Spawned subagent|Subagent)\s+'@?[^']+'\s+\(id:\s*([0-9a-f-]{8,36})/i,
+    );
+    return {
+      before: '',
+      label: m[1],
+      after: m[2],
+      ref: idMatch ? idMatch[1] : handleFromSummary,
+      fallbackRef: idMatch ? handleFromSummary : undefined,
+    };
+  }
+  if (name === 'Send_Agent_Message') {
+    const m = summary.match(/^(->\s*)(@[^\s:]+)(.*)$/);
+    if (!m) return null;
+    return {
+      before: m[1],
+      label: m[2],
+      after: m[3],
+      ref: m[2].slice(1),
+    };
+  }
+  if (name === 'Stop_Subagent') {
+    const m = summary.match(/^(@\S+)(.*)$/);
+    if (!m) return null;
+    return {
+      before: '',
+      label: m[1],
+      after: m[2],
+      ref: m[1].slice(1),
+    };
+  }
+  if (name === 'Read_Agent_Chat') {
+    const m = summary.match(/^(chat\s+)(\S+)(.*)$/);
+    if (!m) return null;
+    return {
+      before: m[1],
+      label: m[2],
+      after: m[3],
+      ref: m[2].replace(/^@/, ''),
+    };
+  }
+  if (name === 'Manage_Mcp') {
+    const m = summary.match(/^(.*\()(@[^\s)]+)(\))$/);
+    if (!m) return null;
+    const target = m[2].slice(1);
+    const lower = target.toLowerCase();
+    if (lower === 'all_subagents' || lower === 'self') return null;
+    return {
+      before: m[1],
+      label: m[2],
+      after: m[3],
+      ref: target,
+    };
+  }
+  return null;
+}
+
 interface ToolCallBlockProps {
   chatId?: string | null;
   messageId?: string;
@@ -1062,6 +1149,7 @@ interface ToolCallBlockProps {
   image?: MessageImage | null;
   images?: MessageImage[];
   onPreviewImages: (images: LightboxImage[], index: number) => void;
+  onOpenAgentByHandle?: OpenAgentHandler;
 }
 
 const ToolCallBlock = memo(function ToolCallBlock({
@@ -1082,6 +1170,7 @@ const ToolCallBlock = memo(function ToolCallBlock({
   image,
   images,
   onPreviewImages,
+  onOpenAgentByHandle,
 }: ToolCallBlockProps) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const [completedDetailKey, setCompletedDetailKey] = useState<string | null>(null);
@@ -1089,6 +1178,10 @@ const ToolCallBlock = memo(function ToolCallBlock({
   const running = isRunning ?? result == null;
   const formattedArgs = isOpen ? formatToolArguments(argumentsText) : '';
   const displayName = formatToolDisplayName(name);
+  const agentLink = useMemo(
+    () => (onOpenAgentByHandle ? extractToolAgentSummaryLink(name, summary, result) : null),
+    [name, summary, result, onOpenAgentByHandle],
+  );
   const detailRequestKey =
     isOpen && truncated && chatId && messageId && toolCallId
       ? `${chatId}:${messageId}:${toolCallId}`
@@ -1133,7 +1226,27 @@ const ToolCallBlock = memo(function ToolCallBlock({
         {renderToolIcon(name, running)}
         <span className="tool-name">{displayName}</span>
         <span className="tool-summary" title={summary}>
-          {summary}
+          {agentLink && onOpenAgentByHandle ? (
+            <>
+              {agentLink.before}
+              <span
+                className="tool-agent-link"
+                title={`Open ${agentLink.label}`}
+                onClick={(e) => {
+                  const opened = onOpenAgentByHandle(agentLink.ref, agentLink.fallbackRef);
+                  if (opened !== false) {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }
+                }}
+              >
+                {agentLink.label}
+              </span>
+              {agentLink.after}
+            </>
+          ) : (
+            summary
+          )}
         </span>
         {durationMs != null && (
           <span className="tool-duration tabular-nums">
@@ -1203,7 +1316,7 @@ interface WakeupNoticeBlockProps {
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
   wakeupSource: string;
   content: string;
-  onOpenAgentByHandle?: (handle: string) => void;
+  onOpenAgentByHandle?: OpenAgentHandler;
   onOpenFile?: (req: OpenFileRequest) => void;
   onOpenBrowserUrl?: (url: string) => void;
 }
@@ -1596,7 +1709,7 @@ function renderPersistedBlocks(
   blocks: TurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
   midTurnCompactions?: Compaction[],
-  onOpenAgentByHandle?: (handle: string) => void,
+  onOpenAgentByHandle?: OpenAgentHandler,
   isSpoilerOpen?: (spoilerId: string) => boolean,
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void,
   onOpenFile?: (req: OpenFileRequest) => void,
@@ -1678,6 +1791,7 @@ function renderPersistedBlocks(
                 image={block.image ?? null}
                 images={block.images}
                 onPreviewImages={onPreviewImages}
+                onOpenAgentByHandle={onOpenAgentByHandle}
               />
             );
           }
@@ -1752,7 +1866,7 @@ function renderLiveBlocks(
   blocks: LiveTurnBlock[],
   onPreviewImages: (images: LightboxImage[], index: number) => void,
   liveCompactions?: Compaction[],
-  onOpenAgentByHandle?: (handle: string) => void,
+  onOpenAgentByHandle?: OpenAgentHandler,
   onOpenFile?: (req: OpenFileRequest) => void,
   onOpenBrowserUrl?: (url: string) => void,
 ) {
@@ -1828,6 +1942,7 @@ function renderLiveBlocks(
                 image={block.image ?? null}
                 images={block.images}
                 onPreviewImages={onPreviewImages}
+                onOpenAgentByHandle={onOpenAgentByHandle}
               />
             );
           }
@@ -1899,7 +2014,7 @@ interface AssistantMessageRowProps {
   midTurnCompactions?: Compaction[];
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
-  onOpenAgentByHandle?: (handle: string) => void;
+  onOpenAgentByHandle?: OpenAgentHandler;
   onOpenFile?: (req: OpenFileRequest) => void;
   onOpenBrowserUrl?: (url: string) => void;
   isSpoilerOpen?: (spoilerId: string) => boolean;
@@ -2232,7 +2347,7 @@ interface MessageHistoryProps {
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
-  onOpenAgentByHandle?: (handle: string) => void;
+  onOpenAgentByHandle?: OpenAgentHandler;
   onOpenFile?: (req: OpenFileRequest) => void;
   onOpenBrowserUrl?: (url: string) => void;
 }

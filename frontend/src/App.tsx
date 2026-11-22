@@ -396,13 +396,13 @@ function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
     const parts: string[] = [];
     for (let i = 0; i < sides.length; i++) {
       const sc = sides[i];
-      const handle = sc.agent_name?.trim().toLowerCase() ?? '';
+      const handle = sc.agent_name?.replace(/^@/, '').trim().toLowerCase() ?? '';
       parts.push(`S\t${handle}\t${sc.id}`);
     }
     for (let i = 0; i < subs.length; i++) {
       const sub = subs[i];
       const handle =
-        sub.agent_name?.trim().toLowerCase() ??
+        sub.agent_name?.replace(/^@/, '').trim().toLowerCase() ||
         sub.title.replace(/^@/, '').trim().toLowerCase();
       parts.push(`A\t${handle}\t${sub.id}`);
     }
@@ -460,26 +460,45 @@ const MainChatPane = memo(function MainChatPane({
     agentDirectoryKeyRef.current = agentDirectoryKey;
   }, [agentDirectoryKey]);
 
-  const handleOpenMainAgentByHandle = useCallback((handle: string) => {
-    const clean = handle.replace(/^@/, '').trim().toLowerCase();
-    const raw = agentDirectoryKeyRef.current;
-    if (!raw) return;
-    const rows = raw.split('\n');
-    for (let i = 0; i < rows.length; i++) {
-      const [kind, rowHandle, rowId] = rows[i].split('\t');
-      if (kind === 'S' && rowHandle === clean && rowId) {
-        void harnessActions.openRightPanelChatTab(rowId, 'side_chat');
-        return;
-      }
-    }
-    for (let i = 0; i < rows.length; i++) {
-      const [kind, rowHandle, rowId] = rows[i].split('\t');
-      if (kind === 'A' && rowHandle === clean && rowId) {
-        void harnessActions.openSubagentSideChat(rowId);
-        return;
-      }
-    }
-  }, []);
+  const handleOpenMainAgentByHandle = useCallback(
+    (handle: string, fallbackHandle?: string): boolean => {
+      const raw = agentDirectoryKeyRef.current;
+      if (!raw) return false;
+      const entries = raw.split('\n').map((row) => {
+        const [kind, rowHandle, rowId] = row.split('\t');
+        return { kind, rowHandle, rowId, rowIdLower: (rowId ?? '').toLowerCase() };
+      });
+      const openEntry = (entry: (typeof entries)[number] | undefined): boolean => {
+        if (!entry?.rowId) return false;
+        if (entry.kind === 'S') {
+          void harnessActions.openRightPanelChatTab(entry.rowId, 'side_chat');
+          return true;
+        }
+        if (entry.kind === 'A') {
+          void harnessActions.openSubagentSideChat(entry.rowId);
+          return true;
+        }
+        return false;
+      };
+      const tryResolve = (ref?: string): boolean => {
+        const clean = ref?.replace(/^@/, '').trim().toLowerCase() ?? '';
+        if (!clean) return false;
+        const exactId = entries.find((e) => e.rowIdLower === clean);
+        if (exactId) return openEntry(exactId);
+        const sideHandle = entries.find((e) => e.kind === 'S' && e.rowHandle === clean);
+        if (sideHandle) return openEntry(sideHandle);
+        const subHandle = entries.find((e) => e.kind === 'A' && e.rowHandle === clean);
+        if (subHandle) return openEntry(subHandle);
+        if (clean.length >= 6) {
+          const prefixMatch = entries.find((e) => e.rowIdLower.startsWith(clean));
+          if (prefixMatch) return openEntry(prefixMatch);
+        }
+        return false;
+      };
+      return tryResolve(handle) || tryResolve(fallbackHandle);
+    },
+    [],
+  );
 
   return (
     <MessageList

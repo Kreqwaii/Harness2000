@@ -3175,6 +3175,18 @@ button.composer-file-chip-main {
   white-space: nowrap;
 }
 
+.tool-agent-link {
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 110ms ease;
+}
+
+.tool-agent-link:hover {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .tool-duration {
   color: var(--text-muted);
   font-size: 12px;
