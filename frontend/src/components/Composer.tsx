@@ -19,6 +19,7 @@ import {
   FileText,
   Loader2,
   Mic,
+  Paperclip,
   Play,
   Quote,
   Server,
@@ -38,7 +39,11 @@ import {
   type Provider,
   type ReasoningLevel,
 } from '../types';
-import { extractAttachmentFilesFromDataTransfer } from '../utils/images';
+import {
+  ATTACHMENT_FILE_INPUT_ACCEPT,
+  extractAttachmentFilesFromDataTransfer,
+  extractAttachmentFilesFromFileList,
+} from '../utils/images';
 import {
   readLogicalSelectionFromEditor,
   readSegmentsFromEditor,
@@ -299,6 +304,7 @@ export const Composer = memo(
     const pendingSendAfterTranscribeRef = useRef<boolean>(false);
     const browserRecorderRef = useRef<BrowserAudioRecorder | null>(null);
     const usingBrowserMicRef = useRef<boolean>(false);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
     const shouldUseBrowserMic =
       useBrowserMic ||
       isRemote ||
@@ -1349,6 +1355,22 @@ export const Composer = memo(
       }
     };
 
+    const handleOpenFilePicker = () => {
+      const input = fileInputRef.current;
+      if (!input) return;
+      input.value = '';
+      input.click();
+    };
+
+    const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+      const input = event.currentTarget;
+      const selected = input.files ? Array.from(input.files) : [];
+      input.value = '';
+      if (selected.length === 0) return;
+      const { files, totalFileCount } = extractAttachmentFilesFromFileList(selected);
+      onAddImages(files, totalFileCount);
+    };
+
     const handleEditorPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
       const { files, totalFileCount } = extractAttachmentFilesFromDataTransfer(event.clipboardData);
       if (files.length > 0) {
@@ -1962,6 +1984,28 @@ export const Composer = memo(
                   {contextTooltipText}
                 </div>
               </div>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="composer-file-input"
+                accept={ATTACHMENT_FILE_INPUT_ACCEPT}
+                multiple
+                tabIndex={-1}
+                aria-hidden="true"
+                onChange={handleFileInputChange}
+              />
+
+              <button
+                type="button"
+                className="attach-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleOpenFilePicker}
+                title="Attach photo or file"
+                aria-label="Attach photo or file"
+              >
+                <Paperclip size={15} aria-hidden="true" />
+              </button>
 
               {micState === 'recording' ? (
                 <div className="mic-recording-pill" role="group" aria-label="Voice recording">

@@ -4,6 +4,8 @@ export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_TOTAL_ATTACHMENTS_BYTES = 100 * 1024 * 1024;
 export const UNSUPPORTED_ATTACHMENT_ERROR =
   'Supported files: PNG, JPEG, WEBP, GIF, PDF, WAV, MP3, OGG, FLAC, M4A, MP4, WEBM, and MOV';
+export const ATTACHMENT_FILE_INPUT_ACCEPT =
+  'image/*,application/pdf,audio/*,video/*,.png,.jpg,.jpeg,.webp,.gif,.pdf,.wav,.mp3,.ogg,.flac,.m4a,.mp4,.webm,.mov';
 
 const PASSTHROUGH_MIMES = new Set([
   'image/png',
@@ -39,6 +41,8 @@ const EXT_TO_MIME: Record<string, string> = {
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
   bmp: 'image/bmp',
   avif: 'image/avif',
   tif: 'image/tiff',
@@ -140,6 +144,24 @@ export function extractAttachmentFilesFromDataTransfer(dt: DataTransfer | null |
   return { files: collected, totalFileCount };
 }
 
+export function extractAttachmentFilesFromFileList(
+  fileList: FileList | readonly File[] | null | undefined,
+): { files: File[]; totalFileCount: number } {
+  if (!fileList || fileList.length === 0) {
+    return { files: [], totalFileCount: 0 };
+  }
+
+  const collected: File[] = [];
+  for (let i = 0; i < fileList.length; i += 1) {
+    const file = fileList[i];
+    if (file && isSupportedAttachmentFile(file)) {
+      collected.push(file);
+    }
+  }
+
+  return { files: collected, totalFileCount: fileList.length };
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -157,7 +179,10 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function convertImageFileToPngDataUrl(file: File): Promise<string> {
+function convertImageFileToDataUrl(
+  file: File,
+  outputMime: 'image/png' | 'image/jpeg',
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
@@ -172,7 +197,11 @@ function convertImageFileToPngDataUrl(file: File): Promise<string> {
           return;
         }
         ctx.drawImage(img, 0, 0);
-        resolve(canvas.toDataURL('image/png'));
+        resolve(
+          outputMime === 'image/jpeg'
+            ? canvas.toDataURL('image/jpeg', 0.92)
+            : canvas.toDataURL('image/png'),
+        );
       } finally {
         URL.revokeObjectURL(objectUrl);
       }
@@ -248,9 +277,13 @@ export async function readAttachmentFilesToComposerImages(
       }
 
       const isPassthrough = PASSTHROUGH_MIMES.has(detectedMime);
+      const transcodeTargetMime: 'image/png' | 'image/jpeg' =
+        detectedMime === 'image/heic' || detectedMime === 'image/heif'
+          ? 'image/jpeg'
+          : 'image/png';
       const rawDataUrl = isPassthrough
         ? await readFileAsDataUrl(file)
-        : await convertImageFileToPngDataUrl(file);
+        : await convertImageFileToDataUrl(file, transcodeTargetMime);
 
       const parsed = splitDataUrl(rawDataUrl);
       const mimeType = isPassthrough ? detectedMime : parsed.mimeType;
@@ -260,7 +293,7 @@ export async function readAttachmentFilesToComposerImages(
 
       const fallbackExt = defaultExtensionForMime(mimeType);
       const rawName = file.name.trim() || `attachment_${index + 1}.${fallbackExt}`;
-      const filename = isPassthrough ? rawName : replaceExtension(rawName, 'png');
+      const filename = isPassthrough ? rawName : replaceExtension(rawName, fallbackExt);
 
       return {
         id: createLocalAttachmentId(),
