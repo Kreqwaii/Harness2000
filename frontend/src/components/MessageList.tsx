@@ -2435,7 +2435,11 @@ const MessageHistory = memo(function MessageHistory({
             initialHeaderHeightRef.current = nextHeaderH;
             setInitialHeaderHeight(nextHeaderH);
             changed = true;
-            if (!stickToBottomRef.current && columnOffsetTop < currentScrollTop - 1) {
+            if (
+              !stickToBottomRef.current &&
+              prevHeaderH > 0 &&
+              columnOffsetTop + prevHeaderH <= currentScrollTop + 1
+            ) {
               anchorScrollDelta += nextHeaderH - prevHeaderH;
             }
           }
@@ -2458,7 +2462,7 @@ const MessageHistory = memo(function MessageHistory({
             !stickToBottomRef.current &&
             baselineH !== undefined &&
             rowTopInColumn !== undefined &&
-            columnOffsetTop + rowTopInColumn < currentScrollTop - 1
+            columnOffsetTop + rowTopInColumn + baselineH <= currentScrollTop + 1
           ) {
             anchorScrollDelta += measuredH - baselineH;
           }
