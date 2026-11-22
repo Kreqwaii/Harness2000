@@ -548,8 +548,12 @@ pub(crate) fn parse_preview_fs_path(raw_path: &str) -> Result<PathBuf, AppError>
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let prefix_bytes = prefix.as_bytes();
+    let s_bytes = s.as_bytes();
+    if s_bytes.len() >= prefix_bytes.len()
+        && s_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        s.get(prefix_bytes.len()..)
     } else {
         None
     }
@@ -873,7 +877,9 @@ fn find_closing_tag_start(html: &str, from: usize, tag_name: &str) -> Option<usi
         let idx = pos + rel;
         let name_start = idx + 2;
         let name_end = name_start + needle_len;
-        if name_end <= bytes.len() && html[name_start..name_end].eq_ignore_ascii_case(tag_name) {
+        if name_end <= bytes.len()
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_name.as_bytes())
+        {
             let next = bytes.get(name_end).copied();
             if matches!(
                 next,
@@ -1033,7 +1039,7 @@ pub(crate) fn rewrite_css_root_relative_urls(css: &str, roots: &[PathBuf]) -> St
 
         // Match `url(...)` (case-insensitive)
         if i + 4 <= len
-            && css[i..i + 4].eq_ignore_ascii_case("url(")
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             if let Some((rewritten, next_i)) = try_rewrite_css_url_call(css, i, roots) {
@@ -1044,7 +1050,7 @@ pub(crate) fn rewrite_css_root_relative_urls(css: &str, roots: &[PathBuf]) -> St
         }
 
         // Match `@import "/..."` or `@import '/...'`
-        if i + 7 <= len && css[i..i + 7].eq_ignore_ascii_case("@import") {
+        if i + 7 <= len && bytes[i..i + 7].eq_ignore_ascii_case(b"@import") {
             if let Some((rewritten, next_i)) = try_rewrite_css_import(css, i, roots) {
                 out.push_str(&rewritten);
                 i = next_i;
@@ -1504,6 +1510,48 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("no-store"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preview_handles_multibyte_utf8_in_style_script_and_prefix() {
+        use axum::{routing::get, Router};
+        use http_body_util::BodyExt;
+
+        assert_eq!(strip_ascii_prefix_ignore_case("✦✦", "unc/"), None);
+        assert_eq!(strip_ascii_prefix_ignore_case("UNC/srv/share", "unc/"), Some("srv/share"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "harness2000_preview_utf8_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("assets/bg.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let html_path = dir.join("index.html");
+        let html = concat!(
+            "<!doctype html><html><head><style>",
+            ".badge::before { content: '✦'; }\n",
+            ".ru::after { content: \"Привет — тест 🚀\"; background: url('/assets/bg.png'); }\n",
+            "</style></head><body>",
+            "<script>const s = '</✦></тест>';</script>",
+            "<p>Готово ✦</p></body></html>"
+        );
+        std::fs::write(&html_path, html).unwrap();
+
+        let app = Router::new().route("/api/files/preview/*file_path", get(serve_file_preview));
+        let uri = encode_preview_url_path(&html_path);
+        let resp = app
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body_text.contains("content: '✦';"));
+        assert!(body_text.contains("Привет — тест 🚀"));
+        assert!(body_text.contains("/api/files/preview/"));
+        assert!(body_text.contains("assets/bg.png"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
