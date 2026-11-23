@@ -2928,6 +2928,7 @@ async fn run_turn_stream(
         let eligible_for_autopilot = (chat.is_root_chat() || chat.is_side_chat)
             && !state.is_chat_manually_stopped(&chat_id)
             && state.task_waiting_reason(&chat_id).is_none();
+        let mut continuation_scheduled = false;
 
         if eligible_for_autopilot {
             match &outcome {
@@ -2955,6 +2956,7 @@ async fn run_turn_stream(
                                 &state, &chat_id, error,
                             )
                             .await;
+                            continuation_scheduled = true;
                         } else {
                             let short_err = crate::api::tasks::short_error_summary(error);
                             let streak = stored_state
@@ -2976,6 +2978,7 @@ async fn run_turn_stream(
                         // upstream filter stub — strictly capped at 3 wakeups per 60s.
                         match state.schedule_filter_recovery_wakeup(&chat_id, error.clone()) {
                             Some(attempt) => {
+                                continuation_scheduled = true;
                                 tracing::info!(
                                     chat_id = %chat_id,
                                     attempt = attempt,
@@ -3107,6 +3110,7 @@ async fn run_turn_stream(
                                         chat_id,
                                         vec![notice],
                                     ));
+                                    return;
                                 }
                             } else if st.verify_status != db::tasks::VERIFY_PASSED {
                                 let repeated_unconcluded_verify = turn_task_wakeup_kind
@@ -3178,6 +3182,7 @@ async fn run_turn_stream(
                                         chat_id,
                                         vec![notice],
                                     ));
+                                    return;
                                 }
                             } else {
                                 st.no_progress_wakeups = 0;
@@ -3197,7 +3202,74 @@ async fn run_turn_stream(
                 _ => {}
             }
         }
+
+        if !continuation_scheduled
+            && (chat.is_root_chat() || chat.is_side_chat)
+            && !state.is_chat_manually_stopped(&chat_id)
+        {
+            match outcome {
+                TurnRunResult::Completed {
+                    stopped: false,
+                    content,
+                    ..
+                } => {
+                    spawn_completion_notification(state, chat_id, chat, content, false);
+                }
+                TurnRunResult::Failed { error, .. } => {
+                    let short_err = crate::api::tasks::short_error_summary(&error);
+                    spawn_completion_notification(state, chat_id, chat, short_err, true);
+                }
+                _ => {}
+            }
+        }
     }
+}
+
+const COMPLETION_TITLE_WAIT_TIMEOUT: Duration = Duration::from_millis(1200);
+
+fn spawn_completion_notification(
+    state: AppState,
+    chat_id: String,
+    fallback_chat: ChatSummary,
+    preview_source: String,
+    is_error: bool,
+) {
+    tokio::spawn(async move {
+        let mut latest_chat = db::chats::get_chat(&state.db, &chat_id)
+            .await
+            .unwrap_or(fallback_chat);
+
+        if latest_chat.title.trim().is_empty() {
+            if let Some(mut title_rx) = state.subscribe_active_title(&chat_id) {
+                let wait_title = async {
+                    loop {
+                        if let Some(title) = title_rx
+                            .borrow()
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            return Some(title);
+                        }
+                        if title_rx.changed().await.is_err() {
+                            return None;
+                        }
+                    }
+                };
+                if let Ok(Some(generated)) =
+                    tokio::time::timeout(COMPLETION_TITLE_WAIT_TIMEOUT, wait_title).await
+                {
+                    latest_chat.title = generated;
+                } else if let Ok(refreshed) = db::chats::get_chat(&state.db, &chat_id).await {
+                    latest_chat = refreshed;
+                }
+            }
+        }
+
+        if state.is_chat_manually_stopped(&chat_id) {
+            return;
+        }
+        state.notify_chat_work_finished(&latest_chat, &preview_source, is_error);
+    });
 }
 
 async fn build_effective_chat_history(

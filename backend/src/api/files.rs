@@ -40,6 +40,12 @@ pub struct PreviewFileQuery {
     pub root: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RevealFileRequest {
+    pub path: String,
+    pub chat_id: Option<String>,
+}
+
 /// Reads a local file for the side file viewer (`GET /api/files/read?path=...&chat_id=...`).
 pub async fn read_file_for_viewer(
     State(state): State<AppState>,
@@ -50,6 +56,51 @@ pub async fn read_file_for_viewer(
     let resolved = resolve_tool_path(&base_dir, &cleaned_path);
 
     Ok(Json(read_viewer_file_from_disk(&resolved).await))
+}
+
+/// Opens Windows Explorer at the file (selected) or folder (`POST /api/files/reveal`).
+pub async fn reveal_file_in_explorer(
+    State(state): State<AppState>,
+    Json(req): Json<RevealFileRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let cleaned_path = parse_viewer_path(&req.path)?;
+    let base_dir = resolve_base_dir(&state, req.chat_id.as_deref()).await;
+    let resolved = resolve_tool_path(&base_dir, &cleaned_path);
+    let (target_path, select_item) = resolve_reveal_target(&resolved).await?;
+
+    let target_for_log = target_path.clone();
+    tokio::task::spawn_blocking(move || super::reveal_path_in_explorer(&target_path, select_item))
+        .await
+        .map_err(|err| AppError::Internal(format!("Reveal file task failed: {err}")))?
+        .map_err(|err| {
+            tracing::error!(
+                path = %target_for_log.display(),
+                error = %err,
+                "Failed to reveal path in Explorer"
+            );
+            AppError::Internal(err)
+        })?;
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn resolve_reveal_target(resolved: &Path) -> Result<(PathBuf, bool), AppError> {
+    if let Ok(meta) = tokio::fs::metadata(resolved).await {
+        return Ok((resolved.to_path_buf(), !meta.is_dir()));
+    }
+
+    if let Some(parent) = resolved.parent() {
+        if let Ok(meta) = tokio::fs::metadata(parent).await {
+            if meta.is_dir() {
+                return Ok((parent.to_path_buf(), false));
+            }
+        }
+    }
+
+    Err(AppError::NotFound(format!(
+        "Path does not exist: {}",
+        resolved.display()
+    )))
 }
 
 async fn resolve_base_dir(state: &AppState, chat_id: Option<&str>) -> PathBuf {
@@ -1552,6 +1603,39 @@ mod tests {
         assert!(body_text.contains("Привет — тест 🚀"));
         assert!(body_text.contains("/api/files/preview/"));
         assert!(body_text.contains("assets/bg.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_reveal_target_handles_file_dir_deleted_fallback_and_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness2000_reveal_target_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.bat");
+        std::fs::write(&file, b"@echo off\r\n").unwrap();
+
+        let (file_target, select_file) = resolve_reveal_target(&file).await.unwrap();
+        assert_eq!(file_target, file);
+        assert!(select_file);
+
+        let (dir_target, select_dir) = resolve_reveal_target(&dir).await.unwrap();
+        assert_eq!(dir_target, dir);
+        assert!(!select_dir);
+
+        let deleted_file = dir.join("gone.txt");
+        let (fallback_target, select_fallback) =
+            resolve_reveal_target(&deleted_file).await.unwrap();
+        assert_eq!(fallback_target, dir);
+        assert!(!select_fallback);
+
+        let totally_missing = dir.join("nonexistent_dir").join("file.txt");
+        assert!(matches!(
+            resolve_reveal_target(&totally_missing).await,
+            Err(AppError::NotFound(_))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

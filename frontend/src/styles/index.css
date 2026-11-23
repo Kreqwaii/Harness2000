@@ -691,8 +691,9 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
 }
 
 .chat-header-breadcrumb {
@@ -1370,6 +1371,44 @@ button:disabled {
 
 .settings-system-row-static {
   cursor: default;
+}
+
+.settings-volume-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.settings-volume-slider {
+  width: 132px;
+  height: 4px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.settings-volume-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.settings-volume-value {
+  min-width: 36px;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.settings-sound-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-sound-file-input {
+  display: none;
 }
 
 .settings-system-row-desc code {
@@ -2313,7 +2352,9 @@ button.composer-file-chip-main {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 8px;
   padding-top: 2px;
 }
 
@@ -2449,6 +2490,7 @@ button.composer-file-chip-main {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .composer-file-input {
@@ -2783,6 +2825,13 @@ button.composer-file-chip-main {
 .settings-section {
   display: flex;
   flex-direction: column;
+  gap: 12px;
+}
+
+.settings-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
 }
 
@@ -3949,6 +3998,11 @@ button.composer-file-chip-main {
 .floating-subagents-pill.tone-red {
   border-color: rgba(247, 118, 142, 0.45);
   color: var(--red);
+}
+
+.update-pill-icon,
+.update-pill-label-short {
+  display: none;
 }
 
 .floating-update-pill {
@@ -6553,20 +6607,28 @@ button.floating-update-pill:focus-visible,
 
   .chat-header,
   .chat-header.has-sidebar-toggle {
-    height: calc(50px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 10px 0 10px;
-    gap: 8px;
+    height: calc(48px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 8px 0 8px;
+    gap: 6px;
     background: var(--bg-app);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   }
 
   .chat-header-left {
-    gap: 8px;
+    gap: 6px;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .chat-header-project,
+  .chat-header-sep {
+    display: none;
   }
 
   .chat-header-breadcrumb {
-    font-size: 13.5px;
-    gap: 6px;
+    font-size: 13px;
+    gap: 4px;
   }
 
   .chat-header-title {
@@ -6574,12 +6636,57 @@ button.floating-update-pill:focus-visible,
   }
 
   .floating-sidebar-toggle {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
   }
 
   .floating-right-controls {
-    gap: 6px;
+    gap: 4px;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: calc(100% - 38px);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .floating-right-controls::-webkit-scrollbar {
+    display: none;
+  }
+
+  .floating-right-controls > * {
+    flex-shrink: 0;
+  }
+
+  .floating-right-toggle {
+    width: 30px;
+    height: 30px;
+  }
+
+  .floating-subagents-pill,
+  .floating-update-pill {
+    height: 28px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+
+  .floating-update-pill.pending {
+    padding: 0 3px 0 0;
+  }
+
+  .floating-update-pill-main {
+    padding: 0 4px 0 8px;
+  }
+
+  .update-pill-label-full {
+    display: none;
+  }
+
+  .update-pill-icon,
+  .update-pill-label-short {
+    display: inline-flex;
+    align-items: center;
   }
 
   .error-banner {
@@ -6736,16 +6843,19 @@ button.floating-update-pill:focus-visible,
   }
 
   .composer-controls {
-    align-items: center;
+    flex-direction: column;
+    align-items: stretch;
     gap: 6px;
     min-width: 0;
+    padding-top: 4px;
   }
 
   .composer-selectors {
     flex-wrap: nowrap;
     align-items: center;
-    gap: 4px;
-    flex: 1;
+    gap: 5px;
+    width: 100%;
+    flex: 0 0 auto;
     min-width: 0;
     overflow: hidden;
   }
@@ -6762,29 +6872,29 @@ button.floating-update-pill:focus-visible,
 
   .composer-selectors .dropdown-provider {
     flex: 0 1 auto;
-    min-width: 54px;
-    max-width: 96px;
+    min-width: 60px;
+    max-width: 112px;
   }
 
   .composer-selectors .dropdown-model {
     flex: 1 1 0;
-    min-width: 60px;
+    min-width: 80px;
     max-width: none;
   }
 
   .composer-selectors .dropdown-reasoning {
     flex: 0 0 auto;
-    max-width: 74px;
+    max-width: 92px;
   }
 
   .composer-selectors .dropdown-trigger {
     width: 100%;
     max-width: 100%;
-    height: 26px;
-    min-height: 26px;
-    padding: 2px 6px;
-    font-size: 11px;
-    gap: 3px;
+    height: 28px;
+    min-height: 28px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    gap: 4px;
     min-width: 0;
   }
 
@@ -6826,24 +6936,38 @@ button.floating-update-pill:focus-visible,
   }
 
   .composer-actions {
-    gap: 4px;
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    gap: 6px;
     flex-shrink: 0;
+  }
+
+  .composer-actions .context-ring-wrap {
+    margin-right: auto;
+  }
+
+  .composer-actions .context-ring-tooltip {
+    left: 0;
+    right: auto;
   }
 
   .attach-btn,
   .mic-btn,
   .send-btn,
   .stop-btn {
-    width: 28px;
-    height: 28px;
+    width: 32px;
+    height: 32px;
   }
 
   .mic-recording-pill {
-    height: 28px;
+    height: 32px;
     padding: 0 6px;
+    gap: 6px;
   }
 
-  .mic-cancel-btn {
+  .mic-cancel-btn,
+  .mic-stop-btn {
     width: 24px;
     height: 24px;
   }
@@ -7032,49 +7156,64 @@ button.floating-update-pill:focus-visible,
 
 @media (max-width: 420px) {
   .composer-wrap {
-    padding: 4px 6px calc(8px + env(safe-area-inset-bottom));
+    padding: 4px 8px calc(8px + env(safe-area-inset-bottom));
   }
 
   .composer-box {
-    padding: 6px 8px;
+    padding: 8px 10px;
   }
 
   .composer-controls {
-    gap: 4px;
+    gap: 6px;
   }
 
   .composer-selectors {
-    gap: 3px;
+    gap: 4px;
   }
 
   .composer-selectors .dropdown-provider {
-    min-width: 44px;
-    max-width: 72px;
+    min-width: 56px;
+    max-width: 96px;
   }
 
   .composer-selectors .dropdown-model {
-    min-width: 50px;
+    min-width: 72px;
   }
 
   .composer-selectors .dropdown-reasoning {
-    max-width: 62px;
+    max-width: 82px;
   }
 
   .composer-selectors .dropdown-trigger {
-    padding: 2px 5px;
-    gap: 2.5px;
+    height: 26px;
+    min-height: 26px;
+    padding: 2px 6px;
+    font-size: 11px;
+    gap: 3px;
   }
 
   .composer-actions {
-    gap: 3px;
+    gap: 5px;
   }
 
   .attach-btn,
   .mic-btn,
   .send-btn,
   .stop-btn {
-    width: 26px;
-    height: 26px;
+    width: 30px;
+    height: 30px;
+  }
+
+  .mic-recording-pill {
+    height: 30px;
+    padding: 0 5px;
+    gap: 5px;
+  }
+
+  .mic-cancel-btn,
+  .mic-stop-btn {
+    width: 22px;
+    height: 22px;
   }
 }
 

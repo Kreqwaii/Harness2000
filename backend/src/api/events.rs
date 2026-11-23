@@ -653,6 +653,42 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
         GlobalEvent::FilesChanged { paths } => {
             build_sse_event("files_changed", &json!({ "paths": paths }))
         }
+        GlobalEvent::ChatWorkCompleted {
+            chat_id,
+            root_chat_id,
+            is_side_chat,
+            title,
+            preview,
+            is_error,
+            notify,
+            play_sound,
+            sound_volume,
+        } => build_sse_event(
+            "chat_work_completed",
+            &json!({
+                "chat_id": chat_id,
+                "root_chat_id": root_chat_id,
+                "is_side_chat": is_side_chat,
+                "title": title,
+                "preview": preview,
+                "is_error": is_error,
+                "notify": notify,
+                "play_sound": play_sound,
+                "sound_volume": sound_volume,
+            }),
+        ),
+        GlobalEvent::ChatFocusRequested {
+            chat_id,
+            root_chat_id,
+            is_side_chat,
+        } => build_sse_event(
+            "chat_focus_requested",
+            &json!({
+                "chat_id": chat_id,
+                "root_chat_id": root_chat_id,
+                "is_side_chat": is_side_chat,
+            }),
+        ),
     }
 }
 

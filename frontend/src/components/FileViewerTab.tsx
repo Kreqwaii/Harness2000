@@ -7,6 +7,7 @@ import {
   FileArchive,
   FileX2,
   Folder,
+  FolderOpen,
   Loader2,
   RotateCw,
 } from 'lucide-react';
@@ -31,6 +32,7 @@ export interface FileViewerTabProps {
   focusSeq?: number;
   revision: number;
   assetRevision?: number;
+  isRemote?: boolean;
   onOpenFile: (req: OpenFileRequest) => void;
   onPreviewImages?: (images: LightboxImage[], index: number) => void;
 }
@@ -47,6 +49,7 @@ export const FileViewerTab = memo(function FileViewerTab({
   focusSeq,
   revision,
   assetRevision = 0,
+  isRemote = false,
   onOpenFile,
   onPreviewImages,
 }: FileViewerTabProps) {
@@ -56,6 +59,7 @@ export const FileViewerTab = memo(function FileViewerTab({
   const [viewMode, setViewMode] = useState<'preview' | 'raw'>(lineStart != null ? 'raw' : 'preview');
   const [iframeReloadNonce, setIframeReloadNonce] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [revealing, setRevealing] = useState(false);
   const [retryCounter, setRetryCounter] = useState(0);
 
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -259,6 +263,20 @@ export const FileViewerTab = memo(function FileViewerTab({
     setRetryCounter((c) => c + 1);
   }, []);
 
+  const handleRevealInExplorer = useCallback(() => {
+    const targetPath = data?.path ?? path;
+    if (!targetPath || revealing) return;
+    setRevealing(true);
+    void api
+      .revealFileInExplorer(targetPath, chatId)
+      .catch((err) => {
+        console.error('Failed to open file in Explorer:', err);
+      })
+      .finally(() => {
+        setRevealing(false);
+      });
+  }, [data?.path, path, chatId, revealing]);
+
   const { fileName, directory, displayPath } = splitFilePath(data?.path ?? path, projectPath);
   const highlightStart = lineStart ?? null;
   const highlightEnd =
@@ -331,6 +349,21 @@ export const FileViewerTab = memo(function FileViewerTab({
             >
               <ExternalLink size={13} />
             </a>
+          )}
+
+          {!isRemote && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={handleRevealInExplorer}
+              disabled={revealing}
+              title={data?.status === 'directory' ? 'Open folder in Explorer' : 'Show in Explorer'}
+              aria-label={
+                data?.status === 'directory' ? 'Open folder in Explorer' : 'Show in Explorer'
+              }
+            >
+              <FolderOpen size={13} />
+            </button>
           )}
 
           {data?.status === 'ok' && data.content != null && (

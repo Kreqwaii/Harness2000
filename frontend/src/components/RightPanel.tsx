@@ -1318,6 +1318,7 @@ export const RightPanel = memo(function RightPanel({
               ? computeHtmlAssetRevision(activeTab.path, fileRevisionByPath, projectPath)
               : 0
           }
+          isRemote={Boolean(isRemote)}
           onOpenFile={onOpenFile}
           onPreviewImages={onPreviewImages}
         />

@@ -24,6 +24,7 @@ import type {
   RightPanelTab,
   RightPanelView,
   SseActiveTurnsSyncPayload,
+  SseChatFocusRequestedPayload,
   SseCompactedPayload,
   SseContextUsagePayload,
   SseDonePayload,
@@ -50,6 +51,7 @@ import {
 } from '../utils/segments';
 import { makeFileTabId, normalizeFilePathKey } from '../utils/filePaths';
 import { makeBrowserTabId, parseLocalhostUrl } from '../utils/browserUrls';
+import { handleBrowserCompletionNotification } from '../utils/notifications';
 
 export interface NativeSttSnapshot {
   status: SttStatusResponse;
@@ -4718,6 +4720,12 @@ function startGlobalEventSubscription(): void {
             },
           }));
         },
+        onChatWorkCompleted: (payload) => {
+          handleBrowserCompletionNotification(payload);
+        },
+        onChatFocusRequested: (payload) => {
+          harnessActions.focusChatFromNotification(payload);
+        },
         onConnect: () => {
           refreshSystemStatusAndActivity();
         },
@@ -5996,6 +6004,27 @@ export const harnessActions = {
       return null;
     } finally {
       creatingChat = false;
+    }
+  },
+
+  focusChatFromNotification(target: SseChatFocusRequestedPayload): void {
+    const cid = target.chat_id?.trim();
+    if (!cid || deletedChatIds.has(cid)) return;
+    if (typeof window !== 'undefined') {
+      window.focus();
+    }
+    if (target.is_side_chat && target.root_chat_id) {
+      const rootId = target.root_chat_id;
+      if (state.activeChatId !== rootId) {
+        void harnessActions.selectChat(rootId);
+      }
+      void harnessActions.openRightPanelChatTab(cid, 'side_chat', {
+        explicitRootId: rootId,
+      });
+      return;
+    }
+    if (state.activeChatId !== cid) {
+      void harnessActions.selectChat(cid);
     }
   },
 

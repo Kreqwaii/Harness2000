@@ -25,6 +25,10 @@ import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
 import { REMOTE_UNAUTHORIZED_EVENT } from './api/client';
+import {
+  setNotificationRemoteMode,
+  setupBrowserNotificationBridge,
+} from './utils/notifications';
 import type { ChatSearchResult } from './api/search';
 import { getRemoteSession, type RemoteSessionInfo } from './api/remote';
 import {
@@ -372,6 +376,43 @@ interface MainChatPaneSelection {
   agentDirectoryKey: string;
 }
 
+// Mirrors backend `list_subtree_chat_ids`: excludes `/btw` side chats and subagents spawned beneath them.
+function hasRunningMainSubtreeSubagents(
+  rootId: string,
+  subs: ChatSummary[],
+  liveStreamsByChat: Record<string, LiveStreamState>,
+): boolean {
+  if (subs.length === 0) return false;
+  const childrenByParent = new Map<string, ChatSummary[]>();
+  for (let i = 0; i < subs.length; i++) {
+    const sub = subs[i];
+    if (!sub.parent_chat_id) continue;
+    let bucket = childrenByParent.get(sub.parent_chat_id);
+    if (!bucket) {
+      bucket = [];
+      childrenByParent.set(sub.parent_chat_id, bucket);
+    }
+    bucket.push(sub);
+  }
+  const queue: string[] = [rootId];
+  const visited = new Set<string>([rootId]);
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const children = childrenByParent.get(queue[cursor]);
+    if (!children) continue;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (Boolean(liveStreamsByChat[child.id]) || child.status === 'generating') {
+        return true;
+      }
+      if (!visited.has(child.id)) {
+        visited.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  }
+  return false;
+}
+
 function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
   const id = s.activeChatId;
   const activeChat = id ? (s.chats.find((c) => c.id === id) ?? null) : null;
@@ -382,14 +423,9 @@ function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
   const subs = id ? (s.subagentsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
   const sides = id ? (s.sideChatsByRoot[id] ?? EMPTY_SUBAGENTS) : EMPTY_SUBAGENTS;
 
-  let hasRunningSubagents = false;
-  for (let i = 0; i < subs.length; i++) {
-    const sub = subs[i];
-    if (Boolean(s.liveStreamsByChat[sub.id]) || sub.status === 'generating') {
-      hasRunningSubagents = true;
-      break;
-    }
-  }
+  const hasRunningSubagents = id
+    ? hasRunningMainSubtreeSubagents(id, subs, s.liveStreamsByChat)
+    : false;
 
   let agentDirectoryKey = '';
   if (sides.length > 0 || subs.length > 0) {
@@ -510,6 +546,7 @@ const MainChatPane = memo(function MainChatPane({
       liveStream={liveStream}
       isGenerating={Boolean(liveStream) || chatStatusGenerating}
       disableRewind={hasRunningSubagents}
+      rewindDisabledTitle={hasRunningSubagents ? 'Stop running subagents to rewind' : undefined}
       loading={loadingMessages}
       onCopy={onCopy}
       onRewind={onRewind}
@@ -1322,7 +1359,8 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
     return (
       <span className="floating-update-pill restarting" role="status" aria-live="polite">
         <Loader2 size={12} className="spin" aria-hidden="true" />
-        <span>Restarting…</span>
+        <span className="update-pill-label-full">Restarting…</span>
+        <span className="update-pill-label-short">Restart…</span>
       </span>
     );
   }
@@ -1334,6 +1372,12 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
         : activeCount > 0
           ? `Waiting for idle (${activeCount})`
           : 'Waiting for mic';
+    const waitingShortLabel =
+      activeCount > 0 && sttRecording
+        ? `Idle (${activeCount}+mic)`
+        : activeCount > 0
+          ? `Idle (${activeCount})`
+          : 'Mic';
 
     return (
       <div
@@ -1347,7 +1391,8 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
           onClick={() => void harnessActions.requestBackendRestart('now')}
           title="Click to restart backend immediately"
         >
-          <span className="tabular-nums">{waitingLabel}</span>
+          <span className="tabular-nums update-pill-label-full">{waitingLabel}</span>
+          <span className="tabular-nums update-pill-label-short">{waitingShortLabel}</span>
         </button>
         <button
           type="button"
@@ -1371,8 +1416,11 @@ const BackendUpdatePill = memo(function BackendUpdatePill() {
       type="button"
       className="floating-update-pill"
       onClick={() => void harnessActions.requestBackendRestart('when_idle')}
+      title="Backend Update Available"
     >
-      <span>Backend Update Available</span>
+      <RefreshCw size={12} className="update-pill-icon" aria-hidden="true" />
+      <span className="update-pill-label-full">Backend Update Available</span>
+      <span className="update-pill-label-short">Update</span>
     </button>
   );
 });
@@ -1435,6 +1483,19 @@ export function App() {
 
   const isRemote = Boolean(remoteSession?.is_tunnel);
 
+  useEffect(() => {
+    setNotificationRemoteMode(isRemote);
+    setupBrowserNotificationBridge((target) => {
+      harnessActions.focusChatFromNotification(target);
+    });
+  }, [isRemote]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const cleanTitle = activeChatTitle.trim();
+    document.title = cleanTitle ? `Harness2000 — ${cleanTitle}` : 'Harness2000';
+  }, [activeChatTitle]);
+
   const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
     () =>
       resolveEffectiveConfig(
@@ -1480,13 +1541,39 @@ export function App() {
     }
   }, []);
 
+  const applyPendingUrlChatFocus = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const chatParam = params.get('chat')?.trim();
+    const sideParam = params.get('side')?.trim();
+    if (!chatParam && !sideParam) return;
+    params.delete('chat');
+    params.delete('side');
+    const nextSearch = params.toString();
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', cleanUrl);
+    if (sideParam && chatParam) {
+      harnessActions.focusChatFromNotification({
+        chat_id: sideParam,
+        root_chat_id: chatParam,
+        is_side_chat: true,
+      });
+    } else if (chatParam) {
+      harnessActions.focusChatFromNotification({
+        chat_id: chatParam,
+        root_chat_id: null,
+        is_side_chat: false,
+      });
+    }
+  }, []);
+
   const handleRetryRemoteSession = useCallback(() => {
     setRemoteSessionError(null);
     void getRemoteSession()
       .then((session) => {
         setRemoteSession(session);
         if (!session.is_tunnel || session.authenticated) {
-          void harnessActions.init();
+          void harnessActions.init().then(applyPendingUrlChatFocus);
         }
       })
       .catch((err: unknown) => {
@@ -1494,7 +1581,7 @@ export function App() {
           err instanceof Error ? err.message : 'Failed to connect to server.',
         );
       });
-  }, []);
+  }, [applyPendingUrlChatFocus]);
 
   const handleRemoteUnlocked = useCallback(() => {
     setRemoteSession({
@@ -1502,8 +1589,8 @@ export function App() {
       authenticated: true,
       retry_after_secs: 0,
     });
-    void harnessActions.init();
-  }, []);
+    void harnessActions.init().then(applyPendingUrlChatFocus);
+  }, [applyPendingUrlChatFocus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1513,7 +1600,9 @@ export function App() {
         setRemoteSessionError(null);
         setRemoteSession(session);
         if (!session.is_tunnel || session.authenticated) {
-          void harnessActions.init();
+          void harnessActions.init().then(() => {
+            if (!cancelled) applyPendingUrlChatFocus();
+          });
         }
       })
       .catch((err: unknown) => {
@@ -1525,7 +1614,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyPendingUrlChatFocus]);
 
   useEffect(() => {
     const handleUnauthorized = () => {
@@ -1981,18 +2070,18 @@ export function App() {
         )}
 
         <header className={`chat-header${sidebarCollapsed ? ' has-sidebar-toggle' : ''}`}>
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              className="floating-sidebar-toggle"
+              onClick={handleShowSidebar}
+              title="Show sidebar"
+              aria-label="Show sidebar"
+            >
+              <PanelLeft size={16} aria-hidden="true" />
+            </button>
+          )}
           <div className="chat-header-left">
-            {sidebarCollapsed && (
-              <button
-                type="button"
-                className="floating-sidebar-toggle"
-                onClick={handleShowSidebar}
-                title="Show sidebar"
-                aria-label="Show sidebar"
-              >
-                <PanelLeft size={16} aria-hidden="true" />
-              </button>
-            )}
             <div className="chat-header-breadcrumb">
               {activeProjectName && (
                 <>

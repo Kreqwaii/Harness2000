@@ -18,6 +18,8 @@ import type {
   SaveMcpServerInput,
   SendMessageRequest,
   SseActiveTurnsSyncPayload,
+  SseChatFocusRequestedPayload,
+  SseChatWorkCompletedPayload,
   SseCompactedPayload,
   SseContextUsagePayload,
   SseDeltaPayload,
@@ -44,6 +46,7 @@ import type {
   SystemSettings,
   SystemUpdateStatus,
   TerminalSummary,
+  TestNotificationResponse,
   ToolCallDetailResponse,
   TurnBlock,
   UpdateChatRequest,
@@ -127,6 +130,8 @@ export interface GlobalEventHandlers {
     last_activity_at_ms: number;
     queued: boolean;
   }) => void;
+  onChatWorkCompleted?: (payload: SseChatWorkCompletedPayload) => void;
+  onChatFocusRequested?: (payload: SseChatFocusRequestedPayload) => void;
   onConnect?: () => void;
   onDisconnect?: () => void;
 }
@@ -453,6 +458,39 @@ function dispatchGlobalEvent(
       });
       return;
     }
+    case 'chat_work_completed': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.title !== 'string' ||
+        typeof parsed.preview !== 'string'
+      ) {
+        return;
+      }
+      handlers.onChatWorkCompleted?.({
+        chat_id: parsed.chat_id,
+        root_chat_id: typeof parsed.root_chat_id === 'string' ? parsed.root_chat_id : null,
+        is_side_chat: Boolean(parsed.is_side_chat),
+        title: parsed.title,
+        preview: parsed.preview,
+        is_error: Boolean(parsed.is_error),
+        notify: Boolean(parsed.notify),
+        play_sound: Boolean(parsed.play_sound),
+        sound_volume: typeof parsed.sound_volume === 'number' ? parsed.sound_volume : 75,
+      });
+      return;
+    }
+    case 'chat_focus_requested': {
+      if (!isObjectRecord(parsed) || typeof parsed.chat_id !== 'string') {
+        return;
+      }
+      handlers.onChatFocusRequested?.({
+        chat_id: parsed.chat_id,
+        root_chat_id: typeof parsed.root_chat_id === 'string' ? parsed.root_chat_id : null,
+        is_side_chat: Boolean(parsed.is_side_chat),
+      });
+      return;
+    }
     default:
       return;
   }
@@ -589,6 +627,16 @@ export const api = {
     const params = new URLSearchParams({ path });
     if (chatId) params.set('chat_id', chatId);
     return request<FileReadResponse>(`/files/read?${params.toString()}`);
+  },
+
+  revealFileInExplorer(path: string, chatId?: string | null): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/files/reveal', {
+      method: 'POST',
+      body: JSON.stringify({
+        path,
+        ...(chatId ? { chat_id: chatId } : {}),
+      }),
+    });
   },
 
   filePreviewUrl(
@@ -1131,6 +1179,43 @@ export const api = {
     return request<SystemSettings>('/system/settings', {
       method: 'PUT',
       body: JSON.stringify(body),
+    });
+  },
+
+  testCompletionNotification(): Promise<TestNotificationResponse> {
+    return request<TestNotificationResponse>('/system/notifications/test', {
+      method: 'POST',
+    });
+  },
+
+  async uploadNotificationSound(file: File): Promise<SystemSettings> {
+    const res = await fetch(`${API_BASE}/system/notifications/sound`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-Filename': encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    if (res.status === 401) {
+      notifyRemoteUnauthorized();
+    }
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const parsed = (await res.json()) as { error?: string };
+        if (parsed?.error) msg = parsed.error;
+      } catch {
+        // Keep status text when body is not JSON.
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as SystemSettings;
+  },
+
+  deleteNotificationSound(): Promise<SystemSettings> {
+    return request<SystemSettings>('/system/notifications/sound', {
+      method: 'DELETE',
     });
   },
 

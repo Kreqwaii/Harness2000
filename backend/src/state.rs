@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant, UNIX_EPOCH},
@@ -18,9 +18,11 @@ use crate::{
     error::AppError,
     mcp::McpManager,
     models::{
-        append_turn_text_block, AgentActivityEntry, FileChangeDto, GlobalEvent, LiveTurnSnapshot,
-        MessageImageDto, StageName, StageTiming, SystemSettings, SystemUpdateStatus, TurnBlock,
+        append_turn_text_block, AgentActivityEntry, ChatSummary, FileChangeDto, GlobalEvent,
+        LiveTurnSnapshot, MessageImageDto, StageName, StageTiming, SystemSettings,
+        SystemUpdateStatus, TestNotificationResponse, TurnBlock, UpdateSystemSettingsRequest,
     },
+    notifications::NotificationService,
     snapshots::SnapshotManager,
     tools::{
         choice::ChoiceRegistry,
@@ -40,6 +42,10 @@ const GLOBAL_EVENTS_CAPACITY: usize = 16384;
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: usize = 8;
 pub const MIN_CONCURRENT_SUBAGENTS: usize = 1;
 pub const MAX_CONCURRENT_SUBAGENTS: usize = 256;
+pub const DEFAULT_COMPLETION_NOTIFICATIONS_ENABLED: bool = true;
+pub const DEFAULT_COMPLETION_SOUND_ENABLED: bool = true;
+pub const DEFAULT_COMPLETION_SOUND_VOLUME: u8 = 75;
+pub const MAX_COMPLETION_SOUND_VOLUME: u8 = 100;
 pub const SETTINGS_FILENAME: &str = "settings.json";
 const MAX_CONCURRENT_SUBAGENTS_ENV: &str = "HARNESS_MAX_CONCURRENT_SUBAGENTS";
 
@@ -438,6 +444,11 @@ pub struct AppState {
     turn_activity: Arc<Mutex<HashMap<String, TurnActivity>>>,
     pub chat_consecutive_failures: Arc<Mutex<HashMap<String, (u32, String)>>>,
     subagent_slot_pool: Arc<Mutex<SubagentSlotPool>>,
+    completion_notifications_enabled: Arc<AtomicBool>,
+    completion_sound_enabled: Arc<AtomicBool>,
+    completion_sound_volume: Arc<AtomicU8>,
+    completion_sound_name: Arc<Mutex<Option<String>>>,
+    notifications: NotificationService,
     queued_subagents: Arc<Mutex<HashMap<String, QueuedSubagentEntry>>>,
     queued_subagent_seq: Arc<AtomicU64>,
     provider_live_models: Arc<Mutex<LiveModelsCache>>,
@@ -542,9 +553,25 @@ impl AppState {
         let mcp = McpManager::new(db.clone(), http.clone());
         let remote = Arc::new(crate::remote::RemoteManager::disabled());
 
-        let max_concurrent_subagents =
-            read_max_concurrent_subagents_from_file(&config_dir.join(SETTINGS_FILENAME))
-                .unwrap_or_else(resolve_max_concurrent_subagents);
+        let disk_settings = read_settings_from_file(&config_dir.join(SETTINGS_FILENAME));
+        let max_concurrent_subagents = disk_settings
+            .max_concurrent_subagents
+            .unwrap_or_else(resolve_max_concurrent_subagents);
+        let completion_notifications_enabled = disk_settings
+            .completion_notifications_enabled
+            .unwrap_or(DEFAULT_COMPLETION_NOTIFICATIONS_ENABLED);
+        let completion_sound_enabled = disk_settings
+            .completion_sound_enabled
+            .unwrap_or(DEFAULT_COMPLETION_SOUND_ENABLED);
+        let completion_sound_volume = disk_settings
+            .completion_sound_volume
+            .unwrap_or(DEFAULT_COMPLETION_SOUND_VOLUME)
+            .min(MAX_COMPLETION_SOUND_VOLUME);
+        let completion_sound_name = if crate::notifications::custom_sound_wav_path(&config_dir).is_file() {
+            disk_settings.completion_sound_name.flatten()
+        } else {
+            None
+        };
 
         let state = Self {
             db,
@@ -573,6 +600,13 @@ impl AppState {
                 wait_order: VecDeque::new(),
                 waiters_by_root: HashMap::new(),
             })),
+            completion_notifications_enabled: Arc::new(AtomicBool::new(
+                completion_notifications_enabled,
+            )),
+            completion_sound_enabled: Arc::new(AtomicBool::new(completion_sound_enabled)),
+            completion_sound_volume: Arc::new(AtomicU8::new(completion_sound_volume)),
+            completion_sound_name: Arc::new(Mutex::new(completion_sound_name)),
+            notifications: NotificationService::new(),
             queued_subagents: Arc::new(Mutex::new(HashMap::new())),
             queued_subagent_seq: Arc::new(AtomicU64::new(1)),
             provider_live_models: Arc::new(Mutex::new(HashMap::new())),
@@ -2183,10 +2217,36 @@ impl AppState {
         clamped
     }
 
-    /// Hot-reloads `max_concurrent_subagents` from `config/settings.json` if present and valid.
+    /// Hot-reloads editable runtime settings from `config/settings.json` if present and valid.
     pub fn sync_subagent_settings_from_disk(&self) -> usize {
-        if let Some(from_disk) = read_max_concurrent_subagents_from_file(&self.settings_file_path())
-        {
+        let disk = read_settings_from_file(&self.settings_file_path());
+        if let Some(enabled) = disk.completion_notifications_enabled {
+            self.completion_notifications_enabled
+                .store(enabled, Ordering::Release);
+        }
+        if let Some(sound) = disk.completion_sound_enabled {
+            self.completion_sound_enabled
+                .store(sound, Ordering::Release);
+        }
+        if let Some(volume) = disk.completion_sound_volume {
+            self.completion_sound_volume
+                .store(volume.min(MAX_COMPLETION_SOUND_VOLUME), Ordering::Release);
+        }
+        let custom_exists = crate::notifications::custom_sound_wav_path(&self.config_dir).is_file();
+        let mut name_guard = self
+            .completion_sound_name
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !custom_exists {
+            *name_guard = None;
+        } else if let Some(from_disk) = disk.completion_sound_name {
+            *name_guard = from_disk;
+        } else if name_guard.is_none() {
+            *name_guard = Some(crate::notifications::CUSTOM_SOUND_FILENAME.to_string());
+        }
+        drop(name_guard);
+
+        if let Some(from_disk) = disk.max_concurrent_subagents {
             return self.apply_max_concurrent_subagents(from_disk);
         }
         self.subagent_slot_pool
@@ -2195,43 +2255,251 @@ impl AppState {
             .max_slots
     }
 
-    /// Returns the current runtime settings after syncing any external edits from `config/settings.json`.
-    pub fn get_system_settings(&self) -> SystemSettings {
-        let current = self.sync_subagent_settings_from_disk();
+    fn build_system_settings_snapshot(&self, max_concurrent_subagents: usize) -> SystemSettings {
+        let completion_sound_name = self
+            .completion_sound_name
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         SystemSettings {
-            max_concurrent_subagents: current,
+            max_concurrent_subagents,
             default_max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             min_concurrent_subagents: MIN_CONCURRENT_SUBAGENTS,
             max_concurrent_subagents_limit: MAX_CONCURRENT_SUBAGENTS,
+            completion_notifications_enabled: self
+                .completion_notifications_enabled
+                .load(Ordering::Acquire),
+            completion_sound_enabled: self.completion_sound_enabled.load(Ordering::Acquire),
+            completion_sound_volume: self.completion_sound_volume.load(Ordering::Acquire),
+            completion_sound_name,
             settings_path: self.settings_file_path().to_string_lossy().into_owned(),
         }
     }
 
-    /// Validates, atomically persists to `config/settings.json`, and applies `max_concurrent_subagents` live.
-    pub fn update_max_concurrent_subagents(
+    /// Returns the current runtime settings after syncing any external edits from `config/settings.json`.
+    pub fn get_system_settings(&self) -> SystemSettings {
+        let current = self.sync_subagent_settings_from_disk();
+        self.build_system_settings_snapshot(current)
+    }
+
+    /// Validates, atomically persists to `config/settings.json`, and applies partial or full system settings live.
+    pub fn update_system_settings(
         &self,
-        value: usize,
+        req: UpdateSystemSettingsRequest,
     ) -> Result<SystemSettings, AppError> {
-        if !(MIN_CONCURRENT_SUBAGENTS..=MAX_CONCURRENT_SUBAGENTS).contains(&value) {
-            return Err(AppError::BadRequest(format!(
-                "max_concurrent_subagents must be between {MIN_CONCURRENT_SUBAGENTS} and {MAX_CONCURRENT_SUBAGENTS}"
-            )));
-        }
+        let current_max = self.sync_subagent_settings_from_disk();
+        let next_max = match req.max_concurrent_subagents {
+            Some(value) => {
+                if !(MIN_CONCURRENT_SUBAGENTS..=MAX_CONCURRENT_SUBAGENTS).contains(&value) {
+                    return Err(AppError::BadRequest(format!(
+                        "max_concurrent_subagents must be between {MIN_CONCURRENT_SUBAGENTS} and {MAX_CONCURRENT_SUBAGENTS}"
+                    )));
+                }
+                value
+            }
+            None => current_max,
+        };
+        let next_notifications = req.completion_notifications_enabled.unwrap_or_else(|| {
+            self.completion_notifications_enabled
+                .load(Ordering::Acquire)
+        });
+        let next_sound = req
+            .completion_sound_enabled
+            .unwrap_or_else(|| self.completion_sound_enabled.load(Ordering::Acquire));
+        let next_volume = match req.completion_sound_volume {
+            Some(vol) if vol > MAX_COMPLETION_SOUND_VOLUME => {
+                return Err(AppError::BadRequest(format!(
+                    "completion_sound_volume must be between 0 and {MAX_COMPLETION_SOUND_VOLUME}"
+                )));
+            }
+            Some(vol) => vol,
+            None => self.completion_sound_volume.load(Ordering::Acquire),
+        };
+        let current_sound_name = self
+            .completion_sound_name
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
         let path = self.settings_file_path();
-        write_max_concurrent_subagents_to_file(&path, value).map_err(|err| {
+        write_settings_to_file(
+            &path,
+            DiskSettings {
+                max_concurrent_subagents: Some(next_max),
+                completion_notifications_enabled: Some(next_notifications),
+                completion_sound_enabled: Some(next_sound),
+                completion_sound_volume: Some(next_volume),
+                completion_sound_name: Some(current_sound_name),
+            },
+        )
+        .map_err(|err| {
             AppError::Internal(format!(
                 "Failed to write settings file '{}': {err}",
                 path.display()
             ))
         })?;
-        let applied = self.apply_max_concurrent_subagents(value);
-        Ok(SystemSettings {
-            max_concurrent_subagents: applied,
-            default_max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
-            min_concurrent_subagents: MIN_CONCURRENT_SUBAGENTS,
-            max_concurrent_subagents_limit: MAX_CONCURRENT_SUBAGENTS,
-            settings_path: path.to_string_lossy().into_owned(),
+
+        let applied = self.apply_max_concurrent_subagents(next_max);
+        self.completion_notifications_enabled
+            .store(next_notifications, Ordering::Release);
+        self.completion_sound_enabled
+            .store(next_sound, Ordering::Release);
+        self.completion_sound_volume
+            .store(next_volume, Ordering::Release);
+        Ok(self.build_system_settings_snapshot(applied))
+    }
+
+    /// Persists the display name of an uploaded custom notification sound (or clears it back to default).
+    pub fn set_custom_notification_sound_name(
+        &self,
+        sound_name: Option<String>,
+    ) -> Result<SystemSettings, AppError> {
+        let current_max = self.sync_subagent_settings_from_disk();
+        let current_notifications = self
+            .completion_notifications_enabled
+            .load(Ordering::Acquire);
+        let current_sound = self.completion_sound_enabled.load(Ordering::Acquire);
+        let current_volume = self.completion_sound_volume.load(Ordering::Acquire);
+
+        let path = self.settings_file_path();
+        write_settings_to_file(
+            &path,
+            DiskSettings {
+                max_concurrent_subagents: Some(current_max),
+                completion_notifications_enabled: Some(current_notifications),
+                completion_sound_enabled: Some(current_sound),
+                completion_sound_volume: Some(current_volume),
+                completion_sound_name: Some(sound_name.clone()),
+            },
+        )
+        .map_err(|err| {
+            AppError::Internal(format!(
+                "Failed to write settings file '{}': {err}",
+                path.display()
+            ))
+        })?;
+
+        *self
+            .completion_sound_name
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sound_name;
+        Ok(self.build_system_settings_snapshot(current_max))
+    }
+
+    /// Validates, atomically persists to `config/settings.json`, and applies `max_concurrent_subagents` live.
+    #[allow(dead_code)]
+    pub fn update_max_concurrent_subagents(
+        &self,
+        value: usize,
+    ) -> Result<SystemSettings, AppError> {
+        self.update_system_settings(UpdateSystemSettingsRequest {
+            max_concurrent_subagents: Some(value),
+            ..Default::default()
         })
+    }
+
+    /// Registers the Windows toast click callback to focus the Harness2000 browser tab and navigate to the chat.
+    pub fn register_notification_click_handler(&self) {
+        let state = self.clone();
+        self.notifications.set_click_handler(move |click| {
+            if !click.chat_id.is_empty() {
+                state.broadcast_event(GlobalEvent::ChatFocusRequested {
+                    chat_id: click.chat_id.clone(),
+                    root_chat_id: click.root_chat_id.clone(),
+                    is_side_chat: click.is_side_chat,
+                });
+            }
+
+            let server_port = if state.server_port == 0 {
+                8377
+            } else {
+                state.server_port
+            };
+            let title = click.chat_title;
+            let chat_id = click.chat_id;
+            let root_chat_id = click.root_chat_id;
+            let is_side_chat = click.is_side_chat;
+
+            let _ = std::thread::Builder::new()
+                .name("harness-notify-focus".to_string())
+                .spawn(move || {
+                    let base = if std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from(([127, 0, 0, 1], 5173)),
+                        Duration::from_millis(60),
+                    )
+                    .is_ok()
+                    {
+                        "http://localhost:5173".to_string()
+                    } else {
+                        format!("http://127.0.0.1:{server_port}")
+                    };
+                    let fallback_url = if chat_id.is_empty() {
+                        base
+                    } else if is_side_chat {
+                        if let Some(root_id) = root_chat_id {
+                            format!("{base}/?chat={root_id}&side={chat_id}")
+                        } else {
+                            format!("{base}/?chat={chat_id}")
+                        }
+                    } else {
+                        format!("{base}/?chat={chat_id}")
+                    };
+                    crate::notifications::focus_harness_browser_or_open(&title, &fallback_url);
+                });
+        });
+    }
+
+    /// Broadcasts completion notification metadata to remote/browser clients and dispatches native Windows toast + sound.
+    pub fn notify_chat_work_finished(
+        &self,
+        chat: &ChatSummary,
+        response_content: &str,
+        is_error: bool,
+    ) {
+        let settings = self.get_system_settings();
+        let notify = settings.completion_notifications_enabled;
+        let play_sound = settings.completion_sound_enabled && settings.completion_sound_volume > 0;
+        let sound_volume = settings.completion_sound_volume;
+
+        if !notify && !play_sound {
+            return;
+        }
+
+        let title = crate::notifications::format_notification_title(chat);
+        let preview = crate::notifications::format_response_preview(response_content, is_error);
+
+        self.broadcast_event(GlobalEvent::ChatWorkCompleted {
+            chat_id: chat.id.clone(),
+            root_chat_id: chat.root_chat_id.clone(),
+            is_side_chat: chat.is_side_chat,
+            title,
+            preview,
+            is_error,
+            notify,
+            play_sound,
+            sound_volume,
+        });
+
+        let _ = self.notifications.notify_completion(
+            &self.config_dir,
+            chat,
+            response_content,
+            is_error,
+            notify,
+            play_sound,
+            sound_volume,
+        );
+    }
+
+    /// Triggers a preview desktop notification and/or sound honoring live settings.
+    pub fn trigger_test_notification(&self) -> TestNotificationResponse {
+        let settings = self.get_system_settings();
+        self.notifications.notify_test(
+            &self.config_dir,
+            settings.completion_notifications_enabled,
+            settings.completion_sound_enabled,
+            settings.completion_sound_volume,
+        )
     }
 
     /// Non-blocking attempt to acquire a subagent LLM concurrency slot when capacity is free
@@ -3022,15 +3290,53 @@ fn resolve_max_concurrent_subagents() -> usize {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_SUBAGENTS)
 }
 
-fn read_max_concurrent_subagents_from_file(path: &Path) -> Option<usize> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let val = parsed.get("max_concurrent_subagents")?.as_u64()?;
-    let val = usize::try_from(val).ok()?;
-    Some(val.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS))
+#[derive(Debug, Default, Clone)]
+struct DiskSettings {
+    max_concurrent_subagents: Option<usize>,
+    completion_notifications_enabled: Option<bool>,
+    completion_sound_enabled: Option<bool>,
+    completion_sound_volume: Option<u8>,
+    completion_sound_name: Option<Option<String>>,
 }
 
-fn write_max_concurrent_subagents_to_file(path: &Path, value: usize) -> std::io::Result<()> {
+fn read_settings_from_file(path: &Path) -> DiskSettings {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DiskSettings::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return DiskSettings::default();
+    };
+    let max_concurrent_subagents = parsed
+        .get("max_concurrent_subagents")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|val| val.clamp(MIN_CONCURRENT_SUBAGENTS, MAX_CONCURRENT_SUBAGENTS));
+    let completion_notifications_enabled = parsed
+        .get("completion_notifications_enabled")
+        .and_then(|v| v.as_bool());
+    let completion_sound_enabled = parsed
+        .get("completion_sound_enabled")
+        .and_then(|v| v.as_bool());
+    let completion_sound_volume = parsed
+        .get("completion_sound_volume")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v.min(u64::from(MAX_COMPLETION_SOUND_VOLUME))) as u8);
+    let completion_sound_name = parsed.get("completion_sound_name").map(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+    DiskSettings {
+        max_concurrent_subagents,
+        completion_notifications_enabled,
+        completion_sound_enabled,
+        completion_sound_volume,
+        completion_sound_name,
+    }
+}
+
+fn write_settings_to_file(path: &Path, settings: DiskSettings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -3039,10 +3345,43 @@ fn write_max_concurrent_subagents_to_file(path: &Path, value: usize) -> std::io:
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|val| val.as_object().cloned())
         .unwrap_or_default();
-    map.insert(
-        "max_concurrent_subagents".to_string(),
-        serde_json::json!(value),
-    );
+    if let Some(value) = settings.max_concurrent_subagents {
+        map.insert(
+            "max_concurrent_subagents".to_string(),
+            serde_json::json!(value),
+        );
+    }
+    if let Some(enabled) = settings.completion_notifications_enabled {
+        map.insert(
+            "completion_notifications_enabled".to_string(),
+            serde_json::json!(enabled),
+        );
+    }
+    if let Some(sound) = settings.completion_sound_enabled {
+        map.insert(
+            "completion_sound_enabled".to_string(),
+            serde_json::json!(sound),
+        );
+    }
+    if let Some(volume) = settings.completion_sound_volume {
+        map.insert(
+            "completion_sound_volume".to_string(),
+            serde_json::json!(volume.min(MAX_COMPLETION_SOUND_VOLUME)),
+        );
+    }
+    if let Some(sound_name_opt) = settings.completion_sound_name {
+        match sound_name_opt {
+            Some(name) if !name.trim().is_empty() => {
+                map.insert(
+                    "completion_sound_name".to_string(),
+                    serde_json::json!(name),
+                );
+            }
+            _ => {
+                map.remove("completion_sound_name");
+            }
+        }
+    }
     let mut body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
         .map_err(std::io::Error::other)?;
     body.push('\n');
@@ -3063,7 +3402,16 @@ pub fn ensure_default_settings_file(config_dir: &Path) -> std::io::Result<()> {
     if path.exists() {
         return Ok(());
     }
-    write_max_concurrent_subagents_to_file(&path, resolve_max_concurrent_subagents())
+    write_settings_to_file(
+        &path,
+        DiskSettings {
+            max_concurrent_subagents: Some(resolve_max_concurrent_subagents()),
+            completion_notifications_enabled: Some(DEFAULT_COMPLETION_NOTIFICATIONS_ENABLED),
+            completion_sound_enabled: Some(DEFAULT_COMPLETION_SOUND_ENABLED),
+            completion_sound_volume: Some(DEFAULT_COMPLETION_SOUND_VOLUME),
+            completion_sound_name: Some(None),
+        },
+    )
 }
 
 fn resolve_staged_exe_path() -> Option<PathBuf> {

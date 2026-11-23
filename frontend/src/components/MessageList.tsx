@@ -81,6 +81,7 @@ export interface MessageListProps {
   liveStream: LiveStreamState | null;
   isGenerating?: boolean;
   disableRewind?: boolean;
+  rewindDisabledTitle?: string;
   loading: boolean;
   hideRewind?: boolean;
   emptyTitle?: string;
@@ -1467,6 +1468,7 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
 interface UserMessageRowProps {
   msg: Message;
   disabledRewind: boolean;
+  rewindDisabledTitle?: string;
   hideRewind?: boolean;
   onCopy: (text: string) => void;
   onRewind: (seq: number) => void;
@@ -1476,6 +1478,7 @@ interface UserMessageRowProps {
 const UserMessageRow = memo(function UserMessageRow({
   msg,
   disabledRewind,
+  rewindDisabledTitle,
   hideRewind,
   onCopy,
   onRewind,
@@ -1636,7 +1639,7 @@ const UserMessageRow = memo(function UserMessageRow({
             className="msg-action-btn"
             onClick={() => onRewind(msg.seq)}
             disabled={disabledRewind}
-            title="Rewind to this message"
+            title={disabledRewind ? (rewindDisabledTitle ?? 'Cannot rewind while generating') : 'Rewind to this message'}
           >
             <RotateCcw size={13} />
             <span>Rewind</span>
@@ -2336,6 +2339,7 @@ interface MessageHistoryProps {
   compactionIndex: CompactionIndex;
   hasLiveStream: boolean;
   disabledRewind: boolean;
+  rewindDisabledTitle?: string;
   hideRewind?: boolean;
   scrollRef: RefObject<HTMLDivElement | null>;
   columnRef: RefObject<HTMLDivElement | null>;
@@ -2360,6 +2364,7 @@ const MessageHistory = memo(function MessageHistory({
   compactionIndex,
   hasLiveStream,
   disabledRewind,
+  rewindDisabledTitle,
   hideRewind,
   scrollRef,
   columnRef,
@@ -2564,6 +2569,7 @@ const MessageHistory = memo(function MessageHistory({
             key={msg.id}
             msg={msg}
             disabledRewind={disabledRewind}
+            rewindDisabledTitle={rewindDisabledTitle}
             hideRewind={hideRewind}
             onCopy={onCopy}
             onRewind={onRewind}
@@ -2875,6 +2881,7 @@ export const MessageList = memo(function MessageList({
   liveStream,
   isGenerating,
   disableRewind,
+  rewindDisabledTitle,
   loading,
   hideRewind,
   emptyTitle,
@@ -3454,6 +3461,9 @@ export const MessageList = memo(function MessageList({
             compactionIndex={compactionIndex}
             hasLiveStream={hasLiveStream}
             disabledRewind={effectiveGenerating || Boolean(disableRewind)}
+            rewindDisabledTitle={
+              effectiveGenerating ? 'Cannot rewind while generating' : rewindDisabledTitle
+            }
             hideRewind={hideRewind}
             scrollRef={scrollRef}
             columnRef={messageColumnRef}

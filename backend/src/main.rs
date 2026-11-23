@@ -8,6 +8,7 @@ mod error;
 mod llm;
 pub mod mcp;
 mod models;
+mod notifications;
 mod remote;
 mod snapshots;
 mod state;
@@ -84,6 +85,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         remote::RemoteManager::init(&state.db, &config.config_dir).await?,
     );
     let state = state.with_remote(remote.clone()).with_server_port(config.port);
+    state.register_notification_click_handler();
     // Resume microphone capture before GPU Whisper preload or HTTP bind so the restart gap stays minimal.
     state.stt.restore_interrupted_recording();
     state.mcp.spawn_startup_connect();

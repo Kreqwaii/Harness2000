@@ -219,6 +219,24 @@ export interface SseFilesChangedPayload {
   paths: string[];
 }
 
+export interface SseChatWorkCompletedPayload {
+  chat_id: string;
+  root_chat_id?: string | null;
+  is_side_chat: boolean;
+  title: string;
+  preview: string;
+  is_error: boolean;
+  notify: boolean;
+  play_sound: boolean;
+  sound_volume: number;
+}
+
+export interface SseChatFocusRequestedPayload {
+  chat_id: string;
+  root_chat_id?: string | null;
+  is_side_chat: boolean;
+}
+
 export interface LocalPortInfo {
   port: number;
   host: string;
@@ -623,9 +641,22 @@ export interface SystemSettings {
   default_max_concurrent_subagents: number;
   min_concurrent_subagents: number;
   max_concurrent_subagents_limit: number;
+  completion_notifications_enabled: boolean;
+  completion_sound_enabled: boolean;
+  completion_sound_volume: number;
+  completion_sound_name?: string | null;
   settings_path: string;
 }
 
 export interface UpdateSystemSettingsRequest {
-  max_concurrent_subagents: number;
+  max_concurrent_subagents?: number;
+  completion_notifications_enabled?: boolean;
+  completion_sound_enabled?: boolean;
+  completion_sound_volume?: number;
+}
+
+export interface TestNotificationResponse {
+  notified: boolean;
+  sound_played: boolean;
+  suppressed: boolean;
 }

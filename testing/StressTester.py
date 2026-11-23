@@ -2211,6 +2211,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_ATTACHMENTS_DIR"] = test_attachments_dir
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
+        env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
         env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,150,150,150,150"
         env["HARNESS_FILTER_WAKEUP_DELAY_MS"] = "200"
         env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
@@ -7206,6 +7207,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             crash_env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(tmpdir, "crash_attachments")
             crash_env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "crash_AppLogs.txt")
             crash_env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "crash_config")
+            crash_env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
             crash_env["HARNESS_STT_PRELOAD"] = "0"
 
             crash_out1_path = os.path.join(tmpdir, "crash_backend_1.log")
@@ -10030,14 +10032,31 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             # Test 4b: system_settings_json_and_hot_reload
             set_get1_code, set_get1 = http_json(base_url, "GET", "/api/system/settings")
             settings_disk_path = os.path.join(test_config_dir, "settings.json")
+            custom_sound_disk_path = os.path.join(test_config_dir, "notification_sound.wav")
             set_bad0_code, _ = http_json(
                 base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 0}
             )
             set_bad_hi_code, _ = http_json(
                 base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 999}
             )
+            set_bad_vol_code, _ = http_json(
+                base_url, "PUT", "/api/system/settings", {"completion_sound_volume": 101}
+            )
             set_put_code, set_put = http_json(
                 base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 16}
+            )
+            set_notify_off_code, set_notify_off = http_json(
+                base_url,
+                "PUT",
+                "/api/system/settings",
+                {
+                    "completion_notifications_enabled": False,
+                    "completion_sound_enabled": False,
+                    "completion_sound_volume": 42,
+                },
+            )
+            ntest_off_code, ntest_off = http_json(
+                base_url, "POST", "/api/system/notifications/test", {}
             )
             disk_after_put = {}
             if os.path.isfile(settings_disk_path):
@@ -10045,37 +10064,171 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                     disk_after_put = json.load(f)
             # Simulate direct agent edit to config/settings.json -> live hot-reload without restart
             with open(settings_disk_path, "w", encoding="utf-8") as f:
-                json.dump({"max_concurrent_subagents": 11, "agent_note": "ok"}, f, indent=2)
+                json.dump(
+                    {
+                        "max_concurrent_subagents": 11,
+                        "completion_notifications_enabled": True,
+                        "completion_sound_enabled": False,
+                        "completion_sound_volume": 90,
+                        "agent_note": "ok",
+                    },
+                    f,
+                    indent=2,
+                )
             set_hot_code, set_hot = http_json(base_url, "GET", "/api/system/settings")
-            # Reset back to default 8 so later tests run with default concurrency
+            ntest_on_code, ntest_on = http_json(
+                base_url, "POST", "/api/system/notifications/test", {}
+            )
+            # Verify default notification sound stream, custom sound upload (MP4 via ffmpeg or WAV), and reset
+            snd_def_code, snd_def_hdrs, snd_def_bytes = http_bytes(
+                base_url, "/api/system/notifications/sound"
+            )
+            upload_name = "custom_tone.wav"
+            # Minimal valid 16-bit mono PCM WAV fallback (200 samples @ 44.1kHz)
+            pcm_samples = b"".join(struct.pack("<h", (i * 137) % 12000) for i in range(200))
+            upload_bytes = (
+                b"RIFF"
+                + struct.pack("<I", 36 + len(pcm_samples))
+                + b"WAVEfmt "
+                + struct.pack("<IHHIIHH", 16, 1, 1, 44100, 88200, 2, 16)
+                + b"data"
+                + struct.pack("<I", len(pcm_samples))
+                + pcm_samples
+            )
+            if shutil.which("ffmpeg"):
+                with tempfile.TemporaryDirectory(prefix="h2k_mp4_") as mp4_dir:
+                    mp4_path = os.path.join(mp4_dir, "custom_clip.mp4")
+                    ff = subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-v",
+                            "error",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "sine=frequency=660:duration=0.25",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "color=c=black:s=16x16:d=0.25",
+                            "-shortest",
+                            mp4_path,
+                        ],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    if ff.returncode == 0 and os.path.isfile(mp4_path):
+                        with open(mp4_path, "rb") as f:
+                            upload_bytes = f.read()
+                        upload_name = "custom_clip.mp4"
+            snd_up_req = urllib.request.Request(
+                base_url + "/api/system/notifications/sound",
+                data=upload_bytes,
+                method="POST",
+                headers={
+                    "X-Filename": upload_name,
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            try:
+                with urllib.request.urlopen(snd_up_req, timeout=25.0) as resp:
+                    snd_up_code = resp.status
+                    snd_up = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                snd_up_code = exc.code
+                snd_up = {"raw": exc.read().decode("utf-8", errors="replace")}
+            snd_custom_exists = os.path.isfile(custom_sound_disk_path)
+            snd_custom_code, snd_custom_hdrs, snd_custom_bytes = http_bytes(
+                base_url, "/api/system/notifications/sound"
+            )
+            snd_del_code, snd_del = http_json(
+                base_url, "DELETE", "/api/system/notifications/sound"
+            )
+            snd_custom_removed = not os.path.exists(custom_sound_disk_path)
+            # Reset back to default 8 + notifications enabled + volume 75 so later tests run with default settings
             set_reset_code, set_reset = http_json(
-                base_url, "PUT", "/api/system/settings", {"max_concurrent_subagents": 8}
+                base_url,
+                "PUT",
+                "/api/system/settings",
+                {
+                    "max_concurrent_subagents": 8,
+                    "completion_notifications_enabled": True,
+                    "completion_sound_enabled": True,
+                    "completion_sound_volume": 75,
+                },
             )
             disk_after_reset = {}
             if os.path.isfile(settings_disk_path):
                 with open(settings_disk_path, "r", encoding="utf-8") as f:
                     disk_after_reset = json.load(f)
             logger.check(
-                "system_settings_json_and_hot_reload: default 8 in config/settings.json, PUT validates/persists, disk edits hot-reload live",
+                "system_settings_json_and_hot_reload: default 8 + notifications/volume/custom-sound in config/settings.json, PUT validates/persists, disk edits hot-reload live",
                 os.path.isfile(settings_disk_path)
                 and set_get1_code == 200
                 and isinstance(set_get1, dict)
                 and set_get1.get("max_concurrent_subagents") == 8
                 and set_get1.get("default_max_concurrent_subagents") == 8
+                and set_get1.get("completion_notifications_enabled") is True
+                and set_get1.get("completion_sound_enabled") is True
+                and set_get1.get("completion_sound_volume") == 75
+                and set_get1.get("completion_sound_name") is None
                 and set_bad0_code == 400
                 and set_bad_hi_code == 400
+                and set_bad_vol_code == 400
                 and set_put_code == 200
                 and isinstance(set_put, dict)
                 and set_put.get("max_concurrent_subagents") == 16
+                and set_notify_off_code == 200
+                and isinstance(set_notify_off, dict)
+                and set_notify_off.get("max_concurrent_subagents") == 16
+                and set_notify_off.get("completion_notifications_enabled") is False
+                and set_notify_off.get("completion_sound_enabled") is False
+                and set_notify_off.get("completion_sound_volume") == 42
+                and ntest_off_code == 200
+                and isinstance(ntest_off, dict)
+                and ntest_off.get("notified") is False
+                and ntest_off.get("sound_played") is False
+                and ntest_off.get("suppressed") is False
                 and disk_after_put.get("max_concurrent_subagents") == 16
+                and disk_after_put.get("completion_notifications_enabled") is False
+                and disk_after_put.get("completion_sound_enabled") is False
+                and disk_after_put.get("completion_sound_volume") == 42
                 and set_hot_code == 200
                 and isinstance(set_hot, dict)
                 and set_hot.get("max_concurrent_subagents") == 11
+                and set_hot.get("completion_notifications_enabled") is True
+                and set_hot.get("completion_sound_enabled") is False
+                and set_hot.get("completion_sound_volume") == 90
+                and ntest_on_code == 200
+                and isinstance(ntest_on, dict)
+                and ntest_on.get("suppressed") is True
+                and snd_def_code == 200
+                and "audio/wav" in snd_def_hdrs.get("content-type", "")
+                and snd_def_bytes[:4] == b"RIFF"
+                and snd_def_bytes[8:12] == b"WAVE"
+                and snd_up_code == 200
+                and isinstance(snd_up, dict)
+                and snd_up.get("completion_sound_name") == upload_name
+                and snd_custom_exists
+                and snd_custom_code == 200
+                and "audio/wav" in snd_custom_hdrs.get("content-type", "")
+                and snd_custom_bytes[:4] == b"RIFF"
+                and snd_custom_bytes[8:12] == b"WAVE"
+                and snd_custom_bytes != snd_def_bytes
+                and snd_del_code == 200
+                and isinstance(snd_del, dict)
+                and snd_del.get("completion_sound_name") is None
+                and snd_custom_removed
                 and set_reset_code == 200
                 and isinstance(set_reset, dict)
                 and set_reset.get("max_concurrent_subagents") == 8
+                and set_reset.get("completion_notifications_enabled") is True
+                and set_reset.get("completion_sound_enabled") is True
+                and set_reset.get("completion_sound_volume") == 75
+                and set_reset.get("completion_sound_name") is None
                 and disk_after_reset.get("agent_note") == "ok",
-                f"get1={set_get1_code}:{set_get1} bad=({set_bad0_code},{set_bad_hi_code}) put={set_put_code}:{set_put} hot={set_hot_code}:{set_hot} reset={set_reset_code}:{set_reset} disk={disk_after_reset}",
+                f"get1={set_get1_code}:{set_get1} bad=({set_bad0_code},{set_bad_hi_code},{set_bad_vol_code}) put={set_put_code}:{set_put} off={set_notify_off_code}:{set_notify_off} ntest=({ntest_off_code}:{ntest_off},{ntest_on_code}:{ntest_on}) hot={set_hot_code}:{set_hot} snd=(def={snd_def_code}:{len(snd_def_bytes)},up={snd_up_code}:{snd_up},custom={snd_custom_code}:{len(snd_custom_bytes)}/{snd_custom_exists},del={snd_del_code}:{snd_del}/{snd_custom_removed}) reset={set_reset_code}:{set_reset} disk={disk_after_reset}",
             )
 
             # Test 5: btw_auto_title_and_base64_sanitize
@@ -11673,6 +11826,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -11796,6 +11950,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12031,6 +12186,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12178,6 +12334,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12312,6 +12469,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12490,6 +12648,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12733,6 +12892,7 @@ def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -13196,6 +13356,7 @@ def run_remote_tunnel_suite(exe_path: str, logger: SuiteLogger) -> None:
         env["HARNESS_ATTACHMENTS_DIR"] = test_attachments
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config
+        env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
         env["HARNESS_FRONTEND_DIST_DIR"] = dist_dir
         env["HARNESS_STT_PRELOAD"] = "0"
         env["HARNESS_TUNNEL_ENABLED"] = "true"
@@ -13413,6 +13574,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
         env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sub_dir, "attachments")
         env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
         env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
+        env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
         env["HARNESS_STAGED_EXE"] = staged_dummy
         env["HARNESS_STT_PRELOAD"] = "0"
         env["HARNESS_TUNNEL_ENABLED"] = "false"
@@ -13853,6 +14015,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
             env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sub_dir, "attachments")
             env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
             env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
+            env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
             env["HARNESS_STT_PRELOAD"] = "0"
             env["HARNESS_TUNNEL_ENABLED"] = "false"
             env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
@@ -13936,6 +14099,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
             sup_env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(sup_dir, "attachments")
             sup_env["HARNESS_LOG_PATH"] = os.path.join(sup_dir, "AppLogs.txt")
             sup_env["HARNESS_CONFIG_DIR"] = os.path.join(sup_dir, "config")
+            sup_env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
             sup_env["HARNESS_STAGED_EXE"] = sup_staged_exe
             sup_env["HARNESS_STT_PRELOAD"] = "0"
             sup_env["HARNESS_TUNNEL_ENABLED"] = "false"

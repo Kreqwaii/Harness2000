@@ -868,6 +868,24 @@ pub enum GlobalEvent {
     FilesChanged {
         paths: Vec<String>,
     },
+    ChatWorkCompleted {
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_chat_id: Option<String>,
+        is_side_chat: bool,
+        title: String,
+        preview: String,
+        is_error: bool,
+        notify: bool,
+        play_sound: bool,
+        sound_volume: u8,
+    },
+    ChatFocusRequested {
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_chat_id: Option<String>,
+        is_side_chat: bool,
+    },
 }
 
 /// Status of staged backend update binary and graceful restart state.
@@ -916,13 +934,33 @@ pub struct SystemSettings {
     pub default_max_concurrent_subagents: usize,
     pub min_concurrent_subagents: usize,
     pub max_concurrent_subagents_limit: usize,
+    pub completion_notifications_enabled: bool,
+    pub completion_sound_enabled: bool,
+    pub completion_sound_volume: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_sound_name: Option<String>,
     pub settings_path: String,
 }
 
-/// Request payload for `PUT /api/system/settings`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Request payload for `PUT /api/system/settings` (all fields optional for partial updates).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSystemSettingsRequest {
-    pub max_concurrent_subagents: usize,
+    #[serde(default)]
+    pub max_concurrent_subagents: Option<usize>,
+    #[serde(default)]
+    pub completion_notifications_enabled: Option<bool>,
+    #[serde(default)]
+    pub completion_sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub completion_sound_volume: Option<u8>,
+}
+
+/// Response payload for `POST /api/system/notifications/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestNotificationResponse {
+    pub notified: bool,
+    pub sound_played: bool,
+    pub suppressed: bool,
 }
 
 /// Request payload for updating watched chat IDs on a selective `/api/events` SSE subscription.

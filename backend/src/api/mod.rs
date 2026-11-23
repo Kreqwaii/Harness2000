@@ -66,6 +66,19 @@ fn api_router(state: AppState) -> Router {
             "/api/system/settings",
             get(system::get_settings).put(system::put_settings),
         )
+        .route(
+            "/api/system/notifications/test",
+            post(system::post_test_notification),
+        )
+        .route(
+            "/api/system/notifications/sound",
+            get(system::get_notification_sound)
+                .post(system::upload_notification_sound)
+                .delete(system::delete_notification_sound)
+                .layer(DefaultBodyLimit::max(
+                    crate::notifications::MAX_SOUND_UPLOAD_BYTES,
+                )),
+        )
         .route("/api/remote/session", get(remote::get_session))
         .route("/api/remote/auth", post(remote::auth_pin))
         .route("/api/remote/logout", post(remote::logout))
@@ -75,6 +88,7 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/api/open-rules-folder", post(open_rules_folder))
         .route("/api/files/read", get(files::read_file_for_viewer))
+        .route("/api/files/reveal", post(files::reveal_file_in_explorer))
         .route(
             "/api/files/preview/*file_path",
             get(files::serve_file_preview),
@@ -246,13 +260,49 @@ fn resolve_rules_dir(config_dir: &Path) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
+fn normalize_explorer_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let cleaned = crate::tools::job_object::strip_verbatim_prefix(&abs);
+    #[cfg(windows)]
+    {
+        PathBuf::from(cleaned.replace('/', r"\"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(cleaned)
+    }
+}
+
+#[cfg(windows)]
+fn format_explorer_select_arg(path: &Path) -> Result<String, String> {
+    let normalized = normalize_explorer_path(path);
+    let path_str = normalized.to_string_lossy();
+    if path_str.contains('"') {
+        return Err("Path contains invalid quote character".to_string());
+    }
+    Ok(format!("/select,\"{path_str}\""))
+}
+
 #[cfg(windows)]
 fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    reveal_path_in_explorer(dir, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn reveal_path_in_explorer(target: &Path, select_item: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
     const EXPLORER_POLL_INTERVAL: Duration = Duration::from_millis(25);
     const EXPLORER_WINDOW_TIMEOUT: Duration = Duration::from_millis(2000);
     const EXPLORER_EXISTING_TIMEOUT: Duration = Duration::from_millis(450);
 
-    let folder_name = dir
+    let normalized = normalize_explorer_path(target);
+    let folder_for_title = if select_item {
+        normalized.parent().unwrap_or(&normalized)
+    } else {
+        &normalized
+    };
+    let folder_name = folder_for_title
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
@@ -265,9 +315,13 @@ fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
             .any(|(_, title)| title.to_lowercase().contains(&folder_name));
     explorer_win::allow_any_foreground();
 
-    std::process::Command::new("explorer.exe")
-        .arg(dir)
-        .spawn()
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if select_item {
+        cmd.raw_arg(format_explorer_select_arg(&normalized)?);
+    } else {
+        cmd.arg(&normalized);
+    }
+    cmd.spawn()
         .map_err(|err| format!("Failed to launch explorer.exe: {err}"))?;
 
     let timeout = if has_existing_match {
@@ -295,12 +349,18 @@ fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     match target_hwnd {
         Some(hwnd) => {
             explorer_win::force_window_to_foreground(hwnd);
-            tracing::info!(path = %dir.display(), hwnd, "Opened rules folder in Explorer and raised window");
+            tracing::info!(
+                path = %normalized.display(),
+                select_item,
+                hwnd,
+                "Revealed path in Explorer and raised window"
+            );
         }
         None => {
             tracing::warn!(
-                path = %dir.display(),
-                "Launched explorer.exe for rules folder, but no matching CabinetWClass window appeared before timeout"
+                path = %normalized.display(),
+                select_item,
+                "Launched explorer.exe, but no matching CabinetWClass window appeared before timeout"
             );
         }
     }
@@ -310,6 +370,11 @@ fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn open_folder_in_explorer(_dir: &Path) -> Result<(), String> {
+    Err("Opening Explorer is only supported on Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn reveal_path_in_explorer(_target: &Path, _select_item: bool) -> Result<(), String> {
     Err("Opening Explorer is only supported on Windows".to_string())
 }
 
@@ -541,5 +606,14 @@ mod tests {
             explorer_win::find_target_window(&already_open, &already_open, "rules", true),
             Some(303)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn format_explorer_select_arg_uses_backslashes_and_rejects_quotes() {
+        let arg = format_explorer_select_arg(Path::new("C:/Users/Test User/GemWebToAPI-TUI.bat"))
+            .expect("select arg should format");
+        assert_eq!(arg, r#"/select,"C:\Users\Test User\GemWebToAPI-TUI.bat""#);
+        assert!(format_explorer_select_arg(Path::new(r#"C:\bad"name.txt"#)).is_err());
     }
 }

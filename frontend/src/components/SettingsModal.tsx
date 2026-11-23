@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
+import {
+  bumpNotificationSoundCache,
+  getBrowserNotificationPermission,
+  playBrowserCompletionSound,
+  requestBrowserNotificationPermission,
+  shouldUseBrowserNotifications,
+  showBrowserCompletionNotification,
+  type BrowserNotificationPermission,
+} from '../utils/notifications';
 import { harnessActions, useStoreSelector } from '../state/store';
 import { TunnelSettingsPane } from './TunnelSettingsPane';
 import { ConfirmModal } from './ConfirmModal';
@@ -888,15 +897,24 @@ function McpServerEditorPane({
 
 type SettingsTab = 'providers' | 'mcp' | 'remote' | 'general';
 
-function GeneralSettingsPane() {
+function GeneralSettingsPane({ isRemote = false }: { isRemote?: boolean }) {
   const systemUpdateStatus = useStoreSelector((s) => s.systemUpdateStatus);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [draftLimit, setDraftLimit] = useState('8');
+  const [draftVolume, setDraftVolume] = useState(75);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [uploadingSound, setUploadingSound] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [notifyError, setNotifyError] = useState<string | null>(null);
+  const [browserPermission, setBrowserPermission] = useState<BrowserNotificationPermission>(() =>
+    getBrowserNotificationPermission(),
+  );
   const savedTimerRef = useRef<number | null>(null);
+  const soundFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const scheduleClearStatus = useCallback(() => {
     if (savedTimerRef.current !== null) {
@@ -916,6 +934,7 @@ function GeneralSettingsPane() {
         if (controller.signal.aborted) return;
         setSettings(res);
         setDraftLimit(String(res.max_concurrent_subagents));
+        setDraftVolume(res.completion_sound_volume ?? 75);
         setErrorMessage(null);
         setLoading(false);
       })
@@ -936,6 +955,126 @@ function GeneralSettingsPane() {
   const maxLimit = settings?.max_concurrent_subagents_limit ?? 256;
   const defaultLimit = settings?.default_max_concurrent_subagents ?? 8;
   const currentSaved = settings?.max_concurrent_subagents ?? defaultLimit;
+  const notificationsEnabled = settings?.completion_notifications_enabled ?? true;
+  const soundEnabled = settings?.completion_sound_enabled ?? true;
+  const savedVolume = settings?.completion_sound_volume ?? 75;
+  const customSoundName = settings?.completion_sound_name ?? null;
+  const useBrowserNotify = isRemote || shouldUseBrowserNotifications();
+
+  const commitNotificationSettings = useCallback(
+    async (patch: {
+      completion_notifications_enabled?: boolean;
+      completion_sound_enabled?: boolean;
+      completion_sound_volume?: number;
+    }) => {
+      setNotifyError(null);
+      setSavingNotify(true);
+      if (patch.completion_notifications_enabled && useBrowserNotify) {
+        const perm = await requestBrowserNotificationPermission();
+        setBrowserPermission(perm);
+      }
+      setSettings((prev) => (prev ? { ...prev, ...patch } : prev));
+      if (patch.completion_sound_volume !== undefined) {
+        setDraftVolume(patch.completion_sound_volume);
+      }
+      try {
+        const updated = await api.updateSystemSettings(patch);
+        setSettings(updated);
+        setDraftVolume(updated.completion_sound_volume ?? 75);
+      } catch (err) {
+        setNotifyError(err instanceof Error ? err.message : 'Failed to save notification setting.');
+        try {
+          const fresh = await api.getSystemSettings();
+          setSettings(fresh);
+          setDraftVolume(fresh.completion_sound_volume ?? 75);
+        } catch {
+          // Keep inline error visible if refresh also fails.
+        }
+      } finally {
+        setSavingNotify(false);
+      }
+    },
+    [useBrowserNotify],
+  );
+
+  const handleUploadSoundFile = useCallback(async (file: File) => {
+    setNotifyError(null);
+    setUploadingSound(true);
+    try {
+      const updated = await api.uploadNotificationSound(file);
+      bumpNotificationSoundCache();
+      setSettings(updated);
+      setDraftVolume(updated.completion_sound_volume ?? 75);
+    } catch (err) {
+      setNotifyError(err instanceof Error ? err.message : 'Failed to upload custom sound.');
+    } finally {
+      setUploadingSound(false);
+      if (soundFileInputRef.current) {
+        soundFileInputRef.current.value = '';
+      }
+    }
+  }, []);
+
+  const handleResetSoundFile = useCallback(async () => {
+    setNotifyError(null);
+    setUploadingSound(true);
+    try {
+      const updated = await api.deleteNotificationSound();
+      bumpNotificationSoundCache();
+      setSettings(updated);
+      setDraftVolume(updated.completion_sound_volume ?? 75);
+    } catch (err) {
+      setNotifyError(err instanceof Error ? err.message : 'Failed to reset custom sound.');
+    } finally {
+      setUploadingSound(false);
+    }
+  }, []);
+
+  const handleRequestBrowserPermission = useCallback(async () => {
+    setNotifyError(null);
+    const perm = await requestBrowserNotificationPermission();
+    setBrowserPermission(perm);
+    if (perm === 'denied') {
+      setNotifyError('Notifications are blocked in this browser. Allow them in site settings.');
+    }
+  }, []);
+
+  const handleTestNotification = useCallback(async () => {
+    setNotifyError(null);
+    setTestingNotify(true);
+    try {
+      if (useBrowserNotify) {
+        if (notificationsEnabled) {
+          const perm = await requestBrowserNotificationPermission();
+          setBrowserPermission(perm);
+          if (perm === 'granted') {
+            await showBrowserCompletionNotification({
+              chat_id: '',
+              root_chat_id: null,
+              is_side_chat: false,
+              title: 'Harness2000',
+              preview: 'Completion notifications are ready.',
+              is_error: false,
+              notify: true,
+              play_sound: false,
+              sound_volume: draftVolume,
+            });
+          } else if (perm === 'denied') {
+            setNotifyError('Notifications are blocked in this browser. Allow them in site settings.');
+          }
+        }
+        if (soundEnabled && draftVolume > 0) {
+          await playBrowserCompletionSound(draftVolume);
+        }
+      } else {
+        await api.testCompletionNotification();
+      }
+    } catch (err) {
+      setNotifyError(err instanceof Error ? err.message : 'Failed to send test notification.');
+    } finally {
+      setTestingNotify(false);
+    }
+  }, [draftVolume, notificationsEnabled, soundEnabled, useBrowserNotify]);
 
   const commitLimit = useCallback(
     async (nextValue: number) => {
@@ -1031,6 +1170,174 @@ function GeneralSettingsPane() {
               </button>
             </div>
           </form>
+        </div>
+
+        <div className="settings-section">
+          <div className="settings-section-header">
+            <h3 className="settings-section-title">Notifications</h3>
+            <button
+              type="button"
+              className="btn btn-secondary settings-compact-btn"
+              disabled={
+                loading ||
+                savingNotify ||
+                uploadingSound ||
+                testingNotify ||
+                (!notificationsEnabled && (!soundEnabled || draftVolume === 0))
+              }
+              onClick={() => void handleTestNotification()}
+            >
+              {testingNotify ? <Loader2 size={13} className="spin" aria-hidden="true" /> : 'Test'}
+            </button>
+          </div>
+          <label className="settings-system-row" htmlFor="completion-notifications-checkbox">
+            <div className="settings-system-row-text">
+              <span className="settings-system-row-title">
+                {useBrowserNotify ? 'Browser notifications' : 'Windows notifications'}
+              </span>
+              <span className="settings-system-row-desc">
+                {useBrowserNotify
+                  ? 'Show a browser notification with the chat title and reply preview when work finishes'
+                  : 'Show a Windows notification with the chat title and reply preview when work finishes'}
+              </span>
+            </div>
+            <span className="settings-system-toggle">
+              {useBrowserNotify && notificationsEnabled && browserPermission === 'default' && (
+                <button
+                  type="button"
+                  className="btn btn-secondary settings-compact-btn"
+                  style={{ marginRight: 10 }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void handleRequestBrowserPermission();
+                  }}
+                >
+                  Allow
+                </button>
+              )}
+              <input
+                id="completion-notifications-checkbox"
+                type="checkbox"
+                checked={notificationsEnabled}
+                disabled={loading || savingNotify}
+                onChange={(e) =>
+                  void commitNotificationSettings({
+                    completion_notifications_enabled: e.target.checked,
+                  })
+                }
+              />
+            </span>
+          </label>
+          <label className="settings-system-row" htmlFor="completion-sound-checkbox">
+            <div className="settings-system-row-text">
+              <span className="settings-system-row-title">Completion sound</span>
+              <span className="settings-system-row-desc">
+                Play a sound when a chat finishes working
+              </span>
+            </div>
+            <span className="settings-system-toggle">
+              <input
+                id="completion-sound-checkbox"
+                type="checkbox"
+                checked={soundEnabled}
+                disabled={loading || savingNotify}
+                onChange={(e) =>
+                  void commitNotificationSettings({
+                    completion_sound_enabled: e.target.checked,
+                  })
+                }
+              />
+            </span>
+          </label>
+          <div className="settings-system-row settings-system-row-static">
+            <div className="settings-system-row-text">
+              <label className="settings-system-row-title" htmlFor="completion-sound-volume-slider">
+                Sound volume
+              </label>
+              <span className="settings-system-row-desc">
+                Adjust completion sound loudness (0–100%)
+              </span>
+            </div>
+            <div className="settings-volume-control">
+              <input
+                id="completion-sound-volume-slider"
+                type="range"
+                className="settings-volume-slider"
+                min={0}
+                max={100}
+                step={1}
+                value={draftVolume}
+                disabled={loading || !soundEnabled}
+                onChange={(e) => setDraftVolume(Number(e.target.value))}
+                onMouseUp={(e) => {
+                  const val = Number((e.target as HTMLInputElement).value);
+                  if (val !== savedVolume) {
+                    void commitNotificationSettings({ completion_sound_volume: val });
+                  }
+                }}
+                onTouchEnd={(e) => {
+                  const val = Number((e.target as HTMLInputElement).value);
+                  if (val !== savedVolume) {
+                    void commitNotificationSettings({ completion_sound_volume: val });
+                  }
+                }}
+                onKeyUp={(e) => {
+                  const val = Number((e.target as HTMLInputElement).value);
+                  if (val !== savedVolume) {
+                    void commitNotificationSettings({ completion_sound_volume: val });
+                  }
+                }}
+              />
+              <span className="settings-volume-value">{draftVolume}%</span>
+            </div>
+          </div>
+          <div className="settings-system-row settings-system-row-static">
+            <div className="settings-system-row-text">
+              <span className="settings-system-row-title">Custom sound</span>
+              <span className="settings-system-row-desc">
+                {customSoundName
+                  ? `Active: ${customSoundName}`
+                  : 'Default chime · upload MP4, MP3, WAV, OGG, or M4A'}
+              </span>
+            </div>
+            <div className="settings-sound-actions">
+              <input
+                ref={soundFileInputRef}
+                type="file"
+                className="settings-sound-file-input"
+                accept="audio/*,video/mp4,video/webm,video/quicktime,.mp4,.mp3,.wav,.ogg,.m4a,.flac,.aac,.mov,.webm"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void handleUploadSoundFile(file);
+                  }
+                }}
+              />
+              {customSoundName && (
+                <button
+                  type="button"
+                  className="btn btn-secondary settings-compact-btn"
+                  disabled={loading || uploadingSound}
+                  onClick={() => void handleResetSoundFile()}
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary settings-compact-btn"
+                disabled={loading || uploadingSound}
+                onClick={() => soundFileInputRef.current?.click()}
+              >
+                {uploadingSound ? (
+                  <Loader2 size={13} className="spin" aria-hidden="true" />
+                ) : (
+                  'Upload'
+                )}
+              </button>
+            </div>
+          </div>
+          {notifyError && <span className="settings-inline-error">{notifyError}</span>}
         </div>
 
         <div className="settings-section">
@@ -1356,7 +1663,7 @@ export function SettingsModal({
             <TunnelSettingsPane isRemote={isRemote} onLockRemote={onLockRemote} />
           </div>
         ) : (
-          <GeneralSettingsPane />
+          <GeneralSettingsPane isRemote={isRemote} />
         )}
       </div>
     </div>
