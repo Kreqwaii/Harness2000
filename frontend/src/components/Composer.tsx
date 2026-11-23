@@ -27,10 +27,12 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { harnessActions, useStoreSelector } from '../state/store';
+import { harnessActions, useStoreSelector, type HarnessState } from '../state/store';
 import {
+  formatOtherMicBusyTitle,
   isVoiceSessionOwner,
   NEW_CHAT_STT_OWNER_KEY,
+  resolveVoiceOwnerLabel,
   useVoiceSession,
   voiceSessionActions,
   type VoicePhase,
@@ -304,10 +306,27 @@ export const Composer = memo(
           nativeSttSnapshot.status.owner_key !== sttOwnerKey,
       );
     const effectiveOtherComposerMicBusy = otherSessionMicBusy || otherBackendMicBusy;
-    const otherMicBusyTitle =
-      voiceSession.phase === 'transcribing' || nativeSttSnapshot?.status.transcribing
-        ? 'Transcribing in another chat'
-        : 'Recording in another chat';
+    const busyVoiceOwnerKey = otherSessionMicBusy
+      ? voiceSession.ownerSttKey
+      : otherBackendMicBusy
+        ? (nativeSttSnapshot?.status.owner_key ?? null)
+        : null;
+    const busyVoiceOwnerProjectId = otherSessionMicBusy
+      ? voiceSession.ownerProjectId
+      : null;
+    const selectOtherVoiceOwnerLabel = useCallback(
+      (s: HarnessState) =>
+        resolveVoiceOwnerLabel(s, busyVoiceOwnerKey, busyVoiceOwnerProjectId),
+      [busyVoiceOwnerKey, busyVoiceOwnerProjectId],
+    );
+    const otherVoiceOwnerLabel = useStoreSelector(selectOtherVoiceOwnerLabel);
+    const isOtherVoiceTranscribing = otherSessionMicBusy
+      ? voiceSession.phase === 'transcribing'
+      : Boolean(nativeSttSnapshot?.status.transcribing);
+    const otherMicBusyTitle = formatOtherMicBusyTitle(
+      isOtherVoiceTranscribing,
+      otherVoiceOwnerLabel,
+    );
     const selectedProvider = useMemo(
       () => providers.find((p) => p.id === selectedProviderId) ?? null,
       [providers, selectedProviderId],

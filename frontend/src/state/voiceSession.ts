@@ -4,6 +4,7 @@ import { transcribeRemoteWav } from '../api/remote';
 import {
   harnessActions,
   subscribeStore,
+  type HarnessState,
   type NativeSttSnapshot,
 } from './store';
 import type { ComposerImage, ComposerSegment, ReasoningLevel } from '../types';
@@ -134,6 +135,59 @@ export function isVoiceSessionOwner(
   if (snap.ownerSurface !== null && snap.ownerSurface !== surface) return false;
   if (draftKey === '' && snap.ownerProjectId !== projectId) return false;
   return true;
+}
+
+export function resolveVoiceOwnerLabel(
+  state: Pick<HarnessState, 'chats' | 'sideChatsByRoot' | 'subagentsByRoot' | 'projects'>,
+  ownerKey: string | null,
+  ownerProjectId: string | null = null,
+): string | null {
+  if (!ownerKey) return null;
+
+  if (ownerKey === NEW_CHAT_STT_OWNER_KEY) {
+    if (ownerProjectId) {
+      const projectName = state.projects.find((p) => p.id === ownerProjectId)?.name.trim();
+      if (projectName) return `New Chat (${projectName})`;
+    }
+    return 'New Chat';
+  }
+
+  const mainChat = state.chats.find((c) => c.id === ownerKey);
+  if (mainChat) {
+    const title = mainChat.title.trim() || 'New Chat';
+    return `"${title}"`;
+  }
+
+  for (const [rootId, sideChats] of Object.entries(state.sideChatsByRoot)) {
+    const sideChat = sideChats.find((c) => c.id === ownerKey);
+    if (!sideChat) continue;
+    const title = sideChat.title.trim() || 'Side Chat';
+    const parentId = sideChat.root_chat_id || rootId;
+    const parentTitle = state.chats.find((c) => c.id === parentId)?.title.trim();
+    return parentTitle ? `/btw "${title}" (${parentTitle})` : `/btw "${title}"`;
+  }
+
+  for (const [rootId, subagents] of Object.entries(state.subagentsByRoot)) {
+    const subagent = subagents.find((c) => c.id === ownerKey);
+    if (!subagent) continue;
+    const handle =
+      subagent.agent_name?.trim() ||
+      subagent.title.replace(/^@/, '').trim() ||
+      subagent.id.slice(0, 8);
+    const parentId = subagent.root_chat_id || rootId;
+    const parentTitle = state.chats.find((c) => c.id === parentId)?.title.trim();
+    return parentTitle ? `@${handle} (${parentTitle})` : `@${handle}`;
+  }
+
+  return null;
+}
+
+export function formatOtherMicBusyTitle(
+  isTranscribing: boolean,
+  ownerLabel: string | null,
+): string {
+  const action = isTranscribing ? 'Transcribing' : 'Recording';
+  return ownerLabel ? `${action} in ${ownerLabel}` : `${action} in another chat`;
 }
 
 export function insertVoiceTextIntoSegments(
