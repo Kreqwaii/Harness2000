@@ -10,7 +10,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     db::{
         self,
-        chats::create_chat_with_title,
+        chats::create_chat_with_options,
         subagents::{
             agent_handle_of, create_subagent, insert_agent_message, is_strict_spawned_descendant,
             list_agent_messages, list_all_chats_global, list_recent_or_generating_chats,
@@ -18,7 +18,9 @@ use crate::{
             resolve_current_origin_root_seq, root_id_of, CreateSubagentParams,
         },
     },
-    models::{ChatSummary, GlobalEvent, ProjectDto, ProviderDto, ReasoningLevel, TurnBlock},
+    models::{
+        ChatSummary, GlobalEvent, ProjectDto, ProviderDto, ReasoningLevel, RuleOverrides, TurnBlock,
+    },
     state::{AgentInboxNotice, AgentWaitOutcome, AppState},
 };
 
@@ -235,6 +237,56 @@ fn parse_optional_mcp_servers(args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn parse_optional_rule_profile(args: &Value) -> Result<Option<String>, String> {
+    let Some(val) = args.get("rule_profile") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val
+        .as_str()
+        .ok_or_else(|| "'rule_profile' must be a string".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_optional_rule_overrides(args: &Value) -> Result<Option<RuleOverrides>, String> {
+    let Some(val) = args.get("rule_overrides") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if !val.is_object() {
+        return Err("'rule_overrides' must be an object with optional 'add' and 'exclude' string arrays".to_string());
+    }
+    let parsed: RuleOverrides = serde_json::from_value(val.clone())
+        .map_err(|e| format!("Invalid 'rule_overrides' argument: {e}"))?;
+    let normalized = RuleOverrides {
+        add: parsed
+            .add
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        exclude: parsed
+            .exclude
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
+    if normalized.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
+}
+
 /// Spawns a new subagent inside the caller's root session and sends its initial task (`wait = true` by default).
 #[allow(dead_code)]
 pub async fn exec_spawn_subagent(
@@ -402,10 +454,22 @@ pub async fn exec_spawn_subagent_with_tool_call(
             "Cannot combine 'read_only: true' with 'can_create_chat: true'".to_string(),
         );
     }
+    let rule_profile = parse_optional_rule_profile(args)?;
+    let rule_overrides = parse_optional_rule_overrides(args)?;
+    let has_custom_rules = rule_profile.is_some()
+        || rule_overrides
+            .as_ref()
+            .is_some_and(|overrides| !overrides.add.is_empty());
     let include_rules = args
         .get("include_rules")
         .and_then(Value::as_bool)
-        .or_else(|| template.as_ref().and_then(|t| t.include_rules))
+        .or_else(|| {
+            if has_custom_rules {
+                Some(true)
+            } else {
+                template.as_ref().and_then(|t| t.include_rules)
+            }
+        })
         .unwrap_or(false);
 
     let allowed_tools = if args.get("allowed_tools").is_some() {
@@ -480,6 +544,8 @@ pub async fn exec_spawn_subagent_with_tool_call(
             can_spawn,
             can_create_chat,
             include_rules,
+            rule_profile,
+            rule_overrides,
             allowed_tools,
             denied_tools,
             enabled_mcp_servers,
@@ -860,16 +926,21 @@ pub async fn exec_create_chat(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let rule_profile = parse_optional_rule_profile(args)?;
+    let rule_overrides = parse_optional_rule_overrides(args)?;
+
     let (project, project_created) =
         resolve_or_create_project_for_chat(state, default_cwd, project_raw).await?;
 
-    let new_chat = create_chat_with_title(
+    let new_chat = create_chat_with_options(
         &state.db,
         &title_raw,
         provider_id,
         model.clone(),
         reasoning,
         Some(project.id.clone()),
+        rule_profile,
+        rule_overrides,
     )
     .await
     .map_err(|e| format!("Failed to create chat: {e}"))?;
@@ -1931,6 +2002,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1957,6 +2030,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2196,6 +2271,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2271,6 +2348,8 @@ mod tests {
                 can_spawn: false,
                 can_create_chat: true,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2963,6 +3042,129 @@ mod tests {
             );
         }
         drop(reacquired);
+
+        server.abort();
+        if let Some(parent) = state.config_dir.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_rule_profile_and_overrides_auto_enable_include_rules_and_persist() {
+        use axum::{routing::post, Router};
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"RULES_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = setup_app_state().await;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let prov = db::providers::create_provider(
+            &state.db,
+            "mock-rules",
+            &format!("http://{addr}/v1"),
+            "test-key",
+        )
+        .await
+        .unwrap();
+        db::providers::replace_selected_models(
+            &state.db,
+            &prov.id,
+            &["mock-rules-model".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let root_chat = create_chat(
+            &state.db,
+            Some(prov.id.clone()),
+            "mock-rules-model".to_string(),
+            ReasoningLevel::Off,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 1. Omitting include_rules with a non-default rule_profile + rule_overrides auto-enables include_rules.
+        let (out1, err1) = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "name": "rules-auto-on",
+                "task": "Return RULES_OK",
+                "wait": true,
+                "can_spawn": false,
+                "rule_profile": "audit",
+                "rule_overrides": {
+                    "add": ["C:/tmp/extra_prompt.txt"],
+                    "exclude": ["00_base.md"]
+                }
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!err1, "spawn failed: {out1}");
+
+        // 2. Explicit include_rules: false is respected even when rule_profile is supplied.
+        let (out2, err2) = exec_spawn_subagent(
+            &state,
+            &root_chat.id,
+            &json!({
+                "name": "rules-explicit-off",
+                "task": "Return RULES_OK",
+                "wait": true,
+                "can_spawn": false,
+                "include_rules": false,
+                "rule_profile": "audit"
+            }),
+            cancel_rx.clone(),
+            steer_rx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!err2, "spawn failed: {out2}");
+
+        let subs = db::subagents::list_swarm_subagents(&state.db, &root_chat.id)
+            .await
+            .unwrap();
+
+        let sub_auto = subs
+            .iter()
+            .find(|s| s.agent_name.as_deref() == Some("rules-auto-on"))
+            .expect("rules-auto-on subagent should exist");
+        assert!(sub_auto.include_rules);
+        assert_eq!(sub_auto.rule_profile.as_deref(), Some("audit"));
+        assert_eq!(
+            sub_auto.rule_overrides,
+            Some(RuleOverrides {
+                add: vec!["C:/tmp/extra_prompt.txt".to_string()],
+                exclude: vec!["00_base.md".to_string()],
+            })
+        );
+
+        let sub_off = subs
+            .iter()
+            .find(|s| s.agent_name.as_deref() == Some("rules-explicit-off"))
+            .expect("rules-explicit-off subagent should exist");
+        assert!(!sub_off.include_rules);
+        assert_eq!(sub_off.rule_profile.as_deref(), Some("audit"));
 
         server.abort();
         if let Some(parent) = state.config_dir.parent() {

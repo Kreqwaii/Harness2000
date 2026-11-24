@@ -5,6 +5,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::tools::job_object::strip_verbatim_prefix;
 
 const FRESH_WRITE_GUARD_MS: u128 = 50;
@@ -83,6 +85,289 @@ pub struct LoadedCustomizations {
     pub model_decision_rules: Vec<RuleEntry>,
     pub skills: Vec<SkillEntry>,
     pub subagent_templates: Vec<SubagentTemplateEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleProfileMode {
+    #[default]
+    Merge,
+    Replace,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleProfileConfig {
+    #[serde(default)]
+    pub mode: RuleProfileMode,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleProfileInfo {
+    pub name: String,
+    pub mode: RuleProfileMode,
+    pub exclude: Vec<String>,
+    pub rule_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleCatalogItem {
+    pub name: String,
+    pub path: String,
+    pub trigger: String,
+    pub description: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesCatalogResponse {
+    pub profiles: Vec<RuleProfileInfo>,
+    pub rules: Vec<RuleCatalogItem>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RuleSelection<'a> {
+    pub profile: Option<&'a str>,
+    pub add: &'a [String],
+    pub exclude: &'a [String],
+}
+
+/// Validates and trims a rule profile name, rejecting empty, `"default"`, and path-traversal strings.
+pub fn sanitize_profile_name(name: &str) -> Option<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Loads rules, skills, and subagent templates applying an optional rule profile and per-chat overrides.
+pub fn load_customizations_with_selection(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    selection: &RuleSelection<'_>,
+) -> LoadedCustomizations {
+    let profile_name = selection.profile.and_then(sanitize_profile_name);
+    if profile_name.is_none() && selection.add.is_empty() && selection.exclude.is_empty() {
+        return load_customizations(config_dir, project_path);
+    }
+
+    let profile_dir = profile_name
+        .and_then(|name| config_dir.map(|cfg| cfg.join("rules").join("profiles").join(name)))
+        .filter(|dir| dir.is_dir());
+
+    let profile_cfg = profile_dir
+        .as_deref()
+        .map(read_profile_config)
+        .unwrap_or_default();
+
+    let mut loaded = load_customizations(config_dir, project_path);
+
+    if let Some(pdir) = profile_dir.as_deref() {
+        if profile_cfg.mode == RuleProfileMode::Replace {
+            loaded.always_on_rules.clear();
+            loaded.model_decision_rules.clear();
+            let mut seen_paths = HashSet::new();
+            load_rules_dir_inner(pdir, false, &mut seen_paths, &mut loaded);
+        } else {
+            let mut profile_loaded = LoadedCustomizations::default();
+            let mut seen_paths = HashSet::new();
+            load_rules_dir_inner(pdir, false, &mut seen_paths, &mut profile_loaded);
+            merge_profile_rules(&mut loaded, profile_loaded);
+        }
+
+        if !profile_cfg.exclude.is_empty() {
+            apply_rule_excludes(&mut loaded, &profile_cfg.exclude);
+        }
+    }
+
+    if !selection.exclude.is_empty() {
+        apply_rule_excludes(&mut loaded, selection.exclude);
+    }
+
+    if !selection.add.is_empty() {
+        let mut seen_paths: HashSet<String> = loaded
+            .always_on_rules
+            .iter()
+            .chain(loaded.model_decision_rules.iter())
+            .map(|r| canonical_path_key(&r.path))
+            .collect();
+
+        for raw_entry in selection.add {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(resolved) = resolve_override_rule_path(trimmed, config_dir, project_path)
+            else {
+                tracing::warn!(rule = trimmed, "Per-chat rule override file not found");
+                continue;
+            };
+            load_override_rule_file(&resolved, trimmed, &mut seen_paths, &mut loaded);
+        }
+    }
+
+    loaded
+}
+
+/// Lists available rule profiles and the effective rule catalog for a given profile (without per-chat overrides).
+pub fn list_rules_catalog(
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+    profile_name: Option<&str>,
+) -> RulesCatalogResponse {
+    let mut profiles = Vec::new();
+
+    if let Some(cfg) = config_dir {
+        let profiles_root = cfg.join("rules").join("profiles");
+        if let Ok(entries) = std::fs::read_dir(&profiles_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(raw_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(valid_name) = sanitize_profile_name(raw_name) else {
+                    continue;
+                };
+                let cfg_json = read_profile_config(&path);
+                let mut md_files = Vec::new();
+                collect_markdown_files_inner(&path, false, &mut md_files);
+                profiles.push(RuleProfileInfo {
+                    name: valid_name.to_string(),
+                    mode: cfg_json.mode,
+                    exclude: cfg_json.exclude,
+                    rule_count: md_files.len(),
+                });
+            }
+        }
+    }
+
+    profiles.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.name.cmp(&b.name))
+    });
+
+    let sanitized = profile_name.and_then(sanitize_profile_name);
+    let profile_dir = sanitized
+        .and_then(|name| config_dir.map(|cfg| cfg.join("rules").join("profiles").join(name)))
+        .filter(|dir| dir.is_dir());
+    let profile_cfg = profile_dir
+        .as_deref()
+        .map(read_profile_config)
+        .unwrap_or_default();
+
+    let mut tagged: Vec<(RuleEntry, &'static str)> = Vec::new();
+
+    if let (Some(pdir), RuleProfileMode::Replace) = (profile_dir.as_deref(), profile_cfg.mode) {
+        let mut prof = LoadedCustomizations::default();
+        let mut seen = HashSet::new();
+        load_rules_dir_inner(pdir, false, &mut seen, &mut prof);
+        for rule in prof
+            .always_on_rules
+            .into_iter()
+            .chain(prof.model_decision_rules)
+        {
+            tagged.push((rule, "profile"));
+        }
+    } else {
+        let mut seen = HashSet::new();
+        if let Some(project_root) = project_path {
+            let mut proj = LoadedCustomizations::default();
+            load_standalone_rule(
+                &project_root.join("AGENTS.md"),
+                "AGENTS.md",
+                &mut seen,
+                &mut proj,
+            );
+            load_standalone_rule(
+                &project_root.join("GEMINI.md"),
+                "GEMINI.md",
+                &mut seen,
+                &mut proj,
+            );
+            for subdir in [".agents", ".agent"] {
+                load_rules_dir_inner(
+                    &project_root.join(subdir).join("rules"),
+                    false,
+                    &mut seen,
+                    &mut proj,
+                );
+            }
+            for rule in proj
+                .always_on_rules
+                .into_iter()
+                .chain(proj.model_decision_rules)
+            {
+                tagged.push((rule, "project"));
+            }
+        }
+
+        if let Some(cfg) = config_dir {
+            let mut base = LoadedCustomizations::default();
+            load_rules_dir_inner(&cfg.join("rules"), true, &mut seen, &mut base);
+            for rule in base
+                .always_on_rules
+                .into_iter()
+                .chain(base.model_decision_rules)
+            {
+                tagged.push((rule, "base"));
+            }
+        }
+
+        if let Some(pdir) = profile_dir.as_deref() {
+            let mut prof = LoadedCustomizations::default();
+            let mut prof_seen = HashSet::new();
+            load_rules_dir_inner(pdir, false, &mut prof_seen, &mut prof);
+            let prof_rules: Vec<RuleEntry> = prof
+                .always_on_rules
+                .into_iter()
+                .chain(prof.model_decision_rules)
+                .collect();
+            for new_rule in prof_rules {
+                tagged.retain(|(existing, _)| !rules_conflict_by_name(existing, &new_rule));
+                tagged.push((new_rule, "profile"));
+            }
+        }
+    }
+
+    if profile_dir.is_some() && !profile_cfg.exclude.is_empty() {
+        tagged.retain(|(rule, _)| {
+            !profile_cfg
+                .exclude
+                .iter()
+                .any(|pat| rule_matches_pattern(rule, pat))
+        });
+    }
+
+    let rules = tagged
+        .into_iter()
+        .map(|(rule, source)| RuleCatalogItem {
+            name: rule.name,
+            path: display_clean_path(&rule.path),
+            trigger: match rule.trigger {
+                RuleTrigger::AlwaysOn => "always_on".to_string(),
+                RuleTrigger::ModelDecision => "model_decision".to_string(),
+            },
+            description: rule.description,
+            source: source.to_string(),
+        })
+        .collect();
+
+    RulesCatalogResponse { profiles, rules }
 }
 
 /// Loads all subagent templates from project `.agents/subagents` and global `config/subagents` (cached by mtime/size).
@@ -185,8 +470,9 @@ fn compute_customizations_stamps(
     }
 
     if let Some(global_config) = config_dir {
-        record_rules_dir_stamps(
+        record_rules_dir_stamps_inner(
             &global_config.join("rules"),
+            true,
             now,
             &mut stamps,
             &mut has_recent_write,
@@ -255,6 +541,16 @@ fn record_rules_dir_stamps(
     stamps: &mut Vec<FileStamp>,
     has_recent_write: &mut bool,
 ) {
+    record_rules_dir_stamps_inner(dir, false, now, stamps, has_recent_write);
+}
+
+fn record_rules_dir_stamps_inner(
+    dir: &Path,
+    skip_profiles_subdir: bool,
+    now: SystemTime,
+    stamps: &mut Vec<FileStamp>,
+    has_recent_write: &mut bool,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -264,7 +560,10 @@ fn record_rules_dir_stamps(
         };
         let path = entry.path();
         if meta.is_dir() {
-            record_rules_dir_stamps(&path, now, stamps, has_recent_write);
+            if skip_profiles_subdir && is_profiles_dir(&path) {
+                continue;
+            }
+            record_rules_dir_stamps_inner(&path, false, now, stamps, has_recent_write);
         } else if meta.is_file() && is_markdown_file(&path) {
             push_meta_stamp(path, &meta, now, stamps, has_recent_write);
         }
@@ -344,7 +643,12 @@ fn load_customizations_uncached(
     }
 
     if let Some(global_config) = config_dir {
-        load_rules_dir(&global_config.join("rules"), &mut seen_rule_paths, &mut out);
+        load_rules_dir_inner(
+            &global_config.join("rules"),
+            true,
+            &mut seen_rule_paths,
+            &mut out,
+        );
         load_skills_dir(
             &global_config.join("skills"),
             &mut seen_skill_paths,
@@ -530,12 +834,21 @@ fn load_rules_dir(
     seen_paths: &mut HashSet<String>,
     out: &mut LoadedCustomizations,
 ) {
+    load_rules_dir_inner(rules_dir, false, seen_paths, out);
+}
+
+fn load_rules_dir_inner(
+    rules_dir: &Path,
+    skip_profiles_subdir: bool,
+    seen_paths: &mut HashSet<String>,
+    out: &mut LoadedCustomizations,
+) {
     if !rules_dir.is_dir() {
         return;
     }
 
     let mut md_files = Vec::new();
-    collect_markdown_files(rules_dir, &mut md_files);
+    collect_markdown_files_inner(rules_dir, skip_profiles_subdir, &mut md_files);
     md_files.sort_by(|a, b| {
         a.to_string_lossy()
             .to_lowercase()
@@ -876,14 +1189,198 @@ fn clean_list_items(items: &[String]) -> Vec<String> {
     out
 }
 
+fn is_profiles_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("profiles"))
+}
+
+fn read_profile_config(profile_dir: &Path) -> RuleProfileConfig {
+    let cfg_path = profile_dir.join("profile.json");
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(content) => content,
+        Err(_) => return RuleProfileConfig::default(),
+    };
+    if raw.trim().is_empty() {
+        return RuleProfileConfig::default();
+    }
+    match serde_json::from_str::<RuleProfileConfig>(&raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                path = %cfg_path.display(),
+                error = %err,
+                "Failed to parse profile.json; falling back to defaults"
+            );
+            RuleProfileConfig::default()
+        }
+    }
+}
+
+fn rule_file_name(rule: &RuleEntry) -> Option<&str> {
+    rule.path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .or_else(|| Path::new(&rule.name).file_name().and_then(|n| n.to_str()))
+}
+
+fn rule_matches_pattern(rule: &RuleEntry, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if rule.name.eq_ignore_ascii_case(pat) {
+        return true;
+    }
+    if let Some(fname) = rule_file_name(rule) {
+        if fname.eq_ignore_ascii_case(pat) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rules_conflict_by_name(existing: &RuleEntry, incoming: &RuleEntry) -> bool {
+    if existing.name.eq_ignore_ascii_case(&incoming.name) {
+        return true;
+    }
+    match (rule_file_name(existing), rule_file_name(incoming)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+fn merge_profile_rules(target: &mut LoadedCustomizations, profile: LoadedCustomizations) {
+    let incoming_all: Vec<&RuleEntry> = profile
+        .always_on_rules
+        .iter()
+        .chain(profile.model_decision_rules.iter())
+        .collect();
+
+    target
+        .always_on_rules
+        .retain(|existing| !incoming_all.iter().any(|inc| rules_conflict_by_name(existing, inc)));
+    target
+        .model_decision_rules
+        .retain(|existing| !incoming_all.iter().any(|inc| rules_conflict_by_name(existing, inc)));
+
+    target.always_on_rules.extend(profile.always_on_rules);
+    target
+        .model_decision_rules
+        .extend(profile.model_decision_rules);
+}
+
+fn apply_rule_excludes(loaded: &mut LoadedCustomizations, excludes: &[String]) {
+    loaded
+        .always_on_rules
+        .retain(|rule| !excludes.iter().any(|pat| rule_matches_pattern(rule, pat)));
+    loaded
+        .model_decision_rules
+        .retain(|rule| !excludes.iter().any(|pat| rule_matches_pattern(rule, pat)));
+}
+
+fn resolve_override_rule_path(
+    raw: &str,
+    config_dir: Option<&Path>,
+    project_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+
+    if let Some(cfg) = config_dir {
+        let p = cfg.join("rules").join(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(proj) = project_path {
+        let p = proj.join(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(cfg) = config_dir {
+        let p = cfg.join(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn load_override_rule_file(
+    file_path: &Path,
+    raw_spec: &str,
+    seen_paths: &mut HashSet<String>,
+    out: &mut LoadedCustomizations,
+) {
+    let key = canonical_path_key(file_path);
+    if !seen_paths.insert(key) {
+        return;
+    }
+
+    let raw = match std::fs::read(file_path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        Err(err) => {
+            tracing::warn!(
+                path = %file_path.display(),
+                error = %err,
+                "Failed to read per-chat override rule file"
+            );
+            return;
+        }
+    };
+
+    let (meta, body) = parse_frontmatter(&raw);
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() {
+        return;
+    }
+
+    let description = meta.get("description").cloned().unwrap_or_default();
+    let trigger = match meta.get("trigger").map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("model_decision") if !description.trim().is_empty() => RuleTrigger::ModelDecision,
+        _ => RuleTrigger::AlwaysOn,
+    };
+
+    let rule_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw_spec)
+        .to_string();
+
+    let entry = RuleEntry {
+        name: rule_name,
+        description,
+        trigger,
+        path: clean_canonical_path(file_path),
+        body: body_trimmed.to_string(),
+    };
+
+    match trigger {
+        RuleTrigger::AlwaysOn => out.always_on_rules.push(entry),
+        RuleTrigger::ModelDecision => out.model_decision_rules.push(entry),
+    }
+}
+
 fn collect_markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_markdown_files_inner(dir, false, out);
+}
+
+fn collect_markdown_files_inner(dir: &Path, skip_profiles_subdir: bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_markdown_files(&path, out);
+            if skip_profiles_subdir && is_profiles_dir(&path) {
+                continue;
+            }
+            collect_markdown_files_inner(&path, false, out);
         } else if path.is_file() && is_markdown_file(&path) {
             out.push(path);
         }
@@ -1506,6 +2003,288 @@ mod tests {
         assert!(prompt.contains("allowed_tools=[Read_File,Find_Files,mcp__roblox_studio__*]"));
         assert!(prompt.contains("denied_tools=[mcp__roblox_studio__execute_luau,Powershell]"));
         assert!(prompt.contains("mcp_servers=[roblox_studio]"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_profile_name_rejects_default_empty_and_traversal() {
+        assert_eq!(sanitize_profile_name(""), None);
+        assert_eq!(sanitize_profile_name("   "), None);
+        assert_eq!(sanitize_profile_name("default"), None);
+        assert_eq!(sanitize_profile_name(" DEFAULT "), None);
+        assert_eq!(sanitize_profile_name("../evil"), None);
+        assert_eq!(sanitize_profile_name("a/b"), None);
+        assert_eq!(sanitize_profile_name("a\\b"), None);
+        assert_eq!(sanitize_profile_name("C:drive"), None);
+        assert_eq!(sanitize_profile_name("bad\0name"), None);
+        assert_eq!(sanitize_profile_name("  neon-cpp  "), Some("neon-cpp"));
+    }
+
+    #[test]
+    fn default_profile_ignores_rules_profiles_directory() {
+        let root = temp_test_dir("h2k_prof_default");
+        let cfg = root.join("config");
+        std::fs::create_dir_all(cfg.join("rules").join("profiles").join("neon")).unwrap();
+        std::fs::create_dir_all(cfg.join("rules").join("Profiles").join("other")).unwrap();
+        std::fs::create_dir_all(cfg.join("rules").join("nested")).unwrap();
+
+        std::fs::write(cfg.join("rules").join("base.md"), "Base rule body.").unwrap();
+        std::fs::write(
+            cfg.join("rules").join("nested").join("sub.md"),
+            "Nested regular rule.",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("rules").join("profiles").join("neon").join("secret.md"),
+            "Must NOT be in default.",
+        )
+        .unwrap();
+
+        let loaded = load_customizations(Some(&cfg), None);
+        let names: Vec<&str> = loaded.always_on_rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["base.md", "nested/sub.md"]);
+        assert!(loaded
+            .always_on_rules
+            .iter()
+            .all(|r| !r.body.contains("Must NOT be in default")));
+
+        let loaded_via_sel = load_customizations_with_selection(
+            Some(&cfg),
+            None,
+            &RuleSelection {
+                profile: Some("default"),
+                add: &[],
+                exclude: &[],
+            },
+        );
+        assert_eq!(loaded_via_sel, loaded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_merge_mode_overrides_matching_rule_and_applies_exclude() {
+        let root = temp_test_dir("h2k_prof_merge");
+        let cfg = root.join("config");
+        let proj = root.join("project");
+        let prof_dir = cfg.join("rules").join("profiles").join("cpp");
+        std::fs::create_dir_all(cfg.join("rules")).unwrap();
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::create_dir_all(proj.join(".agents").join("rules")).unwrap();
+
+        std::fs::write(cfg.join("rules").join("CodeStyle.md"), "Base code style.").unwrap();
+        std::fs::write(cfg.join("rules").join("DropMe.md"), "Will be excluded by profile.").unwrap();
+        std::fs::write(cfg.join("rules").join("KeepBase.md"), "Kept base rule.").unwrap();
+        std::fs::write(
+            proj.join(".agents").join("rules").join("ProjectRule.md"),
+            "Project rule body.",
+        )
+        .unwrap();
+
+        std::fs::write(
+            prof_dir.join("profile.json"),
+            r#"{"mode":"merge","exclude":["dropme.md"]}"#,
+        )
+        .unwrap();
+        std::fs::write(prof_dir.join("codestyle.md"), "Profile overridden style.").unwrap();
+        std::fs::write(prof_dir.join("ExtraCpp.md"), "Extra C++ rule.").unwrap();
+
+        let loaded = load_customizations_with_selection(
+            Some(&cfg),
+            Some(&proj),
+            &RuleSelection {
+                profile: Some("cpp"),
+                add: &[],
+                exclude: &[],
+            },
+        );
+
+        let names: Vec<&str> = loaded.always_on_rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["ProjectRule.md", "KeepBase.md", "codestyle.md", "ExtraCpp.md"]
+        );
+        let style = loaded
+            .always_on_rules
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case("CodeStyle.md"))
+            .unwrap();
+        assert_eq!(style.body, "Profile overridden style.");
+        assert!(loaded
+            .always_on_rules
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("DropMe.md")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_replace_mode_loads_only_profile_rules_and_keeps_skills() {
+        let root = temp_test_dir("h2k_prof_replace");
+        let cfg = root.join("config");
+        let proj = root.join("project");
+        let prof_dir = cfg.join("rules").join("profiles").join("isolated");
+        std::fs::create_dir_all(cfg.join("rules")).unwrap();
+        std::fs::create_dir_all(cfg.join("skills").join("my-skill")).unwrap();
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::create_dir_all(proj.join(".agents").join("rules")).unwrap();
+
+        std::fs::write(cfg.join("rules").join("Base.md"), "Base ignored.").unwrap();
+        std::fs::write(proj.join("AGENTS.md"), "Project AGENTS ignored.").unwrap();
+        std::fs::write(
+            proj.join(".agents").join("rules").join("Proj.md"),
+            "Project rule ignored.",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("skills").join("my-skill").join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Kept skill\n---\nSkill body",
+        )
+        .unwrap();
+
+        std::fs::write(
+            prof_dir.join("profile.json"),
+            r#"{"mode":"replace","exclude":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(prof_dir.join("OnlyRule.md"), "Only profile rule.").unwrap();
+
+        let loaded = load_customizations_with_selection(
+            Some(&cfg),
+            Some(&proj),
+            &RuleSelection {
+                profile: Some("isolated"),
+                add: &[],
+                exclude: &[],
+            },
+        );
+
+        assert_eq!(loaded.always_on_rules.len(), 1);
+        assert_eq!(loaded.always_on_rules[0].name, "OnlyRule.md");
+        assert_eq!(loaded.always_on_rules[0].body, "Only profile rule.");
+        assert!(loaded.model_decision_rules.is_empty());
+        assert_eq!(loaded.skills.len(), 1);
+        assert_eq!(loaded.skills[0].name, "my-skill");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_chat_add_and_exclude_supports_any_text_extension_and_absolute_paths() {
+        let root = temp_test_dir("h2k_prof_overrides");
+        let cfg = root.join("config");
+        let proj = root.join("project");
+        let external = root.join("external_prompt.txt");
+        std::fs::create_dir_all(cfg.join("rules")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        std::fs::write(cfg.join("rules").join("Keep.md"), "Base keep.").unwrap();
+        std::fs::write(cfg.join("rules").join("Skip.md"), "Base skip.").unwrap();
+        std::fs::write(
+            cfg.join("rules").join("Disabled.mdOFF"),
+            "---\ntrigger: always_on\n---\nRe-enabled mdOFF body.",
+        )
+        .unwrap();
+        std::fs::write(proj.join("notes.txt"), "Project plain txt rule.").unwrap();
+        std::fs::write(&external, "External absolute rule body.").unwrap();
+
+        let add = vec![
+            "Disabled.mdOFF".to_string(),
+            "notes.txt".to_string(),
+            external.to_string_lossy().to_string(),
+            external.to_string_lossy().to_string(), // duplicate must be deduplicated
+        ];
+        let exclude = vec!["skip.md".to_string()];
+
+        let loaded = load_customizations_with_selection(
+            Some(&cfg),
+            Some(&proj),
+            &RuleSelection {
+                profile: None,
+                add: &add,
+                exclude: &exclude,
+            },
+        );
+
+        let names: Vec<&str> = loaded.always_on_rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Keep.md", "Disabled.mdOFF", "notes.txt", "external_prompt.txt"]
+        );
+        assert_eq!(loaded.always_on_rules[1].body, "Re-enabled mdOFF body.");
+        assert_eq!(loaded.always_on_rules[2].body, "Project plain txt rule.");
+        assert_eq!(
+            loaded.always_on_rules[3].body,
+            "External absolute rule body."
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_rules_catalog_lists_profiles_and_effective_rule_sources() {
+        let root = temp_test_dir("h2k_prof_catalog");
+        let cfg = root.join("config");
+        let proj = root.join("project");
+        let p_merge = cfg.join("rules").join("profiles").join("beta-merge");
+        let p_replace = cfg.join("rules").join("profiles").join("alpha-replace");
+        std::fs::create_dir_all(cfg.join("rules")).unwrap();
+        std::fs::create_dir_all(&p_merge).unwrap();
+        std::fs::create_dir_all(&p_replace).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        std::fs::write(proj.join("AGENTS.md"), "Project agent rules.").unwrap();
+        std::fs::write(cfg.join("rules").join("Base.md"), "Base rule.").unwrap();
+        std::fs::write(
+            cfg.join("rules").join("Search.md"),
+            "---\ntrigger: model_decision\ndescription: Web search guide\n---\nSearch body.",
+        )
+        .unwrap();
+
+        std::fs::write(
+            p_merge.join("profile.json"),
+            r#"{"mode":"merge","exclude":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(p_merge.join("Base.md"), "Profile overrides Base.").unwrap();
+        std::fs::write(p_merge.join("Extra.md"), "Profile extra.").unwrap();
+
+        std::fs::write(
+            p_replace.join("profile.json"),
+            r#"{"mode":"replace","exclude":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(p_replace.join("Solo.md"), "Solo replace rule.").unwrap();
+
+        let catalog_merge = list_rules_catalog(Some(&cfg), Some(&proj), Some("beta-merge"));
+        assert_eq!(catalog_merge.profiles.len(), 2);
+        assert_eq!(catalog_merge.profiles[0].name, "alpha-replace");
+        assert_eq!(catalog_merge.profiles[0].mode, RuleProfileMode::Replace);
+        assert_eq!(catalog_merge.profiles[0].rule_count, 1);
+        assert_eq!(catalog_merge.profiles[1].name, "beta-merge");
+        assert_eq!(catalog_merge.profiles[1].mode, RuleProfileMode::Merge);
+        assert_eq!(catalog_merge.profiles[1].rule_count, 2);
+
+        let pairs: Vec<(&str, &str, &str)> = catalog_merge
+            .rules
+            .iter()
+            .map(|r| (r.name.as_str(), r.source.as_str(), r.trigger.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("AGENTS.md", "project", "always_on"),
+                ("Search.md", "base", "model_decision"),
+                ("Base.md", "profile", "always_on"),
+                ("Extra.md", "profile", "always_on"),
+            ]
+        );
+
+        let catalog_replace = list_rules_catalog(Some(&cfg), Some(&proj), Some("alpha-replace"));
+        assert_eq!(catalog_replace.rules.len(), 1);
+        assert_eq!(catalog_replace.rules[0].name, "Solo.md");
+        assert_eq!(catalog_replace.rules[0].source, "profile");
 
         let _ = std::fs::remove_dir_all(&root);
     }

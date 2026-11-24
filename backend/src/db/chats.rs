@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use sqlx::SqlitePool;
@@ -9,7 +9,8 @@ use crate::error::AppError;
 use crate::llm::client::estimate_text_tokens;
 use crate::models::{
     ChatSummary, CompactionDto, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel,
-    RewindResponse, ToolCallDetailResponse, TurnBlock, TurnTimings, UpdateChatRequest,
+    RewindResponse, RuleOverrides, ToolCallDetailResponse, TurnBlock, TurnTimings,
+    UpdateChatRequest,
 };
 
 #[derive(sqlx::FromRow)]
@@ -29,6 +30,8 @@ pub(crate) struct ChatRow {
     pub can_spawn: i64,
     pub can_create_chat: i64,
     pub include_rules: i64,
+    pub rule_profile: Option<String>,
+    pub rule_overrides_json: Option<String>,
     pub allowed_tools_json: Option<String>,
     pub denied_tools_json: Option<String>,
     pub enabled_mcp_servers_json: String,
@@ -43,7 +46,62 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+
+pub(crate) fn normalize_rule_profile(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+pub(crate) fn normalize_rule_overrides(raw: Option<RuleOverrides>) -> Option<RuleOverrides> {
+    let ov = raw?;
+    let clean_vec = |items: Vec<String>| -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    };
+    let cleaned = RuleOverrides {
+        add: clean_vec(ov.add),
+        exclude: clean_vec(ov.exclude),
+    };
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub(crate) fn parse_rule_overrides(raw: Option<&str>) -> Option<RuleOverrides> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<RuleOverrides>(trimmed).ok()?;
+    normalize_rule_overrides(Some(parsed))
+}
+
+pub(crate) fn serialize_rule_overrides(
+    overrides: &Option<RuleOverrides>,
+) -> Result<Option<String>, AppError> {
+    match overrides {
+        Some(ov) if !ov.is_empty() => serde_json::to_string(ov)
+            .map(Some)
+            .map_err(|e| AppError::Internal(format!("Failed to serialize rule_overrides: {e}"))),
+        _ => Ok(None),
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -141,6 +199,8 @@ impl From<ChatRow> for ChatSummary {
             row.enabled_mcp_servers_json.trim(),
         )
         .unwrap_or_default();
+        let rule_profile = normalize_rule_profile(row.rule_profile);
+        let rule_overrides = parse_rule_overrides(row.rule_overrides_json.as_deref());
 
         Self {
             id: row.id,
@@ -158,6 +218,8 @@ impl From<ChatRow> for ChatSummary {
             can_spawn: row.can_spawn != 0,
             can_create_chat: row.can_create_chat != 0,
             include_rules: row.include_rules != 0,
+            rule_profile,
+            rule_overrides,
             allowed_tools,
             denied_tools,
             enabled_mcp_servers,
@@ -710,6 +772,7 @@ pub async fn get_chat(pool: &SqlitePool, id: &str) -> Result<ChatSummary, AppErr
 }
 
 /// Creates a new idle chat with the specified provider, model, reasoning level, and optional project.
+#[allow(dead_code)]
 pub async fn create_chat(
     pool: &SqlitePool,
     provider_id: Option<String>,
@@ -717,10 +780,11 @@ pub async fn create_chat(
     reasoning: ReasoningLevel,
     project_id: Option<String>,
 ) -> Result<ChatSummary, AppError> {
-    create_chat_with_title(pool, "", provider_id, model, reasoning, project_id).await
+    create_chat_with_options(pool, "", provider_id, model, reasoning, project_id, None, None).await
 }
 
 /// Creates a new idle standalone chat with an explicit initial title (empty for auto-titled UI chats).
+#[allow(dead_code)]
 pub async fn create_chat_with_title(
     pool: &SqlitePool,
     title: &str,
@@ -728,6 +792,31 @@ pub async fn create_chat_with_title(
     model: String,
     reasoning: ReasoningLevel,
     project_id: Option<String>,
+) -> Result<ChatSummary, AppError> {
+    create_chat_with_options(
+        pool,
+        title,
+        provider_id,
+        model,
+        reasoning,
+        project_id,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Creates a new idle standalone chat with explicit initial title, rule profile, and rule overrides.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_chat_with_options(
+    pool: &SqlitePool,
+    title: &str,
+    provider_id: Option<String>,
+    model: String,
+    reasoning: ReasoningLevel,
+    project_id: Option<String>,
+    rule_profile: Option<String>,
+    rule_overrides: Option<RuleOverrides>,
 ) -> Result<ChatSummary, AppError> {
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -739,6 +828,9 @@ pub async fn create_chat_with_title(
     let project_id = project_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let rule_profile = normalize_rule_profile(rule_profile);
+    let rule_overrides = normalize_rule_overrides(rule_overrides);
+    let rule_overrides_json = serialize_rule_overrides(&rule_overrides)?;
 
     if let Some(ref pid) = project_id {
         ensure_project_exists(pool, pid).await?;
@@ -746,8 +838,8 @@ pub async fn create_chat_with_title(
 
     let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
-        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, can_create_chat, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?)",
+        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, can_create_chat, rule_profile, rule_overrides_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -755,6 +847,8 @@ pub async fn create_chat_with_title(
     .bind(&model)
     .bind(reasoning.as_str())
     .bind(&project_id)
+    .bind(&rule_profile)
+    .bind(&rule_overrides_json)
     .bind(&now)
     .bind(&now)
     .execute(pool)
@@ -776,6 +870,8 @@ pub async fn create_chat_with_title(
         can_spawn: true,
         can_create_chat: true,
         include_rules: true,
+        rule_profile,
+        rule_overrides,
         allowed_tools: None,
         denied_tools: None,
         enabled_mcp_servers: Vec::new(),
@@ -839,8 +935,16 @@ pub async fn update_chat(
         };
     }
 
+    if let Some(ref profile) = req.rule_profile {
+        chat.rule_profile = normalize_rule_profile(Some(profile.clone()));
+    }
+    if let Some(ref overrides) = req.rule_overrides {
+        chat.rule_overrides = normalize_rule_overrides(Some(overrides.clone()));
+    }
+    let rule_overrides_json = serialize_rule_overrides(&chat.rule_overrides)?;
+
     sqlx::query(
-        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ?, pinned_at = ? WHERE id = ?",
+        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ?, pinned_at = ?, rule_profile = ?, rule_overrides_json = ? WHERE id = ?",
     )
     .bind(&chat.title)
     .bind(&chat.provider_id)
@@ -848,6 +952,8 @@ pub async fn update_chat(
     .bind(chat.reasoning.as_str())
     .bind(&chat.project_id)
     .bind(&chat.pinned_at)
+    .bind(&chat.rule_profile)
+    .bind(&rule_overrides_json)
     .bind(id)
     .execute(pool)
     .await?;
@@ -2935,6 +3041,8 @@ mod tests {
                 reasoning: None,
                 project_id: Some("nope".to_string()),
                 pinned: None,
+                rule_profile: None,
+                rule_overrides: None,
             },
         )
         .await
@@ -2951,6 +3059,8 @@ mod tests {
                 reasoning: None,
                 project_id: Some("   ".to_string()),
                 pinned: None,
+                rule_profile: None,
+                rule_overrides: None,
             },
         )
         .await
@@ -4198,5 +4308,57 @@ mod tests {
         assert_eq!(branches[0].message_count, 1);
         assert_eq!(branches[0].messages[0].thinking, "only thinking");
         assert_eq!(branches[0].messages[0].content, "wrote x");
+    }
+
+    #[tokio::test]
+    async fn create_and_update_chat_rule_profile_and_overrides() {
+        let pool = setup_test_pool().await;
+
+        let created = create_chat_with_options(
+            &pool,
+            "Profiled Chat",
+            None,
+            "gpt-5".to_string(),
+            ReasoningLevel::Off,
+            None,
+            Some("  rust-backend  ".to_string()),
+            Some(RuleOverrides {
+                add: vec![" extra.md ".to_string(), "extra.md".to_string(), "".to_string()],
+                exclude: vec![" legacy.md ".to_string()],
+            }),
+        )
+        .await
+        .expect("create chat with options");
+
+        assert_eq!(created.rule_profile.as_deref(), Some("rust-backend"));
+        assert_eq!(
+            created.rule_overrides,
+            Some(RuleOverrides {
+                add: vec!["extra.md".to_string()],
+                exclude: vec!["legacy.md".to_string()],
+            })
+        );
+
+        let loaded = get_chat(&pool, &created.id).await.expect("get chat");
+        assert_eq!(loaded.rule_profile, created.rule_profile);
+        assert_eq!(loaded.rule_overrides, created.rule_overrides);
+
+        let reset_default = update_chat(
+            &pool,
+            &created.id,
+            &UpdateChatRequest {
+                rule_profile: Some("Default".to_string()),
+                rule_overrides: Some(RuleOverrides::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reset rule profile and overrides");
+        assert_eq!(reset_default.rule_profile, None);
+        assert_eq!(reset_default.rule_overrides, None);
+
+        let reloaded = get_chat(&pool, &created.id).await.expect("reloaded");
+        assert_eq!(reloaded.rule_profile, None);
+        assert_eq!(reloaded.rule_overrides, None);
     }
 }

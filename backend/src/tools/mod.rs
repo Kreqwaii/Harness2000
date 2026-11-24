@@ -452,6 +452,26 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "default": false,
                         "description": "When false (default), omits global and project rules to save context for fast worker subagents. Set true for senior/architect subagents that need full project rules."
                     },
+                    "rule_profile": {
+                        "type": "string",
+                        "description": "Optional rule profile name in config/rules/profiles/<name>. Omit or pass 'default' to use base rules."
+                    },
+                    "rule_overrides": {
+                        "type": "object",
+                        "properties": {
+                            "add": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Additional rule or prompt file paths/names to include."
+                            },
+                            "exclude": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Rule filenames/names to exclude."
+                            }
+                        },
+                        "description": "Optional per-subagent rule additions and exclusions applied on top of rule_profile."
+                    },
                     "allowed_tools": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -761,6 +781,26 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "When wait=false, whether to automatically wake you with a report once the new chat finishes its first turn (default: false)."
+                    },
+                    "rule_profile": {
+                        "type": "string",
+                        "description": "Optional rule profile name in config/rules/profiles/<name>. Omit or pass 'default' to use base rules."
+                    },
+                    "rule_overrides": {
+                        "type": "object",
+                        "properties": {
+                            "add": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Additional rule or prompt file paths/names to include."
+                            },
+                            "exclude": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Rule filenames/names to exclude."
+                            }
+                        },
+                        "description": "Optional per-chat rule additions and exclusions applied on top of rule_profile."
                     }
                 },
                 "required": ["project", "title", "model", "prompt"]
@@ -1049,7 +1089,26 @@ pub fn build_agent_system_prompt(
         .map(|chat| chat.can_spawn)
         .unwrap_or(true);
     let subagent_templates = if include_rules {
-        let loaded = crate::customizations::load_customizations(config_dir, project_path);
+        let selection = crate::customizations::RuleSelection {
+            profile: agent_ctx
+                .self_chat
+                .and_then(|chat| chat.rule_profile.as_deref()),
+            add: agent_ctx
+                .self_chat
+                .and_then(|chat| chat.rule_overrides.as_ref())
+                .map(|o| o.add.as_slice())
+                .unwrap_or(&[]),
+            exclude: agent_ctx
+                .self_chat
+                .and_then(|chat| chat.rule_overrides.as_ref())
+                .map(|o| o.exclude.as_slice())
+                .unwrap_or(&[]),
+        };
+        let loaded = crate::customizations::load_customizations_with_selection(
+            config_dir,
+            project_path,
+            &selection,
+        );
         crate::customizations::append_prompt_sections(&mut prompt, &loaded);
         if can_spawn {
             loaded.subagent_templates
@@ -2625,6 +2684,8 @@ mod tests {
             can_spawn: false,
             can_create_chat: false,
             include_rules: false,
+            rule_profile: None,
+            rule_overrides: None,
             allowed_tools: Some(vec![
                 "Read_File".to_string(),
                 "Write_File".to_string(),
@@ -3065,6 +3126,8 @@ mod tests {
             can_spawn: true,
             can_create_chat: parent_chat_id.is_none(),
             include_rules,
+            rule_profile: None,
+            rule_overrides: None,
             allowed_tools: None,
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),
@@ -3201,6 +3264,61 @@ mod tests {
         assert!(prompt_with.contains("<always_on_rules>"));
         assert!(prompt_with.contains("INCLUDED_RULE_MARKER"));
         assert!(prompt_with.contains("<agent_network>"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_agent_system_prompt_applies_rule_profile_and_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "h2k_prompt_profile_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let rules_dir = root.join("config").join("rules");
+        let profile_dir = rules_dir.join("profiles").join("custom");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(
+            rules_dir.join("base.md"),
+            "---\ntrigger: always_on\ndescription: Base\n---\nBASE_RULE_MARKER",
+        )
+        .unwrap();
+        std::fs::write(
+            rules_dir.join("excluded.md"),
+            "---\ntrigger: always_on\ndescription: Excluded\n---\nEXCLUDED_RULE_MARKER",
+        )
+        .unwrap();
+        std::fs::write(
+            profile_dir.join("profile_only.md"),
+            "---\ntrigger: always_on\ndescription: Profile\n---\nPROFILE_RULE_MARKER",
+        )
+        .unwrap();
+        let extra_txt = root.join("extra_prompt.txt");
+        std::fs::write(&extra_txt, "EXTRA_TXT_PROMPT_MARKER").unwrap();
+
+        let mut chat = make_test_chat("chat-prof", None, None, true, "generating");
+        chat.rule_profile = Some("custom".to_string());
+        chat.rule_overrides = Some(crate::models::RuleOverrides {
+            add: vec![extra_txt.to_string_lossy().to_string()],
+            exclude: vec!["excluded.md".to_string()],
+        });
+
+        let prompt = build_agent_system_prompt(
+            Some(&root.join("config")),
+            None,
+            &root,
+            &AgentPromptContext {
+                self_chat: Some(&chat),
+                parent_handle: None,
+                providers: &[],
+                teammates: &[],
+                external_chats: &[],
+            },
+        );
+
+        assert!(prompt.contains("BASE_RULE_MARKER"));
+        assert!(prompt.contains("PROFILE_RULE_MARKER"));
+        assert!(prompt.contains("EXTRA_TXT_PROMPT_MARKER"));
+        assert!(!prompt.contains("EXCLUDED_RULE_MARKER"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

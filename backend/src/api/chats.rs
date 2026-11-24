@@ -162,6 +162,8 @@ pub async fn create_chat(
         .as_ref()
         .and_then(|r| r.reasoning)
         .unwrap_or(ReasoningLevel::Off);
+    let rule_profile = req.as_ref().and_then(|r| r.rule_profile.clone());
+    let rule_overrides = req.as_ref().and_then(|r| r.rule_overrides.clone());
 
     let (provider_id, model) = match requested_provider {
         Some(pid) => (Some(pid), requested_model.unwrap_or_default()),
@@ -172,7 +174,17 @@ pub async fn create_chat(
         }
     };
 
-    let chat = db::chats::create_chat(&state.db, provider_id, model, reasoning, project_id).await?;
+    let chat = db::chats::create_chat_with_options(
+        &state.db,
+        "",
+        provider_id,
+        model,
+        reasoning,
+        project_id,
+        rule_profile,
+        rule_overrides,
+    )
+    .await?;
     let overlaid = overlay_status(&state, chat);
     state.broadcast_event(GlobalEvent::ChatCreated(overlaid.clone()));
     tracing::info!(chat_id = %overlaid.id, "Created chat");

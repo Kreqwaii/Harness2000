@@ -274,6 +274,21 @@ fn default_true() -> bool {
     true
 }
 
+/// Per-chat or per-subagent rule overrides layered on top of a rule profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleOverrides {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+impl RuleOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.exclude.is_empty()
+    }
+}
+
 /// Chat metadata summary returned in list and detail responses (covers root chats, side chats, and subagents).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSummary {
@@ -301,6 +316,10 @@ pub struct ChatSummary {
     pub can_create_chat: bool,
     #[serde(default = "default_true")]
     pub include_rules: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_overrides: Option<RuleOverrides>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +403,10 @@ pub struct CreateChatRequest {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
+    #[serde(default)]
+    pub rule_profile: Option<String>,
+    #[serde(default)]
+    pub rule_overrides: Option<RuleOverrides>,
 }
 
 /// Request payload for updating chat settings or title.
@@ -397,6 +420,10 @@ pub struct UpdateChatRequest {
     pub reasoning: Option<ReasoningLevel>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub rule_profile: Option<String>,
+    #[serde(default)]
+    pub rule_overrides: Option<RuleOverrides>,
 }
 
 /// Ordered inline segment within a user prompt (plain text or quoted excerpt).

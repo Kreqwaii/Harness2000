@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     routing::{get, patch, post},
     Json, Router,
@@ -87,6 +87,8 @@ fn api_router(state: AppState) -> Router {
             get(remote::get_settings).put(remote::update_settings),
         )
         .route("/api/open-rules-folder", post(open_rules_folder))
+        .route("/api/rules/catalog", get(get_rules_catalog))
+        .route("/api/rules/pick-file", post(projects::pick_rule_file))
         .route("/api/files/read", get(files::read_file_for_viewer))
         .route("/api/files/reveal", post(files::reveal_file_in_explorer))
         .route(
@@ -218,6 +220,37 @@ fn api_router(state: AppState) -> Router {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+#[derive(serde::Deserialize)]
+struct RulesCatalogQuery {
+    profile: Option<String>,
+    project_id: Option<String>,
+}
+
+async fn get_rules_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<RulesCatalogQuery>,
+) -> Result<Json<crate::customizations::RulesCatalogResponse>, crate::error::AppError> {
+    let project_path = match q
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(project_id) => {
+            let project = crate::db::projects::get_project(&state.db, project_id).await?;
+            Some(PathBuf::from(project.path))
+        }
+        None => None,
+    };
+
+    let catalog = crate::customizations::list_rules_catalog(
+        Some(&state.config_dir),
+        project_path.as_deref(),
+        q.profile.as_deref(),
+    );
+    Ok(Json(catalog))
 }
 
 async fn open_rules_folder(

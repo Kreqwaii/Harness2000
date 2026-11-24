@@ -23,6 +23,7 @@ import type {
   ReasoningLevel,
   RightPanelTab,
   RightPanelView,
+  RuleOverrides,
   SseActiveTurnsSyncPayload,
   SseChatFocusRequestedPayload,
   SseCompactedPayload,
@@ -65,6 +66,8 @@ export interface HarnessState {
   activeProjectId: string | null;
   chats: ChatSummary[];
   activeChatId: string | null;
+  draftRuleProfile: string | null;
+  draftRuleOverrides: RuleOverrides | null;
   subagentsByRoot: Record<string, ChatSummary[]>;
   sideChatsByRoot: Record<string, ChatSummary[]>;
   agentMessagesByRoot: Record<string, AgentMessage[]>;
@@ -105,6 +108,8 @@ export interface ChatConfigPatch {
   model?: string;
   reasoning?: ReasoningLevel;
   pinned?: boolean;
+  rule_profile?: string | null;
+  rule_overrides?: RuleOverrides | null;
 }
 
 interface PendingDoneInfo {
@@ -697,6 +702,8 @@ let state: HarnessState = {
   activeProjectId: initialStoredProjectId,
   chats: [],
   activeChatId: initialActiveChatId,
+  draftRuleProfile: null,
+  draftRuleOverrides: null,
   subagentsByRoot: {},
   sideChatsByRoot: {},
   agentMessagesByRoot: {},
@@ -5910,6 +5917,8 @@ export const harnessActions = {
       if (
         prev.activeChatId === null &&
         prev.activeProjectId === targetProjectId &&
+        prev.draftRuleProfile === null &&
+        prev.draftRuleOverrides === null &&
         !prev.loadingMessages &&
         prev.error === null
       ) {
@@ -5919,8 +5928,46 @@ export const harnessActions = {
         ...prev,
         activeChatId: null,
         activeProjectId: targetProjectId,
+        draftRuleProfile: null,
+        draftRuleOverrides: null,
         loadingMessages: false,
         error: null,
+      };
+    });
+  },
+
+  setDraftRuleConfig(patch: {
+    rule_profile?: string | null;
+    rule_overrides?: RuleOverrides | null;
+  }): void {
+    setState((prev) => {
+      const nextProfile =
+        patch.rule_profile !== undefined
+          ? patch.rule_profile && patch.rule_profile.trim()
+            ? patch.rule_profile.trim()
+            : null
+          : prev.draftRuleProfile;
+      const nextOverrides =
+        patch.rule_overrides !== undefined
+          ? patch.rule_overrides &&
+            ((patch.rule_overrides.add?.length ?? 0) > 0 ||
+              (patch.rule_overrides.exclude?.length ?? 0) > 0)
+            ? {
+                add: patch.rule_overrides.add ?? [],
+                exclude: patch.rule_overrides.exclude ?? [],
+              }
+            : null
+          : prev.draftRuleOverrides;
+      if (
+        prev.draftRuleProfile === nextProfile &&
+        prev.draftRuleOverrides === nextOverrides
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        draftRuleProfile: nextProfile,
+        draftRuleOverrides: nextOverrides,
       };
     });
   },
@@ -5962,6 +6009,8 @@ export const harnessActions = {
           chats: [created, ...prev.chats.filter((c) => c.id !== created.id)],
           activeChatId: shouldActivate ? created.id : prev.activeChatId,
           activeProjectId: shouldActivate ? (created.project_id ?? null) : prev.activeProjectId,
+          draftRuleProfile: null,
+          draftRuleOverrides: null,
           subagentsByRoot: {
             ...prev.subagentsByRoot,
             [created.id]: [],
@@ -6233,6 +6282,20 @@ export const harnessActions = {
             ? (c.pinned_at ?? new Date().toISOString())
             : null
           : c.pinned_at,
+      rule_profile:
+        patch.rule_profile !== undefined
+          ? patch.rule_profile === ''
+            ? null
+            : patch.rule_profile
+          : c.rule_profile,
+      rule_overrides:
+        patch.rule_overrides !== undefined
+          ? patch.rule_overrides &&
+            ((patch.rule_overrides.add?.length ?? 0) > 0 ||
+              (patch.rule_overrides.exclude?.length ?? 0) > 0)
+            ? patch.rule_overrides
+            : null
+          : c.rule_overrides,
     });
 
     setState((prev) => ({
@@ -6264,6 +6327,8 @@ export const harnessActions = {
         model?: string;
         reasoning?: ReasoningLevel;
         pinned?: boolean;
+        rule_profile?: string;
+        rule_overrides?: RuleOverrides;
       } = {};
       if (patch.title !== undefined) apiPatch.title = patch.title;
       if (patch.project_id !== undefined) apiPatch.project_id = patch.project_id;
@@ -6273,6 +6338,12 @@ export const harnessActions = {
       if (patch.model !== undefined) apiPatch.model = patch.model;
       if (patch.reasoning !== undefined) apiPatch.reasoning = patch.reasoning;
       if (patch.pinned !== undefined) apiPatch.pinned = patch.pinned;
+      if (patch.rule_profile !== undefined) {
+        apiPatch.rule_profile = patch.rule_profile ?? '';
+      }
+      if (patch.rule_overrides !== undefined) {
+        apiPatch.rule_overrides = patch.rule_overrides ?? { add: [], exclude: [] };
+      }
 
       const updated = await api.updateChat(chatId, apiPatch);
       setState((prev) => {
@@ -6549,7 +6620,21 @@ export const harnessActions = {
           };
         });
       }
-      const created = await harnessActions.createNewChat(initialConfig);
+      const effectiveInitialConfig: CreateChatRequest | undefined =
+        initialConfig !== undefined ||
+        state.draftRuleProfile !== null ||
+        state.draftRuleOverrides !== null
+          ? {
+              ...initialConfig,
+              ...(initialConfig?.rule_profile === undefined && state.draftRuleProfile !== null
+                ? { rule_profile: state.draftRuleProfile }
+                : {}),
+              ...(initialConfig?.rule_overrides === undefined && state.draftRuleOverrides !== null
+                ? { rule_overrides: state.draftRuleOverrides }
+                : {}),
+            }
+          : undefined;
+      const created = await harnessActions.createNewChat(effectiveInitialConfig);
       if (!created) {
         if (chatId === null) {
           setState((prev) => ({

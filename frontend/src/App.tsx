@@ -20,6 +20,7 @@ import { MessageList } from './components/MessageList';
 import { PinLockScreen } from './components/PinLockScreen';
 import { RemoteProjectModal } from './components/RemoteProjectModal';
 import { RightPanel } from './components/RightPanel';
+import { RuleProfilePopover } from './components/RuleProfilePopover';
 import { SearchModal } from './components/SearchModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
@@ -57,6 +58,7 @@ import type {
   QueuedSteerMessage,
   ReasoningLevel,
   RightPanelTab,
+  RuleOverrides,
   StageName,
   TaskAutopilotPhase,
   TerminalSummary,
@@ -1273,7 +1275,10 @@ const ConnectedRightPanel = memo(function ConnectedRightPanel({
 interface AppShellSelection {
   activeChatId: string | null;
   activeProjectId: string | null;
+  effectiveProjectId: string | null;
   activeProjectName: string | null;
+  activeRuleProfile: string | null;
+  activeRuleOverrides: RuleOverrides | null;
   hasActiveChat: boolean;
   activeChatTitle: string;
   activeChatProviderId: string | null;
@@ -1289,6 +1294,57 @@ interface AppShellSelection {
   completedTasksCount: number;
   activeChatTaskPhase: TaskAutopilotPhase | null;
   activeChatGenerating: boolean;
+}
+
+function areStringArraysEqual(a?: string[], b?: string[]): boolean {
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA !== lenB) return false;
+  for (let i = 0; i < lenA; i++) {
+    if (a![i] !== b![i]) return false;
+  }
+  return true;
+}
+
+function areRuleOverridesEqual(
+  a: RuleOverrides | null,
+  b: RuleOverrides | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    areStringArraysEqual(a.add, b.add) && areStringArraysEqual(a.exclude, b.exclude)
+  );
+}
+
+function areAppShellSelectionsEqual(
+  a: AppShellSelection,
+  b: AppShellSelection,
+): boolean {
+  if (a === b) return true;
+  return (
+    a.activeChatId === b.activeChatId &&
+    a.activeProjectId === b.activeProjectId &&
+    a.effectiveProjectId === b.effectiveProjectId &&
+    a.activeProjectName === b.activeProjectName &&
+    a.activeRuleProfile === b.activeRuleProfile &&
+    areRuleOverridesEqual(a.activeRuleOverrides, b.activeRuleOverrides) &&
+    a.hasActiveChat === b.hasActiveChat &&
+    a.activeChatTitle === b.activeChatTitle &&
+    a.activeChatProviderId === b.activeChatProviderId &&
+    a.activeChatModel === b.activeChatModel &&
+    a.activeChatReasoning === b.activeChatReasoning &&
+    a.rightPanelOpen === b.rightPanelOpen &&
+    a.settingsOpen === b.settingsOpen &&
+    a.error === b.error &&
+    a.providers === b.providers &&
+    a.subagentsCount === b.subagentsCount &&
+    a.runningSubagentsCount === b.runningSubagentsCount &&
+    a.tasksCount === b.tasksCount &&
+    a.completedTasksCount === b.completedTasksCount &&
+    a.activeChatTaskPhase === b.activeChatTaskPhase &&
+    a.activeChatGenerating === b.activeChatGenerating
+  );
 }
 
 function selectAppShellState(s: HarnessState): AppShellSelection {
@@ -1323,7 +1379,12 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
   return {
     activeChatId: id,
     activeProjectId: s.activeProjectId,
+    effectiveProjectId,
     activeProjectName,
+    activeRuleProfile: activeChat ? (activeChat.rule_profile ?? null) : s.draftRuleProfile,
+    activeRuleOverrides: activeChat
+      ? (activeChat.rule_overrides ?? null)
+      : s.draftRuleOverrides,
     hasActiveChat: activeChat !== null,
     activeChatTitle: activeChat ? activeChat.title.trim() || 'New Chat' : 'New Chat',
     activeChatProviderId: activeChat ? activeChat.provider_id : null,
@@ -1429,7 +1490,10 @@ export function App() {
   const {
     activeChatId,
     activeProjectId,
+    effectiveProjectId,
     activeProjectName,
+    activeRuleProfile,
+    activeRuleOverrides,
     hasActiveChat,
     activeChatTitle,
     activeChatProviderId,
@@ -1445,7 +1509,7 @@ export function App() {
     completedTasksCount,
     activeChatTaskPhase,
     activeChatGenerating,
-  } = useStoreSelector(selectAppShellState, shallowEqual);
+  } = useStoreSelector(selectAppShellState, areAppShellSelectionsEqual);
 
   const hasBackendUpdate = useStoreSelector((s) =>
     Boolean(
@@ -2099,8 +2163,13 @@ export function App() {
             </div>
           </div>
 
-          {(!rightPanelOpen || hasBackendUpdate) && (
-            <div className="floating-right-controls">
+          <div className="floating-right-controls">
+            <RuleProfilePopover
+              chatId={activeChatId}
+              projectId={effectiveProjectId}
+              ruleProfile={activeRuleProfile}
+              ruleOverrides={activeRuleOverrides}
+            />
             {hasBackendUpdate && <BackendUpdatePill />}
             {!rightPanelOpen && tasksCount > 0 && (() => {
               const allDone = completedTasksCount === tasksCount;
@@ -2209,8 +2278,7 @@ export function App() {
                 <PanelRight size={16} aria-hidden="true" />
               </button>
             )}
-            </div>
-          )}
+          </div>
         </header>
 
         {error !== null && (

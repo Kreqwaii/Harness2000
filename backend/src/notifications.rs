@@ -997,6 +997,8 @@ mod tests {
             can_spawn: true,
             can_create_chat: true,
             include_rules: true,
+            rule_profile: None,
+            rule_overrides: None,
             allowed_tools: None,
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),

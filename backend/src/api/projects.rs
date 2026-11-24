@@ -56,24 +56,41 @@ pub async fn delete_project(
 
 /// Opens a native Windows folder browser dialog and returns the selected path or null if cancelled.
 pub async fn pick_project_folder() -> Result<Json<Value>, AppError> {
-    let selected = tokio::task::spawn_blocking(run_native_folder_picker)
-        .await
-        .map_err(|err| AppError::Internal(format!("Folder picker task failed: {err}")))??;
+    let selected = tokio::task::spawn_blocking(|| {
+        run_native_open_picker(true, "Select Project Folder", "folder-picker")
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("Folder picker task failed: {err}")))??;
+
+    Ok(Json(json!({ "path": selected })))
+}
+
+/// Opens a native Windows file open dialog and returns the selected rule/prompt file path or null if cancelled.
+pub async fn pick_rule_file() -> Result<Json<Value>, AppError> {
+    let selected = tokio::task::spawn_blocking(|| {
+        run_native_open_picker(false, "Select Rule or Prompt File", "rule-file-picker")
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("File picker task failed: {err}")))??;
 
     Ok(Json(json!({ "path": selected })))
 }
 
 #[cfg(windows)]
-fn run_native_folder_picker() -> Result<Option<String>, AppError> {
+fn run_native_open_picker(
+    pick_folders: bool,
+    title: &'static str,
+    thread_name: &'static str,
+) -> Result<Option<String>, AppError> {
     // Dedicated OS thread guarantees an isolated STA COM apartment separate from Tokio workers.
     let handle = std::thread::Builder::new()
-        .name("folder-picker".to_string())
-        .spawn(native_picker::show_folder_dialog)
-        .map_err(|err| AppError::Internal(format!("Failed to spawn folder picker thread: {err}")))?;
+        .name(thread_name.to_string())
+        .spawn(move || native_picker::show_open_dialog(pick_folders, title))
+        .map_err(|err| AppError::Internal(format!("Failed to spawn picker thread: {err}")))?;
 
     handle
         .join()
-        .map_err(|_| AppError::Internal("Folder picker thread panicked".to_string()))?
+        .map_err(|_| AppError::Internal("Picker thread panicked".to_string()))?
 }
 
 #[cfg(windows)]
@@ -92,6 +109,7 @@ mod native_picker {
     const FOS_PICKFOLDERS: u32 = 0x0000_0020;
     const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
     const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const FOS_FILEMUSTEXIST: u32 = 0x0000_1000;
 
     const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
     const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
@@ -373,7 +391,10 @@ mod native_picker {
         )
     }
 
-    pub fn show_folder_dialog() -> Result<Option<String>, crate::error::AppError> {
+    pub fn show_open_dialog(
+        pick_folders: bool,
+        dialog_title: &str,
+    ) -> Result<Option<String>, crate::error::AppError> {
         enable_dark_dialog_theme();
         let _com = ComGuard::init()?;
 
@@ -411,10 +432,16 @@ mod native_picker {
                     hr as u32
                 )));
             }
-            let hr = set_options(
-                dialog.as_ptr(),
-                opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST,
-            );
+            let target_opts = if pick_folders {
+                opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST
+            } else {
+                (opts & !FOS_PICKFOLDERS)
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR
+                    | FOS_PATHMUSTEXIST
+                    | FOS_FILEMUSTEXIST
+            };
+            let hr = set_options(dialog.as_ptr(), target_opts);
             if hr < 0 {
                 return Err(crate::error::AppError::Internal(format!(
                     "IFileDialog::SetOptions failed: 0x{:08X}",
@@ -425,7 +452,7 @@ mod native_picker {
             // IFileDialog::SetTitle (slot 17)
             let set_title: extern "system" fn(*mut ComObject, *const u16) -> i32 =
                 std::mem::transmute(dialog.vtable_slot(17));
-            let title: Vec<u16> = "Select Project Folder\0".encode_utf16().collect();
+            let title: Vec<u16> = format!("{dialog_title}\0").encode_utf16().collect();
             let hr = set_title(dialog.as_ptr(), title.as_ptr());
             if hr < 0 {
                 return Err(crate::error::AppError::Internal(format!(
@@ -486,8 +513,12 @@ mod native_picker {
 }
 
 #[cfg(not(windows))]
-fn run_native_folder_picker() -> Result<Option<String>, AppError> {
+fn run_native_open_picker(
+    _pick_folders: bool,
+    _title: &'static str,
+    _thread_name: &'static str,
+) -> Result<Option<String>, AppError> {
     Err(AppError::BadRequest(
-        "Native folder picker is only supported on Windows".to_string(),
+        "Native file/folder picker is only supported on Windows".to_string(),
     ))
 }

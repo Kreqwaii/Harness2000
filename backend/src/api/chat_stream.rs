@@ -497,6 +497,8 @@ pub async fn send_message(
             model: req.model,
             reasoning: req.reasoning,
             pinned: None,
+            rule_profile: None,
+            rule_overrides: None,
         };
         chat = db::chats::update_chat(&state.db, &chat_id, &update).await?;
     }
@@ -6174,6 +6176,8 @@ mod tests {
             can_spawn: false,
             can_create_chat: false,
             include_rules: false,
+            rule_profile: None,
+            rule_overrides: None,
             allowed_tools: None,
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),

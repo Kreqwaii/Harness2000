@@ -6,11 +6,13 @@ use uuid::Uuid;
 
 use crate::compaction;
 use crate::db::chats::{
-    get_chat_snapshot_messages, get_latest_compaction, list_messages, ChatRow, CHAT_SELECT_COLUMNS,
+    get_chat_snapshot_messages, get_latest_compaction, list_messages, normalize_rule_overrides,
+    normalize_rule_profile, serialize_rule_overrides, ChatRow, CHAT_SELECT_COLUMNS,
 };
 use crate::error::AppError;
 use crate::models::{
-    AgentMessageDto, ChatSummary, CreateSideChatRequest, MessageDto, ReasoningLevel, TurnTimings,
+    AgentMessageDto, ChatSummary, CreateSideChatRequest, MessageDto, ReasoningLevel, RuleOverrides,
+    TurnTimings,
 };
 
 const MAX_AGENT_NAME_CHARS: usize = 36;
@@ -29,6 +31,8 @@ pub struct CreateSubagentParams {
     pub can_spawn: bool,
     pub can_create_chat: bool,
     pub include_rules: bool,
+    pub rule_profile: Option<String>,
+    pub rule_overrides: Option<RuleOverrides>,
     pub allowed_tools: Option<Vec<String>>,
     pub denied_tools: Option<Vec<String>>,
     pub enabled_mcp_servers: Vec<String>,
@@ -278,10 +282,14 @@ pub async fn create_subagent(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let rule_profile = normalize_rule_profile(params.rule_profile);
+    let rule_overrides = normalize_rule_overrides(params.rule_overrides);
+    let rule_overrides_json = serialize_rule_overrides(&rule_overrides)?;
+
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -297,6 +305,8 @@ pub async fn create_subagent(
     .bind(if params.can_spawn { 1_i64 } else { 0_i64 })
     .bind(if params.can_create_chat { 1_i64 } else { 0_i64 })
     .bind(if params.include_rules { 1_i64 } else { 0_i64 })
+    .bind(&rule_profile)
+    .bind(&rule_overrides_json)
     .bind(&allowed_tools_json)
     .bind(&denied_tools_json)
     .bind(&enabled_mcp_servers_json)
@@ -326,6 +336,8 @@ pub async fn create_subagent(
         can_spawn: params.can_spawn,
         can_create_chat: params.can_create_chat,
         include_rules: params.include_rules,
+        rule_profile,
+        rule_overrides,
         allowed_tools: cleaned_tools,
         denied_tools: cleaned_denied_tools,
         enabled_mcp_servers: cleaned_mcp_servers,
@@ -472,11 +484,14 @@ pub async fn create_side_chat(
         .unwrap_or_else(|| source.model.clone());
     let reasoning = req.reasoning.unwrap_or(source.reasoning);
     let project_id = source.project_id.clone();
+    let rule_profile = normalize_rule_profile(source.rule_profile.clone());
+    let rule_overrides = normalize_rule_overrides(source.rule_overrides.clone());
+    let rule_overrides_json = serialize_rule_overrides(&rule_overrides)?;
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, context_tokens, created_at, updated_at)
-         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, 1, NULL, NULL, 1, 0, ?, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, snapshot_messages_json, context_tokens, created_at, updated_at)
+         VALUES (?, '', ?, ?, ?, ?, 'idle', ?, NULL, ?, '', 0, 1, 1, 1, ?, ?, NULL, NULL, 1, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&provider_id)
@@ -485,6 +500,8 @@ pub async fn create_side_chat(
     .bind(&project_id)
     .bind(&root_chat_id)
     .bind(&agent_name)
+    .bind(&rule_profile)
+    .bind(&rule_overrides_json)
     .bind(&snapshot_json)
     .bind(initial_context_tokens_db)
     .bind(&now)
@@ -510,6 +527,8 @@ pub async fn create_side_chat(
         can_spawn: true,
         can_create_chat: true,
         include_rules: true,
+        rule_profile,
+        rule_overrides,
         allowed_tools: None,
         denied_tools: None,
         enabled_mcp_servers: Vec::new(),
@@ -1221,6 +1240,8 @@ mod tests {
                 can_spawn: false,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: Some(vec!["Read_File".to_string(), "Grep".to_string()]),
                 denied_tools: Some(vec!["Powershell".to_string()]),
                 enabled_mcp_servers: Vec::new(),
@@ -1260,6 +1281,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: true,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1288,6 +1311,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1352,6 +1377,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1404,6 +1431,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1491,6 +1520,8 @@ mod tests {
                 can_spawn: false,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -1562,6 +1593,8 @@ mod tests {
                     can_spawn: false,
                     can_create_chat: false,
                     include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                     allowed_tools: None,
                     denied_tools: None,
                     enabled_mcp_servers: Vec::new(),
@@ -1702,6 +1735,8 @@ mod tests {
                             can_spawn: false,
                             can_create_chat: false,
                             include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                             allowed_tools: None,
                             denied_tools: None,
                             enabled_mcp_servers: Vec::new(),
@@ -1906,6 +1941,8 @@ mod tests {
                 allowed_tools: None,
                 denied_tools: None,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 auto_delete_on_finish: false,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: None,
@@ -2002,6 +2039,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2029,6 +2068,8 @@ mod tests {
                 can_spawn: true,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2056,6 +2097,8 @@ mod tests {
                 can_spawn: false,
                 can_create_chat: false,
                 include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
                 allowed_tools: None,
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
@@ -2085,5 +2128,83 @@ mod tests {
             .expect("list remaining");
         let remaining_ids: Vec<&str> = remaining.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(remaining_ids, vec![sub_keep.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn subagent_and_side_chat_persist_and_inherit_rule_profile() {
+        let pool = setup_test_pool().await;
+        let root = crate::db::chats::create_chat_with_options(
+            &pool,
+            "Root",
+            None,
+            "gpt-5".to_string(),
+            ReasoningLevel::High,
+            None,
+            Some("strict-cpp".to_string()),
+            Some(RuleOverrides {
+                add: vec!["cpp.md".to_string()],
+                exclude: vec!["js.md".to_string()],
+            }),
+        )
+        .await
+        .expect("create root");
+
+        let side = create_side_chat(&pool, &root.id, &CreateSideChatRequest::default())
+            .await
+            .expect("create side chat");
+        assert_eq!(side.rule_profile.as_deref(), Some("strict-cpp"));
+        assert_eq!(side.rule_overrides, root.rule_overrides);
+
+        let side_loaded = crate::db::chats::get_chat(&pool, &side.id)
+            .await
+            .expect("load side chat");
+        assert_eq!(side_loaded.rule_profile.as_deref(), Some("strict-cpp"));
+        assert_eq!(side_loaded.rule_overrides, root.rule_overrides);
+
+        let sub = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: root.id.clone(),
+                requested_name: Some("worker".to_string()),
+                agent_role: "Worker".to_string(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Low,
+                project_id: None,
+                read_only: false,
+                can_spawn: false,
+                can_create_chat: false,
+                include_rules: true,
+                rule_profile: Some("minimal".to_string()),
+                rule_overrides: Some(RuleOverrides {
+                    add: vec!["custom.md".to_string()],
+                    exclude: Vec::new(),
+                }),
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .expect("create subagent");
+
+        assert_eq!(sub.rule_profile.as_deref(), Some("minimal"));
+        assert_eq!(
+            sub.rule_overrides,
+            Some(RuleOverrides {
+                add: vec!["custom.md".to_string()],
+                exclude: Vec::new(),
+            })
+        );
+
+        let sub_loaded = crate::db::chats::get_chat(&pool, &sub.id)
+            .await
+            .expect("load subagent");
+        assert_eq!(sub_loaded.rule_profile, sub.rule_profile);
+        assert_eq!(sub_loaded.rule_overrides, sub.rule_overrides);
     }
 }

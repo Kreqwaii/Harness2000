@@ -85,6 +85,31 @@ export interface UpdateProviderRequest {
   api_key?: string;
 }
 
+export interface RuleOverrides {
+  add?: string[];
+  exclude?: string[];
+}
+
+export interface RuleProfileInfo {
+  name: string;
+  mode: 'merge' | 'replace';
+  exclude: string[];
+  rule_count: number;
+}
+
+export interface RuleCatalogItem {
+  name: string;
+  path: string;
+  trigger: 'always_on' | 'model_decision';
+  description: string;
+  source: 'base' | 'project' | 'profile';
+}
+
+export interface RulesCatalogResponse {
+  profiles: RuleProfileInfo[];
+  rules: RuleCatalogItem[];
+}
+
 export interface ChatSummary {
   id: string;
   title: string;
@@ -101,6 +126,8 @@ export interface ChatSummary {
   can_spawn?: boolean;
   can_create_chat?: boolean;
   include_rules?: boolean;
+  rule_profile?: string | null;
+  rule_overrides?: RuleOverrides | null;
   allowed_tools?: string[] | null;
   denied_tools?: string[] | null;
   enabled_mcp_servers?: string[];
@@ -276,6 +303,8 @@ export interface CreateChatRequest {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  rule_profile?: string | null;
+  rule_overrides?: RuleOverrides | null;
 }
 
 export interface UpdateChatRequest {
@@ -285,6 +314,8 @@ export interface UpdateChatRequest {
   model?: string;
   reasoning?: ReasoningLevel;
   pinned?: boolean;
+  rule_profile?: string | null;
+  rule_overrides?: RuleOverrides | null;
 }
 
 export interface MessageImage {

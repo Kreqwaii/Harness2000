@@ -15,6 +15,7 @@ import type {
   Project,
   Provider,
   RewindResponse,
+  RulesCatalogResponse,
   SaveMcpServerInput,
   SendMessageRequest,
   SseActiveTurnsSyncPayload,
@@ -1296,5 +1297,22 @@ export const api = {
       await waitWithAbort(backoffMs, signal);
       backoffMs = Math.min(backoffMs * 2, 5000);
     }
+  },
+
+  getRulesCatalog(params?: {
+    profile?: string | null;
+    project_id?: string | null;
+  }): Promise<RulesCatalogResponse> {
+    const query = new URLSearchParams();
+    if (params?.profile) query.set('profile', params.profile);
+    if (params?.project_id) query.set('project_id', params.project_id);
+    const qs = query.toString();
+    return request<RulesCatalogResponse>(`/rules/catalog${qs ? `?${qs}` : ''}`);
+  },
+
+  pickRuleFile(): Promise<{ path: string | null }> {
+    return request<{ path: string | null }>('/rules/pick-file', {
+      method: 'POST',
+    });
   },
 };
