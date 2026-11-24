@@ -536,13 +536,16 @@ impl AppState {
         );
 
         let exit_snapshots = snapshots.clone();
-        let on_exit: ExitCallback = Arc::new(move |chat_id, turn_seq| {
+        let on_exit: ExitCallback = Arc::new(move |chat_id, turn_seq, tool_call_id| {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let snaps = exit_snapshots.clone();
                 handle.spawn(async move {
                     snaps
                         .finalize_or_refresh_turn_snapshot(&chat_id, turn_seq)
                         .await;
+                    if let Some(tid) = tool_call_id {
+                        snaps.finalize_tool_snapshot(&chat_id, &tid).await;
+                    }
                 });
             }
         });
@@ -3467,6 +3470,7 @@ mod tests {
             id: id.to_string(),
             chat_id: chat_id.to_string(),
             turn_seq: 1,
+            tool_call_id: None,
             command: "echo hi".to_string(),
             cwd: "C:\\work".to_string(),
             exit_code: 0,

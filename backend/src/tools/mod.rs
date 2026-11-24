@@ -557,6 +557,16 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true, includes truncated tool call outputs in addition to tool names and assistant text."
+                    },
+                    "include_thinking": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, includes saved model thinking/reasoning blocks for assistant messages."
+                    },
+                    "include_rewound": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, appends compact archived branches that were previously rewound/rolled back in this chat (including their thinking and tool summaries). Pass target='self' to inspect your own chat."
                     }
                 },
                 "required": ["target"]
@@ -1794,7 +1804,9 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         };
     }
 
-    let backup_ref = ctx.snapshots.map(|s| (s, ctx.chat_id, ctx.turn_seq));
+    let backup_ref = ctx
+        .snapshots
+        .map(|s| (s, ctx.chat_id, ctx.turn_seq, Some(ctx.tool_call_id)));
     let mut images: Vec<ToolImageAttachment> = Vec::new();
     let (output, is_error) = match name {
         "Read_File" => result_to_outcome(files::exec_read_file(ctx.default_cwd, &args).await),
@@ -1919,9 +1931,18 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                             ctx.project_path,
                         )
                         .await;
+                    snapshots
+                        .begin_tool_snapshot(
+                            ctx.chat_id,
+                            ctx.turn_seq,
+                            ctx.tool_call_id,
+                            ctx.project_id,
+                            ctx.project_path,
+                        )
+                        .await;
                 }
             }
-            match powershell::exec_powershell_with_pool(
+            let outcome = match powershell::exec_powershell_with_pool(
                 ctx.default_cwd,
                 &args,
                 ctx.cancel_rx.clone(),
@@ -1931,7 +1952,15 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             {
                 Ok((output, is_error)) => (output, is_error),
                 Err(err) => (err, true),
+            };
+            if !detached {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots
+                        .finalize_tool_snapshot(ctx.chat_id, ctx.tool_call_id)
+                        .await;
+                }
             }
+            outcome
         }
         "Background_Terminal" => {
             if let Some(snapshots) = ctx.snapshots {
@@ -1943,21 +1972,39 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                         ctx.project_path,
                     )
                     .await;
+                snapshots
+                    .begin_tool_snapshot(
+                        ctx.chat_id,
+                        ctx.turn_seq,
+                        ctx.tool_call_id,
+                        ctx.project_id,
+                        ctx.project_path,
+                    )
+                    .await;
             }
-            match ctx
-                .terminals
-                .start_terminal(ctx.chat_id, ctx.turn_seq, ctx.default_cwd, &args)
-            {
+            let outcome = match ctx.terminals.start_terminal_with_tool_call(
+                ctx.chat_id,
+                ctx.turn_seq,
+                Some(ctx.tool_call_id),
+                ctx.default_cwd,
+                &args,
+            ) {
                 Ok((_summary, message)) => (message, false),
                 Err(err) => (err, true),
+            };
+            if let Some(snapshots) = ctx.snapshots {
+                snapshots
+                    .finalize_tool_snapshot(ctx.chat_id, ctx.tool_call_id)
+                    .await;
             }
+            outcome
         }
         "Manage_Terminal" => {
-            if args
+            let is_stdin = args
                 .get("action")
                 .and_then(Value::as_str)
-                .is_some_and(|a| a.eq_ignore_ascii_case("stdin"))
-            {
+                .is_some_and(|a| a.eq_ignore_ascii_case("stdin"));
+            if is_stdin {
                 if let Some(snapshots) = ctx.snapshots {
                     snapshots
                         .ensure_turn_snapshot(
@@ -1967,9 +2014,26 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                             ctx.project_path,
                         )
                         .await;
+                    snapshots
+                        .begin_tool_snapshot(
+                            ctx.chat_id,
+                            ctx.turn_seq,
+                            ctx.tool_call_id,
+                            ctx.project_id,
+                            ctx.project_path,
+                        )
+                        .await;
                 }
             }
-            result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args))
+            let outcome = result_to_outcome(ctx.terminals.manage_terminal(ctx.chat_id, &args));
+            if is_stdin {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots
+                        .finalize_tool_snapshot(ctx.chat_id, ctx.tool_call_id)
+                        .await;
+                }
+            }
+            outcome
         }
         "Delete_Terminal" => match ctx.terminals.delete_terminal_from_tool(&args) {
             Ok((term_id, msg)) => {
@@ -2021,9 +2085,10 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
         }
         "Spawn_Subagent" => match ctx.state {
-            Some(app_state) => match subagents::exec_spawn_subagent(
+            Some(app_state) => match subagents::exec_spawn_subagent_with_tool_call(
                 app_state,
                 ctx.chat_id,
+                Some(ctx.tool_call_id),
                 &args,
                 ctx.cancel_rx.clone(),
                 ctx.steer_rx.clone(),
@@ -2570,6 +2635,7 @@ mod tests {
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: Some(1),
+            spawned_on_tool_call_id: None,
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
@@ -2882,7 +2948,7 @@ mod tests {
     #[tokio::test]
     async fn execute_tool_handles_unknown_tool_and_invalid_json() {
         let cwd = test_cwd();
-        let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
+        let terminals = TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
         let (_tx, cancel_rx) = watch::channel(false);
         let (_steer_tx, steer_rx) = watch::channel(false);
         let ctx = ToolContext {
@@ -2921,7 +2987,7 @@ mod tests {
     async fn execute_schedule_wakeup_validates_args_and_works_for_read_only_subagent() {
         let cwd = test_cwd();
         let terminals =
-            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
         let (_tx, cancel_rx) = watch::channel(false);
         let (_steer_tx, steer_rx) = watch::channel(false);
 
@@ -3003,6 +3069,7 @@ mod tests {
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: parent_chat_id.map(|_| 1),
+            spawned_on_tool_call_id: None,
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,
@@ -3178,7 +3245,7 @@ mod tests {
     #[tokio::test]
     async fn schedule_wakeup_validates_list_cancel_and_cancel_all_actions() {
         let terminals =
-            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _| {}));
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let (_steer_tx, steer_rx) = watch::channel(false);
         let cwd = std::env::temp_dir();

@@ -219,8 +219,8 @@ const handleSideSendMessageAction = (
 const handleSideStopChatAction = (cid: string) => {
   void harnessActions.stopGeneration(cid);
 };
-const handleSideRewindChatAction = (cid: string, seq: number) =>
-  harnessActions.rewindToMessage(cid, seq);
+const handleSideRewindChatAction = (cid: string, seq: number, toolCallId?: string) =>
+  harnessActions.rewindToMessage(cid, seq, toolCallId);
 const handleSideDeleteItemAction = (cid: string) => {
   void harnessActions.deleteChat(cid);
 };
@@ -1849,10 +1849,10 @@ export function App() {
     [closeMobileSidebar],
   );
 
-  const handleRewind = useCallback((seq: number) => {
+  const handleRewind = useCallback((seq: number, toolCallId?: string) => {
     const cid = latestShellRef.current.activeChatId;
     if (!cid) return;
-    void harnessActions.rewindToMessage(cid, seq).then((ok) => {
+    void harnessActions.rewindToMessage(cid, seq, toolCallId).then((ok) => {
       if (ok && latestShellRef.current.activeChatId === cid) {
         setFocusTrigger((n) => n + 1);
       }

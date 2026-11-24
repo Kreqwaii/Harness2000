@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     process::Stdio,
     sync::{
@@ -38,6 +38,7 @@ pub struct TerminalExitNotice {
     pub id: String,
     pub chat_id: String,
     pub turn_seq: i64,
+    pub tool_call_id: Option<String>,
     pub command: String,
     pub cwd: String,
     pub exit_code: i32,
@@ -52,7 +53,7 @@ pub type EventCallback = Arc<dyn Fn(TerminalSummaryDto) + Send + Sync>;
 pub type WakeupCallback = Arc<dyn Fn(TerminalExitNotice) + Send + Sync>;
 
 /// Callback invoked when a non-wakeup terminal finishes naturally so snapshots can capture its disk changes.
-pub type ExitCallback = Arc<dyn Fn(String, i64) + Send + Sync>;
+pub type ExitCallback = Arc<dyn Fn(String, i64, Option<String>) + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct OutputBuffer {
@@ -102,6 +103,7 @@ struct TerminalEntry {
     id: String,
     chat_id: String,
     turn_seq: i64,
+    tool_call_id: Option<String>,
     command: String,
     cwd: String,
     pid: u32,
@@ -246,10 +248,23 @@ impl TerminalManager {
     }
 
     /// Spawns a background PowerShell process tracked by a Windows Job Object and returns its initial summary and tool message.
+    #[allow(dead_code)]
     pub fn start_terminal(
         &self,
         chat_id: &str,
         turn_seq: i64,
+        default_cwd: &Path,
+        args: &Value,
+    ) -> Result<(TerminalSummaryDto, String), String> {
+        self.start_terminal_with_tool_call(chat_id, turn_seq, None, default_cwd, args)
+    }
+
+    /// Spawns a background PowerShell process optionally tagged with the originating `tool_call_id`.
+    pub fn start_terminal_with_tool_call(
+        &self,
+        chat_id: &str,
+        turn_seq: i64,
+        tool_call_id: Option<&str>,
         default_cwd: &Path,
         args: &Value,
     ) -> Result<(TerminalSummaryDto, String), String> {
@@ -351,6 +366,10 @@ impl TerminalManager {
             id: id.clone(),
             chat_id: chat_id.to_string(),
             turn_seq,
+            tool_call_id: tool_call_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             command: command.clone(),
             cwd: cwd_display.clone(),
             pid,
@@ -453,6 +472,7 @@ impl TerminalManager {
                     id: waiter_entry.id.clone(),
                     chat_id: waiter_entry.chat_id.clone(),
                     turn_seq: waiter_entry.turn_seq,
+                    tool_call_id: waiter_entry.tool_call_id.clone(),
                     command: waiter_entry.command.clone(),
                     cwd: waiter_entry.cwd.clone(),
                     exit_code,
@@ -461,7 +481,11 @@ impl TerminalManager {
                 };
                 (on_wakeup)(notice);
             } else {
-                (on_exit)(waiter_entry.chat_id.clone(), waiter_entry.turn_seq);
+                (on_exit)(
+                    waiter_entry.chat_id.clone(),
+                    waiter_entry.turn_seq,
+                    waiter_entry.tool_call_id.clone(),
+                );
             }
         });
 
@@ -598,6 +622,51 @@ impl TerminalManager {
                 .collect()
         };
 
+        self.kill_and_wait_entries(removed_entries).await
+    }
+
+    /// Terminates running terminals and removes terminals belonging to `chat_id` that were either
+    /// started on turns strictly after `min_turn_seq_after` (`turn_seq > min_turn_seq_after`)
+    /// or spawned by one of `removed_tool_ids`.
+    pub async fn kill_and_remove_for_tool_rewind(
+        &self,
+        chat_id: &str,
+        min_turn_seq_after: i64,
+        removed_tool_ids: &HashSet<String>,
+    ) -> Vec<(String, i64)> {
+        let removed_entries: Vec<Arc<TerminalEntry>> = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let target_ids: Vec<String> = entries
+                .iter()
+                .filter(|(_, entry)| {
+                    if entry.chat_id != chat_id {
+                        return false;
+                    }
+                    entry.turn_seq > min_turn_seq_after
+                        || entry
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|tid| removed_tool_ids.contains(tid))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            target_ids
+                .into_iter()
+                .filter_map(|id| entries.remove(&id))
+                .collect()
+        };
+
+        self.kill_and_wait_entries(removed_entries).await
+    }
+
+    async fn kill_and_wait_entries(
+        &self,
+        removed_entries: Vec<Arc<TerminalEntry>>,
+    ) -> Vec<(String, i64)> {
         let mut wait_handles = Vec::new();
         let mut results = Vec::with_capacity(removed_entries.len());
 
@@ -1046,7 +1115,7 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();
@@ -1098,7 +1167,7 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();
@@ -1144,7 +1213,7 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();
@@ -1253,7 +1322,7 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();
@@ -1303,7 +1372,7 @@ mod tests {
             Arc::new(move |notice| {
                 let _ = wakeup_tx.send(notice);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();
@@ -1361,7 +1430,7 @@ mod tests {
             Arc::new(move |_| {
                 wakeup_flag.store(true, Ordering::SeqCst);
             }),
-            Arc::new(|_, _| {}),
+            Arc::new(|_, _, _| {}),
         );
 
         let cwd = std::env::temp_dir();

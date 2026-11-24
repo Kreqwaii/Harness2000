@@ -95,6 +95,42 @@ pub async fn exec_read_file(cwd: &Path, args: &Value) -> Result<String, String> 
     Ok(result)
 }
 
+async fn backup_single_file(
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
+    resolved_path: &Path,
+) -> Result<(), String> {
+    let Some((snapshots, chat_id, turn_seq, tool_call_id)) = backup else {
+        return Ok(());
+    };
+    if let Some(tid) = tool_call_id.map(str::trim).filter(|s| !s.is_empty()) {
+        snapshots
+            .backup_file_before_tool_modify(chat_id, turn_seq, tid, resolved_path)
+            .await
+    } else {
+        snapshots
+            .backup_file_before_modify(chat_id, turn_seq, resolved_path)
+            .await
+    }
+}
+
+async fn backup_dir_files(
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    let Some((snapshots, chat_id, turn_seq, tool_call_id)) = backup else {
+        return Ok(());
+    };
+    if let Some(tid) = tool_call_id.map(str::trim).filter(|s| !s.is_empty()) {
+        snapshots
+            .backup_dir_files_before_tool_modify(chat_id, turn_seq, tid, files)
+            .await
+    } else {
+        snapshots
+            .backup_dir_files_before_modify(chat_id, turn_seq, files)
+            .await
+    }
+}
+
 /// Atomically writes UTF-8 content to a file, creating missing parent directories.
 #[cfg(test)]
 pub async fn exec_write_file(
@@ -102,14 +138,20 @@ pub async fn exec_write_file(
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
 ) -> Result<String, String> {
-    exec_write_file_tracked(cwd, args, backup, None).await
+    exec_write_file_tracked(
+        cwd,
+        args,
+        backup.map(|(s, c, seq)| (s, c, seq, None)),
+        None,
+    )
+    .await
 }
 
 /// Atomically writes UTF-8 content to a file and optionally records its before/after delta.
 pub async fn exec_write_file_tracked(
     cwd: &Path,
     args: &Value,
-    backup: Option<(&SnapshotManager, &str, i64)>,
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
     deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
@@ -133,11 +175,7 @@ pub async fn exec_write_file_tracked(
         None
     };
 
-    if let Some((snapshots, chat_id, turn_seq)) = backup {
-        snapshots
-            .backup_file_before_modify(chat_id, turn_seq, &resolved)
-            .await?;
-    }
+    backup_single_file(backup, &resolved).await?;
 
     let parent = resolved
         .parent()
@@ -183,14 +221,20 @@ pub async fn exec_edit_file(
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
 ) -> Result<String, String> {
-    exec_edit_file_tracked(cwd, args, backup, None).await
+    exec_edit_file_tracked(
+        cwd,
+        args,
+        backup.map(|(s, c, seq)| (s, c, seq, None)),
+        None,
+    )
+    .await
 }
 
 /// Performs single or multi-edit search-and-replace atomically and optionally records its delta.
 pub async fn exec_edit_file_tracked(
     cwd: &Path,
     args: &Value,
-    backup: Option<(&SnapshotManager, &str, i64)>,
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
     deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
@@ -264,11 +308,7 @@ pub async fn exec_edit_file_tracked(
         )
     };
 
-    if let Some((snapshots, chat_id, turn_seq)) = backup {
-        snapshots
-            .backup_file_before_modify(chat_id, turn_seq, &resolved)
-            .await?;
-    }
+    backup_single_file(backup, &resolved).await?;
 
     let parent = resolved
         .parent()
@@ -336,14 +376,20 @@ pub async fn exec_move_file(
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
 ) -> Result<String, String> {
-    exec_move_file_tracked(cwd, args, backup, None).await
+    exec_move_file_tracked(
+        cwd,
+        args,
+        backup.map(|(s, c, seq)| (s, c, seq, None)),
+        None,
+    )
+    .await
 }
 
 /// Moves or renames a file, symlink, or directory and optionally records affected file deltas.
 pub async fn exec_move_file_tracked(
     cwd: &Path,
     args: &Value,
-    backup: Option<(&SnapshotManager, &str, i64)>,
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
     deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_src = extract_required_string(args, "source")?;
@@ -428,26 +474,23 @@ pub async fn exec_move_file_tracked(
             }
         }
 
-        if let Some((snapshots, chat_id, turn_seq)) = backup {
-            if !crate::snapshots::should_skip_backup_path(&src_resolved)
-                || !crate::snapshots::should_skip_backup_path(&dst_resolved)
-            {
-                let mut targets = Vec::with_capacity(src_files.len() * 2 + existing_dst_files.len());
-                for src_file in &src_files {
-                    let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
-                        format!(
-                            "Failed to compute relative path for '{}': {e}",
-                            src_file.display()
-                        )
-                    })?;
-                    targets.push(src_file.clone());
-                    targets.push(dst_resolved.join(rel));
-                }
-                targets.extend(existing_dst_files.iter().cloned());
-                snapshots
-                    .backup_dir_files_before_modify(chat_id, turn_seq, &targets)
-                    .await?;
+        if backup.is_some()
+            && (!crate::snapshots::should_skip_backup_path(&src_resolved)
+                || !crate::snapshots::should_skip_backup_path(&dst_resolved))
+        {
+            let mut targets = Vec::with_capacity(src_files.len() * 2 + existing_dst_files.len());
+            for src_file in &src_files {
+                let rel = src_file.strip_prefix(&src_resolved).map_err(|e| {
+                    format!(
+                        "Failed to compute relative path for '{}': {e}",
+                        src_file.display()
+                    )
+                })?;
+                targets.push(src_file.clone());
+                targets.push(dst_resolved.join(rel));
             }
+            targets.extend(existing_dst_files.iter().cloned());
+            backup_dir_files(backup, &targets).await?;
         }
 
         ensure_parent_dirs(&dst_resolved, &dst_display).await?;
@@ -513,14 +556,8 @@ pub async fn exec_move_file_tracked(
         None
     };
 
-    if let Some((snapshots, chat_id, turn_seq)) = backup {
-        snapshots
-            .backup_file_before_modify(chat_id, turn_seq, &src_resolved)
-            .await?;
-        snapshots
-            .backup_file_before_modify(chat_id, turn_seq, &dst_resolved)
-            .await?;
-    }
+    backup_single_file(backup, &src_resolved).await?;
+    backup_single_file(backup, &dst_resolved).await?;
 
     ensure_parent_dirs(&dst_resolved, &dst_display).await?;
     if dst_meta.is_some() && overwrite {
@@ -552,14 +589,20 @@ pub async fn exec_delete_file(
     args: &Value,
     backup: Option<(&SnapshotManager, &str, i64)>,
 ) -> Result<String, String> {
-    exec_delete_file_tracked(cwd, args, backup, None).await
+    exec_delete_file_tracked(
+        cwd,
+        args,
+        backup.map(|(s, c, seq)| (s, c, seq, None)),
+        None,
+    )
+    .await
 }
 
 /// Deletes a file, symlink, or directory and optionally records affected file deltas.
 pub async fn exec_delete_file_tracked(
     cwd: &Path,
     args: &Value,
-    backup: Option<(&SnapshotManager, &str, i64)>,
+    backup: Option<(&SnapshotManager, &str, i64, Option<&str>)>,
     deltas: Option<&mut Vec<FileDeltaCapture>>,
 ) -> Result<String, String> {
     let raw_path = extract_required_string(args, "path")?;
@@ -608,11 +651,7 @@ pub async fn exec_delete_file_tracked(
         }
 
         if !skip_backup {
-            if let Some((snapshots, chat_id, turn_seq)) = backup {
-                snapshots
-                    .backup_dir_files_before_modify(chat_id, turn_seq, &files)
-                    .await?;
-            }
+            backup_dir_files(backup, &files).await?;
         }
 
         remove_dir_all_clearing_readonly(&resolved)
@@ -643,11 +682,7 @@ pub async fn exec_delete_file_tracked(
         None
     };
 
-    if let Some((snapshots, chat_id, turn_seq)) = backup {
-        snapshots
-            .backup_file_before_modify(chat_id, turn_seq, &resolved)
-            .await?;
-    }
+    backup_single_file(backup, &resolved).await?;
 
     clear_readonly(&resolved).await;
     tokio::fs::remove_file(&resolved)

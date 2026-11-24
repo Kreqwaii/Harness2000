@@ -576,6 +576,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -601,6 +602,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )

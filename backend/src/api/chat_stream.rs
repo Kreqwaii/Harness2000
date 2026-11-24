@@ -562,6 +562,7 @@ pub async fn send_message(
         state.attach_agent_notices_to_turn(&chat_id, &agent_notices);
 
         let mut refreshed = HashSet::new();
+        let mut refreshed_tools = HashSet::new();
         for item in &queued_before_user {
             if let WakeupNotice::Terminal(notice) = item {
                 if refreshed.insert(notice.turn_seq) {
@@ -569,6 +570,11 @@ pub async fn send_message(
                         .snapshots
                         .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
                         .await;
+                }
+                if let Some(tid) = notice.tool_call_id.as_deref() {
+                    if refreshed_tools.insert(tid.to_string()) {
+                        state.snapshots.finalize_tool_snapshot(&chat_id, tid).await;
+                    }
                 }
             }
         }
@@ -1227,6 +1233,7 @@ pub fn handle_wakeup_batch(
         };
 
         let mut refreshed_seqs = HashSet::new();
+        let mut refreshed_tools = HashSet::new();
         for item in &notices {
             if let WakeupNotice::Terminal(notice) = item {
                 if refreshed_seqs.insert(notice.turn_seq) {
@@ -1234,6 +1241,11 @@ pub fn handle_wakeup_batch(
                         .snapshots
                         .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
                         .await;
+                }
+                if let Some(tid) = notice.tool_call_id.as_deref() {
+                    if refreshed_tools.insert(tid.to_string()) {
+                        state.snapshots.finalize_tool_snapshot(&chat_id, tid).await;
+                    }
                 }
             }
         }
@@ -5108,6 +5120,7 @@ async fn run_turn_stream_inner(
                             .finalize_or_refresh_turn_snapshot(&chat_id, *current_turn_seq)
                             .await;
                         let mut refreshed = HashSet::new();
+                        let mut refreshed_tools = HashSet::new();
                         refreshed.insert(*current_turn_seq);
                         for item in &queued {
                             if let WakeupNotice::Terminal(notice) = item {
@@ -5116,6 +5129,11 @@ async fn run_turn_stream_inner(
                                         .snapshots
                                         .finalize_or_refresh_turn_snapshot(&chat_id, notice.turn_seq)
                                         .await;
+                                }
+                                if let Some(tid) = notice.tool_call_id.as_deref() {
+                                    if refreshed_tools.insert(tid.to_string()) {
+                                        state.snapshots.finalize_tool_snapshot(&chat_id, tid).await;
+                                    }
                                 }
                             }
                         }
@@ -6004,6 +6022,7 @@ mod tests {
             id: "term-1234".to_string(),
             chat_id: "chat-1".to_string(),
             turn_seq: 1,
+            tool_call_id: None,
             command: "cargo test".to_string(),
             cwd: "C:\\work".to_string(),
             exit_code: 0,
@@ -6159,6 +6178,7 @@ mod tests {
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: Some(1),
+            spawned_on_tool_call_id: None,
             is_side_chat: false,
             auto_delete_on_finish: false,
             context_tokens: 0,

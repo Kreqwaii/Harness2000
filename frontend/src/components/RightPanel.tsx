@@ -122,7 +122,7 @@ export interface RightPanelProps {
     images: ComposerImage[],
   ) => void;
   onStopChat: (chatId: string) => void;
-  onRewindChat: (chatId: string, seq: number) => Promise<boolean>;
+  onRewindChat: (chatId: string, seq: number, toolCallId?: string) => Promise<boolean>;
   onDeleteItem: (chatId: string) => void;
   onUpdateChatConfig: (
     chatId: string,
@@ -779,11 +779,11 @@ export const RightPanel = memo(function RightPanel({
     sendMsg(currentItem.id, contentSegments, currentDraftImages);
   }, []);
 
-  const handleSideRewind = useCallback((seq: number) => {
+  const handleSideRewind = useCallback((seq: number, toolCallId?: string) => {
     const { activeChatItem: currentItem, onRewindChat: rewind } = latestSideRef.current;
     if (!currentItem || !currentItem.is_side_chat) return;
     const targetId = currentItem.id;
-    void rewind(targetId, seq).then((ok) => {
+    void rewind(targetId, seq, toolCallId).then((ok) => {
       if (ok && latestSideRef.current.activeChatItem?.id === targetId) {
         setFocusTrigger((n) => n + 1);
         sideComposerRef.current?.focus();

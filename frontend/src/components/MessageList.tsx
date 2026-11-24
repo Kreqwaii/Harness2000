@@ -87,7 +87,7 @@ export interface MessageListProps {
   emptyTitle?: string;
   emptySubtitle?: string;
   onCopy: (text: string) => void;
-  onRewind: (seq: number) => void;
+  onRewind: (seq: number, toolCallId?: string) => void;
   onQuoteText: (text: string) => void;
   onAskBtw?: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
@@ -1151,6 +1151,9 @@ interface ToolCallBlockProps {
   images?: MessageImage[];
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: OpenAgentHandler;
+  onRewind?: () => void;
+  disableRewind?: boolean;
+  rewindDisabledTitle?: string;
 }
 
 const ToolCallBlock = memo(function ToolCallBlock({
@@ -1172,6 +1175,9 @@ const ToolCallBlock = memo(function ToolCallBlock({
   images,
   onPreviewImages,
   onOpenAgentByHandle,
+  onRewind,
+  disableRewind,
+  rewindDisabledTitle,
 }: ToolCallBlockProps) {
   const [localOpen, setLocalOpen] = useState<boolean | null>(null);
   const [completedDetailKey, setCompletedDetailKey] = useState<string | null>(null);
@@ -1218,48 +1224,69 @@ const ToolCallBlock = memo(function ToolCallBlock({
 
   return (
     <div className="tool-box">
-      <button
-        type="button"
-        className={`tool-header${running ? ' active' : ''}`}
-        onClick={handleToggle}
-        aria-expanded={isOpen}
-      >
-        {renderToolIcon(name, running)}
-        <span className="tool-name">{displayName}</span>
-        <span className="tool-summary" title={summary}>
-          {agentLink && onOpenAgentByHandle ? (
-            <>
-              {agentLink.before}
-              <span
-                className="tool-agent-link"
-                title={`Open ${agentLink.label}`}
-                onClick={(e) => {
-                  const opened = onOpenAgentByHandle(agentLink.ref, agentLink.fallbackRef);
-                  if (opened !== false) {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }
-                }}
-              >
-                {agentLink.label}
-              </span>
-              {agentLink.after}
-            </>
-          ) : (
-            summary
-          )}
-        </span>
-        {durationMs != null && (
-          <span className="tool-duration tabular-nums">
-            {(durationMs / 1000).toFixed(2)}s
+      <div className="tool-header-row">
+        <button
+          type="button"
+          className={`tool-header${running ? ' active' : ''}`}
+          onClick={handleToggle}
+          aria-expanded={isOpen}
+        >
+          {renderToolIcon(name, running)}
+          <span className="tool-name">{displayName}</span>
+          <span className="tool-summary" title={summary}>
+            {agentLink && onOpenAgentByHandle ? (
+              <>
+                {agentLink.before}
+                <span
+                  className="tool-agent-link"
+                  title={`Open ${agentLink.label}`}
+                  onClick={(e) => {
+                    const opened = onOpenAgentByHandle(agentLink.ref, agentLink.fallbackRef);
+                    if (opened !== false) {
+                      e.stopPropagation();
+                      e.preventDefault();
+                    }
+                  }}
+                >
+                  {agentLink.label}
+                </span>
+                {agentLink.after}
+              </>
+            ) : (
+              summary
+            )}
           </span>
+          {durationMs != null && (
+            <span className="tool-duration tabular-nums">
+              {(durationMs / 1000).toFixed(2)}s
+            </span>
+          )}
+          {isOpen ? (
+            <ChevronDown size={14} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={14} aria-hidden="true" />
+          )}
+        </button>
+        {onRewind && !running && (
+          <button
+            type="button"
+            className="tool-rewind-btn"
+            disabled={disableRewind}
+            title={
+              disableRewind
+                ? (rewindDisabledTitle ?? 'Cannot rewind while generating')
+                : 'Rewind to before this tool'
+            }
+            aria-label="Rewind to before this tool"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!disableRewind) onRewind();
+            }}
+          >
+            <RotateCcw size={12} aria-hidden="true" />
+          </button>
         )}
-        {isOpen ? (
-          <ChevronDown size={14} aria-hidden="true" />
-        ) : (
-          <ChevronRight size={14} aria-hidden="true" />
-        )}
-      </button>
+      </div>
       {isOpen && (
         <div className="tool-body">
           <pre className="tool-pre">{formattedArgs}</pre>
@@ -1471,7 +1498,7 @@ interface UserMessageRowProps {
   rewindDisabledTitle?: string;
   hideRewind?: boolean;
   onCopy: (text: string) => void;
-  onRewind: (seq: number) => void;
+  onRewind: (seq: number, toolCallId?: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
 }
 
@@ -1717,6 +1744,11 @@ function renderPersistedBlocks(
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void,
   onOpenFile?: (req: OpenFileRequest) => void,
   onOpenBrowserUrl?: (url: string) => void,
+  msgSeq?: number,
+  onRewind?: (seq: number, toolCallId?: string) => void,
+  hideRewind?: boolean,
+  disabledRewind?: boolean,
+  rewindDisabledTitle?: string,
 ) {
   const hasCompactions = Boolean(midTurnCompactions && midTurnCompactions.length > 0);
   const leadingCompactions = hasCompactions
@@ -1793,6 +1825,13 @@ function renderPersistedBlocks(
                 durationMs={block.duration_ms ?? null}
                 image={block.image ?? null}
                 images={block.images}
+                onRewind={
+                  !hideRewind && msgSeq != null && onRewind && block.id
+                    ? () => onRewind(msgSeq, block.id)
+                    : undefined
+                }
+                disableRewind={disabledRewind}
+                rewindDisabledTitle={rewindDisabledTitle}
                 onPreviewImages={onPreviewImages}
                 onOpenAgentByHandle={onOpenAgentByHandle}
               />
@@ -2022,6 +2061,10 @@ interface AssistantMessageRowProps {
   onOpenBrowserUrl?: (url: string) => void;
   isSpoilerOpen?: (spoilerId: string) => boolean;
   onToggleSpoiler?: (spoilerId: string, nextOpen: boolean) => void;
+  onRewind?: (seq: number, toolCallId?: string) => void;
+  hideRewind?: boolean;
+  disabledRewind?: boolean;
+  rewindDisabledTitle?: string;
 }
 
 const AssistantMessageRow = memo(function AssistantMessageRow({
@@ -2036,6 +2079,10 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
   onOpenBrowserUrl,
   isSpoilerOpen,
   onToggleSpoiler,
+  onRewind,
+  hideRewind,
+  disabledRewind,
+  rewindDisabledTitle,
 }: AssistantMessageRowProps) {
   const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.length > 0;
   const copyText =
@@ -2101,6 +2148,11 @@ const AssistantMessageRow = memo(function AssistantMessageRow({
           onToggleSpoiler,
           onOpenFile,
           onOpenBrowserUrl,
+          msg.seq,
+          onRewind,
+          hideRewind,
+          disabledRewind,
+          rewindDisabledTitle,
         )
       ) : (
         <>
@@ -2349,7 +2401,7 @@ interface MessageHistoryProps {
   isSpoilerOpen: (spoilerId: string) => boolean;
   onToggleSpoiler: (spoilerId: string, nextOpen: boolean) => void;
   onCopy: (text: string) => void;
-  onRewind: (seq: number) => void;
+  onRewind: (seq: number, toolCallId?: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
   onOpenAgentByHandle?: OpenAgentHandler;
   onOpenFile?: (req: OpenFileRequest) => void;
@@ -2592,6 +2644,10 @@ const MessageHistory = memo(function MessageHistory({
           onOpenBrowserUrl={onOpenBrowserUrl}
           isSpoilerOpen={isSpoilerOpen}
           onToggleSpoiler={onToggleSpoiler}
+          onRewind={onRewind}
+          hideRewind={hideRewind}
+          disabledRewind={disabledRewind}
+          rewindDisabledTitle={rewindDisabledTitle}
         />
       );
     }

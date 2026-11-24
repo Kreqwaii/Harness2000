@@ -7078,14 +7078,14 @@ export const harnessActions = {
     }
   },
 
-  async rewindToMessage(chatId: string, messageSeq: number): Promise<boolean> {
+  async rewindToMessage(chatId: string, messageSeq: number, toolCallId?: string): Promise<boolean> {
     setState((prev) => ({
       ...prev,
       error: prev.activeChatId === chatId ? null : prev.error,
       errorsByChat: withChatError(prev.errorsByChat, chatId, null),
     }));
     try {
-      const res = await api.rewindChat(chatId, messageSeq);
+      const res = await api.rewindChat(chatId, messageSeq, toolCallId);
       if (deletedChatIds.has(chatId)) {
         return false;
       }
@@ -7102,12 +7102,22 @@ export const harnessActions = {
 
       const restoredSegments = fromWireSegments(res.restored_segments, res.restored_text);
 
+      const preserveComposerDraft =
+        Boolean(toolCallId) &&
+        res.restored_text === '' &&
+        (res.restored_segments?.length ?? 0) === 0 &&
+        (res.restored_images?.length ?? 0) === 0;
+
       setState((prev) => {
-        const nextDraftImages = { ...prev.composerImagesByChat };
-        if (restoredImages.length > 0) {
-          nextDraftImages[chatId] = restoredImages;
-        } else {
-          delete nextDraftImages[chatId];
+        const nextDraftImages = preserveComposerDraft
+          ? prev.composerImagesByChat
+          : { ...prev.composerImagesByChat };
+        if (!preserveComposerDraft) {
+          if (restoredImages.length > 0) {
+            nextDraftImages[chatId] = restoredImages;
+          } else {
+            delete nextDraftImages[chatId];
+          }
         }
         const nextTokens =
           typeof res.context_tokens === 'number' && Number.isFinite(res.context_tokens)
@@ -7159,16 +7169,20 @@ export const harnessActions = {
             ...prev.compactionsByChat,
             [chatId]:
               res.compactions ??
-              (prev.compactionsByChat[chatId] ?? []).filter((c) => c.after_seq < messageSeq),
+              (prev.compactionsByChat[chatId] ?? []).filter((c) =>
+                toolCallId ? c.after_seq <= messageSeq : c.after_seq < messageSeq,
+              ),
           },
           contextTokensByChat: {
             ...prev.contextTokensByChat,
             [chatId]: nextTokens ?? prev.contextTokensByChat[chatId] ?? 0,
           },
-          composerDraftByChat: {
-            ...prev.composerDraftByChat,
-            [chatId]: restoredSegments,
-          },
+          composerDraftByChat: preserveComposerDraft
+            ? prev.composerDraftByChat
+            : {
+                ...prev.composerDraftByChat,
+                [chatId]: restoredSegments,
+              },
           composerImagesByChat: nextDraftImages,
         };
       });

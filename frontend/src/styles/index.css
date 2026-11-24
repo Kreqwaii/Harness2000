@@ -3215,6 +3215,48 @@ button.composer-file-chip-main {
   max-width: 100%;
 }
 
+.tool-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tool-rewind-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 3px;
+  border-radius: 5px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 110ms ease, color 110ms ease, background 110ms ease;
+}
+
+.tool-header-row:hover .tool-rewind-btn,
+.tool-rewind-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .tool-rewind-btn {
+    opacity: 0.7;
+  }
+}
+
+.tool-rewind-btn:hover:not(:disabled) {
+  color: var(--text-bright);
+  background: var(--bg-surface);
+}
+
+.tool-rewind-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
 .tool-header {
   display: inline-flex;
   align-items: center;

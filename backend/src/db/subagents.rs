@@ -33,6 +33,7 @@ pub struct CreateSubagentParams {
     pub denied_tools: Option<Vec<String>>,
     pub enabled_mcp_servers: Vec<String>,
     pub spawned_on_root_seq: Option<i64>,
+    pub spawned_on_tool_call_id: Option<String>,
     pub auto_delete_on_finish: bool,
 }
 
@@ -270,10 +271,17 @@ pub async fn create_subagent(
         AppError::Internal(format!("Failed to serialize enabled_mcp_servers: {e}"))
     })?;
 
+    let spawned_on_tool_call_id = params
+        .spawned_on_tool_call_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -293,6 +301,7 @@ pub async fn create_subagent(
     .bind(&denied_tools_json)
     .bind(&enabled_mcp_servers_json)
     .bind(params.spawned_on_root_seq)
+    .bind(&spawned_on_tool_call_id)
     .bind(if params.auto_delete_on_finish { 1_i64 } else { 0_i64 })
     .bind(&now)
     .bind(&now)
@@ -321,6 +330,7 @@ pub async fn create_subagent(
         denied_tools: cleaned_denied_tools,
         enabled_mcp_servers: cleaned_mcp_servers,
         spawned_on_root_seq: params.spawned_on_root_seq,
+        spawned_on_tool_call_id,
         is_side_chat: false,
         auto_delete_on_finish: params.auto_delete_on_finish,
         context_tokens: 0,
@@ -504,6 +514,7 @@ pub async fn create_side_chat(
         denied_tools: None,
         enabled_mcp_servers: Vec::new(),
         spawned_on_root_seq: None,
+        spawned_on_tool_call_id: None,
         is_side_chat: true,
         auto_delete_on_finish: false,
         context_tokens: initial_context_tokens,
@@ -962,6 +973,57 @@ pub async fn plan_swarm_rewind(
     root_chat_id: &str,
     target_root_seq: i64,
 ) -> Result<SwarmRewindPlan, AppError> {
+    plan_swarm_rewind_inner(pool, root_chat_id, target_root_seq, |sub| {
+        sub.spawned_on_root_seq
+            .is_some_and(|seq| seq >= target_root_seq)
+    })
+    .await
+}
+
+/// Computes which subagents must be deleted vs partially rewound when `root_chat_id` rewinds to a specific tool call
+/// inside `target_root_seq`.
+pub async fn plan_swarm_tool_rewind(
+    pool: &SqlitePool,
+    root_chat_id: &str,
+    target_root_seq: i64,
+    keep_target_message: bool,
+    removed_tool_ids: &HashSet<String>,
+) -> Result<SwarmRewindPlan, AppError> {
+    let origin_cutoff_seq = if keep_target_message {
+        target_root_seq.saturating_add(1)
+    } else {
+        target_root_seq
+    };
+    plan_swarm_rewind_inner(pool, root_chat_id, origin_cutoff_seq, |sub| {
+        let Some(spawn_seq) = sub.spawned_on_root_seq else {
+            return false;
+        };
+        if spawn_seq > target_root_seq {
+            return true;
+        }
+        if spawn_seq == target_root_seq {
+            if !keep_target_message {
+                return true;
+            }
+            return sub
+                .spawned_on_tool_call_id
+                .as_deref()
+                .is_some_and(|tid| removed_tool_ids.contains(tid));
+        }
+        false
+    })
+    .await
+}
+
+async fn plan_swarm_rewind_inner<F>(
+    pool: &SqlitePool,
+    root_chat_id: &str,
+    origin_cutoff_seq: i64,
+    should_delete: F,
+) -> Result<SwarmRewindPlan, AppError>
+where
+    F: Fn(&ChatSummary) -> bool,
+{
     let root_subtree_ids: HashSet<String> = list_subtree_chat_ids(pool, root_chat_id)
         .await?
         .into_iter()
@@ -977,7 +1039,7 @@ pub async fn plan_swarm_rewind(
 
     let mut deleted_set: HashSet<String> = subagents
         .iter()
-        .filter(|s| s.spawned_on_root_seq.is_some_and(|seq| seq >= target_root_seq))
+        .filter(|s| should_delete(s))
         .map(|s| s.id.clone())
         .collect();
 
@@ -1019,7 +1081,7 @@ pub async fn plan_swarm_rewind(
                 "SELECT MIN(seq) FROM messages WHERE chat_id = ? AND origin_root_seq >= ?",
             )
             .bind(&sub.id)
-            .bind(target_root_seq)
+            .bind(origin_cutoff_seq)
             .fetch_one(pool)
             .await?;
 
@@ -1048,7 +1110,7 @@ pub async fn plan_swarm_rewind(
 pub async fn apply_swarm_rewind_records(
     pool: &SqlitePool,
     root_chat_id: &str,
-    target_root_seq: i64,
+    origin_cutoff_seq: i64,
     plan: &SwarmRewindPlan,
 ) -> Result<(), AppError> {
     let _write_guard = crate::db::acquire_write_guard().await;
@@ -1056,7 +1118,7 @@ pub async fn apply_swarm_rewind_records(
 
     sqlx::query("DELETE FROM agent_messages WHERE root_chat_id = ? AND origin_root_seq >= ?")
         .bind(root_chat_id)
-        .bind(target_root_seq)
+        .bind(origin_cutoff_seq)
         .execute(&mut *tx)
         .await?;
 
@@ -1080,6 +1142,18 @@ pub async fn apply_swarm_rewind_records(
             .await?;
 
         sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq >= ?")
+            .bind(sub_id)
+            .bind(*min_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_snapshots WHERE chat_id = ? AND turn_seq >= ?")
+            .bind(sub_id)
+            .bind(*min_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND turn_seq >= ?")
             .bind(sub_id)
             .bind(*min_seq)
             .execute(&mut *tx)
@@ -1151,6 +1225,7 @@ mod tests {
                 denied_tools: Some(vec!["Powershell".to_string()]),
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1189,6 +1264,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1216,6 +1292,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1279,6 +1356,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1330,6 +1408,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(3),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1416,6 +1495,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: None,
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: true,
             },
         )
@@ -1486,6 +1566,7 @@ mod tests {
                     denied_tools: None,
                     enabled_mcp_servers: Vec::new(),
                     spawned_on_root_seq: Some(1),
+                    spawned_on_tool_call_id: None,
                     auto_delete_on_finish: false,
                 },
             )
@@ -1625,6 +1706,7 @@ mod tests {
                             denied_tools: None,
                             enabled_mcp_servers: Vec::new(),
                             spawned_on_root_seq: Some(1),
+                            spawned_on_tool_call_id: None,
                             auto_delete_on_finish: false,
                         },
                     )
@@ -1827,6 +1909,7 @@ mod tests {
                 auto_delete_on_finish: false,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: None,
+                spawned_on_tool_call_id: None,
             },
         )
         .await
@@ -1894,5 +1977,113 @@ mod tests {
         let after_unpin = list_all_side_chats(&pool).await.expect("list after unpin");
         let ids_after: Vec<&str> = after_unpin.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids_after, vec![side_2.id.as_str(), side_b.id.as_str(), side_1.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn plan_and_apply_swarm_tool_rewind_deletes_only_spawned_by_removed_tool() {
+        let pool = setup_test_pool().await;
+        let root = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::High, None)
+            .await
+            .expect("create root");
+
+        // Subagent 1 spawned by earlier tool call `tc_keep` on root turn 2.
+        let sub_keep = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: root.id.clone(),
+                requested_name: Some("keep-worker".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Low,
+                project_id: None,
+                read_only: false,
+                can_spawn: true,
+                can_create_chat: false,
+                include_rules: false,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(2),
+                spawned_on_tool_call_id: Some("tc_keep".to_string()),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .expect("create sub_keep");
+
+        // Subagent 2 spawned by removed tool call `tc_drop` on the SAME root turn 2.
+        let sub_drop = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: root.id.clone(),
+                requested_name: Some("drop-worker".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Low,
+                project_id: None,
+                read_only: false,
+                can_spawn: true,
+                can_create_chat: false,
+                include_rules: false,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(2),
+                spawned_on_tool_call_id: Some("tc_drop".to_string()),
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .expect("create sub_drop");
+
+        // Child of sub_drop (must be deleted transitively).
+        let sub_drop_child = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: sub_drop.id.clone(),
+                requested_name: Some("drop-child".to_string()),
+                agent_role: String::new(),
+                provider_id: None,
+                model: "gpt-5".to_string(),
+                reasoning: ReasoningLevel::Low,
+                project_id: None,
+                read_only: false,
+                can_spawn: false,
+                can_create_chat: false,
+                include_rules: false,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: None,
+                spawned_on_tool_call_id: None,
+                auto_delete_on_finish: false,
+            },
+        )
+        .await
+        .expect("create sub_drop_child");
+
+        let removed_ids: HashSet<String> = ["tc_drop".to_string()].into_iter().collect();
+        let plan = plan_swarm_tool_rewind(&pool, &root.id, 2, true, &removed_ids)
+            .await
+            .expect("plan_swarm_tool_rewind");
+
+        assert!(plan.deleted_subagent_ids.contains(&sub_drop.id));
+        assert!(plan.deleted_subagent_ids.contains(&sub_drop_child.id));
+        assert!(!plan.deleted_subagent_ids.contains(&sub_keep.id));
+
+        apply_swarm_rewind_records(&pool, &root.id, 3, &plan)
+            .await
+            .expect("apply_swarm_rewind_records");
+
+        let remaining = list_swarm_subagents(&pool, &root.id)
+            .await
+            .expect("list remaining");
+        let remaining_ids: Vec<&str> = remaining.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(remaining_ids, vec![sub_keep.id.as_str()]);
     }
 }

@@ -871,10 +871,10 @@ export const api = {
     });
   },
 
-  rewindChat(id: string, message_seq: number): Promise<RewindResponse> {
+  rewindChat(id: string, message_seq: number, tool_call_id?: string): Promise<RewindResponse> {
     return request<RewindResponse>(`/chats/${encodeURIComponent(id)}/rewind`, {
       method: 'POST',
-      body: JSON.stringify({ message_seq }),
+      body: JSON.stringify({ message_seq, ...(tool_call_id ? { tool_call_id } : {}) }),
     });
   },
 

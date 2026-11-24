@@ -236,9 +236,22 @@ fn parse_optional_mcp_servers(args: &Value) -> Result<Vec<String>, String> {
 }
 
 /// Spawns a new subagent inside the caller's root session and sends its initial task (`wait = true` by default).
+#[allow(dead_code)]
 pub async fn exec_spawn_subagent(
     state: &AppState,
     caller_chat_id: &str,
+    args: &Value,
+    cancel_rx: watch::Receiver<bool>,
+    steer_rx: watch::Receiver<bool>,
+) -> Result<(String, bool), String> {
+    exec_spawn_subagent_with_tool_call(state, caller_chat_id, None, args, cancel_rx, steer_rx).await
+}
+
+/// Spawns a new subagent inside the caller's root session, optionally tagging it with the originating `tool_call_id`.
+pub async fn exec_spawn_subagent_with_tool_call(
+    state: &AppState,
+    caller_chat_id: &str,
+    spawned_on_tool_call_id: Option<&str>,
     args: &Value,
     mut cancel_rx: watch::Receiver<bool>,
     mut steer_rx: watch::Receiver<bool>,
@@ -471,6 +484,10 @@ pub async fn exec_spawn_subagent(
             denied_tools,
             enabled_mcp_servers,
             spawned_on_root_seq: origin_root_seq,
+            spawned_on_tool_call_id: spawned_on_tool_call_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             auto_delete_on_finish,
         },
     )
@@ -1484,9 +1501,13 @@ pub async fn exec_read_agent_chat(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing required 'target' argument (chat/agent ID or @handle)".to_string())?;
 
-    let target = resolve_agent_global(&state.db, &root_chat_id, target_raw)
-        .await
-        .map_err(|e| e.to_string())?;
+    let target = if target_raw.eq_ignore_ascii_case("self") {
+        caller.clone()
+    } else {
+        resolve_agent_global(&state.db, &root_chat_id, target_raw)
+            .await
+            .map_err(|e| e.to_string())?
+    };
 
     let all_messages = db::chats::list_messages(&state.db, &target.id)
         .await
@@ -1501,6 +1522,14 @@ pub async fn exec_read_agent_chat(
         .unwrap_or(20);
     let include_tool_results = args
         .get("include_tool_results")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_thinking = args
+        .get("include_thinking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_rewound = args
+        .get("include_rewound")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
@@ -1546,13 +1575,18 @@ pub async fn exec_read_agent_chat(
         all_messages.len()
     );
 
-    if slice.is_empty() {
+    if slice.is_empty() && !include_rewound {
         out.push_str("(no messages in requested range)");
         return Ok(out);
     }
 
     for msg in slice {
         out.push_str(&format!("\n--- [seq {} | {}] ---\n", msg.seq, msg.role));
+        if include_thinking && !msg.thinking.trim().is_empty() {
+            out.push_str("<thinking>\n");
+            out.push_str(msg.thinking.trim());
+            out.push_str("\n</thinking>\n");
+        }
         let tool_calls: Vec<String> = msg
             .blocks
             .iter()
@@ -1593,6 +1627,47 @@ pub async fn exec_read_agent_chat(
             out.push('\n');
         } else if msg.stopped {
             out.push_str("[Stopped]\n");
+        }
+    }
+
+    if include_rewound {
+        let branches = db::chats::list_rewound_branches(&state.db, &target.id, 50)
+            .await
+            .map_err(|e| format!("Failed to load rewound branches for '{}': {e}", target.id))?;
+        if branches.is_empty() {
+            out.push_str("\n=== Rewound Branches (0) ===\n(no rewound branches archived)\n");
+        } else {
+            out.push_str(&format!(
+                "\n=== Rewound Branches ({} most recent, newest first) ===\n",
+                branches.len()
+            ));
+            for (idx, br) in branches.iter().enumerate() {
+                out.push_str(&format!(
+                    "\n--- [Rewound Branch #{} | from seq {} | {} msg(s) | {}] ---\n",
+                    idx + 1,
+                    br.rewind_from_seq,
+                    br.message_count,
+                    br.created_at
+                ));
+                for m in &br.messages {
+                    out.push_str(&format!("[seq {} | {}]\n", m.seq, m.role));
+                    if !m.thinking.is_empty() {
+                        out.push_str("<thinking>\n");
+                        out.push_str(&m.thinking);
+                        out.push_str("\n</thinking>\n");
+                    }
+                    if !m.tools.is_empty() {
+                        out.push_str(&m.tools.join("\n"));
+                        out.push('\n');
+                    }
+                    if !m.content.is_empty() {
+                        out.push_str(&m.content);
+                        out.push('\n');
+                    } else if m.stopped {
+                        out.push_str("[Stopped]\n");
+                    }
+                }
+            }
         }
     }
 
@@ -1860,6 +1935,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -1885,6 +1961,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -2123,6 +2200,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )
@@ -2197,6 +2275,7 @@ mod tests {
                 denied_tools: None,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
             },
         )

@@ -33,6 +33,7 @@ pub(crate) struct ChatRow {
     pub denied_tools_json: Option<String>,
     pub enabled_mcp_servers_json: String,
     pub spawned_on_root_seq: Option<i64>,
+    pub spawned_on_tool_call_id: Option<String>,
     pub is_side_chat: i64,
     pub auto_delete_on_finish: i64,
     pub context_tokens: i64,
@@ -42,7 +43,7 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ChatOriginMetaRow {
@@ -161,6 +162,7 @@ impl From<ChatRow> for ChatSummary {
             denied_tools,
             enabled_mcp_servers,
             spawned_on_root_seq: row.spawned_on_root_seq,
+            spawned_on_tool_call_id: row.spawned_on_tool_call_id,
             is_side_chat: row.is_side_chat != 0,
             auto_delete_on_finish: row.auto_delete_on_finish != 0,
             context_tokens: row.context_tokens.max(0) as u64,
@@ -778,6 +780,7 @@ pub async fn create_chat_with_title(
         denied_tools: None,
         enabled_mcp_servers: Vec::new(),
         spawned_on_root_seq: None,
+        spawned_on_tool_call_id: None,
         is_side_chat: false,
         auto_delete_on_finish: false,
         context_tokens: 0,
@@ -2065,6 +2068,8 @@ pub async fn rewind_messages(
         _ => Vec::new(),
     };
 
+    archive_rewound_branch_tx(&mut tx, chat_id, message_seq).await?;
+
     sqlx::query("DELETE FROM message_attachments WHERE chat_id = ? AND message_seq >= ?")
         .bind(chat_id)
         .bind(message_seq)
@@ -2084,6 +2089,18 @@ pub async fn rewind_messages(
         .await?;
 
     sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM tool_snapshots WHERE chat_id = ? AND turn_seq >= ?")
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND turn_seq >= ?")
         .bind(chat_id)
         .bind(message_seq)
         .execute(&mut *tx)
@@ -2184,6 +2201,658 @@ pub async fn rewind_messages(
         compactions,
         context_tokens,
     })
+}
+
+/// Computed plan for rewinding a chat to a specific `tool_call_id` inside an assistant message.
+#[derive(Debug, Clone)]
+pub struct ToolRewindPlan {
+    pub target_idx: usize,
+    pub keep_target_message: bool,
+    pub kept_blocks: Vec<TurnBlock>,
+    pub removed_blocks: Vec<TurnBlock>,
+    pub removed_tool_ids: Vec<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ToolRewindTargetRow {
+    role: String,
+    blocks_json: Option<String>,
+    stopped: i64,
+}
+
+fn extract_text_from_blocks(blocks: &[TurnBlock]) -> (String, String) {
+    let mut thinking_parts = Vec::new();
+    let mut content_parts = Vec::new();
+    for block in blocks {
+        match block {
+            TurnBlock::Thinking { content } if !content.is_empty() => {
+                thinking_parts.push(content.as_str());
+            }
+            TurnBlock::Content { content } if !content.is_empty() => {
+                content_parts.push(content.as_str());
+            }
+            _ => {}
+        }
+    }
+    (thinking_parts.join("\n\n"), content_parts.join("\n\n"))
+}
+
+fn collect_tool_ids_from_blocks(blocks: &[TurnBlock], out: &mut Vec<String>) {
+    for block in blocks {
+        if let TurnBlock::ToolCall { id, .. } = block {
+            out.push(id.clone());
+        }
+    }
+}
+
+async fn compute_tool_rewind_plan_conn(
+    conn: &mut sqlx::SqliteConnection,
+    chat_id: &str,
+    message_seq: i64,
+    tool_call_id: &str,
+) -> Result<(ToolRewindPlan, i64), AppError> {
+    let chat_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chats WHERE id = ?")
+        .bind(chat_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+
+    if chat_exists.is_none() {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    }
+
+    let target = sqlx::query_as::<_, ToolRewindTargetRow>(
+        "SELECT role, blocks_json, stopped FROM messages WHERE chat_id = ? AND seq = ?",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| {
+        AppError::NotFound(format!(
+            "Message with seq {message_seq} not found in chat '{chat_id}'"
+        ))
+    })?;
+
+    if target.role != "assistant" {
+        return Err(AppError::BadRequest(
+            "Can only rewind to a tool call inside an assistant message".to_string(),
+        ));
+    }
+
+    let raw_blocks = target
+        .blocks_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "Message seq {message_seq} has no turn blocks to rewind"
+            ))
+        })?;
+
+    let blocks: Vec<TurnBlock> = serde_json::from_str(raw_blocks).map_err(|e| {
+        AppError::Internal(format!(
+            "Failed to deserialize blocks_json for seq {message_seq}: {e}"
+        ))
+    })?;
+
+    let target_idx = blocks
+        .iter()
+        .position(|b| matches!(b, TurnBlock::ToolCall { id, .. } if id == tool_call_id))
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "Tool call '{tool_call_id}' not found in message seq {message_seq}"
+            ))
+        })?;
+
+    let kept_blocks = blocks[..target_idx].to_vec();
+    let removed_blocks = blocks[target_idx..].to_vec();
+    let keep_target_message = kept_blocks.iter().any(|b| match b {
+        TurnBlock::Content { content } => !content.trim().is_empty(),
+        TurnBlock::ToolCall { .. } | TurnBlock::Wakeup { .. } => true,
+        TurnBlock::Thinking { .. } => false,
+    });
+
+    let mut removed_tool_ids = Vec::new();
+    collect_tool_ids_from_blocks(&removed_blocks, &mut removed_tool_ids);
+
+    let later_blocks: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT blocks_json FROM messages WHERE chat_id = ? AND seq > ? ORDER BY seq ASC",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    for raw in later_blocks.into_iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Vec<TurnBlock>>(trimmed) {
+            collect_tool_ids_from_blocks(&parsed, &mut removed_tool_ids);
+        }
+    }
+
+    Ok((
+        ToolRewindPlan {
+            target_idx,
+            keep_target_message,
+            kept_blocks,
+            removed_blocks,
+            removed_tool_ids,
+        },
+        target.stopped,
+    ))
+}
+
+/// Validates and computes a rewind plan for a specific `tool_call_id` inside `message_seq`.
+pub async fn plan_tool_rewind(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_seq: i64,
+    tool_call_id: &str,
+) -> Result<ToolRewindPlan, AppError> {
+    let mut conn = pool.acquire().await?;
+    let (plan, _) =
+        compute_tool_rewind_plan_conn(&mut conn, chat_id, message_seq, tool_call_id).await?;
+    Ok(plan)
+}
+
+/// Rewinds a chat to just before `tool_call_id` inside `message_seq`, either truncating the assistant message
+/// or deleting it outright if only thinking/empty blocks remain before the target tool call.
+pub async fn rewind_to_tool(
+    pool: &SqlitePool,
+    chat_id: &str,
+    message_seq: i64,
+    tool_call_id: &str,
+) -> Result<RewindResponse, AppError> {
+    let _write_guard = crate::db::acquire_write_guard().await;
+    let mut tx = pool.begin().await?;
+
+    let updated = sqlx::query("UPDATE chats SET updated_at = updated_at WHERE id = ?")
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if updated.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    }
+
+    let (plan, target_stopped) =
+        compute_tool_rewind_plan_conn(&mut tx, chat_id, message_seq, tool_call_id).await?;
+
+    if plan.keep_target_message {
+        archive_rewound_tool_branch_tx(
+            &mut tx,
+            chat_id,
+            message_seq,
+            &plan.removed_blocks,
+            target_stopped != 0,
+        )
+        .await?;
+
+        let (kept_thinking, kept_content) = extract_text_from_blocks(&plan.kept_blocks);
+        let kept_blocks_json = serde_json::to_string(&plan.kept_blocks).map_err(|e| {
+            AppError::Internal(format!(
+                "Failed to serialize kept blocks for seq {message_seq}: {e}"
+            ))
+        })?;
+
+        sqlx::query(
+            "UPDATE messages
+             SET thinking = ?, content = ?, blocks_json = ?, stopped = 0, timings_json = NULL
+             WHERE chat_id = ? AND seq = ?",
+        )
+        .bind(&kept_thinking)
+        .bind(&kept_content)
+        .bind(&kept_blocks_json)
+        .bind(chat_id)
+        .bind(message_seq)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM message_attachments WHERE chat_id = ? AND message_seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM messages WHERE chat_id = ? AND seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_snapshots WHERE chat_id = ? AND seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_file_changes WHERE chat_id = ? AND turn_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_snapshots WHERE chat_id = ? AND turn_seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND turn_seq > ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        if !plan.removed_tool_ids.is_empty() {
+            let placeholders = vec!["?"; plan.removed_tool_ids.len()].join(", ");
+            let snap_sql = format!(
+                "DELETE FROM tool_snapshots WHERE chat_id = ? AND tool_call_id IN ({placeholders})"
+            );
+            let mut q = sqlx::query(&snap_sql).bind(chat_id);
+            for tid in &plan.removed_tool_ids {
+                q = q.bind(tid);
+            }
+            q.execute(&mut *tx).await?;
+
+            let backup_sql = format!(
+                "DELETE FROM tool_file_backups WHERE chat_id = ? AND tool_call_id IN ({placeholders})"
+            );
+            let mut q = sqlx::query(&backup_sql).bind(chat_id);
+            for tid in &plan.removed_tool_ids {
+                q = q.bind(tid);
+            }
+            q.execute(&mut *tx).await?;
+        }
+
+        sqlx::query(
+            "DELETE FROM chat_compactions
+             WHERE chat_id = ?
+               AND (after_seq > ? OR (after_seq = ? AND after_block_idx IS NOT NULL AND after_block_idx >= ?))",
+        )
+        .bind(chat_id)
+        .bind(message_seq)
+        .bind(message_seq)
+        .bind(plan.target_idx as i64)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        archive_rewound_branch_tx(&mut tx, chat_id, message_seq).await?;
+
+        sqlx::query("DELETE FROM message_attachments WHERE chat_id = ? AND message_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM messages WHERE chat_id = ? AND seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_snapshots WHERE chat_id = ? AND seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM turn_file_changes WHERE chat_id = ? AND turn_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_snapshots WHERE chat_id = ? AND turn_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND turn_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM chat_compactions WHERE chat_id = ? AND after_seq >= ?")
+            .bind(chat_id)
+            .bind(message_seq)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let remaining_compaction_rows = sqlx::query_as::<_, CompactionRow>(
+        "SELECT id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at
+         FROM chat_compactions
+         WHERE chat_id = ?
+         ORDER BY after_seq ASC, COALESCE(after_block_idx, 2147483647) ASC, created_at ASC, rowid ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let compactions: Vec<CompactionDto> = remaining_compaction_rows
+        .into_iter()
+        .map(CompactionDto::from)
+        .collect();
+
+    let remaining_rows = sqlx::query_as::<_, MessageRow>(
+        "SELECT id, chat_id, seq, role, thinking, content, segments_json, blocks_json, wakeup_source, origin_root_seq, timings_json, stopped, created_at
+         FROM messages
+         WHERE chat_id = ?
+         ORDER BY seq ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut images_map = if remaining_rows.is_empty() {
+        HashMap::new()
+    } else {
+        load_chat_images_map(&mut *tx, chat_id).await?
+    };
+
+    if remaining_rows.is_empty() {
+        sqlx::query("UPDATE chats SET title = '' WHERE id = ?")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let mut messages = remaining_rows
+        .into_iter()
+        .map(|row| {
+            let images = images_map.remove(&row.id).unwrap_or_default();
+            row_to_message_dto(row, images)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let raw_snapshot: Option<String> =
+        sqlx::query_scalar("SELECT snapshot_messages_json FROM chats WHERE id = ?")
+            .bind(chat_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let snapshot_messages = raw_snapshot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Vec<MessageDto>>(s).ok())
+        .unwrap_or_default();
+
+    let context_tokens =
+        estimate_persisted_chat_tokens_with_snapshot(&snapshot_messages, &messages, &compactions);
+    let context_tokens_db = context_tokens.min(i64::MAX as u64) as i64;
+    sqlx::query("UPDATE chats SET context_tokens = ? WHERE id = ?")
+        .bind(context_tokens_db)
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    if !messages.is_empty() {
+        let changes_by_turn = crate::db::file_changes::list_grouped_by_turn(pool, chat_id).await?;
+        attach_file_changes_to_messages(&mut messages, changes_by_turn);
+    }
+
+    Ok(RewindResponse {
+        restored_text: String::new(),
+        restored_segments: Vec::new(),
+        restored_images: Vec::new(),
+        messages,
+        compactions,
+        context_tokens,
+    })
+}
+
+const MAX_REWOUND_FIELD_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RewoundBranchMessage {
+    pub seq: i64,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RewoundBranchDto {
+    pub rewind_from_seq: i64,
+    pub message_count: i64,
+    pub messages: Vec<RewoundBranchMessage>,
+    pub created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct RewoundSourceRow {
+    seq: i64,
+    role: String,
+    thinking: String,
+    content: String,
+    blocks_json: Option<String>,
+    stopped: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct RewoundBranchRow {
+    rewind_from_seq: i64,
+    message_count: i64,
+    messages_json: String,
+    created_at: String,
+}
+
+fn truncate_rewound_text(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn extract_compact_tool_summaries_from_blocks(blocks: &[TurnBlock]) -> Vec<String> {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            TurnBlock::ToolCall {
+                name,
+                summary,
+                is_error,
+                ..
+            } => {
+                let err = if *is_error { " ERROR" } else { "" };
+                let s = truncate_rewound_text(summary, 160);
+                if s.is_empty() {
+                    Some(format!("[tool: {name}{err}]"))
+                } else {
+                    Some(format!("[tool: {name} ({s}){err}]"))
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_compact_tool_summaries(blocks_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = blocks_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(blocks) = serde_json::from_str::<Vec<TurnBlock>>(raw) else {
+        return Vec::new();
+    };
+    extract_compact_tool_summaries_from_blocks(&blocks)
+}
+
+/// Archives messages about to be deleted by rewind in compact JSON (no bulky tool outputs).
+async fn archive_rewound_branch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    chat_id: &str,
+    message_seq: i64,
+) -> Result<(), AppError> {
+    let rows = sqlx::query_as::<_, RewoundSourceRow>(
+        "SELECT seq, role, thinking, content, blocks_json, stopped
+         FROM messages
+         WHERE chat_id = ? AND seq >= ?
+         ORDER BY seq ASC",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let compact: Vec<RewoundBranchMessage> = rows
+        .into_iter()
+        .map(|r| RewoundBranchMessage {
+            seq: r.seq,
+            role: r.role,
+            thinking: truncate_rewound_text(&r.thinking, MAX_REWOUND_FIELD_CHARS),
+            content: truncate_rewound_text(&r.content, MAX_REWOUND_FIELD_CHARS),
+            tools: extract_compact_tool_summaries(r.blocks_json.as_deref()),
+            stopped: r.stopped != 0,
+        })
+        .collect();
+
+    insert_rewound_branch_tx(tx, chat_id, message_seq, &compact).await
+}
+
+/// Archives the truncated suffix of `message_seq` plus all subsequent messages `seq > message_seq`.
+async fn archive_rewound_tool_branch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    chat_id: &str,
+    message_seq: i64,
+    removed_blocks: &[TurnBlock],
+    target_stopped: bool,
+) -> Result<(), AppError> {
+    let (removed_thinking, removed_content) = extract_text_from_blocks(removed_blocks);
+    let mut compact = vec![RewoundBranchMessage {
+        seq: message_seq,
+        role: "assistant".to_string(),
+        thinking: truncate_rewound_text(&removed_thinking, MAX_REWOUND_FIELD_CHARS),
+        content: truncate_rewound_text(&removed_content, MAX_REWOUND_FIELD_CHARS),
+        tools: extract_compact_tool_summaries_from_blocks(removed_blocks),
+        stopped: target_stopped,
+    }];
+
+    let rows = sqlx::query_as::<_, RewoundSourceRow>(
+        "SELECT seq, role, thinking, content, blocks_json, stopped
+         FROM messages
+         WHERE chat_id = ? AND seq > ?
+         ORDER BY seq ASC",
+    )
+    .bind(chat_id)
+    .bind(message_seq)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    compact.extend(rows.into_iter().map(|r| RewoundBranchMessage {
+        seq: r.seq,
+        role: r.role,
+        thinking: truncate_rewound_text(&r.thinking, MAX_REWOUND_FIELD_CHARS),
+        content: truncate_rewound_text(&r.content, MAX_REWOUND_FIELD_CHARS),
+        tools: extract_compact_tool_summaries(r.blocks_json.as_deref()),
+        stopped: r.stopped != 0,
+    }));
+
+    insert_rewound_branch_tx(tx, chat_id, message_seq, &compact).await
+}
+
+async fn insert_rewound_branch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    chat_id: &str,
+    rewind_from_seq: i64,
+    compact: &[RewoundBranchMessage],
+) -> Result<(), AppError> {
+    if compact.is_empty() {
+        return Ok(());
+    }
+
+    let message_count = compact.len() as i64;
+    let messages_json = serde_json::to_string(compact)
+        .map_err(|e| AppError::Internal(format!("Failed to serialize rewound branch: {e}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let created_at = chrono::Utc::now().to_rfc3339();
+
+    sqlx::query(
+        "INSERT INTO chat_rewound_branches (id, chat_id, rewind_from_seq, message_count, messages_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(chat_id)
+    .bind(rewind_from_seq)
+    .bind(message_count)
+    .bind(&messages_json)
+    .bind(&created_at)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
+/// Lists archived rewound branches for a chat (newest first).
+pub async fn list_rewound_branches(
+    pool: &SqlitePool,
+    chat_id: &str,
+    limit: i64,
+) -> Result<Vec<RewoundBranchDto>, AppError> {
+    let clamped = limit.clamp(1, 200);
+    let rows = sqlx::query_as::<_, RewoundBranchRow>(
+        "SELECT rewind_from_seq, message_count, messages_json, created_at
+         FROM chat_rewound_branches
+         WHERE chat_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?",
+    )
+    .bind(chat_id)
+    .bind(clamped)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let messages = serde_json::from_str::<Vec<RewoundBranchMessage>>(&r.messages_json)
+                .unwrap_or_default();
+            RewoundBranchDto {
+                rewind_from_seq: r.rewind_from_seq,
+                message_count: r.message_count,
+                messages,
+                created_at: r.created_at,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -3224,5 +3893,310 @@ mod tests {
         let after_unpin = list_chats(&pool).await.expect("list after unpin");
         let ids_after: Vec<&str> = after_unpin.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids_after, vec![third.id.as_str(), second.id.as_str(), first.id.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn rewind_archives_all_compact_branches_without_tool_outputs() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gemini-4-neon-xhigh".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        for i in 0..12 {
+            let u = insert_message_full(
+                &pool,
+                &chat.id,
+                "user",
+                "",
+                &format!("prompt {i}"),
+                None,
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("insert user");
+            let blocks = vec![TurnBlock::ToolCall {
+                id: format!("tc-{i}"),
+                name: "Read_File".to_string(),
+                summary: "big.rs".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+                result: Some("HUGE_TOOL_OUTPUT_SHOULD_NOT_BE_ARCHIVED".to_string()),
+                is_error: false,
+                duration_ms: Some(10),
+                image: None,
+                images: Vec::new(),
+                truncated: None,
+            }];
+            insert_message_full(
+                &pool,
+                &chat.id,
+                "assistant",
+                &format!("thought {i}"),
+                &format!("reply {i}"),
+                Some(&blocks),
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("insert assistant");
+            rewind_messages(&pool, &chat.id, u.seq)
+                .await
+                .expect("rewind");
+        }
+
+        let branches = list_rewound_branches(&pool, &chat.id, 20)
+            .await
+            .expect("list rewound");
+        assert_eq!(branches.len(), 12);
+        assert_eq!(branches[0].message_count, 2);
+        assert_eq!(branches[0].messages[0].content, "prompt 11");
+        assert_eq!(branches[0].messages[1].thinking, "thought 11");
+        assert_eq!(branches[0].messages[1].content, "reply 11");
+        assert_eq!(branches[0].messages[1].tools, vec!["[tool: Read_File (big.rs)]"]);
+        assert_eq!(branches[11].messages[0].content, "prompt 0");
+    }
+
+    #[tokio::test]
+    async fn rewind_to_tool_truncates_message_and_archives_removed_suffix() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        insert_message(&pool, &chat.id, "user", "", "edit two files", None, false)
+            .await
+            .expect("insert user 1");
+
+        let blocks_turn2 = vec![
+            TurnBlock::Thinking {
+                content: "plan step 1".to_string(),
+            },
+            TurnBlock::Content {
+                content: "Doing step 1".to_string(),
+            },
+            TurnBlock::ToolCall {
+                id: "tc_1".to_string(),
+                name: "Write_File".to_string(),
+                summary: "a.txt".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+                result: Some("ok 1".to_string()),
+                is_error: false,
+                duration_ms: Some(10),
+                image: None,
+                images: Vec::new(),
+                truncated: None,
+            },
+            TurnBlock::Thinking {
+                content: "plan step 2".to_string(),
+            },
+            TurnBlock::ToolCall {
+                id: "tc_2".to_string(),
+                name: "Write_File".to_string(),
+                summary: "b.txt".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+                result: Some("ok 2".to_string()),
+                is_error: false,
+                duration_ms: Some(15),
+                image: None,
+                images: Vec::new(),
+                truncated: None,
+            },
+            TurnBlock::Content {
+                content: "All done".to_string(),
+            },
+        ];
+
+        let assistant = insert_message_full(
+            &pool,
+            &chat.id,
+            "assistant",
+            "plan step 1\n\nplan step 2",
+            "Doing step 1\n\nAll done",
+            Some(&blocks_turn2),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("insert assistant 2");
+        assert_eq!(assistant.seq, 2);
+
+        insert_message(&pool, &chat.id, "user", "", "follow up", None, false)
+            .await
+            .expect("insert user 3");
+
+        let blocks_turn4 = vec![TurnBlock::ToolCall {
+            id: "tc_3".to_string(),
+            name: "Edit_File".to_string(),
+            summary: "c.txt".to_string(),
+            arguments: "{}".to_string(),
+            extra_content: None,
+            result: Some("ok 3".to_string()),
+            is_error: false,
+            duration_ms: Some(5),
+            image: None,
+            images: Vec::new(),
+            truncated: None,
+        }];
+        insert_message_full(
+            &pool,
+            &chat.id,
+            "assistant",
+            "",
+            "follow up done",
+            Some(&blocks_turn4),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("insert assistant 4");
+
+        // Seed tool_snapshots + compactions to verify selective cleanup.
+        let now = chrono::Utc::now().to_rfc3339();
+        for (seq, tid) in [(2_i64, "tc_1"), (2_i64, "tc_2"), (4_i64, "tc_3")] {
+            sqlx::query(
+                "INSERT INTO tool_snapshots (chat_id, turn_seq, tool_call_id, project_id, project_path, before_tree, created_at, updated_at)
+                 VALUES (?, ?, ?, 'p', '.', 't', ?, ?)",
+            )
+            .bind(&chat.id)
+            .bind(seq)
+            .bind(tid)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .expect("seed tool_snapshot");
+        }
+        sqlx::query(
+            "INSERT INTO chat_compactions (id, chat_id, after_seq, after_block_idx, focus, summary, tokens_before, tokens_after, created_at)
+             VALUES ('c_keep', ?, 2, 2, '', 'keep', 100, 50, ?),
+                    ('c_drop', ?, 2, 4, '', 'drop', 100, 50, ?)",
+        )
+        .bind(&chat.id)
+        .bind(&now)
+        .bind(&chat.id)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("seed compactions");
+
+        let plan = plan_tool_rewind(&pool, &chat.id, 2, "tc_2")
+            .await
+            .expect("plan tool rewind");
+        assert!(plan.keep_target_message);
+        assert_eq!(plan.target_idx, 4);
+        assert_eq!(plan.removed_tool_ids, vec!["tc_2".to_string(), "tc_3".to_string()]);
+
+        let resp = rewind_to_tool(&pool, &chat.id, 2, "tc_2")
+            .await
+            .expect("rewind_to_tool");
+        assert!(resp.restored_text.is_empty());
+        assert_eq!(resp.messages.len(), 2);
+        assert_eq!(resp.messages[1].seq, 2);
+        assert!(!resp.messages[1].stopped);
+        assert_eq!(resp.messages[1].content, "Doing step 1");
+        assert_eq!(resp.messages[1].blocks.len(), 4);
+        assert_eq!(resp.compactions.len(), 1);
+        assert_eq!(resp.compactions[0].id, "c_keep");
+
+        let remaining_tool_snaps: Vec<String> = sqlx::query_scalar(
+            "SELECT tool_call_id FROM tool_snapshots WHERE chat_id = ? ORDER BY tool_call_id ASC",
+        )
+        .bind(&chat.id)
+        .fetch_all(&pool)
+        .await
+        .expect("query tool_snapshots");
+        assert_eq!(remaining_tool_snaps, vec!["tc_1".to_string()]);
+
+        let branches = list_rewound_branches(&pool, &chat.id, 10)
+            .await
+            .expect("list rewound branches");
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].rewind_from_seq, 2);
+        assert_eq!(branches[0].message_count, 3);
+        assert_eq!(branches[0].messages[0].seq, 2);
+        assert_eq!(branches[0].messages[0].content, "All done");
+        assert_eq!(
+            branches[0].messages[0].tools,
+            vec!["[tool: Write_File (b.txt)]"]
+        );
+        assert_eq!(branches[0].messages[1].seq, 3);
+        assert_eq!(branches[0].messages[2].seq, 4);
+    }
+
+    #[tokio::test]
+    async fn rewind_to_tool_deletes_message_when_only_thinking_precedes_target() {
+        let pool = setup_test_pool().await;
+        let chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create chat");
+
+        insert_message(&pool, &chat.id, "user", "", "start", None, false)
+            .await
+            .expect("insert user 1");
+
+        let blocks = vec![
+            TurnBlock::Thinking {
+                content: "only thinking".to_string(),
+            },
+            TurnBlock::ToolCall {
+                id: "tc_first".to_string(),
+                name: "Write_File".to_string(),
+                summary: "x.txt".to_string(),
+                arguments: "{}".to_string(),
+                extra_content: None,
+                result: Some("ok".to_string()),
+                is_error: false,
+                duration_ms: Some(5),
+                image: None,
+                images: Vec::new(),
+                truncated: None,
+            },
+            TurnBlock::Content {
+                content: "wrote x".to_string(),
+            },
+        ];
+
+        insert_message_full(
+            &pool,
+            &chat.id,
+            "assistant",
+            "only thinking",
+            "wrote x",
+            Some(&blocks),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("insert assistant 2");
+
+        let plan = plan_tool_rewind(&pool, &chat.id, 2, "tc_first")
+            .await
+            .expect("plan tool rewind");
+        assert!(!plan.keep_target_message);
+        assert_eq!(plan.target_idx, 1);
+
+        let resp = rewind_to_tool(&pool, &chat.id, 2, "tc_first")
+            .await
+            .expect("rewind_to_tool");
+        assert_eq!(resp.messages.len(), 1);
+        assert_eq!(resp.messages[0].role, "user");
+        assert_eq!(resp.messages[0].seq, 1);
+
+        let branches = list_rewound_branches(&pool, &chat.id, 10)
+            .await
+            .expect("list rewound branches");
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].rewind_from_seq, 2);
+        assert_eq!(branches[0].message_count, 1);
+        assert_eq!(branches[0].messages[0].thinking, "only thinking");
+        assert_eq!(branches[0].messages[0].content, "wrote x");
     }
 }

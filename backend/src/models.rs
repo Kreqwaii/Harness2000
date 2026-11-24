@@ -309,6 +309,8 @@ pub struct ChatSummary {
     pub enabled_mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_on_root_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_on_tool_call_id: Option<String>,
     #[serde(default)]
     pub is_side_chat: bool,
     #[serde(default)]
@@ -689,10 +691,12 @@ pub struct SendMessageRequest {
     pub reasoning: Option<ReasoningLevel>,
 }
 
-/// Request payload for rewinding chat history back to a target message sequence.
+/// Request payload for rewinding chat history back to a target message sequence (or a specific tool call inside it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindRequest {
     pub message_seq: i64,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
 }
 
 /// Request payload for submitting a user selection to a pending `Ask_Choice` tool call.

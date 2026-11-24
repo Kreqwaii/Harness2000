@@ -1001,6 +1001,7 @@ mod tests {
             denied_tools: None,
             enabled_mcp_servers: Vec::new(),
             spawned_on_root_seq: None,
+            spawned_on_tool_call_id: None,
             is_side_chat,
             auto_delete_on_finish: false,
             context_tokens: 0,
