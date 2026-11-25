@@ -452,6 +452,8 @@ pub struct ChatSummary {
     #[serde(default)]
     pub auto_delete_on_finish: bool,
     #[serde(default)]
+    pub no_tools: bool,
+    #[serde(default)]
     pub context_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at: Option<String>,

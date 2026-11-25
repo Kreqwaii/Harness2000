@@ -5730,6 +5730,10 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and sub_props.get("include_rules", {}).get("default") is False
                 and sub_props.get("delete", {}).get("type") == "boolean"
                 and sub_props.get("delete", {}).get("default") is False
+                and sub_props.get("no_tools", {}).get("type") == "boolean"
+                and sub_props.get("no_tools", {}).get("default") is False
+                and sub_props.get("attach_files", {}).get("type") == "array"
+                and sub_props.get("attach_commands", {}).get("type") == "array"
                 and ps_props.get("detached", {}).get("type") == "boolean"
                 and ps_props.get("detached", {}).get("default") is False
                 and edit_props.get("edits", {}).get("type") == "array"
@@ -7037,6 +7041,85 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 async_deleted_ok and async_wakeup_ok,
                 f"deleted={async_deleted_ok} wakeup={async_wakeup_ok}",
             )
+
+            # 2b. Spawn_Subagent(no_tools=True, attach_files, attach_commands) omits tools schema, uses compact prompt, and attaches slices + command output natively
+            with temp_dir_force(prefix="harness_att_") as raw_att_dir:
+                att_dir = os.path.realpath(raw_att_dir)
+                att_log = os.path.join(att_dir, "sample.log")
+                with open(att_log, "w", encoding="utf-8") as f:
+                    f.write("L1_IGNORED\nL2_SLICE_A\nL3_SLICE_B\nL4_MID\nL5_TAIL_A\nL6_TAIL_B\n")
+                att_inner = {"steps": [], "reply": "NO_TOOLS_ATTACH_OK_99"}
+                att_spec = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {
+                                    "name": "fast-web-worker",
+                                    "task": "[CASE:RW_SCRIPT] " + json.dumps(att_inner),
+                                    "no_tools": True,
+                                    "attach_files": [
+                                        {"path": att_log, "start_line": 2, "end_line": 3},
+                                        {"path": att_log, "tail_lines": 2},
+                                    ],
+                                    "attach_commands": [
+                                        {"command": "Write-Output 'ATTACH_CMD_OK_42'"},
+                                    ],
+                                    "wait": True,
+                                    "delete": True,
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "Attached worker verified.",
+                }
+                req_idx_att = len(mock_state.snapshot_chats())
+                st_att, ev_att, err_att = http_sse(
+                    base_url,
+                    f"/api/chats/{main_h_id}/send",
+                    {"content": "[CASE:RW_SCRIPT] " + json.dumps(att_spec)},
+                )
+                att_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_att:]
+                    if r["body"].get("stream") is True
+                ]
+                sub_att_reqs = [
+                    r
+                    for r in att_reqs
+                    if "fast single-turn analysis worker running without tools"
+                    in json.dumps(r["body"].get("messages", []), ensure_ascii=False)
+                ]
+                sub_att_body = sub_att_reqs[0]["body"] if sub_att_reqs else {}
+                sub_att_msgs = sub_att_body.get("messages", [])
+                sub_att_sys = next((str(m.get("content", "")) for m in sub_att_msgs if m.get("role") == "system"), "")
+                sub_att_user = "\n".join(str(m.get("content", "")) for m in sub_att_msgs if m.get("role") == "user")
+                att_tool_results = [p for n, p in ev_att if n == "tool_call_result"]
+                att_tool_text = "\n".join(str(r.get("result", "")) for r in att_tool_results)
+                _, swarm_after_att = http_json(base_url, "GET", f"/api/chats/{main_h_id}/subagents")
+                logger.check(
+                    "Spawn_Subagent(no_tools=true, attach_files, attach_commands) omits tools schema, uses compact prompt, attaches file slices & cmd output, and auto-deletes",
+                    st_att == 200
+                    and err_att is None
+                    and len(sub_att_reqs) == 1
+                    and "tools" not in sub_att_body
+                    and "tool_choice" not in sub_att_body
+                    and "Tool guidance:" not in sub_att_sys
+                    and "<agent_network>" not in sub_att_sys
+                    and "<attachments" in sub_att_user
+                    and "2: L2_SLICE_A" in sub_att_user
+                    and "3: L3_SLICE_B" in sub_att_user
+                    and "5: L5_TAIL_A" in sub_att_user
+                    and "6: L6_TAIL_B" in sub_att_user
+                    and "L1_IGNORED" not in sub_att_user
+                    and "ATTACH_CMD_OK_42" in sub_att_user
+                    and "NO_TOOLS_ATTACH_OK_99" in att_tool_text
+                    and "attachments:" in att_tool_text
+                    and "<attached_file" not in att_tool_text
+                    and len(swarm_after_att.get("subagents", [])) == 0,
+                    f"st={st_att} err={err_att} sub_reqs={len(sub_att_reqs)} has_tools={'tools' in sub_att_body} "
+                    f"user_len={len(sub_att_user)} tool_text={att_tool_text[:200]!r} subs={len(swarm_after_att.get('subagents', []))}",
+                )
 
             # 3. Delete_Subagent ownership enforcement & Cross-chat Read_Agent_Chat / List_Agents / Send_Agent_Message by short ID
             peer_sub_spec = {

@@ -1,0 +1,1 @@
+ALTER TABLE chats ADD COLUMN no_tools INTEGER NOT NULL DEFAULT 0 CHECK (no_tools IN (0, 1));

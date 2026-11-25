@@ -580,6 +580,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await
@@ -608,6 +609,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await

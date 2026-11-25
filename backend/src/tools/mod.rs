@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod attachments;
 pub mod choice;
 pub mod files;
 pub mod images;
@@ -497,6 +498,67 @@ pub fn openai_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true, automatically deletes this subagent from the database and UI right after it finishes its turn and delivers its report (ideal for one-shot log, search, or build workers)."
+                    },
+                    "no_tools": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, disables ALL tools (omits the 'tools' schema from the LLM request) and uses a compact single-turn prompt. Ideal for fast web/* analysis workers combined with attach_files / attach_commands."
+                    },
+                    "attach_files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {
+                                    "type": "string",
+                                    "description": "Absolute path or path relative to the active workspace."
+                                },
+                                "start_line": {
+                                    "type": "integer",
+                                    "description": "Optional 1-based inclusive starting line number."
+                                },
+                                "end_line": {
+                                    "type": "integer",
+                                    "description": "Optional 1-based inclusive ending line number."
+                                },
+                                "tail_lines": {
+                                    "type": "integer",
+                                    "description": "Optional number of trailing lines to attach from the end of the file (ideal for logs)."
+                                },
+                                "max_bytes": {
+                                    "type": "integer",
+                                    "description": "Optional per-file byte limit (default 131072, max 524288)."
+                                }
+                            },
+                            "required": ["path"]
+                        },
+                        "description": "Optional files to read directly on the backend and attach to the subagent's initial message without bloating the caller's context. Each item may be an object { path, start_line?, end_line?, tail_lines?, max_bytes? } or a plain file path string."
+                    },
+                    "attach_commands": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "command": {
+                                    "type": "string",
+                                    "description": "PowerShell command to execute on the backend."
+                                },
+                                "cwd": {
+                                    "type": "string",
+                                    "description": "Optional working directory (absolute or relative to the active workspace)."
+                                },
+                                "timeout_ms": {
+                                    "type": "integer",
+                                    "description": "Optional timeout in milliseconds (default 30000, max 120000)."
+                                },
+                                "max_bytes": {
+                                    "type": "integer",
+                                    "description": "Optional output byte limit (default 65536, max 262144)."
+                                }
+                            },
+                            "required": ["command"]
+                        },
+                        "description": "Optional PowerShell commands to run directly on the backend and attach their outputs to the subagent's initial message without bloating the caller's context (forbidden in read-only mode). Each item may be an object { command, cwd?, timeout_ms?, max_bytes? } or a plain command string."
                     }
                 },
                 "required": ["task"]
@@ -911,6 +973,10 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
         return true;
     };
 
+    if chat.no_tools {
+        return false;
+    }
+
     if is_tool_denied_by_list(chat.denied_tools.as_deref(), tool_name) {
         return false;
     }
@@ -1035,6 +1101,10 @@ pub fn openai_tool_definitions_for_chat_with_mcp(
     chat: Option<&ChatSummary>,
     mcp: Option<&crate::mcp::McpManager>,
 ) -> Vec<Value> {
+    if chat.is_some_and(|c| c.no_tools) {
+        return Vec::new();
+    }
+
     let mut defs: Vec<Value> = openai_tool_definitions()
         .into_iter()
         .filter(|def| {
@@ -1102,6 +1172,43 @@ pub fn build_agent_system_prompt(
         ),
     };
 
+    if let Some(chat) = agent_ctx.self_chat.filter(|c| c.no_tools) {
+        let mut prompt = format!(
+            "You are a fast single-turn analysis worker running without tools. \
+             All required files and command outputs are attached directly in the user message. \
+             Answer concisely, accurately, and directly based strictly on the provided inputs without trying to invoke any tools.\n\
+             {workspace_line}"
+        );
+        if !chat.agent_role.trim().is_empty() {
+            prompt.push_str(&format!(
+                "\n\nAssigned role / instructions:\n{}",
+                chat.agent_role.trim()
+            ));
+        }
+        if chat.include_rules {
+            let selection = crate::customizations::RuleSelection {
+                profile: chat.rule_profile.as_deref(),
+                add: chat
+                    .rule_overrides
+                    .as_ref()
+                    .map(|o| o.add.as_slice())
+                    .unwrap_or(&[]),
+                exclude: chat
+                    .rule_overrides
+                    .as_ref()
+                    .map(|o| o.exclude.as_slice())
+                    .unwrap_or(&[]),
+            };
+            let loaded = crate::customizations::load_customizations_with_selection(
+                config_dir,
+                project_path,
+                &selection,
+            );
+            crate::customizations::append_prompt_sections(&mut prompt, &loaded);
+        }
+        return prompt;
+    }
+
     let mut prompt = format!(
         "You are a coding and systems assistant running natively on Windows with PowerShell.\n\
          Filesystem access is unrestricted: any valid absolute path on the machine is allowed, and relative paths resolve from `{cwd_display}`.\n\
@@ -1117,7 +1224,7 @@ pub fn build_agent_system_prompt(
          - Timers & delayed wakeups: use `Schedule_Wakeup` (`schedule` [default], `list`, `cancel`, `cancel_all`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
          - Tasks: for any multi-step or non-trivial task, populate this chat's live checklist via `Manage_Tasks` (`action: \"add\", tasks: [...]`) and check items off as you finish them instead of maintaining a plain-text list in chat (skip for quick 1-step questions/edits). Actions: `list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `verify_pass`, `wait`, `resume`. Incomplete tasks ALWAYS wake you when your turn ends; once all tasks are completed, an automatic Final Verification turn runs — honestly verify build/tests/edge cases and call `Manage_Tasks(action: \"verify_pass\", note: \"...\")`, or `reopen` with `note` on only the specific broken item(s). If you intentionally need to pause auto-wakeup while waiting for an async subagent, timer, or terminal, call `Manage_Tasks(action: \"wait\", reason: \"...\")` (auto-resumes on the next reply, timer, or message).\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
-         - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`template` loads reusable presets from `config/subagents/*.md` or `.agents/subagents/*.md`, while explicit arguments override template defaults for that single spawn; `allowed_tools` and `denied_tools` support `*`/`?` wildcards and `mcp:<server>` shortcuts, with `denied_tools` always taking precedence; `wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents; `can_create_chat=false` by default). Use `Create_Chat` (when permitted) to create a standalone main chat in the sidebar for a project (`project`, `title`, `model`, `prompt` required; auto-creates missing project folders; `wait=false` and `notify_on_complete=false` by default). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
+         - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`template` loads reusable presets from `config/subagents/*.md` or `.agents/subagents/*.md`, while explicit arguments override template defaults for that single spawn; `allowed_tools` and `denied_tools` support `*`/`?` wildcards and `mcp:<server>` shortcuts, with `denied_tools` always taking precedence; `wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents; `can_create_chat=false` by default; `no_tools=true` disables all tools for fast single-turn `web/*` workers; `attach_files` and `attach_commands` attach file slices or command outputs directly on the backend without bloating your own context). Use `Create_Chat` (when permitted) to create a standalone main chat in the sidebar for a project (`project`, `title`, `model`, `prompt` required; auto-creates missing project folders; `wait=false` and `notify_on_complete=false` by default). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: configured MCP servers are OFF by default in every chat and subagent to keep context small. Call `Manage_Mcp(action: \"list\")` to see available servers, or `Manage_Mcp(action: \"enable\" | \"disable\" | \"set\", servers: [...], target?: \"self\" | \"@subagent\" | \"all_subagents\")` to toggle them on demand. Changes to your own chat take effect immediately on the very next step inside the same turn. You can also enable MCP servers directly for a subagent via `Spawn_Subagent(mcp_servers: [...])` without enabling them in your own chat. Once enabled, a server's tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
          - Context window (256,000 tokens): live token usage is shown in `<context_window>` (and inline `[context_window: ...]` meters during multi-step tool loops). Proactively call `Compact` after completing a major task/milestone or whenever `<context_window>` approaches `256,000` tokens, picking a natural logical pause between subtasks rather than mid-edit.\n\
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
@@ -1355,6 +1462,9 @@ fn append_agent_network_section(
 /// Formats the live session agent roster plus globally active/recent chats for transient injection at the tail of the request,
 /// keeping the system prompt and historical messages byte-for-byte cache-stable across turns.
 pub fn format_active_agents_tail(ctx: &AgentPromptContext<'_>) -> Option<String> {
+    if ctx.self_chat.is_some_and(|c| c.no_tools) {
+        return None;
+    }
     if ctx.teammates.is_empty() && ctx.external_chats.is_empty() {
         return None;
     }
@@ -2279,6 +2389,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 app_state,
                 ctx.chat_id,
                 Some(ctx.tool_call_id),
+                Some(ctx.default_cwd),
                 &args,
                 ctx.cancel_rx.clone(),
                 ctx.steer_rx.clone(),
@@ -2831,6 +2942,7 @@ mod tests {
             spawned_on_tool_call_id: None,
             is_side_chat: false,
             auto_delete_on_finish: false,
+            no_tools: false,
             context_tokens: 0,
             pinned_at: None,
             created_at: String::new(),
@@ -3268,6 +3380,7 @@ mod tests {
             spawned_on_tool_call_id: None,
             is_side_chat: false,
             auto_delete_on_finish: false,
+            no_tools: false,
             context_tokens: 0,
             pinned_at: None,
             created_at: String::new(),
@@ -3920,6 +4033,65 @@ mod tests {
             !read_outcome.output.contains("approval"),
             "Manage_Terminal(read) must not trigger approval gate: {}",
             read_outcome.output
+        );
+    }
+
+    #[test]
+    fn no_tools_disables_all_tools_and_uses_compact_system_prompt() {
+        let mut no_tools_chat = make_test_chat("sub-no-tools", Some("root"), Some("fast"), true, "idle");
+        no_tools_chat.no_tools = true;
+        no_tools_chat.can_spawn = false;
+        no_tools_chat.can_create_chat = false;
+        no_tools_chat.include_rules = false;
+        no_tools_chat.agent_role = "Analyze logs and return root cause.".to_string();
+
+        for tool in [
+            "Read_File",
+            "Write_File",
+            "Powershell",
+            "Send_Agent_Message",
+            "List_Agents",
+            "Read_Agent_Chat",
+            "Schedule_Wakeup",
+            "Compact",
+            "Spawn_Subagent",
+            "Manage_Mcp",
+            "mcp__demo__ping",
+        ] {
+            assert!(
+                !is_tool_permitted_for_chat(Some(&no_tools_chat), tool),
+                "expected no_tools chat to deny '{tool}'"
+            );
+        }
+
+        let defs = openai_tool_definitions_for_chat_with_mcp(Some(&no_tools_chat), None);
+        assert!(defs.is_empty(), "expected empty tool schema for no_tools chat");
+
+        let root_chat = make_test_chat("root", None, None, false, "idle");
+        let teammates = vec![root_chat.clone(), no_tools_chat.clone()];
+        let agent_ctx = AgentPromptContext {
+            self_chat: Some(&no_tools_chat),
+            parent_handle: Some("main"),
+            teammates: &teammates,
+            external_chats: &[],
+            providers: &[],
+        };
+
+        let cwd = test_cwd();
+        let prompt = build_agent_system_prompt(None, Some(&cwd), &cwd, &agent_ctx);
+        assert!(prompt.contains("fast single-turn analysis worker running without tools"));
+        assert!(prompt.contains("Assigned role / instructions:\nAnalyze logs and return root cause."));
+        assert!(
+            !prompt.contains("Tool guidance:"),
+            "no_tools prompt must not include Tool guidance"
+        );
+        assert!(
+            !prompt.contains("<agent_network>"),
+            "no_tools prompt must not include <agent_network>"
+        );
+        assert!(
+            format_active_agents_tail(&agent_ctx).is_none(),
+            "no_tools chat must skip <active_agents> tail"
         );
     }
 }

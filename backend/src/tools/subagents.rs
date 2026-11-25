@@ -296,7 +296,16 @@ pub async fn exec_spawn_subagent(
     cancel_rx: watch::Receiver<bool>,
     steer_rx: watch::Receiver<bool>,
 ) -> Result<(String, bool), String> {
-    exec_spawn_subagent_with_tool_call(state, caller_chat_id, None, args, cancel_rx, steer_rx).await
+    exec_spawn_subagent_with_tool_call(
+        state,
+        caller_chat_id,
+        None,
+        None,
+        args,
+        cancel_rx,
+        steer_rx,
+    )
+    .await
 }
 
 /// Spawns a new subagent inside the caller's root session, optionally tagging it with the originating `tool_call_id`.
@@ -304,6 +313,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
     state: &AppState,
     caller_chat_id: &str,
     spawned_on_tool_call_id: Option<&str>,
+    default_cwd: Option<&Path>,
     args: &Value,
     mut cancel_rx: watch::Receiver<bool>,
     mut steer_rx: watch::Receiver<bool>,
@@ -428,21 +438,35 @@ pub async fn exec_spawn_subagent_with_tool_call(
         None => caller.reasoning,
     };
     let reasoning = parse_optional_reasoning(args, reasoning_fallback)?;
-    let read_only = args
-        .get("read_only")
+    let no_tools = args
+        .get("no_tools")
         .and_then(Value::as_bool)
-        .or_else(|| template.as_ref().and_then(|t| t.read_only))
+        .or_else(|| template.as_ref().and_then(|t| t.no_tools))
         .unwrap_or(false);
-    let can_spawn = args
-        .get("can_spawn")
-        .and_then(Value::as_bool)
-        .or_else(|| template.as_ref().and_then(|t| t.can_spawn))
-        .unwrap_or(true);
-    let can_create_chat = args
-        .get("can_create_chat")
-        .and_then(Value::as_bool)
-        .or_else(|| template.as_ref().and_then(|t| t.can_create_chat))
-        .unwrap_or(false);
+    let read_only = if no_tools {
+        true
+    } else {
+        args.get("read_only")
+            .and_then(Value::as_bool)
+            .or_else(|| template.as_ref().and_then(|t| t.read_only))
+            .unwrap_or(false)
+    };
+    let can_spawn = if no_tools {
+        false
+    } else {
+        args.get("can_spawn")
+            .and_then(Value::as_bool)
+            .or_else(|| template.as_ref().and_then(|t| t.can_spawn))
+            .unwrap_or(true)
+    };
+    let can_create_chat = if no_tools {
+        false
+    } else {
+        args.get("can_create_chat")
+            .and_then(Value::as_bool)
+            .or_else(|| template.as_ref().and_then(|t| t.can_create_chat))
+            .unwrap_or(false)
+    };
     if can_create_chat && !caller.can_create_chat {
         return Err(
             "Cannot grant 'can_create_chat: true' to a subagent because you do not have Create_Chat permission"
@@ -485,7 +509,9 @@ pub async fn exec_spawn_subagent_with_tool_call(
             .and_then(|t| t.denied_tools.clone())
             .filter(|list| !list.is_empty())
     };
-    let requested_mcp_servers = if args.get("mcp_servers").is_some() {
+    let requested_mcp_servers = if no_tools {
+        Vec::new()
+    } else if args.get("mcp_servers").is_some() {
         parse_optional_mcp_servers(args)?
     } else {
         template
@@ -525,6 +551,35 @@ pub async fn exec_spawn_subagent_with_tool_call(
         .or_else(|| template.as_ref().and_then(|t| t.delete))
         .unwrap_or(false);
 
+    let attach_files = crate::tools::attachments::parse_attach_files(args)?;
+    let attach_commands = crate::tools::attachments::parse_attach_commands(args)?;
+    if !attach_commands.is_empty() && (caller.read_only || caller.access_mode.is_read_only()) {
+        return Err(
+            "Cannot use 'attach_commands' in Spawn_Subagent while in read-only mode".to_string(),
+        );
+    }
+
+    let effective_cwd = caller_project_path
+        .clone()
+        .or_else(|| default_cwd.map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let collected_attachments = crate::tools::attachments::collect_attachments(
+        attach_files,
+        attach_commands,
+        &effective_cwd,
+        Some(&state.ps_pool),
+        cancel_rx.clone(),
+    )
+    .await?;
+    let initial_message = match collected_attachments {
+        Some(ref att) => format!("{task}\n\n{}", att.xml_block),
+        None => task.to_string(),
+    };
+    let attachments_note = collected_attachments
+        .as_ref()
+        .map(|att| format!(", attachments: {}", att.summary))
+        .unwrap_or_default();
+
     let origin_root_seq = resolve_current_origin_root_seq(&state.db, &caller)
         .await
         .map_err(|e| format!("Failed resolving root turn sequence: {e}"))?;
@@ -555,6 +610,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             auto_delete_on_finish,
+            no_tools,
         },
     )
     .await
@@ -570,7 +626,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
         &caller_handle,
         &subagent.id,
         &sub_handle,
-        task,
+        &initial_message,
         origin_root_seq,
     )
     .await
@@ -582,7 +638,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
             sender_chat_id: caller.id.clone(),
             sender_name: caller_handle,
             recipient_chat_id: subagent.id.clone(),
-            content: task.to_string(),
+            content: initial_message,
             origin_root_seq,
             is_auto_finish: false,
             notify_sender_on_finish: true,
@@ -596,7 +652,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
         };
         return Ok((
             format!(
-                "Spawned subagent '@{sub_handle}' (id: {}, model: {}, reasoning: {}){delete_note} in background.\nIt is running asynchronously and will message or wake you when ready.",
+                "Spawned subagent '@{sub_handle}' (id: {}, model: {}, reasoning: {}{attachments_note}){delete_note} in background.\nIt is running asynchronously and will message or wake you when ready.",
                 subagent.id,
                 subagent.model,
                 subagent.reasoning.as_str()
@@ -615,7 +671,7 @@ pub async fn exec_spawn_subagent_with_tool_call(
         sender_chat_id: caller.id.clone(),
         sender_name: caller_handle.clone(),
         recipient_chat_id: subagent.id.clone(),
-        content: task.to_string(),
+        content: initial_message,
         origin_root_seq,
         is_auto_finish: false,
         notify_sender_on_finish: false,
@@ -693,17 +749,17 @@ pub async fn exec_spawn_subagent_with_tool_call(
 
     let header = if outcome.stopped {
         format!(
-            "Subagent '@{}' (id: {}, model: {}) was stopped:\n\n{}",
+            "Subagent '@{}' (id: {}, model: {}{attachments_note}) was stopped:\n\n{}",
             outcome.agent_name, outcome.agent_id, subagent.model, body
         )
     } else if outcome.is_error {
         format!(
-            "Subagent '@{}' (id: {}, model: {}) encountered an error:\n\n{}",
+            "Subagent '@{}' (id: {}, model: {}{attachments_note}) encountered an error:\n\n{}",
             outcome.agent_name, outcome.agent_id, subagent.model, body
         )
     } else {
         format!(
-            "Subagent '@{}' (id: {}, model: {}) completed task:\n\n{}",
+            "Subagent '@{}' (id: {}, model: {}{attachments_note}) completed task:\n\n{}",
             outcome.agent_name, outcome.agent_id, subagent.model, body
         )
     };
@@ -2010,6 +2066,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await
@@ -2038,6 +2095,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await
@@ -2279,6 +2337,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await
@@ -2356,6 +2415,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+                no_tools: false,
             },
         )
         .await

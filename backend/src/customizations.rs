@@ -73,6 +73,7 @@ pub struct SubagentTemplateEntry {
     pub include_rules: Option<bool>,
     pub delete: Option<bool>,
     pub wait: Option<bool>,
+    pub no_tools: Option<bool>,
     pub allowed_tools: Option<Vec<String>>,
     pub denied_tools: Option<Vec<String>>,
     pub mcp_servers: Option<Vec<String>>,
@@ -1100,6 +1101,7 @@ fn load_subagent_templates_dir(
         let include_rules = parse_yaml_bool_field(&scalars, "include_rules", &file);
         let delete = parse_yaml_bool_field(&scalars, "delete", &file);
         let wait = parse_yaml_bool_field(&scalars, "wait", &file);
+        let no_tools = parse_yaml_bool_field(&scalars, "no_tools", &file);
 
         let allowed_tools = parse_yaml_list_field(&scalars, &lists, "allowed_tools");
         let denied_tools = parse_yaml_list_field(&scalars, &lists, "denied_tools");
@@ -1119,6 +1121,7 @@ fn load_subagent_templates_dir(
             include_rules,
             delete,
             wait,
+            no_tools,
             allowed_tools,
             denied_tools,
             mcp_servers,

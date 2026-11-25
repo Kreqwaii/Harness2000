@@ -40,6 +40,7 @@ pub(crate) struct ChatRow {
     pub spawned_on_tool_call_id: Option<String>,
     pub is_side_chat: i64,
     pub auto_delete_on_finish: i64,
+    pub no_tools: i64,
     pub context_tokens: i64,
     pub pinned_at: Option<String>,
     pub created_at: String,
@@ -47,7 +48,7 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, access_mode, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, access_mode, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, no_tools, context_tokens, pinned_at, created_at, updated_at";
 
 pub(crate) fn normalize_rule_profile(raw: Option<String>) -> Option<String> {
     raw.and_then(|s| {
@@ -229,6 +230,7 @@ impl From<ChatRow> for ChatSummary {
             spawned_on_tool_call_id: row.spawned_on_tool_call_id,
             is_side_chat: row.is_side_chat != 0,
             auto_delete_on_finish: row.auto_delete_on_finish != 0,
+            no_tools: row.no_tools != 0,
             context_tokens: row.context_tokens.max(0) as u64,
             pinned_at: row.pinned_at,
             created_at: row.created_at,
@@ -910,6 +912,7 @@ pub async fn create_chat_with_access_mode(
         spawned_on_tool_call_id: None,
         is_side_chat: false,
         auto_delete_on_finish: false,
+        no_tools: false,
         context_tokens: 0,
         pinned_at: None,
         created_at: now.clone(),

@@ -1007,6 +1007,7 @@ mod tests {
             spawned_on_tool_call_id: None,
             is_side_chat,
             auto_delete_on_finish: false,
+            no_tools: false,
             context_tokens: 0,
             pinned_at: None,
             created_at: "2026-11-22T00:00:00Z".to_string(),

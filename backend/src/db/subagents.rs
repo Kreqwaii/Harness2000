@@ -39,6 +39,7 @@ pub struct CreateSubagentParams {
     pub spawned_on_root_seq: Option<i64>,
     pub spawned_on_tool_call_id: Option<String>,
     pub auto_delete_on_finish: bool,
+    pub no_tools: bool,
 }
 
 /// Computed rollback plan across all subagents belonging to a root chat when rewinding to `target_root_seq`.
@@ -288,8 +289,8 @@ pub async fn create_subagent(
 
     sqlx::query(
         "INSERT INTO chats
-            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, access_mode, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, access_mode, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, no_tools, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -313,6 +314,7 @@ pub async fn create_subagent(
     .bind(params.spawned_on_root_seq)
     .bind(&spawned_on_tool_call_id)
     .bind(if params.auto_delete_on_finish { 1_i64 } else { 0_i64 })
+    .bind(if params.no_tools { 1_i64 } else { 0_i64 })
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -346,6 +348,7 @@ pub async fn create_subagent(
         spawned_on_tool_call_id,
         is_side_chat: false,
         auto_delete_on_finish: params.auto_delete_on_finish,
+        no_tools: params.no_tools,
         context_tokens: 0,
         pinned_at: None,
         created_at: now.clone(),
@@ -540,6 +543,7 @@ pub async fn create_side_chat(
         spawned_on_tool_call_id: None,
         is_side_chat: true,
         auto_delete_on_finish: false,
+        no_tools: false,
         context_tokens: initial_context_tokens,
         pinned_at: None,
         created_at: now.clone(),
@@ -1252,6 +1256,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -1293,6 +1298,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -1323,6 +1329,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -1389,6 +1396,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -1443,6 +1451,7 @@ mod tests {
                 spawned_on_root_seq: Some(3),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -1532,6 +1541,7 @@ mod tests {
                 spawned_on_root_seq: None,
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: true,
+                no_tools: false,
             },
         )
         .await
@@ -1605,6 +1615,7 @@ mod tests {
                     spawned_on_root_seq: Some(1),
                     spawned_on_tool_call_id: None,
                     auto_delete_on_finish: false,
+        no_tools: false,
                 },
             )
             .await
@@ -1747,6 +1758,7 @@ mod tests {
                             spawned_on_root_seq: Some(1),
                             spawned_on_tool_call_id: None,
                             auto_delete_on_finish: false,
+        no_tools: false,
                         },
                     )
                     .await
@@ -1948,6 +1960,7 @@ mod tests {
                 rule_profile: None,
                 rule_overrides: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
                 enabled_mcp_servers: Vec::new(),
                 spawned_on_root_seq: None,
                 spawned_on_tool_call_id: None,
@@ -2051,6 +2064,7 @@ mod tests {
                 spawned_on_root_seq: Some(2),
                 spawned_on_tool_call_id: Some("tc_keep".to_string()),
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -2080,6 +2094,7 @@ mod tests {
                 spawned_on_root_seq: Some(2),
                 spawned_on_tool_call_id: Some("tc_drop".to_string()),
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -2109,6 +2124,7 @@ mod tests {
                 spawned_on_root_seq: None,
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -2191,6 +2207,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -2279,6 +2296,7 @@ mod tests {
                 spawned_on_root_seq: Some(1),
                 spawned_on_tool_call_id: None,
                 auto_delete_on_finish: false,
+        no_tools: false,
             },
         )
         .await
@@ -2291,5 +2309,62 @@ mod tests {
                 .access_mode,
             AccessMode::All
         );
+    }
+
+    #[tokio::test]
+    async fn create_subagent_persists_no_tools_flag() {
+        let pool = setup_test_pool().await;
+        let root = crate::db::chats::create_chat_with_access_mode(
+            &pool,
+            "Root",
+            None,
+            "gpt-5".to_string(),
+            ReasoningLevel::Low,
+            None,
+            None,
+            None,
+            AccessMode::All,
+        )
+        .await
+        .expect("create root");
+        assert!(!root.no_tools);
+
+        let sub = create_subagent(
+            &pool,
+            CreateSubagentParams {
+                root_chat_id: root.id.clone(),
+                parent_chat_id: root.id.clone(),
+                requested_name: Some("fast-analyzer".to_string()),
+                agent_role: "Analyze attached inputs".to_string(),
+                provider_id: None,
+                model: "web/gemini-4-neon-medium".to_string(),
+                reasoning: ReasoningLevel::Off,
+                project_id: None,
+                read_only: true,
+                can_spawn: false,
+                can_create_chat: false,
+                include_rules: false,
+                rule_profile: None,
+                rule_overrides: None,
+                allowed_tools: None,
+                denied_tools: None,
+                enabled_mcp_servers: Vec::new(),
+                spawned_on_root_seq: Some(1),
+                spawned_on_tool_call_id: None,
+                auto_delete_on_finish: true,
+                no_tools: true,
+            },
+        )
+        .await
+        .expect("create no_tools subagent");
+        assert!(sub.no_tools);
+
+        let reloaded = crate::db::chats::get_chat(&pool, &sub.id)
+            .await
+            .expect("reload no_tools subagent");
+        assert!(reloaded.no_tools);
+        assert!(reloaded.read_only);
+        assert!(!reloaded.can_spawn);
+        assert!(!reloaded.can_create_chat);
     }
 }
