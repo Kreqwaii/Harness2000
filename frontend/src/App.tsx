@@ -42,6 +42,7 @@ import {
   type HarnessState,
 } from './state/store';
 import type {
+  AccessMode,
   AgentMessage,
   ChatSummary,
   ChatTask,
@@ -53,6 +54,7 @@ import type {
   LiveStreamState,
   Message,
   OpenFileRequest,
+  PendingApprovalInfo,
   Project,
   Provider,
   QueuedSteerMessage,
@@ -80,6 +82,7 @@ import {
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_COMPACTIONS: Compaction[] = [];
 const EMPTY_QUEUED_STEERS: QueuedSteerMessage[] = [];
+const EMPTY_PENDING_APPROVALS: PendingApprovalInfo[] = [];
 const EMPTY_SUBAGENTS: ChatSummary[] = [];
 const EMPTY_TASKS: ChatTask[] = [];
 const EMPTY_TABS: RightPanelTab[] = [];
@@ -124,6 +127,7 @@ interface PendingDraftConfig {
   providerId: string | null;
   model: string;
   reasoning: ReasoningLevel;
+  access_mode: AccessMode;
 }
 
 function resolveEffectiveConfig(
@@ -131,18 +135,21 @@ function resolveEffectiveConfig(
   chatProviderId: string | null,
   chatModel: string,
   chatReasoning: ReasoningLevel,
+  chatAccessMode: AccessMode,
   providers: Provider[],
   pendingConfig: PendingDraftConfig,
 ): {
   selectedProviderId: string | null;
   selectedModel: string;
   selectedReasoning: ReasoningLevel;
+  selectedAccessMode: AccessMode;
 } {
   if (hasActiveChat) {
     return {
       selectedProviderId: chatProviderId,
       selectedModel: chatModel,
       selectedReasoning: chatReasoning,
+      selectedAccessMode: chatAccessMode,
     };
   }
   let effectiveProvider: Provider | null = null;
@@ -163,6 +170,7 @@ function resolveEffectiveConfig(
     selectedProviderId: effectiveProvider?.id ?? null,
     selectedModel: effectiveModel,
     selectedReasoning: pendingConfig.reasoning,
+    selectedAccessMode: pendingConfig.access_mode,
   };
 }
 
@@ -370,6 +378,7 @@ interface MainChatPaneSelection {
   messages: Message[];
   compactions: Compaction[];
   queuedMessages: QueuedSteerMessage[];
+  pendingApprovals: PendingApprovalInfo[];
   liveStream: LiveStreamState | null;
   chatStatusGenerating: boolean;
   hasRunningSubagents: boolean;
@@ -453,6 +462,9 @@ function selectMainChatPaneState(s: HarnessState): MainChatPaneSelection {
     messages: id ? (s.messagesByChat[id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
     compactions: id ? (s.compactionsByChat[id] ?? EMPTY_COMPACTIONS) : EMPTY_COMPACTIONS,
     queuedMessages: id ? (s.queuedSteersByChat[id] ?? EMPTY_QUEUED_STEERS) : EMPTY_QUEUED_STEERS,
+    pendingApprovals: id
+      ? (s.pendingApprovalsByChat[id] ?? EMPTY_PENDING_APPROVALS)
+      : EMPTY_PENDING_APPROVALS,
     liveStream: id ? (s.liveStreamsByChat[id] ?? null) : null,
     chatStatusGenerating: activeChat?.status === 'generating',
     hasRunningSubagents,
@@ -485,6 +497,7 @@ const MainChatPane = memo(function MainChatPane({
     messages,
     compactions,
     queuedMessages,
+    pendingApprovals,
     liveStream,
     chatStatusGenerating,
     hasRunningSubagents,
@@ -545,6 +558,7 @@ const MainChatPane = memo(function MainChatPane({
       messages={messages}
       compactions={compactions}
       queuedMessages={queuedMessages}
+      pendingApprovals={pendingApprovals}
       liveStream={liveStream}
       isGenerating={Boolean(liveStream) || chatStatusGenerating}
       disableRewind={hasRunningSubagents}
@@ -652,6 +666,7 @@ interface MainComposerSelection {
   chatProviderId: string | null;
   chatModel: string;
   chatReasoning: ReasoningLevel;
+  chatAccessMode: AccessMode;
   providers: Provider[];
   draft: ComposerSegment[];
   draftImages: ComposerImage[];
@@ -670,6 +685,7 @@ function selectMainComposerState(s: HarnessState): MainComposerSelection {
     chatProviderId: chat ? chat.provider_id : null,
     chatModel: chat ? chat.model : '',
     chatReasoning: chat ? chat.reasoning : 'off',
+    chatAccessMode: chat?.access_mode ?? 'all',
     providers: s.providers,
     draft: s.composerDraftByChat[draftKey] ?? EMPTY_COMPOSER_SEGMENTS,
     draftImages: s.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES,
@@ -708,6 +724,7 @@ const MainComposerPane = memo(function MainComposerPane({
     chatProviderId,
     chatModel,
     chatReasoning,
+    chatAccessMode,
     providers,
     draft,
     draftImages,
@@ -717,17 +734,26 @@ const MainComposerPane = memo(function MainComposerPane({
 
   const draftKey = activeChatId ?? '';
 
-  const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
+  const { selectedProviderId, selectedModel, selectedReasoning, selectedAccessMode } = useMemo(
     () =>
       resolveEffectiveConfig(
         hasActiveChat,
         chatProviderId,
         chatModel,
         chatReasoning,
+        chatAccessMode,
         providers,
         pendingConfig,
       ),
-    [hasActiveChat, chatProviderId, chatModel, chatReasoning, providers, pendingConfig],
+    [
+      hasActiveChat,
+      chatProviderId,
+      chatModel,
+      chatReasoning,
+      chatAccessMode,
+      providers,
+      pendingConfig,
+    ],
   );
 
   const latestRef = useRef({
@@ -742,6 +768,7 @@ const MainComposerPane = memo(function MainComposerPane({
     selectedProviderId,
     selectedModel,
     selectedReasoning,
+    selectedAccessMode,
     onPreviewImages,
     onUpdatePendingConfig,
   });
@@ -758,6 +785,7 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedProviderId,
       selectedModel,
       selectedReasoning,
+      selectedAccessMode,
       onPreviewImages,
       onUpdatePendingConfig,
     };
@@ -841,6 +869,19 @@ const MainComposerPane = memo(function MainComposerPane({
     }
   }, []);
 
+  const handleSelectAccessMode = useCallback((access_mode: AccessMode) => {
+    const {
+      activeChatId: cid,
+      hasActiveChat: hasChat,
+      onUpdatePendingConfig: setPending,
+    } = latestRef.current;
+    if (hasChat && cid) {
+      void harnessActions.updateChatConfig(cid, { access_mode });
+    } else {
+      setPending((prev) => ({ ...prev, access_mode }));
+    }
+  }, []);
+
   const handleSend = useCallback((overrideSegments?: ComposerSegment[]) => {
     const {
       activeChatId: cid,
@@ -851,6 +892,7 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedProviderId: provId,
       selectedModel: model,
       selectedReasoning: reasoning,
+      selectedAccessMode: accessMode,
     } = latestRef.current;
     const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : curDraft;
     if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
@@ -868,6 +910,7 @@ const MainComposerPane = memo(function MainComposerPane({
             provider_id: provId,
             model,
             reasoning,
+            access_mode: accessMode,
             project_id: pid,
           },
         })
@@ -897,6 +940,7 @@ const MainComposerPane = memo(function MainComposerPane({
       provider_id: provId,
       model,
       reasoning,
+      access_mode: accessMode,
       project_id: pid,
     });
   }, []);
@@ -929,9 +973,11 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedProviderId={selectedProviderId}
       selectedModel={selectedModel}
       selectedReasoning={selectedReasoning}
+      selectedAccessMode={selectedAccessMode}
       onSelectProvider={handleSelectProvider}
       onSelectModel={handleSelectModel}
       onSelectReasoning={handleSelectReasoning}
+      onSelectAccessMode={handleSelectAccessMode}
       onOpenSettings={onOpenSettings}
       focusTrigger={focusTrigger}
       contextTokens={contextTokens}
@@ -1284,6 +1330,7 @@ interface AppShellSelection {
   activeChatProviderId: string | null;
   activeChatModel: string;
   activeChatReasoning: ReasoningLevel;
+  activeChatAccessMode: AccessMode;
   rightPanelOpen: boolean;
   settingsOpen: boolean;
   error: string | null;
@@ -1334,6 +1381,7 @@ function areAppShellSelectionsEqual(
     a.activeChatProviderId === b.activeChatProviderId &&
     a.activeChatModel === b.activeChatModel &&
     a.activeChatReasoning === b.activeChatReasoning &&
+    a.activeChatAccessMode === b.activeChatAccessMode &&
     a.rightPanelOpen === b.rightPanelOpen &&
     a.settingsOpen === b.settingsOpen &&
     a.error === b.error &&
@@ -1390,6 +1438,7 @@ function selectAppShellState(s: HarnessState): AppShellSelection {
     activeChatProviderId: activeChat ? activeChat.provider_id : null,
     activeChatModel: activeChat ? activeChat.model : '',
     activeChatReasoning: activeChat ? activeChat.reasoning : 'off',
+    activeChatAccessMode: activeChat?.access_mode ?? 'all',
     rightPanelOpen: s.rightPanelOpen,
     settingsOpen: s.settingsOpen,
     error: (id ? s.errorsByChat?.[id] : null) ?? s.error,
@@ -1499,6 +1548,7 @@ export function App() {
     activeChatProviderId,
     activeChatModel,
     activeChatReasoning,
+    activeChatAccessMode,
     rightPanelOpen,
     settingsOpen,
     error,
@@ -1540,6 +1590,7 @@ export function App() {
     providerId: null,
     model: '',
     reasoning: 'off',
+    access_mode: 'all',
   });
 
   const dragDepthRef = useRef(0);
@@ -1560,13 +1611,14 @@ export function App() {
     document.title = cleanTitle ? `Harness2000 — ${cleanTitle}` : 'Harness2000';
   }, [activeChatTitle]);
 
-  const { selectedProviderId, selectedModel, selectedReasoning } = useMemo(
+  const { selectedProviderId, selectedModel, selectedReasoning, selectedAccessMode } = useMemo(
     () =>
       resolveEffectiveConfig(
         hasActiveChat,
         activeChatProviderId,
         activeChatModel,
         activeChatReasoning,
+        activeChatAccessMode,
         providers,
         pendingConfig,
       ),
@@ -1575,6 +1627,7 @@ export function App() {
       activeChatProviderId,
       activeChatModel,
       activeChatReasoning,
+      activeChatAccessMode,
       providers,
       pendingConfig,
     ],
@@ -1587,6 +1640,7 @@ export function App() {
     selectedProviderId,
     selectedModel,
     selectedReasoning,
+    selectedAccessMode,
   });
   useLayoutEffect(() => {
     latestShellRef.current = {
@@ -1596,6 +1650,7 @@ export function App() {
       selectedProviderId,
       selectedModel,
       selectedReasoning,
+      selectedAccessMode,
     };
   });
 
@@ -1735,6 +1790,7 @@ export function App() {
         selectedProviderId: provId,
         selectedModel: model,
         selectedReasoning: reasoning,
+        selectedAccessMode: accessMode,
       } = latestShellRef.current;
       const created = await harnessActions.createAndOpenSideChat({
         sourceChatId: cid,
@@ -1744,6 +1800,7 @@ export function App() {
           provider_id: provId,
           model,
           reasoning,
+          access_mode: accessMode,
           project_id: pid,
         },
       });
@@ -1761,6 +1818,7 @@ export function App() {
       selectedProviderId: provId,
       selectedModel: model,
       selectedReasoning: reasoning,
+      selectedAccessMode: accessMode,
     } = latestShellRef.current;
 
     let targetChatId = cid;
@@ -1769,6 +1827,7 @@ export function App() {
         provider_id: provId,
         model,
         reasoning,
+        access_mode: accessMode,
         project_id: pid,
       });
       if (!created) return false;
@@ -1906,6 +1965,7 @@ export function App() {
         providerId: provId,
         model,
         reasoning,
+        access_mode: 'all',
       });
       harnessActions.newChat(targetProjectId);
       setFocusTrigger((n) => n + 1);

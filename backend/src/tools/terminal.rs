@@ -552,6 +552,18 @@ impl TerminalManager {
         entries.into_iter().map(|entry| entry.summary()).collect()
     }
 
+    /// Returns the summary for a single terminal by `terminal_id`, if it exists.
+    pub fn get_terminal_summary(&self, terminal_id: &str) -> Option<TerminalSummaryDto> {
+        let entry = {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(terminal_id).cloned()
+        };
+        entry.map(|e| e.summary())
+    }
+
     /// Kills a running terminal (suppressing exit wakeup) or dismisses an already finished terminal from UI state.
     pub fn kill_or_dismiss_from_ui(&self, id: &str) -> Result<Option<TerminalSummaryDto>, String> {
         enum Action {

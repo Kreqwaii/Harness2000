@@ -51,6 +51,7 @@ import {
 import { api } from '../api/client';
 import { harnessActions } from '../state/store';
 import type {
+  ApprovalDecision,
   Compaction,
   LightboxImage,
   LiveStreamState,
@@ -58,6 +59,7 @@ import type {
   Message,
   MessageImage,
   OpenFileRequest,
+  PendingApprovalInfo,
   QueuedSteerMessage,
   TurnBlock,
 } from '../types';
@@ -78,6 +80,7 @@ export interface MessageListProps {
   messages: Message[];
   compactions?: Compaction[];
   queuedMessages?: QueuedSteerMessage[];
+  pendingApprovals?: PendingApprovalInfo[];
   liveStream: LiveStreamState | null;
   isGenerating?: boolean;
   disableRewind?: boolean;
@@ -1047,6 +1050,123 @@ const ChoiceToolCard = memo(function ChoiceToolCard({
   );
 });
 
+function formatApprovalTitle(action: string): string {
+  switch (action) {
+    case 'powershell':
+      return 'Run command';
+    case 'powershell_detached':
+      return 'Run detached command';
+    case 'background_terminal':
+      return 'Start background terminal';
+    case 'terminal_stdin':
+      return 'Send input to terminal';
+    case 'terminal_kill':
+      return 'Stop terminal';
+    default:
+      return 'Confirm terminal action';
+  }
+}
+
+interface TerminalApprovalCardProps {
+  chatId?: string | null;
+  approval: PendingApprovalInfo;
+}
+
+const TerminalApprovalCard = memo(function TerminalApprovalCard({
+  chatId,
+  approval,
+}: TerminalApprovalCardProps) {
+  const [submitting, setSubmitting] = useState<ApprovalDecision | null>(null);
+  const [submitted, setSubmitted] = useState<ApprovalDecision | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleDecision = async (decision: ApprovalDecision) => {
+    if (!chatId || submitting !== null || submitted !== null) return;
+    setSubmitting(decision);
+    setError(null);
+    try {
+      await api.submitToolApproval(chatId, approval.tool_call_id, decision);
+      setSubmitted(decision);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to submit decision');
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  const isLocked = submitting !== null || submitted !== null || !chatId;
+
+  return (
+    <div className="approval-card" data-approval-tool-id={approval.tool_call_id}>
+      <div className="approval-header">
+        <span className="approval-title">
+          <Terminal size={14} aria-hidden="true" />
+          <span>{formatApprovalTitle(approval.action)}</span>
+        </span>
+        <span className="approval-badge">Approval required</span>
+      </div>
+
+      <pre className="approval-command">
+        <code>{approval.command}</code>
+      </pre>
+
+      {approval.action === 'terminal_stdin' && approval.input != null && (
+        <div className="approval-input-block">
+          <div className="approval-field-label">Input to send</div>
+          <pre className="approval-command">
+            <code>{approval.input}</code>
+          </pre>
+        </div>
+      )}
+
+      {(approval.cwd ||
+        approval.terminal_id ||
+        approval.detached ||
+        approval.action === 'background_terminal') && (
+        <div className="approval-meta">
+          {approval.cwd && <span>cwd: {approval.cwd}</span>}
+          {approval.terminal_id && <span>terminal: {approval.terminal_id}</span>}
+          {approval.detached && <span>detached</span>}
+          {approval.action === 'background_terminal' && (
+            <span>{approval.wake_on_exit ? 'wake on exit' : 'no auto-wake'}</span>
+          )}
+        </div>
+      )}
+
+      {error && <div className="approval-error">{error}</div>}
+
+      <div className="approval-actions">
+        <button
+          type="button"
+          className="approval-btn approval-btn-approve"
+          disabled={isLocked}
+          onClick={() => void handleDecision('approve')}
+        >
+          {submitting === 'approve' ? (
+            <Loader2 size={14} className="spin" aria-hidden="true" />
+          ) : (
+            <Check size={14} aria-hidden="true" />
+          )}
+          <span>{submitted === 'approve' ? 'Approved' : 'Approve'}</span>
+        </button>
+        <button
+          type="button"
+          className="approval-btn approval-btn-deny"
+          disabled={isLocked}
+          onClick={() => void handleDecision('deny')}
+        >
+          {submitting === 'deny' ? (
+            <Loader2 size={14} className="spin" aria-hidden="true" />
+          ) : (
+            <X size={14} aria-hidden="true" />
+          )}
+          <span>{submitted === 'deny' ? 'Denied' : 'Deny'}</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 const AGENT_LINK_TOOLS = new Set([
   'Spawn_Subagent',
   'Send_Agent_Message',
@@ -1911,6 +2031,7 @@ function renderLiveBlocks(
   onOpenAgentByHandle?: OpenAgentHandler,
   onOpenFile?: (req: OpenFileRequest) => void,
   onOpenBrowserUrl?: (url: string) => void,
+  pendingApprovals?: PendingApprovalInfo[],
 ) {
   let lastThinkingIdx = -1;
   let lastContentIdx = -1;
@@ -1919,6 +2040,14 @@ function renderLiveBlocks(
     if (blocks[i].type === 'content') lastContentIdx = i;
   }
 
+  const pendingApprovalMap = new Map<string, PendingApprovalInfo>();
+  if (pendingApprovals && pendingApprovals.length > 0) {
+    for (const approval of pendingApprovals) {
+      pendingApprovalMap.set(approval.tool_call_id, approval);
+    }
+  }
+  const matchedApprovalIds = new Set<string>();
+
   const hasCompactions = Boolean(liveCompactions && liveCompactions.length > 0);
   const leadingCompactions = hasCompactions
     ? liveCompactions!.filter(
@@ -1926,17 +2055,7 @@ function renderLiveBlocks(
       )
     : [];
 
-  return (
-    <>
-      {leadingCompactions.map((c) => (
-        <CompactedDivider
-          key={c.id}
-          compaction={c}
-          onOpenFile={onOpenFile}
-          onOpenBrowserUrl={onOpenBrowserUrl}
-        />
-      ))}
-      {blocks.map((block, idx) => {
+  const renderedBlocks = blocks.map((block, idx) => {
         let blockNode = null;
         if (block.type === 'thinking') {
           if (block.displayedContent.length > 0) {
@@ -1955,7 +2074,18 @@ function renderLiveBlocks(
             );
           }
         } else if (block.type === 'tool_call') {
-          if (block.name === 'Ask_Choice') {
+          if (block.result === null && block.id && pendingApprovalMap.has(block.id)) {
+            const pendingApproval = pendingApprovalMap.get(block.id)!;
+            matchedApprovalIds.add(block.id);
+            blockNode = (
+              <TerminalApprovalCard
+                key={block.id || `${liveStream.totalStartedAtMs}-approval-${idx}`}
+                chatId={chatId}
+                approval={pendingApproval}
+              />
+            );
+          }
+          if (!blockNode && block.name === 'Ask_Choice') {
             const parsedChoice = parseAskChoiceArgs(block.arguments);
             if (parsedChoice) {
               blockNode = (
@@ -2036,15 +2166,39 @@ function renderLiveBlocks(
             {blockNode}
             {afterThisBlockCompactions.map((c) => (
               <CompactedDivider
+                key={c.id}
+                compaction={c}
+                onOpenFile={onOpenFile}
+                onOpenBrowserUrl={onOpenBrowserUrl}
+              />
+            ))}
+          </div>
+        );
+      });
+
+  const unmatchedApprovals =
+    pendingApprovals && pendingApprovals.length > 0
+      ? pendingApprovals.filter((a) => !matchedApprovalIds.has(a.tool_call_id))
+      : [];
+
+  return (
+    <>
+      {leadingCompactions.map((c) => (
+        <CompactedDivider
           key={c.id}
           compaction={c}
           onOpenFile={onOpenFile}
           onOpenBrowserUrl={onOpenBrowserUrl}
         />
-            ))}
-          </div>
-        );
-      })}
+      ))}
+      {renderedBlocks}
+      {unmatchedApprovals.map((approval) => (
+        <TerminalApprovalCard
+          key={approval.tool_call_id}
+          chatId={chatId}
+          approval={approval}
+        />
+      ))}
     </>
   );
 }
@@ -2934,6 +3088,7 @@ export const MessageList = memo(function MessageList({
   messages,
   compactions = [],
   queuedMessages,
+  pendingApprovals,
   liveStream,
   isGenerating,
   disableRewind,
@@ -3548,6 +3703,7 @@ export const MessageList = memo(function MessageList({
                   onOpenAgentByHandle,
                   onOpenFile,
                   onOpenBrowserUrl,
+                  pendingApprovals,
                 )
               ) : (
                 <>
@@ -3577,15 +3733,35 @@ export const MessageList = memo(function MessageList({
                   )}
                   {liveTurnCompactions.map((c) => (
                     <CompactedDivider
-          key={c.id}
-          compaction={c}
-          onOpenFile={onOpenFile}
-          onOpenBrowserUrl={onOpenBrowserUrl}
-        />
+                      key={c.id}
+                      compaction={c}
+                      onOpenFile={onOpenFile}
+                      onOpenBrowserUrl={onOpenBrowserUrl}
+                    />
                   ))}
+                  {pendingApprovals &&
+                    pendingApprovals.map((approval) => (
+                      <TerminalApprovalCard
+                        key={approval.tool_call_id}
+                        chatId={chatId}
+                        approval={approval}
+                      />
+                    ))}
                 </>
               )}
               <StageTimer live={liveStream} />
+            </div>
+          )}
+
+          {!liveStream && pendingApprovals && pendingApprovals.length > 0 && (
+            <div className="message-assistant message-assistant-live">
+              {pendingApprovals.map((approval) => (
+                <TerminalApprovalCard
+                  key={approval.tool_call_id}
+                  chatId={chatId}
+                  approval={approval}
+                />
+              ))}
             </div>
           )}
 

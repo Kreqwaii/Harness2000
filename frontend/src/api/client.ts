@@ -1,17 +1,20 @@
 import type {
   AgentMessage,
+  ApprovalDecision,
   ChatDetailResponse,
   ChatSummary,
   ChatTask,
   ChatTaskState,
   CreateChatRequest,
   CreateProviderRequest,
+  CreateSideChatRequest,
   FileChange,
   FileReadResponse,
   LiveTurnSnapshot,
   LocalPortInfo,
   McpServerDto,
   Message,
+  PendingApprovalInfo,
   Project,
   Provider,
   RewindResponse,
@@ -48,6 +51,7 @@ import type {
   SystemUpdateStatus,
   TerminalSummary,
   TestNotificationResponse,
+  ToolApprovalResolvedPayload,
   ToolCallDetailResponse,
   TurnBlock,
   UpdateChatRequest,
@@ -133,6 +137,8 @@ export interface GlobalEventHandlers {
   }) => void;
   onChatWorkCompleted?: (payload: SseChatWorkCompletedPayload) => void;
   onChatFocusRequested?: (payload: SseChatFocusRequestedPayload) => void;
+  onToolApprovalRequired?: (approval: PendingApprovalInfo) => void;
+  onToolApprovalResolved?: (payload: ToolApprovalResolvedPayload) => void;
   onConnect?: () => void;
   onDisconnect?: () => void;
 }
@@ -489,6 +495,32 @@ function dispatchGlobalEvent(
         chat_id: parsed.chat_id,
         root_chat_id: typeof parsed.root_chat_id === 'string' ? parsed.root_chat_id : null,
         is_side_chat: Boolean(parsed.is_side_chat),
+      });
+      return;
+    }
+    case 'tool_approval_required': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.tool_call_id !== 'string'
+      ) {
+        return;
+      }
+      handlers.onToolApprovalRequired?.(parsed as unknown as PendingApprovalInfo);
+      return;
+    }
+    case 'tool_approval_resolved': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.chat_id !== 'string' ||
+        typeof parsed.tool_call_id !== 'string'
+      ) {
+        return;
+      }
+      handlers.onToolApprovalResolved?.({
+        chat_id: parsed.chat_id,
+        tool_call_id: parsed.tool_call_id,
+        decision: typeof parsed.decision === 'string' ? parsed.decision : 'cancelled',
       });
       return;
     }
@@ -851,7 +883,7 @@ export const api = {
 
   createSideChat(
     id: string,
-    body?: { provider_id?: string | null; model?: string; reasoning?: string },
+    body?: CreateSideChatRequest,
   ): Promise<ChatSummary> {
     return request<ChatSummary>(`/chats/${encodeURIComponent(id)}/side-chats`, {
       method: 'POST',
@@ -902,6 +934,20 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ tool_call_id: toolCallId, selection }),
+      },
+    );
+  },
+
+  submitToolApproval(
+    chatId: string,
+    toolCallId: string,
+    decision: ApprovalDecision,
+  ): Promise<{ ok: boolean; decision: ApprovalDecision }> {
+    return request<{ ok: boolean; decision: ApprovalDecision }>(
+      `/chats/${encodeURIComponent(chatId)}/tool-approval`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ tool_call_id: toolCallId, decision }),
       },
     );
   },

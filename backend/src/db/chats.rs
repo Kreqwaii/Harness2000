@@ -8,8 +8,8 @@ use crate::attachments::{AttachmentStore, PreparedImage};
 use crate::error::AppError;
 use crate::llm::client::estimate_text_tokens;
 use crate::models::{
-    ChatSummary, CompactionDto, MessageDto, MessageImageDto, MessageSegment, ReasoningLevel,
-    RewindResponse, RuleOverrides, ToolCallDetailResponse, TurnBlock, TurnTimings,
+    AccessMode, ChatSummary, CompactionDto, MessageDto, MessageImageDto, MessageSegment,
+    ReasoningLevel, RewindResponse, RuleOverrides, ToolCallDetailResponse, TurnBlock, TurnTimings,
     UpdateChatRequest,
 };
 
@@ -27,6 +27,7 @@ pub(crate) struct ChatRow {
     pub agent_name: Option<String>,
     pub agent_role: String,
     pub read_only: i64,
+    pub access_mode: String,
     pub can_spawn: i64,
     pub can_create_chat: i64,
     pub include_rules: i64,
@@ -46,7 +47,7 @@ pub(crate) struct ChatRow {
 }
 
 pub(crate) const CHAT_SELECT_COLUMNS: &str =
-    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
+    "id, title, provider_id, model, reasoning, project_id, status, root_chat_id, parent_chat_id, agent_name, agent_role, read_only, access_mode, can_spawn, can_create_chat, include_rules, rule_profile, rule_overrides_json, allowed_tools_json, denied_tools_json, enabled_mcp_servers_json, spawned_on_root_seq, spawned_on_tool_call_id, is_side_chat, auto_delete_on_finish, context_tokens, pinned_at, created_at, updated_at";
 
 pub(crate) fn normalize_rule_profile(raw: Option<String>) -> Option<String> {
     raw.and_then(|s| {
@@ -215,6 +216,7 @@ impl From<ChatRow> for ChatSummary {
             agent_name: row.agent_name,
             agent_role: row.agent_role,
             read_only: row.read_only != 0,
+            access_mode: AccessMode::from_str_lossy(&row.access_mode),
             can_spawn: row.can_spawn != 0,
             can_create_chat: row.can_create_chat != 0,
             include_rules: row.include_rules != 0,
@@ -818,6 +820,33 @@ pub async fn create_chat_with_options(
     rule_profile: Option<String>,
     rule_overrides: Option<RuleOverrides>,
 ) -> Result<ChatSummary, AppError> {
+    create_chat_with_access_mode(
+        pool,
+        title,
+        provider_id,
+        model,
+        reasoning,
+        project_id,
+        rule_profile,
+        rule_overrides,
+        AccessMode::All,
+    )
+    .await
+}
+
+/// Creates a new idle standalone chat with explicit initial title, rule profile, rule overrides, and access mode.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_chat_with_access_mode(
+    pool: &SqlitePool,
+    title: &str,
+    provider_id: Option<String>,
+    model: String,
+    reasoning: ReasoningLevel,
+    project_id: Option<String>,
+    rule_profile: Option<String>,
+    rule_overrides: Option<RuleOverrides>,
+    access_mode: AccessMode,
+) -> Result<ChatSummary, AppError> {
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let title = title.trim().to_string();
@@ -838,8 +867,8 @@ pub async fn create_chat_with_options(
 
     let _write_guard = crate::db::acquire_write_guard().await;
     sqlx::query(
-        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, can_create_chat, rule_profile, rule_overrides_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'idle', 1, ?, ?, ?, ?)",
+        "INSERT INTO chats (id, title, provider_id, model, reasoning, project_id, status, access_mode, can_create_chat, rule_profile, rule_overrides_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, 1, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&title)
@@ -847,6 +876,7 @@ pub async fn create_chat_with_options(
     .bind(&model)
     .bind(reasoning.as_str())
     .bind(&project_id)
+    .bind(access_mode.as_str())
     .bind(&rule_profile)
     .bind(&rule_overrides_json)
     .bind(&now)
@@ -867,6 +897,7 @@ pub async fn create_chat_with_options(
         agent_name: None,
         agent_role: String::new(),
         read_only: false,
+        access_mode,
         can_spawn: true,
         can_create_chat: true,
         include_rules: true,
@@ -941,10 +972,13 @@ pub async fn update_chat(
     if let Some(ref overrides) = req.rule_overrides {
         chat.rule_overrides = normalize_rule_overrides(Some(overrides.clone()));
     }
+    if let Some(access_mode) = req.access_mode {
+        chat.access_mode = access_mode;
+    }
     let rule_overrides_json = serialize_rule_overrides(&chat.rule_overrides)?;
 
     sqlx::query(
-        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ?, pinned_at = ?, rule_profile = ?, rule_overrides_json = ? WHERE id = ?",
+        "UPDATE chats SET title = ?, provider_id = ?, model = ?, reasoning = ?, project_id = ?, pinned_at = ?, rule_profile = ?, rule_overrides_json = ?, access_mode = ? WHERE id = ?",
     )
     .bind(&chat.title)
     .bind(&chat.provider_id)
@@ -954,11 +988,28 @@ pub async fn update_chat(
     .bind(&chat.pinned_at)
     .bind(&chat.rule_profile)
     .bind(&rule_overrides_json)
+    .bind(chat.access_mode.as_str())
     .bind(id)
     .execute(pool)
     .await?;
 
     Ok(chat)
+}
+
+/// Reads a chat's persisted access mode (`all` or `read_only`).
+pub async fn get_chat_access_mode(
+    pool: &SqlitePool,
+    chat_id: &str,
+) -> Result<AccessMode, AppError> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT access_mode FROM chats WHERE id = ?")
+        .bind(chat_id)
+        .fetch_optional(pool)
+        .await?;
+
+    let Some(raw) = raw else {
+        return Err(AppError::NotFound(format!("Chat '{chat_id}' not found")));
+    };
+    Ok(AccessMode::from_str_lossy(&raw))
 }
 
 /// Sets a chat's generation status (`'idle'` or `'generating'`).
@@ -3043,6 +3094,7 @@ mod tests {
                 pinned: None,
                 rule_profile: None,
                 rule_overrides: None,
+                access_mode: None,
             },
         )
         .await
@@ -3061,6 +3113,7 @@ mod tests {
                 pinned: None,
                 rule_profile: None,
                 rule_overrides: None,
+                access_mode: None,
             },
         )
         .await
@@ -3672,6 +3725,7 @@ mod tests {
                 provider_id: None,
                 model: None,
                 reasoning: None,
+                access_mode: None,
             },
         )
         .await
@@ -4360,5 +4414,93 @@ mod tests {
         let reloaded = get_chat(&pool, &created.id).await.expect("reloaded");
         assert_eq!(reloaded.rule_profile, None);
         assert_eq!(reloaded.rule_overrides, None);
+    }
+
+    #[tokio::test]
+    async fn create_and_update_chat_access_mode() {
+        let pool = setup_test_pool().await;
+
+        let default_chat = create_chat(&pool, None, "gpt-5".to_string(), ReasoningLevel::Off, None)
+            .await
+            .expect("create default chat");
+        assert_eq!(default_chat.access_mode, AccessMode::All);
+        assert_eq!(
+            get_chat_access_mode(&pool, &default_chat.id)
+                .await
+                .expect("get default access mode"),
+            AccessMode::All
+        );
+
+        let ro_chat = create_chat_with_access_mode(
+            &pool,
+            "Read-Only Chat",
+            None,
+            "gpt-5".to_string(),
+            ReasoningLevel::Off,
+            None,
+            None,
+            None,
+            AccessMode::ReadOnly,
+        )
+        .await
+        .expect("create read-only chat");
+        assert_eq!(ro_chat.access_mode, AccessMode::ReadOnly);
+        assert_eq!(
+            get_chat(&pool, &ro_chat.id)
+                .await
+                .expect("get read-only chat")
+                .access_mode,
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            get_chat_access_mode(&pool, &ro_chat.id)
+                .await
+                .expect("get read-only access mode"),
+            AccessMode::ReadOnly
+        );
+
+        let original_updated_at = ro_chat.updated_at.clone();
+        let switched_to_all = update_chat(
+            &pool,
+            &ro_chat.id,
+            &UpdateChatRequest {
+                access_mode: Some(AccessMode::All),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update access_mode to all");
+        assert_eq!(switched_to_all.access_mode, AccessMode::All);
+        assert_eq!(switched_to_all.updated_at, original_updated_at);
+        assert_eq!(
+            get_chat_access_mode(&pool, &ro_chat.id)
+                .await
+                .expect("get updated access mode"),
+            AccessMode::All
+        );
+
+        let switched_back = update_chat(
+            &pool,
+            &ro_chat.id,
+            &UpdateChatRequest {
+                access_mode: Some(AccessMode::ReadOnly),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update access_mode back to read_only");
+        assert_eq!(switched_back.access_mode, AccessMode::ReadOnly);
+        assert_eq!(
+            get_chat(&pool, &ro_chat.id)
+                .await
+                .expect("reload after update")
+                .access_mode,
+            AccessMode::ReadOnly
+        );
+
+        let missing_err = get_chat_access_mode(&pool, "missing-chat-id")
+            .await
+            .expect_err("missing chat should fail");
+        assert!(matches!(missing_err, AppError::NotFound(_)));
     }
 }

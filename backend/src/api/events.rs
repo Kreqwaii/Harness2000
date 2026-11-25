@@ -689,13 +689,31 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
                 "is_side_chat": is_side_chat,
             }),
         ),
+        GlobalEvent::ToolApprovalRequired {
+            chat_id: _,
+            approval,
+        } => build_sse_event("tool_approval_required", &approval),
+        GlobalEvent::ToolApprovalResolved {
+            chat_id,
+            tool_call_id,
+            decision,
+        } => build_sse_event(
+            "tool_approval_resolved",
+            &json!({
+                "chat_id": chat_id,
+                "tool_call_id": tool_call_id,
+                "decision": decision,
+            }),
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AgentMessageDto, ChatSummary, ReasoningLevel};
+    use crate::models::{
+        AccessMode, AgentMessageDto, ChatSummary, PendingApprovalInfo, ReasoningLevel,
+    };
 
     #[test]
     fn maps_global_events_without_error() {
@@ -706,6 +724,7 @@ mod tests {
             provider_id: None,
             model: "model-1".to_string(),
             reasoning: ReasoningLevel::Off,
+            access_mode: AccessMode::default(),
             status: "idle".to_string(),
             root_chat_id: None,
             parent_chat_id: None,
@@ -759,6 +778,29 @@ mod tests {
             seq: 1,
             event: "done".to_string(),
             data: json!({ "stopped": false }),
+        })
+        .is_some());
+        let sample_approval = PendingApprovalInfo {
+            chat_id: "chat-1".to_string(),
+            tool_call_id: "call-1".to_string(),
+            tool_name: "Powershell".to_string(),
+            action: "run".to_string(),
+            command: "echo hi".to_string(),
+            cwd: None,
+            terminal_id: None,
+            input: None,
+            detached: false,
+            wake_on_exit: false,
+        };
+        assert!(map_global_event(GlobalEvent::ToolApprovalRequired {
+            chat_id: "chat-1".to_string(),
+            approval: sample_approval,
+        })
+        .is_some());
+        assert!(map_global_event(GlobalEvent::ToolApprovalResolved {
+            chat_id: "chat-1".to_string(),
+            tool_call_id: "call-1".to_string(),
+            decision: "approved".to_string(),
         })
         .is_some());
     }
@@ -933,6 +975,42 @@ mod tests {
         } else {
             panic!("unexpected variant");
         }
+
+        // ToolApprovalRequired / ToolApprovalResolved pass through unfiltered even for unwatched chats.
+        let approval_req = filter_selective_event(
+            GlobalEvent::ToolApprovalRequired {
+                chat_id: "other-chat".to_string(),
+                approval: PendingApprovalInfo {
+                    chat_id: "other-chat".to_string(),
+                    tool_call_id: "call-9".to_string(),
+                    tool_name: "Powershell".to_string(),
+                    action: "run".to_string(),
+                    command: "dir".to_string(),
+                    cwd: None,
+                    terminal_id: None,
+                    input: None,
+                    detached: false,
+                    wake_on_exit: false,
+                },
+            },
+            &watched,
+        );
+        assert!(matches!(
+            approval_req,
+            Some(GlobalEvent::ToolApprovalRequired { .. })
+        ));
+        let approval_res = filter_selective_event(
+            GlobalEvent::ToolApprovalResolved {
+                chat_id: "other-chat".to_string(),
+                tool_call_id: "call-9".to_string(),
+                decision: "rejected".to_string(),
+            },
+            &watched,
+        );
+        assert!(matches!(
+            approval_res,
+            Some(GlobalEvent::ToolApprovalResolved { .. })
+        ));
     }
 
     #[tokio::test]

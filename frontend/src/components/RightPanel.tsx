@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AccessMode,
   AgentMessage,
   ChatSummary,
   ChatTask,
@@ -126,7 +127,13 @@ export interface RightPanelProps {
   onDeleteItem: (chatId: string) => void;
   onUpdateChatConfig: (
     chatId: string,
-    patch: { title?: string; provider_id?: string | null; model?: string; reasoning?: ReasoningLevel },
+    patch: {
+      title?: string;
+      provider_id?: string | null;
+      model?: string;
+      reasoning?: ReasoningLevel;
+      access_mode?: AccessMode;
+    },
   ) => void;
   onCopy: (text: string) => void;
   onPreviewImages: (images: LightboxImage[], index: number) => void;
@@ -367,6 +374,9 @@ export const RightPanel = memo(function RightPanel({
   const activeChatId = activeChatItem?.id ?? null;
   const activeChatError = useStoreSelector((s) =>
     activeChatId ? (s.errorsByChat?.[activeChatId] ?? null) : null,
+  );
+  const sidePendingApprovals = useStoreSelector((s) =>
+    activeChatId ? s.pendingApprovalsByChat[activeChatId] : undefined,
   );
   const rootChatId = rootChat?.id ?? null;
   const rootChatError = useStoreSelector((s) =>
@@ -858,6 +868,14 @@ export const RightPanel = memo(function RightPanel({
       latestSideRef.current;
     if (currentItem) {
       updateCfg(currentItem.id, { reasoning });
+    }
+  }, []);
+
+  const handleSideSelectAccessMode = useCallback((access_mode: AccessMode) => {
+    const { activeChatItem: currentItem, onUpdateChatConfig: updateCfg } =
+      latestSideRef.current;
+    if (currentItem) {
+      updateCfg(currentItem.id, { access_mode });
     }
   }, []);
 
@@ -1379,6 +1397,7 @@ export const RightPanel = memo(function RightPanel({
             compactions={activeTabCompactions}
             queuedMessages={activeTabQueuedMessages}
             liveStream={activeTabLiveStream}
+            pendingApprovals={sidePendingApprovals}
             isGenerating={isSideGenerating}
             disableRewind={isSideGenerating}
             loading={loadingSubagentMessages}
@@ -1390,7 +1409,9 @@ export const RightPanel = memo(function RightPanel({
             }
             emptySubtitle={
               activeChatItem.is_side_chat
-                ? 'Snapshot of @main context · Full tools enabled.'
+                ? activeChatItem.access_mode === 'read_only'
+                  ? 'Snapshot of @main context · Read only mode.'
+                  : 'Snapshot of @main context · Full tools enabled.'
                 : 'Write directly to this subagent or watch its autonomous work.'
             }
             onCopy={onCopy}
@@ -1437,9 +1458,11 @@ export const RightPanel = memo(function RightPanel({
               selectedProviderId={activeChatItem.provider_id}
               selectedModel={activeChatItem.model}
               selectedReasoning={activeChatItem.reasoning}
+              selectedAccessMode={activeChatItem.access_mode ?? 'all'}
               onSelectProvider={handleSideSelectProvider}
               onSelectModel={handleSideSelectModel}
               onSelectReasoning={handleSideSelectReasoning}
+              onSelectAccessMode={handleSideSelectAccessMode}
               onOpenSettings={onOpenSettings}
               focusTrigger={focusTrigger}
               contextTokens={activeTabContextTokens ?? activeChatItem.context_tokens ?? 0}

@@ -25,6 +25,7 @@ use crate::{
     notifications::NotificationService,
     snapshots::SnapshotManager,
     tools::{
+        approval::ApprovalRegistry,
         choice::ChoiceRegistry,
         powershell::WarmPowershellPool,
         terminal::{
@@ -327,7 +328,7 @@ pub struct ActiveTurnState {
 }
 
 impl ActiveTurnState {
-    fn to_snapshot(&self, now: Instant) -> LiveTurnSnapshot {
+    fn to_snapshot(&self, now: Instant, approvals: &ApprovalRegistry) -> LiveTurnSnapshot {
         LiveTurnSnapshot {
             chat_id: self.chat_id.clone(),
             run_id: self.run_id.clone(),
@@ -343,10 +344,11 @@ impl ActiveTurnState {
             blocks: self.blocks.clone(),
             context_tokens: self.context_tokens,
             file_changes: self.file_changes.clone(),
+            pending_approvals: approvals.list_for_chat(&self.chat_id),
         }
     }
 
-    fn to_meta_snapshot(&self, now: Instant) -> LiveTurnSnapshot {
+    fn to_meta_snapshot(&self, now: Instant, approvals: &ApprovalRegistry) -> LiveTurnSnapshot {
         LiveTurnSnapshot {
             chat_id: self.chat_id.clone(),
             run_id: self.run_id.clone(),
@@ -362,6 +364,7 @@ impl ActiveTurnState {
             blocks: Vec::new(),
             context_tokens: self.context_tokens,
             file_changes: Vec::new(),
+            pending_approvals: approvals.list_for_chat(&self.chat_id),
         }
     }
 }
@@ -463,6 +466,7 @@ pub struct AppState {
     pub snapshots: SnapshotManager,
     pub attachments: AttachmentStore,
     pub choices: ChoiceRegistry,
+    pub approvals: ApprovalRegistry,
     pub mcp: McpManager,
     pub stt: crate::stt::SttService,
     pub remote: Arc<crate::remote::RemoteManager>,
@@ -553,6 +557,7 @@ impl AppState {
         let terminals = TerminalManager::new(on_event, on_wakeup, on_exit);
         let ps_pool = WarmPowershellPool::default();
         let choices = ChoiceRegistry::new();
+        let approvals = ApprovalRegistry::new();
         let mcp = McpManager::new(db.clone(), http.clone());
         let remote = Arc::new(crate::remote::RemoteManager::disabled());
 
@@ -624,6 +629,7 @@ impl AppState {
             snapshots,
             attachments,
             choices,
+            approvals,
             mcp,
             stt,
             remote,
@@ -895,7 +901,9 @@ impl AppState {
             .active_turn_snapshots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(chat_id).map(|entry| entry.to_snapshot(now))
+        guard
+            .get(chat_id)
+            .map(|entry| entry.to_snapshot(now, &self.approvals))
     }
 
     /// Returns true if `chat_id` currently has an active snapshot matching `run_id`.
@@ -928,7 +936,10 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rx = self.events_tx.subscribe();
-        let snapshots = guard.values().map(|e| e.to_snapshot(now)).collect();
+        let snapshots = guard
+            .values()
+            .map(|e| e.to_snapshot(now, &self.approvals))
+            .collect();
         (rx, snapshots)
     }
 
@@ -939,7 +950,10 @@ impl AppState {
             .active_turn_snapshots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.values().map(|e| e.to_snapshot(now)).collect()
+        guard
+            .values()
+            .map(|e| e.to_snapshot(now, &self.approvals))
+            .collect()
     }
 
     /// Registers a selective `/api/events` SSE subscriber and atomically subscribes to `events_tx`
@@ -972,9 +986,9 @@ impl AppState {
             .values()
             .map(|e| {
                 if watched.contains(&e.chat_id) {
-                    e.to_snapshot(now)
+                    e.to_snapshot(now, &self.approvals)
                 } else {
-                    e.to_meta_snapshot(now)
+                    e.to_meta_snapshot(now, &self.approvals)
                 }
             })
             .collect();
@@ -1016,7 +1030,7 @@ impl AppState {
         let snapshots = guard
             .values()
             .filter(|e| chat_ids.contains(&e.chat_id))
-            .map(|e| e.to_snapshot(now))
+            .map(|e| e.to_snapshot(now, &self.approvals))
             .collect();
 
         {
@@ -1040,9 +1054,9 @@ impl AppState {
             .values()
             .map(|e| {
                 if watched.contains(&e.chat_id) {
-                    e.to_snapshot(now)
+                    e.to_snapshot(now, &self.approvals)
                 } else {
-                    e.to_meta_snapshot(now)
+                    e.to_meta_snapshot(now, &self.approvals)
                 }
             })
             .collect()
@@ -1953,6 +1967,14 @@ impl AppState {
     /// Signals hard cancellation for an active turn or queued subagent on `chat_id` and drops queued steer handoffs.
     pub fn stop_turn(&self, chat_id: &str) -> bool {
         self.choices.cancel_chat(chat_id);
+        let cancelled_approvals = self.approvals.cancel_chat(chat_id);
+        for info in cancelled_approvals {
+            self.broadcast_event(GlobalEvent::ToolApprovalResolved {
+                chat_id: info.chat_id,
+                tool_call_id: info.tool_call_id,
+                decision: "cancelled".to_string(),
+            });
+        }
         let cancelled_queued = self.cancel_queued_subagent(chat_id);
 
         let stopped_active = {

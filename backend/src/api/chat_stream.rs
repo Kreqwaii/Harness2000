@@ -496,6 +496,7 @@ pub async fn send_message(
             provider_id: req.provider_id,
             model: req.model,
             reasoning: req.reasoning,
+            access_mode: None,
             pinned: None,
             rule_profile: None,
             rule_overrides: None,
@@ -3582,15 +3583,15 @@ async fn run_turn_stream_inner(
     let (configured_providers, swarm_roster, external_chats, parent_handle_owned) =
         load_swarm_prompt_inputs(state, chat, root_id).await;
 
-    let agent_prompt_ctx = AgentPromptContext {
-        self_chat: Some(chat),
+    let mut active_chat = chat.clone();
+    let initial_prompt_ctx = AgentPromptContext {
+        self_chat: Some(&active_chat),
         parent_handle: parent_handle_owned.as_deref(),
         providers: &configured_providers,
         teammates: &swarm_roster,
         external_chats: &external_chats,
     };
 
-    let mut active_chat = chat.clone();
     let mut tools_schema =
         tools::openai_tool_definitions_for_chat_with_mcp(Some(&active_chat), Some(&state.mcp));
     let chat_tasks_tail = if chat.is_root_chat() || chat.is_side_chat {
@@ -3606,7 +3607,7 @@ async fn run_turn_stream_inner(
         active_cwd,
         &image_data_urls,
         &attachment_paths,
-        &agent_prompt_ctx,
+        &initial_prompt_ctx,
         chat_tasks_tail.as_deref(),
         Some(tools_schema.as_slice()),
         true,
@@ -3627,7 +3628,7 @@ async fn run_turn_stream_inner(
             active_cwd,
             &image_data_urls,
             &attachment_paths,
-            &agent_prompt_ctx,
+            &initial_prompt_ctx,
             chat_tasks_tail.as_deref(),
             Some(tools_schema.as_slice()),
             false,
@@ -3696,7 +3697,7 @@ async fn run_turn_stream_inner(
                                     active_cwd,
                                     &image_data_urls,
                                     &attachment_paths,
-                                    &agent_prompt_ctx,
+                                    &initial_prompt_ctx,
                                     chat_tasks_tail.as_deref(),
                                     Some(tools_schema.as_slice()),
                                     true,
@@ -3772,13 +3773,36 @@ async fn run_turn_stream_inner(
     let mut step_idx: usize = 0;
 
     loop {
-        // Re-read per-chat MCP server list and refresh tool definitions before every follow-up step
-        // so Manage_Mcp changes take effect immediately inside the same turn.
+        // Re-read per-chat MCP server list and access mode before every follow-up step
+        // so Manage_Mcp and Read Only <-> All toggles take effect immediately inside the same turn.
         if step_idx > 0 {
             if let Ok(latest_mcp) =
                 db::chats::get_chat_enabled_mcp_servers(&state.db, &chat_id).await
             {
                 active_chat.enabled_mcp_servers = latest_mcp;
+            }
+            let prev_access_mode = active_chat.access_mode;
+            if let Ok(latest_mode) = db::chats::get_chat_access_mode(&state.db, &chat_id).await {
+                active_chat.access_mode = latest_mode;
+            }
+            if active_chat.access_mode != prev_access_mode {
+                if let Some(first) = llm_messages.first_mut() {
+                    if first.role == "system" {
+                        let refreshed_prompt_ctx = AgentPromptContext {
+                            self_chat: Some(&active_chat),
+                            parent_handle: parent_handle_owned.as_deref(),
+                            providers: &configured_providers,
+                            teammates: &swarm_roster,
+                            external_chats: &external_chats,
+                        };
+                        *first = LlmMessage::system(tools::build_agent_system_prompt(
+                            Some(state.config_dir.as_path()),
+                            project_path,
+                            active_cwd,
+                            &refreshed_prompt_ctx,
+                        ));
+                    }
+                }
             }
             tools_schema = tools::openai_tool_definitions_for_chat_with_mcp(
                 Some(&active_chat),
@@ -4975,6 +4999,13 @@ async fn run_turn_stream_inner(
                                                 mid_turn_compacted_seq =
                                                     Some(compaction_dto.after_seq);
 
+                                                let refreshed_prompt_ctx = AgentPromptContext {
+                                                    self_chat: Some(&active_chat),
+                                                    parent_handle: parent_handle_owned.as_deref(),
+                                                    providers: &configured_providers,
+                                                    teammates: &swarm_roster,
+                                                    external_chats: &external_chats,
+                                                };
                                                 let system_prompt = llm_messages
                                                     .first()
                                                     .and_then(|m| m.text_content())
@@ -4984,14 +5015,14 @@ async fn run_turn_stream_inner(
                                                             Some(state.config_dir.as_path()),
                                                             project_path,
                                                             active_cwd,
-                                                            &agent_prompt_ctx,
+                                                            &refreshed_prompt_ctx,
                                                         )
                                                     });
 
                                                 let mut tail_parts: Vec<String> = Vec::new();
                                                 if let Some(active_tail) =
                                                     tools::format_active_agents_tail(
-                                                        &agent_prompt_ctx,
+                                                        &refreshed_prompt_ctx,
                                                     )
                                                 {
                                                     tail_parts.push(active_tail);
@@ -5372,6 +5403,13 @@ async fn run_turn_stream_inner(
                                                     Some(compaction_dto.after_seq);
                                             }
 
+                                            let refreshed_prompt_ctx = AgentPromptContext {
+                                                self_chat: Some(&active_chat),
+                                                parent_handle: parent_handle_owned.as_deref(),
+                                                providers: &configured_providers,
+                                                teammates: &swarm_roster,
+                                                external_chats: &external_chats,
+                                            };
                                             let system_prompt = llm_messages
                                                 .first()
                                                 .and_then(|m| m.text_content())
@@ -5381,13 +5419,15 @@ async fn run_turn_stream_inner(
                                                         Some(state.config_dir.as_path()),
                                                         project_path,
                                                         active_cwd,
-                                                        &agent_prompt_ctx,
+                                                        &refreshed_prompt_ctx,
                                                     )
                                                 });
 
                                             let mut tail_parts: Vec<String> = Vec::new();
                                             if let Some(active_tail) =
-                                                tools::format_active_agents_tail(&agent_prompt_ctx)
+                                                tools::format_active_agents_tail(
+                                                    &refreshed_prompt_ctx,
+                                                )
                                             {
                                                 tail_parts.push(active_tail);
                                             }
@@ -6167,6 +6207,7 @@ mod tests {
             provider_id: None,
             model: "gemini-4".to_string(),
             reasoning: crate::models::ReasoningLevel::Medium,
+            access_mode: crate::models::AccessMode::default(),
             status: "generating".to_string(),
             root_chat_id: Some("root-1".to_string()),
             parent_chat_id: Some("root-1".to_string()),

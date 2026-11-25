@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod choice;
 pub mod files;
 pub mod images;
@@ -914,6 +915,46 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
         return false;
     }
 
+    if chat.access_mode.is_read_only() {
+        let permitted_in_read_only = matches!(
+            tool_name,
+            "Read_File"
+                | "View_Media"
+                | "View_Image"
+                | "Grep"
+                | "Find_Files"
+                | "List_Agents"
+                | "Read_Agent_Chat"
+                | "Ask_Choice"
+                | "Compact"
+                | "Powershell"
+                | "Background_Terminal"
+                | "Manage_Terminal"
+        );
+        if !permitted_in_read_only {
+            return false;
+        }
+        if chat.parent_chat_id.is_some() && tool_name == "Ask_Choice" {
+            return false;
+        }
+        if chat.read_only
+            && matches!(
+                tool_name,
+                "Powershell" | "Background_Terminal" | "Manage_Terminal"
+            )
+        {
+            return false;
+        }
+        if let Some(ref allowed) = chat.allowed_tools {
+            if !matches!(tool_name, "List_Agents" | "Read_Agent_Chat") {
+                return allowed
+                    .iter()
+                    .any(|item| tool_pattern_matches(item, tool_name));
+            }
+        }
+        return true;
+    }
+
     if matches!(
         tool_name,
         "Send_Agent_Message" | "List_Agents" | "Read_Agent_Chat" | "Schedule_Wakeup"
@@ -1004,12 +1045,14 @@ pub fn openai_tool_definitions_for_chat_with_mcp(
         .collect();
 
     if let (Some(mcp_mgr), Some(c)) = (mcp, chat) {
-        defs.extend(mcp_mgr.list_openai_tool_definitions(
-            c.read_only,
-            c.allowed_tools.as_deref(),
-            c.denied_tools.as_deref(),
-            c.enabled_mcp_servers.as_slice(),
-        ));
+        if !c.access_mode.is_read_only() {
+            defs.extend(mcp_mgr.list_openai_tool_definitions(
+                c.read_only,
+                c.allowed_tools.as_deref(),
+                c.denied_tools.as_deref(),
+                c.enabled_mcp_servers.as_slice(),
+            ));
+        }
     }
 
     defs
@@ -1080,14 +1123,18 @@ pub fn build_agent_system_prompt(
          - Efficiency: batch all independent tool calls (including multiple `Spawn_Subagent`, `Send_Agent_Message`, `Read_File`, `View_Media`, `Grep`, `Find_Files`, or `Powershell` calls) together in a single response so they run in parallel. Do not read files that the user asked to delete or replace from scratch."
     );
 
+    let is_read_only_mode = agent_ctx
+        .self_chat
+        .is_some_and(|chat| chat.access_mode.is_read_only());
     let include_rules = agent_ctx
         .self_chat
         .map(|chat| chat.include_rules)
         .unwrap_or(true);
-    let can_spawn = agent_ctx
-        .self_chat
-        .map(|chat| chat.can_spawn)
-        .unwrap_or(true);
+    let can_spawn = !is_read_only_mode
+        && agent_ctx
+            .self_chat
+            .map(|chat| chat.can_spawn)
+            .unwrap_or(true);
     let subagent_templates = if include_rules {
         let selection = crate::customizations::RuleSelection {
             profile: agent_ctx
@@ -1122,6 +1169,16 @@ pub fn build_agent_system_prompt(
     };
 
     append_agent_network_section(&mut prompt, agent_ctx, &subagent_templates);
+    if is_read_only_mode {
+        prompt.push_str(
+            "\n\n<access_mode>\n\
+             Current access mode: READ ONLY.\n\
+             You are restricted to read-only inspection (`Read_File`, `View_Media`, `Grep`, `Find_Files`, `List_Agents`, `Read_Agent_Chat`, `Ask_Choice`, `Compact`, and `Manage_Terminal` with `action=\"read\"` or `\"list\"`).\n\
+             All write, edit, delete, messaging, subagent, chat creation, task, wakeup timer, terminal deletion, and MCP tools are disabled.\n\
+             Running terminal commands (`Powershell`, `Background_Terminal`) and interacting with/stopping terminals (`Manage_Terminal` with `action=\"stdin\"` or `\"kill\"`) requires explicit user Approve/Deny confirmation in chat before execution.\n\
+             </access_mode>",
+        );
+    }
     prompt
 }
 
@@ -1826,6 +1883,50 @@ pub fn summarize_tool_call_with_mcp(
     summarize_tool_call(name, arguments_json, cwd)
 }
 
+async fn require_terminal_approval_if_read_only(
+    ctx: &ToolContext<'_>,
+    effective_chat: Option<&ChatSummary>,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(), String> {
+    if !effective_chat.is_some_and(|c| c.access_mode.is_read_only())
+        || !matches!(
+            tool_name,
+            "Powershell" | "Background_Terminal" | "Manage_Terminal"
+        )
+    {
+        return Ok(());
+    }
+
+    let Some(info) = approval::build_terminal_approval_info(
+        ctx.chat_id,
+        ctx.tool_call_id,
+        tool_name,
+        args,
+        ctx.default_cwd,
+        ctx.terminals,
+    )?
+    else {
+        return Ok(());
+    };
+
+    let Some(app_state) = ctx.state else {
+        return Err("Terminal approval state is unavailable in Read Only mode.".to_string());
+    };
+
+    match approval::await_terminal_approval(
+        app_state,
+        info,
+        ctx.cancel_rx.clone(),
+        ctx.steer_rx.clone(),
+    )
+    .await?
+    {
+        crate::models::ApprovalDecision::Approve => Ok(()),
+        crate::models::ApprovalDecision::Deny => Err("[Command denied by user]".to_string()),
+    }
+}
+
 /// Parses JSON arguments, executes the requested tool, and captures output, error state, and duration.
 pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &str) -> ToolOutcome {
     let started = Instant::now();
@@ -1842,12 +1943,31 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         }
     };
 
-    if !is_tool_permitted_for_chat(ctx.chat, name) {
-        let explicitly_denied = ctx
-            .chat
+    let effective_chat: Option<ChatSummary> = match (ctx.chat, ctx.state) {
+        (Some(c), Some(app_state)) => {
+            let mut cloned = c.clone();
+            if let Ok(live_mode) =
+                crate::db::chats::get_chat_access_mode(&app_state.db, ctx.chat_id).await
+            {
+                cloned.access_mode = live_mode;
+            }
+            Some(cloned)
+        }
+        (Some(c), None) => Some(c.clone()),
+        (None, _) => None,
+    };
+
+    if !is_tool_permitted_for_chat(effective_chat.as_ref(), name) {
+        let explicitly_denied = effective_chat
+            .as_ref()
             .is_some_and(|chat| is_tool_denied_by_list(chat.denied_tools.as_deref(), name));
         let output = if explicitly_denied {
             format!("Tool '{name}' is denied by this chat's denied_tools policy")
+        } else if effective_chat
+            .as_ref()
+            .is_some_and(|chat| chat.access_mode.is_read_only())
+        {
+            format!("Tool '{name}' is disabled in Read Only access mode.")
         } else if crate::mcp::is_mcp_tool_name(name) {
             format!(
                 "Tool '{name}' is not enabled or not permitted for this chat. Call Manage_Mcp(action: \"enable\", servers: [\"<server>\"]) to enable the MCP server first."
@@ -1857,6 +1977,17 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         };
         return ToolOutcome {
             output,
+            is_error: true,
+            duration_ms: started.elapsed().as_millis() as u64,
+            images: Vec::new(),
+        };
+    }
+
+    if let Err(err) =
+        require_terminal_approval_if_read_only(ctx, effective_chat.as_ref(), name, &args).await
+    {
+        return ToolOutcome {
+            output: err,
             is_error: true,
             duration_ms: started.elapsed().as_millis() as u64,
             images: Vec::new(),
@@ -2681,6 +2812,7 @@ mod tests {
             agent_name: Some("scout".to_string()),
             agent_role: "Scout".to_string(),
             read_only: true,
+            access_mode: crate::models::AccessMode::All,
             can_spawn: false,
             can_create_chat: false,
             include_rules: false,
@@ -3123,6 +3255,7 @@ mod tests {
             agent_name: agent_name.map(str::to_string),
             agent_role: "Inspect backend".to_string(),
             read_only: false,
+            access_mode: crate::models::AccessMode::All,
             can_spawn: true,
             can_create_chat: parent_chat_id.is_none(),
             include_rules,
@@ -3547,5 +3680,246 @@ mod tests {
         assert!(!leaf_prompt.contains("Subagent templates"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_only_access_mode_permits_only_safe_tools_and_blocks_writes_comm_mcp() {
+        let mut chat = make_test_chat("root-ro", None, None, true, "idle");
+        chat.access_mode = crate::models::AccessMode::ReadOnly;
+        chat.enabled_mcp_servers = vec!["srv".to_string()];
+
+        let permitted = [
+            "Read_File",
+            "View_Media",
+            "Grep",
+            "Find_Files",
+            "Powershell",
+            "Background_Terminal",
+            "Manage_Terminal",
+            "Ask_Choice",
+            "List_Agents",
+            "Read_Agent_Chat",
+            "Compact",
+        ];
+        let blocked = [
+            "Write_File",
+            "Edit_File",
+            "Move_File",
+            "Delete_File",
+            "Spawn_Subagent",
+            "Send_Agent_Message",
+            "Stop_Subagent",
+            "Delete_Subagent",
+            "Schedule_Wakeup",
+            "Delete_Terminal",
+            "Manage_Tasks",
+            "Create_Chat",
+            "Manage_Mcp",
+            "mcp__srv__tool",
+        ];
+
+        assert_eq!(permitted.len() + blocked.len() - 1, 24);
+
+        for tool in permitted {
+            assert!(
+                is_tool_permitted_for_chat(Some(&chat), tool),
+                "expected '{tool}' to be permitted in Read Only access mode"
+            );
+        }
+        for tool in blocked {
+            assert!(
+                !is_tool_permitted_for_chat(Some(&chat), tool),
+                "expected '{tool}' to be blocked in Read Only access mode"
+            );
+        }
+
+        // Legacy View_Image alias is also permitted.
+        assert!(is_tool_permitted_for_chat(Some(&chat), "View_Image"));
+
+        // Filtered OpenAI definitions match the exact permitted set.
+        let defs = openai_tool_definitions_for_chat(Some(&chat));
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, permitted);
+
+        // Subagent with ReadOnly access_mode cannot call Ask_Choice.
+        let mut sub_ro = make_test_chat("sub-ro", Some("root-ro"), Some("sub"), false, "idle");
+        sub_ro.access_mode = crate::models::AccessMode::ReadOnly;
+        assert!(!is_tool_permitted_for_chat(Some(&sub_ro), "Ask_Choice"));
+        assert!(is_tool_permitted_for_chat(Some(&sub_ro), "Powershell"));
+
+        // Subagent with both chat.read_only=true and ReadOnly access_mode cannot run terminals.
+        sub_ro.read_only = true;
+        assert!(!is_tool_permitted_for_chat(Some(&sub_ro), "Powershell"));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&sub_ro),
+            "Background_Terminal"
+        ));
+        assert!(!is_tool_permitted_for_chat(
+            Some(&sub_ro),
+            "Manage_Terminal"
+        ));
+        assert!(is_tool_permitted_for_chat(Some(&sub_ro), "Read_File"));
+    }
+
+    #[test]
+    fn read_only_access_mode_prompt_includes_access_mode_notice_and_hides_subagent_templates() {
+        let base = std::env::temp_dir().join(format!(
+            "h2k_prompt_ro_mode_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = base.join("config");
+        std::fs::create_dir_all(cfg.join("subagents")).unwrap();
+        std::fs::write(
+            cfg.join("subagents").join("scout.md"),
+            "---\nname: scout\ndescription: Fast scout\n---\nInspect fast.\n",
+        )
+        .unwrap();
+
+        let mut ro_chat = make_test_chat("root-ro", None, None, false, "idle");
+        ro_chat.access_mode = crate::models::AccessMode::ReadOnly;
+        ro_chat.can_spawn = true;
+
+        let prompt = build_agent_system_prompt(
+            Some(&cfg),
+            None,
+            &base,
+            &AgentPromptContext {
+                self_chat: Some(&ro_chat),
+                ..Default::default()
+            },
+        );
+
+        assert!(prompt.contains("<access_mode>"));
+        assert!(prompt.contains("Current access mode: READ ONLY."));
+        assert!(prompt.contains("</access_mode>"));
+        assert!(!prompt.contains("Subagent templates"));
+        assert!(!prompt.contains("`scout`"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn execute_tool_blocks_write_and_comm_in_read_only_access_mode() {
+        let cwd = test_cwd();
+        let terminals =
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+        let (_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let mut ro_chat = make_test_chat("root-ro", None, None, false, "idle");
+        ro_chat.access_mode = crate::models::AccessMode::ReadOnly;
+        ro_chat.enabled_mcp_servers = vec!["srv".to_string()];
+
+        let ctx = ToolContext {
+            chat_id: &ro_chat.id,
+            tool_call_id: "call-1",
+            turn_seq: 1,
+            project_id: None,
+            project_path: None,
+            default_cwd: &cwd,
+            terminals: &terminals,
+            snapshots: None,
+            attachments: None,
+            state: None,
+            chat: Some(&ro_chat),
+            cancel_rx,
+            steer_rx,
+        };
+
+        for (tool, args) in [
+            ("Write_File", r#"{"path":"blocked.txt","content":"nope"}"#),
+            ("Edit_File", r#"{"path":"blocked.txt","target":"a","replacement":"b"}"#),
+            ("Delete_File", r#"{"path":"blocked.txt"}"#),
+            ("Send_Agent_Message", r#"{"to":"main","message":"hi"}"#),
+            ("Spawn_Subagent", r#"{"task":"do stuff"}"#),
+            ("Schedule_Wakeup", r#"{"delay_secs":10}"#),
+            ("Manage_Tasks", r#"{"action":"list"}"#),
+            ("Manage_Mcp", r#"{"action":"list"}"#),
+            ("mcp__srv__tool", r#"{}"#),
+        ] {
+            let outcome = execute_tool(&ctx, tool, args).await;
+            assert!(outcome.is_error, "expected error for {tool}");
+            assert_eq!(
+                outcome.output,
+                format!("Tool '{tool}' is disabled in Read Only access mode."),
+                "unexpected message for {tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_tool_requires_approval_state_for_terminal_in_read_only_mode_but_allows_read_list()
+    {
+        let cwd = test_cwd();
+        let terminals =
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+        let (_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let mut ro_chat = make_test_chat("root-ro", None, None, false, "idle");
+        ro_chat.access_mode = crate::models::AccessMode::ReadOnly;
+
+        let ctx = ToolContext {
+            chat_id: &ro_chat.id,
+            tool_call_id: "call-term-1",
+            turn_seq: 1,
+            project_id: None,
+            project_path: None,
+            default_cwd: &cwd,
+            terminals: &terminals,
+            snapshots: None,
+            attachments: None,
+            state: None,
+            chat: Some(&ro_chat),
+            cancel_rx,
+            steer_rx,
+        };
+
+        // Powershell, Background_Terminal, Manage_Terminal(stdin/kill) require approval state when state is None.
+        for (tool, args) in [
+            ("Powershell", r#"{"command":"echo hi"}"#),
+            ("Background_Terminal", r#"{"command":"echo bg"}"#),
+            (
+                "Manage_Terminal",
+                r#"{"action":"stdin","terminal_id":"term-1","input":"y\n"}"#,
+            ),
+            (
+                "Manage_Terminal",
+                r#"{"action":"kill","terminal_id":"term-1"}"#,
+            ),
+        ] {
+            let outcome = execute_tool(&ctx, tool, args).await;
+            assert!(outcome.is_error, "expected approval error for {tool}");
+            assert_eq!(
+                outcome.output,
+                "Terminal approval state is unavailable in Read Only mode.",
+                "unexpected output for {tool} with {args}"
+            );
+        }
+
+        // Manage_Terminal(list) bypasses approval and executes directly.
+        let list_outcome = execute_tool(&ctx, "Manage_Terminal", r#"{"action":"list"}"#).await;
+        assert!(
+            !list_outcome.is_error,
+            "Manage_Terminal(list) should succeed without approval: {}",
+            list_outcome.output
+        );
+
+        // Manage_Terminal(read) bypasses approval (reaches terminal manager lookup directly).
+        let read_outcome = execute_tool(
+            &ctx,
+            "Manage_Terminal",
+            r#"{"action":"read","terminal_id":"missing-term"}"#,
+        )
+        .await;
+        assert!(read_outcome.is_error);
+        assert!(
+            !read_outcome.output.contains("approval"),
+            "Manage_Terminal(read) must not trigger approval gate: {}",
+            read_outcome.output
+        );
     }
 }

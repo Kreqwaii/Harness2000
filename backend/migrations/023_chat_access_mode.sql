@@ -1,0 +1,1 @@
+ALTER TABLE chats ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'all';

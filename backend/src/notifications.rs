@@ -988,6 +988,7 @@ mod tests {
             provider_id: None,
             model: "test-model".to_string(),
             reasoning: crate::models::ReasoningLevel::Off,
+            access_mode: crate::models::AccessMode::default(),
             status: "idle".to_string(),
             root_chat_id: None,
             parent_chat_id: None,

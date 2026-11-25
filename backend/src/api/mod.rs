@@ -193,6 +193,10 @@ fn api_router(state: AppState) -> Router {
         .route("/api/chats/:id/compact", post(chat_stream::compact_chat))
         .route("/api/chats/:id/rewind", post(chats::rewind_chat))
         .route("/api/chats/:id/choice", post(chats::submit_choice))
+        .route(
+            "/api/chats/:id/tool-approval",
+            post(chats::submit_tool_approval),
+        )
         .route("/api/chats/:id/title/wait", get(chats::wait_chat_title))
         .route(
             "/api/mcp-servers",

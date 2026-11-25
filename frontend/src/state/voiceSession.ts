@@ -7,7 +7,7 @@ import {
   type HarnessState,
   type NativeSttSnapshot,
 } from './store';
-import type { ComposerImage, ComposerSegment, ReasoningLevel } from '../types';
+import type { AccessMode, ComposerImage, ComposerSegment, ReasoningLevel } from '../types';
 import { BrowserAudioRecorder } from '../utils/audioWav';
 import {
   extractBtwCommandSegments,
@@ -37,6 +37,7 @@ export interface VoiceTargetConfig {
   provider_id: string | null;
   model: string;
   reasoning: ReasoningLevel;
+  access_mode?: AccessMode;
   project_id: string | null;
 }
 

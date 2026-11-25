@@ -1,6 +1,7 @@
 import { useRef, useSyncExternalStore } from 'react';
 import { api, type SseEventMeta } from '../api/client';
 import type {
+  AccessMode,
   AgentMessage,
   ChatDetailResponse,
   ChatSummary,
@@ -17,6 +18,7 @@ import type {
   LiveTurnSnapshot,
   Message,
   OpenFileRequest,
+  PendingApprovalInfo,
   Project,
   Provider,
   QueuedSteerMessage,
@@ -86,6 +88,7 @@ export interface HarnessState {
   contextTokensByChat: Record<string, number>;
   queuedSteersByChat: Record<string, QueuedSteerMessage[]>;
   liveStreamsByChat: Record<string, LiveStreamState>;
+  pendingApprovalsByChat: Record<string, PendingApprovalInfo[]>;
   unreadCompletedChatIds: Record<string, true>;
   agentActivityByChat: Record<string, { lastActivityAtMs: number; queued: boolean }>;
   systemUpdateStatus: SystemUpdateStatus | null;
@@ -107,6 +110,7 @@ export interface ChatConfigPatch {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  access_mode?: AccessMode;
   pinned?: boolean;
   rule_profile?: string | null;
   rule_overrides?: RuleOverrides | null;
@@ -722,6 +726,7 @@ let state: HarnessState = {
   contextTokensByChat: {},
   queuedSteersByChat: {},
   liveStreamsByChat: {},
+  pendingApprovalsByChat: {},
   unreadCompletedChatIds: readPersistedUnreadCompletedChats(
     initialActiveChatId,
     initialViewedSideChatId,
@@ -1582,7 +1587,111 @@ function createLiveStreamFromSnapshot(
     blocks: convertSnapshotBlocks(snapshot.blocks),
     fileChanges: snapshot.file_changes ?? [],
     isFinishing: false,
+    ...(snapshot.pending_approvals ? { pending_approvals: snapshot.pending_approvals } : {}),
   };
+}
+
+function setChatPendingApprovals(
+  map: Record<string, PendingApprovalInfo[]>,
+  chatId: string,
+  approvals: PendingApprovalInfo[] | undefined,
+): Record<string, PendingApprovalInfo[]> {
+  if (!approvals || approvals.length === 0) {
+    if (!(chatId in map)) return map;
+    const next = { ...map };
+    delete next[chatId];
+    return next;
+  }
+  const seen = new Set<string>();
+  const deduped: PendingApprovalInfo[] = [];
+  for (const item of approvals) {
+    if (!item?.tool_call_id || seen.has(item.tool_call_id)) continue;
+    seen.add(item.tool_call_id);
+    deduped.push(item);
+  }
+  if (deduped.length === 0) {
+    if (!(chatId in map)) return map;
+    const next = { ...map };
+    delete next[chatId];
+    return next;
+  }
+  const existing = map[chatId];
+  if (
+    existing &&
+    existing.length === deduped.length &&
+    existing.every(
+      (a, i) =>
+        a.tool_call_id === deduped[i].tool_call_id &&
+        a.command === deduped[i].command &&
+        a.action === deduped[i].action,
+    )
+  ) {
+    return map;
+  }
+  return {
+    ...map,
+    [chatId]: deduped,
+  };
+}
+
+function upsertPendingApproval(
+  map: Record<string, PendingApprovalInfo[]>,
+  approval: PendingApprovalInfo,
+): Record<string, PendingApprovalInfo[]> {
+  const chatId = approval.chat_id;
+  if (!chatId || !approval.tool_call_id) return map;
+  const existing = map[chatId] ?? [];
+  const idx = existing.findIndex((item) => item.tool_call_id === approval.tool_call_id);
+  const nextList =
+    idx >= 0
+      ? existing.map((item, i) => (i === idx ? approval : item))
+      : [...existing, approval];
+  return {
+    ...map,
+    [chatId]: nextList,
+  };
+}
+
+function removePendingApproval(
+  map: Record<string, PendingApprovalInfo[]>,
+  chatId: string,
+  toolCallId: string,
+): Record<string, PendingApprovalInfo[]> {
+  const existing = map[chatId];
+  if (!existing || existing.length === 0) return map;
+  const nextList = existing.filter((item) => item.tool_call_id !== toolCallId);
+  if (nextList.length === existing.length) return map;
+  const next = { ...map };
+  if (nextList.length === 0) {
+    delete next[chatId];
+  } else {
+    next[chatId] = nextList;
+  }
+  return next;
+}
+
+function clearChatPendingApprovals(
+  map: Record<string, PendingApprovalInfo[]>,
+  chatId: string,
+): Record<string, PendingApprovalInfo[]> {
+  if (!(chatId in map)) return map;
+  const next = { ...map };
+  delete next[chatId];
+  return next;
+}
+
+function clearChatsPendingApprovals(
+  map: Record<string, PendingApprovalInfo[]>,
+  chatIds: Iterable<string>,
+): Record<string, PendingApprovalInfo[]> {
+  let next: Record<string, PendingApprovalInfo[]> | null = null;
+  for (const chatId of chatIds) {
+    if (chatId in (next ?? map)) {
+      if (!next) next = { ...map };
+      delete next[chatId];
+    }
+  }
+  return next ?? map;
 }
 
 function appendLiveTextBlock(
@@ -1990,6 +2099,7 @@ function applyCompletedStream(
     sideChatsByRoot: nextSideChats,
     messagesByChat: nextMessagesByChat,
     liveStreamsByChat: nextLive,
+    pendingApprovalsByChat: clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId),
     agentActivityByChat: hasQueuedNextTurn
       ? touchAgentActivity(prev.agentActivityByChat, chatId, Date.now(), false)
       : clearAgentActivity(prev.agentActivityByChat, chatId),
@@ -2759,6 +2869,13 @@ function applyFetchedChatDetail(
       nextErrors = withChatError(prev.errorsByChat, chatId, null);
     }
 
+    const nextPendingApprovals =
+      lt && liveActiveOnServer
+        ? setChatPendingApprovals(prev.pendingApprovalsByChat, chatId, lt.pending_approvals)
+        : !lt
+          ? clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId)
+          : prev.pendingApprovalsByChat;
+
     return {
       ...prev,
       activeProjectId: options.updateActiveProject
@@ -2777,6 +2894,7 @@ function applyFetchedChatDetail(
       },
       contextTokensByChat: nextContextTokens,
       liveStreamsByChat: nextLive,
+      pendingApprovalsByChat: nextPendingApprovals,
       errorsByChat: nextErrors,
       loadingMessages: clearLoading ? false : prev.loadingMessages,
       loadingSubagentMessages: clearSubLoading ? false : prev.loadingSubagentMessages,
@@ -3068,11 +3186,22 @@ function applyChatStreamEvent(
       const payload = data as unknown as SseToolCallResultPayload;
       const now = Date.now();
       setStateBatched((prev) => {
+        const nextPendingApprovals =
+          typeof payload.id === 'string' && payload.id
+            ? removePendingApproval(prev.pendingApprovalsByChat, chatId, payload.id)
+            : prev.pendingApprovalsByChat;
         const current = prev.liveStreamsByChat[chatId];
-        if (!current) return prev;
+        if (!current) {
+          if (nextPendingApprovals === prev.pendingApprovalsByChat) return prev;
+          return {
+            ...prev,
+            pendingApprovalsByChat: nextPendingApprovals,
+          };
+        }
         return {
           ...prev,
           agentActivityByChat: touchAgentActivity(prev.agentActivityByChat, chatId, now, false),
+          pendingApprovalsByChat: nextPendingApprovals,
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -3198,6 +3327,7 @@ function applyChatStreamEvent(
         }
         return {
           ...prev,
+          pendingApprovalsByChat: clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId),
           liveStreamsByChat: {
             ...prev.liveStreamsByChat,
             [chatId]: {
@@ -3528,10 +3658,13 @@ function hydrateWatchedLiveTurns(turns: LiveTurnSnapshot[]): void {
   const now = Date.now();
   const snapshotsToHydrate = new Map<string, LiveTurnSnapshot>();
   const tokensByChat = new Map<string, number>();
+  const approvalsByChat = new Map<string, PendingApprovalInfo[] | undefined>();
 
   for (const snap of turns) {
     if (!snap?.chat_id || deletedChatIds.has(snap.chat_id)) continue;
     if (completedRunIds.has(snap.run_id) || supersededRunIds.has(snap.run_id)) continue;
+
+    approvalsByChat.set(snap.chat_id, snap.pending_approvals);
 
     const prevServerRunId = serverRunIds.get(snap.chat_id);
     const prevLastSeq = serverLastSeqs.get(snap.chat_id) ?? 0;
@@ -3566,9 +3699,23 @@ function hydrateWatchedLiveTurns(turns: LiveTurnSnapshot[]): void {
     }
   }
 
-  if (snapshotsToHydrate.size === 0) return;
+  if (snapshotsToHydrate.size === 0 && approvalsByChat.size === 0) return;
 
   setState((prev) => {
+    let nextPendingApprovals = prev.pendingApprovalsByChat;
+    for (const [chatId, approvals] of approvalsByChat) {
+      nextPendingApprovals = setChatPendingApprovals(nextPendingApprovals, chatId, approvals);
+    }
+    const approvalsChanged = nextPendingApprovals !== prev.pendingApprovalsByChat;
+
+    if (snapshotsToHydrate.size === 0) {
+      if (!approvalsChanged) return prev;
+      return {
+        ...prev,
+        pendingApprovalsByChat: nextPendingApprovals,
+      };
+    }
+
     const nextLive = { ...prev.liveStreamsByChat };
     for (const [chatId, snap] of snapshotsToHydrate) {
       nextLive[chatId] = createLiveStreamFromSnapshot(
@@ -3620,6 +3767,9 @@ function hydrateWatchedLiveTurns(turns: LiveTurnSnapshot[]): void {
       sideChatsByRoot: nextSides,
       contextTokensByChat: tokensChanged ? nextContextTokens : prev.contextTokensByChat,
       liveStreamsByChat: nextLive,
+      pendingApprovalsByChat: approvalsChanged
+        ? nextPendingApprovals
+        : prev.pendingApprovalsByChat,
     };
   });
 }
@@ -3676,6 +3826,7 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
   const viewedSet = new Set(getViewedChatIds(state));
   const activeChatIds = new Set<string>();
   const snapshotsToHydrate = new Map<string, LiveTurnSnapshot>();
+  const approvalsByChat = new Map<string, PendingApprovalInfo[] | undefined>();
   const now = Date.now();
 
   for (const snap of payload.turns) {
@@ -3685,6 +3836,9 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
     activeChatIds.add(snap.chat_id);
 
     const isUnwatchedMetaSnap = isSelectiveSync && !viewedSet.has(snap.chat_id);
+    if (!isUnwatchedMetaSnap || (snap.pending_approvals && snap.pending_approvals.length > 0)) {
+      approvalsByChat.set(snap.chat_id, snap.pending_approvals);
+    }
     if (
       isUnwatchedMetaSnap &&
       hasStreamControllers(snap.chat_id) &&
@@ -3898,6 +4052,18 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
       }
     }
 
+    let nextPendingApprovals = prev.pendingApprovalsByChat;
+    for (const [chatId, approvals] of approvalsByChat) {
+      nextPendingApprovals = setChatPendingApprovals(nextPendingApprovals, chatId, approvals);
+    }
+    for (const chatId of Object.keys(prev.pendingApprovalsByChat)) {
+      if (activeChatIds.has(chatId)) continue;
+      if (pendingDoneByChat.has(chatId)) continue;
+      if (hasStreamControllers(chatId) && !serverRunIds.has(chatId)) continue;
+      nextPendingApprovals = clearChatPendingApprovals(nextPendingApprovals, chatId);
+    }
+    const approvalsChanged = nextPendingApprovals !== prev.pendingApprovalsByChat;
+
     if (
       !chatsChanged &&
       !subsChanged &&
@@ -3905,7 +4071,8 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
       !liveChanged &&
       !tokensChanged &&
       !messagesEvicted &&
-      !compactionsEvicted
+      !compactionsEvicted &&
+      !approvalsChanged
     ) {
       return prev;
     }
@@ -3918,6 +4085,9 @@ function handleActiveTurnsSync(payload: SseActiveTurnsSyncPayload): void {
       messagesByChat: messagesEvicted ? nextMessages : prev.messagesByChat,
       compactionsByChat: compactionsEvicted ? nextCompactions : prev.compactionsByChat,
       liveStreamsByChat: liveChanged ? nextLive : prev.liveStreamsByChat,
+      pendingApprovalsByChat: approvalsChanged
+        ? nextPendingApprovals
+        : prev.pendingApprovalsByChat,
     };
   });
 
@@ -4424,6 +4594,10 @@ function startGlobalEventSubscription(): void {
               contextTokensByChat: nextContextTokens,
               queuedSteersByChat: nextQueued,
               liveStreamsByChat: nextLive,
+              pendingApprovalsByChat: clearChatsPendingApprovals(
+                prev.pendingApprovalsByChat,
+                fullRemoved,
+              ),
               agentActivityByChat: nextActivity,
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
@@ -4561,6 +4735,10 @@ function startGlobalEventSubscription(): void {
               contextTokensByChat: nextContextTokens,
               queuedSteersByChat: nextQueued,
               liveStreamsByChat: nextLive,
+              pendingApprovalsByChat: clearChatsPendingApprovals(
+                prev.pendingApprovalsByChat,
+                removedIds,
+              ),
               composerDraftByChat: nextDrafts,
               composerImagesByChat: nextDraftImages,
               errorsByChat: withoutChatErrors(prev.errorsByChat, removedIds),
@@ -4732,6 +4910,30 @@ function startGlobalEventSubscription(): void {
         },
         onChatFocusRequested: (payload) => {
           harnessActions.focusChatFromNotification(payload);
+        },
+        onToolApprovalRequired: (approval) => {
+          if (!approval?.chat_id || !approval.tool_call_id || deletedChatIds.has(approval.chat_id)) {
+            return;
+          }
+          setState((prev) => ({
+            ...prev,
+            pendingApprovalsByChat: upsertPendingApproval(prev.pendingApprovalsByChat, approval),
+          }));
+        },
+        onToolApprovalResolved: (payload) => {
+          if (!payload?.chat_id || !payload.tool_call_id) return;
+          setState((prev) => {
+            const nextApprovals = removePendingApproval(
+              prev.pendingApprovalsByChat,
+              payload.chat_id,
+              payload.tool_call_id,
+            );
+            if (nextApprovals === prev.pendingApprovalsByChat) return prev;
+            return {
+              ...prev,
+              pendingApprovalsByChat: nextApprovals,
+            };
+          });
         },
         onConnect: () => {
           refreshSystemStatusAndActivity();
@@ -5658,6 +5860,7 @@ export const harnessActions = {
         provider_id: options?.config?.provider_id,
         model: options?.config?.model,
         reasoning: options?.config?.reasoning,
+        access_mode: options?.config?.access_mode,
       });
       deletedChatIds.delete(sideChat.id);
       touchViewedChat(sideChat.id);
@@ -6240,6 +6443,10 @@ export const harnessActions = {
           contextTokensByChat: nextContextTokens,
           queuedSteersByChat: nextQueued,
           liveStreamsByChat: nextLive,
+          pendingApprovalsByChat: clearChatsPendingApprovals(
+            prev.pendingApprovalsByChat,
+            allRemoved,
+          ),
           composerDraftByChat: nextDrafts,
           composerImagesByChat: nextDraftImages,
           errorsByChat: withoutChatErrors(prev.errorsByChat, allRemoved),
@@ -6276,6 +6483,7 @@ export const harnessActions = {
           : c.provider_id,
       model: patch.model !== undefined ? patch.model : c.model,
       reasoning: patch.reasoning !== undefined ? patch.reasoning : c.reasoning,
+      access_mode: patch.access_mode !== undefined ? patch.access_mode : c.access_mode,
       pinned_at:
         patch.pinned !== undefined
           ? patch.pinned
@@ -6326,6 +6534,7 @@ export const harnessActions = {
         provider_id?: string;
         model?: string;
         reasoning?: ReasoningLevel;
+        access_mode?: AccessMode;
         pinned?: boolean;
         rule_profile?: string;
         rule_overrides?: RuleOverrides;
@@ -6337,6 +6546,7 @@ export const harnessActions = {
       }
       if (patch.model !== undefined) apiPatch.model = patch.model;
       if (patch.reasoning !== undefined) apiPatch.reasoning = patch.reasoning;
+      if (patch.access_mode !== undefined) apiPatch.access_mode = patch.access_mode;
       if (patch.pinned !== undefined) apiPatch.pinned = patch.pinned;
       if (patch.rule_profile !== undefined) {
         apiPatch.rule_profile = patch.rule_profile ?? '';
@@ -7098,10 +7308,16 @@ export const harnessActions = {
     suppressUnreadForChat(chatId);
     abortStreamControllers(chatId);
     setState((prev) => {
-      if (!prev.queuedSteersByChat[chatId]) return prev;
-      const nextQueued = { ...prev.queuedSteersByChat };
-      delete nextQueued[chatId];
-      return { ...prev, queuedSteersByChat: nextQueued };
+      const hasQueued = Boolean(prev.queuedSteersByChat[chatId]);
+      const nextApprovals = clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId);
+      if (!hasQueued && nextApprovals === prev.pendingApprovalsByChat) return prev;
+      const nextQueued = hasQueued ? { ...prev.queuedSteersByChat } : prev.queuedSteersByChat;
+      if (hasQueued) delete nextQueued[chatId];
+      return {
+        ...prev,
+        queuedSteersByChat: nextQueued,
+        pendingApprovalsByChat: nextApprovals,
+      };
     });
     try {
       await api.stopChat(chatId);
@@ -7122,6 +7338,7 @@ export const harnessActions = {
             ...prev,
             liveStreamsByChat: nextLive,
             queuedSteersByChat: nextQueued,
+            pendingApprovalsByChat: clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId),
             chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' } : c)),
             subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
             sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle'),
@@ -7153,6 +7370,10 @@ export const harnessActions = {
               ...prev,
               liveStreamsByChat: nextLive,
               queuedSteersByChat: nextQueued,
+              pendingApprovalsByChat: clearChatPendingApprovals(
+                prev.pendingApprovalsByChat,
+                chatId,
+              ),
               chats: prev.chats.map((c) => (c.id === chatId ? { ...c, status: 'idle' } : c)),
               subagentsByRoot: updateSubagentStatusInMap(prev.subagentsByRoot, chatId, 'idle'),
               sideChatsByRoot: updateSubagentStatusInMap(prev.sideChatsByRoot, chatId, 'idle'),
@@ -7269,6 +7490,7 @@ export const harnessActions = {
                 [chatId]: restoredSegments,
               },
           composerImagesByChat: nextDraftImages,
+          pendingApprovalsByChat: clearChatPendingApprovals(prev.pendingApprovalsByChat, chatId),
         };
       });
 
@@ -7828,6 +8050,7 @@ if (hmr) {
       taskStateByChat: hotData.state.taskStateByChat ?? {},
       compactionsByChat: hotData.state.compactionsByChat ?? {},
       contextTokensByChat: hotData.state.contextTokensByChat ?? {},
+      pendingApprovalsByChat: hotData.state.pendingApprovalsByChat ?? {},
       composerDraftByChat: normalizedDrafts,
       unreadCompletedChatIds:
         hotData.state.unreadCompletedChatIds ??

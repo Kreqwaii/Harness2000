@@ -14223,6 +14223,938 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
         mock_server.server_close()
 
 
+def run_access_mode_suite(exe_path: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Access Mode (All / Read Only) & Terminal Approval Suite ===")
+    mock_state = MockProviderState(SECRET_API_KEY)
+    mock_port = pick_free_port()
+    mock_server = ThreadingMockHTTPServer(("127.0.0.1", mock_port), MockOpenAIHandler, mock_state)
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
+    mock_base_url = f"http://127.0.0.1:{mock_port}"
+
+    try:
+        with temp_dir_force(prefix="harness2000_access_mode_") as tmpdir:
+            backend_port = pick_free_port()
+            base_url = f"http://127.0.0.1:{backend_port}"
+            proj_dir = os.path.join(tmpdir, "project")
+            os.makedirs(proj_dir, exist_ok=True)
+            keep_file = os.path.join(proj_dir, "existing_keep.txt")
+            with open(keep_file, "w", encoding="utf-8") as kf:
+                kf.write("ORIGINAL_KEEP_CONTENT_42")
+
+            cmd = resolve_backend_command(exe_path, logger)
+            env = os.environ.copy()
+            env["HARNESS_HOST"] = "127.0.0.1"
+            env["HARNESS_PORT"] = str(backend_port)
+            env["HARNESS_DB_PATH"] = os.path.join(tmpdir, "access_mode_test.db")
+            env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(tmpdir, "attachments")
+            env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "AppLogs.txt")
+            env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "config")
+            env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+            env["HARNESS_STT_PRELOAD"] = "0"
+            env["HARNESS_TUNNEL_ENABLED"] = "false"
+            env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+            env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+
+            out_path = os.path.join(tmpdir, "stdout.log")
+            out_file = open(out_path, "w", encoding="utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=BACKEND_DIR,
+                env=env,
+                stdout=out_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            events_sub: GlobalEventsSubscriber | None = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                logger.check("access_mode test backend healthy", healthy, f"url={base_url}")
+                if not healthy:
+                    return
+
+                events_sub = GlobalEventsSubscriber(base_url)
+                sub_ok = events_sub.start(timeout=5.0)
+                logger.check("access_mode global SSE subscriber connected", sub_ok)
+                if not sub_ok:
+                    return
+
+                p_code, p_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/providers",
+                    {"name": "MockOpenAI", "base_url": f"{mock_base_url}/", "api_key": SECRET_API_KEY},
+                )
+                provider_id = p_body.get("id", "") if isinstance(p_body, dict) else ""
+                proj_code, proj_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/projects",
+                    {"name": "AccessModeProj", "path": proj_dir},
+                )
+                project_id = proj_body.get("id", "") if isinstance(proj_body, dict) else ""
+                setup_ok = p_code in (200, 201) and bool(provider_id) and proj_code in (200, 201) and bool(project_id)
+                logger.check(
+                    "access_mode setup provider & project",
+                    setup_ok,
+                    f"p_code={p_code} proj_code={proj_code}",
+                )
+                if not setup_ok:
+                    return
+
+                # -----------------------------------------------------------------
+                # 1. access_mode_crud_and_side_chat_inherit
+                # -----------------------------------------------------------------
+                c_def_code, c_def = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                    },
+                )
+                c_ro_code, c_ro = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                        "access_mode": "read_only",
+                    },
+                )
+                ro_chat_id = c_ro.get("id", "") if isinstance(c_ro, dict) else ""
+                g_ro_code, g_ro = http_json(base_url, "GET", f"/api/chats/{ro_chat_id}")
+                g_ro_chat = g_ro.get("chat", {}) if isinstance(g_ro, dict) else {}
+
+                sc_code, sc_body = http_json(
+                    base_url, "POST", f"/api/chats/{ro_chat_id}/side-chats", {}
+                )
+                sc_mode = sc_body.get("access_mode") if isinstance(sc_body, dict) else None
+
+                orig_updated_at = g_ro_chat.get("updated_at")
+                time.sleep(0.05)
+                p1_code, p1_body = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{ro_chat_id}",
+                    {"access_mode": "all"},
+                )
+                time.sleep(0.05)
+                p2_code, p2_body = http_json(
+                    base_url,
+                    "PATCH",
+                    f"/api/chats/{ro_chat_id}",
+                    {"access_mode": "read_only"},
+                )
+                logger.check(
+                    "access_mode_crud_and_side_chat_inherit",
+                    c_def_code in (200, 201)
+                    and isinstance(c_def, dict)
+                    and c_def.get("access_mode") == "all"
+                    and c_ro_code in (200, 201)
+                    and isinstance(c_ro, dict)
+                    and c_ro.get("access_mode") == "read_only"
+                    and g_ro_code == 200
+                    and g_ro_chat.get("access_mode") == "read_only"
+                    and sc_code in (200, 201)
+                    and sc_mode == "read_only"
+                    and p1_code == 200
+                    and isinstance(p1_body, dict)
+                    and p1_body.get("access_mode") == "all"
+                    and p1_body.get("updated_at") == orig_updated_at
+                    and p2_code == 200
+                    and isinstance(p2_body, dict)
+                    and p2_body.get("access_mode") == "read_only"
+                    and p2_body.get("updated_at") == orig_updated_at,
+                    f"def={c_def.get('access_mode') if isinstance(c_def, dict) else c_def} "
+                    f"ro={g_ro_chat.get('access_mode')} sc={sc_mode} "
+                    f"p1={p1_body.get('access_mode') if isinstance(p1_body, dict) else p1_code} "
+                    f"p2={p2_body.get('access_mode') if isinstance(p2_body, dict) else p2_code} "
+                    f"upd_same={p1_body.get('updated_at') == orig_updated_at and p2_body.get('updated_at') == orig_updated_at if isinstance(p1_body, dict) and isinstance(p2_body, dict) else False}",
+                )
+
+                # -----------------------------------------------------------------
+                # 2. access_mode_read_only_tool_filtering_and_prompt
+                # -----------------------------------------------------------------
+                req_idx_filter = len(mock_state.snapshot_chats())
+                filter_script = {"steps": [], "reply": "RO_TOOL_FILTER_CHECK_OK"}
+                st_f, evs_f, err_f = http_sse(
+                    base_url,
+                    f"/api/chats/{ro_chat_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(filter_script)}"},
+                    timeout=15.0,
+                )
+                stream_reqs = [
+                    r
+                    for r in mock_state.snapshot_chats()[req_idx_filter:]
+                    if r.get("body", {}).get("stream") is True
+                ]
+                first_req_body = stream_reqs[0]["body"] if stream_reqs else {}
+                tool_names = {
+                    t["function"]["name"]
+                    for t in (first_req_body.get("tools") or [])
+                    if isinstance(t, dict) and isinstance(t.get("function"), dict)
+                }
+                expected_present = {
+                    "Read_File",
+                    "View_Media",
+                    "Grep",
+                    "Find_Files",
+                    "List_Agents",
+                    "Read_Agent_Chat",
+                    "Ask_Choice",
+                    "Compact",
+                    "Powershell",
+                    "Background_Terminal",
+                    "Manage_Terminal",
+                }
+                expected_absent = {
+                    "Write_File",
+                    "Edit_File",
+                    "Move_File",
+                    "Delete_File",
+                    "Delete_Terminal",
+                    "Send_Agent_Message",
+                    "Spawn_Subagent",
+                    "Stop_Subagent",
+                    "Delete_Subagent",
+                    "Create_Chat",
+                    "Schedule_Wakeup",
+                    "Manage_Tasks",
+                    "Manage_Mcp",
+                }
+                missing_allowed = sorted(expected_present - tool_names)
+                leaked_forbidden = sorted(expected_absent & tool_names)
+                sys_msgs = [
+                    str(m.get("content", ""))
+                    for m in (first_req_body.get("messages") or [])
+                    if isinstance(m, dict) and m.get("role") == "system"
+                ]
+                sys_combined = "\n".join(sys_msgs)
+                has_access_mode_block = "<access_mode>" in sys_combined and "READ ONLY" in sys_combined
+                logger.check(
+                    "access_mode_read_only_tool_filtering_and_prompt",
+                    st_f == 200
+                    and err_f is None
+                    and len(stream_reqs) >= 1
+                    and not missing_allowed
+                    and not leaked_forbidden
+                    and has_access_mode_block,
+                    f"st={st_f} reqs={len(stream_reqs)} missing={missing_allowed} leaked={leaked_forbidden} has_prompt={has_access_mode_block}",
+                )
+
+                # -----------------------------------------------------------------
+                # 3. access_mode_read_only_blocks_rogue_write_delete_comm_calls
+                # -----------------------------------------------------------------
+                rogue_new_file = os.path.join(proj_dir, "rogue_created.txt")
+                rogue_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Write_File",
+                                "args": {"path": "rogue_created.txt", "content": "HACKED"},
+                            },
+                            {
+                                "name": "Delete_File",
+                                "args": {"path": "existing_keep.txt"},
+                            },
+                            {
+                                "name": "Send_Agent_Message",
+                                "args": {"to": "main", "message": "rogue ping"},
+                            },
+                            {
+                                "name": "Spawn_Subagent",
+                                "args": {"task": "rogue worker"},
+                            },
+                            {
+                                "name": "Delete_Terminal",
+                                "args": {"terminal_id": "term-deadbeef"},
+                            },
+                        ]
+                    ],
+                    "reply": "ROGUE_ATTEMPTS_DONE",
+                }
+                st_r, evs_r, err_r = http_sse(
+                    base_url,
+                    f"/api/chats/{ro_chat_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(rogue_script)}"},
+                    timeout=15.0,
+                )
+                rogue_results = [
+                    p for n, p in evs_r if n == "tool_call_result" and isinstance(p, dict)
+                ]
+                all_rogue_blocked = len(rogue_results) == 5 and all(
+                    res.get("is_error") is True and "Read Only" in str(res.get("result", ""))
+                    for res in rogue_results
+                )
+                keep_intact = (
+                    os.path.isfile(keep_file)
+                    and open(keep_file, "r", encoding="utf-8").read() == "ORIGINAL_KEEP_CONTENT_42"
+                )
+                new_not_created = not os.path.exists(rogue_new_file)
+                logger.check(
+                    "access_mode_read_only_blocks_rogue_write_delete_comm_calls",
+                    st_r == 200
+                    and err_r is None
+                    and all_rogue_blocked
+                    and keep_intact
+                    and new_not_created,
+                    f"st={st_r} count={len(rogue_results)} blocked={all_rogue_blocked} keep={keep_intact} new_absent={new_not_created} results={[(r.get('name'), r.get('is_error'), str(r.get('result', ''))[:60]) for r in rogue_results]}",
+                )
+
+                # -----------------------------------------------------------------
+                # 4. access_mode_read_only_powershell_deny_and_approve_with_live_turn_recovery
+                # -----------------------------------------------------------------
+                _, chat_ps = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                        "access_mode": "read_only",
+                    },
+                )
+                chat_ps_id = chat_ps["id"]
+                denied_marker = os.path.join(proj_dir, "denied_marker.txt")
+                ps_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Set-Content -Path 'denied_marker.txt' -Value 'BAD'"},
+                            }
+                        ],
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Write-Output 'APPROVED_OK_777'"},
+                            }
+                        ],
+                    ],
+                    "reply": "PS_DENY_AND_APPROVE_DONE",
+                }
+                ps_holder: dict = {}
+
+                def run_ps_turn() -> None:
+                    ps_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_ps_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(ps_script)}"},
+                        timeout=25.0,
+                    )
+
+                t_ps = threading.Thread(target=run_ps_turn, daemon=True)
+                t_ps.start()
+
+                req1_ev = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_ps_id,
+                    timeout=10.0,
+                )
+                req1_payload = req1_ev[1] if req1_ev and isinstance(req1_ev[1], dict) else {}
+                call_id_1 = str(req1_payload.get("tool_call_id", ""))
+
+                # Simulate F5 reload while pending approval is active
+                lt_code, lt_detail = http_json(base_url, "GET", f"/api/chats/{chat_ps_id}")
+                live_turn_obj = lt_detail.get("live_turn") if isinstance(lt_detail, dict) else None
+                pending_list = (
+                    live_turn_obj.get("pending_approvals", [])
+                    if isinstance(live_turn_obj, dict)
+                    else []
+                )
+                live_turn_has_pending = any(
+                    isinstance(item, dict) and item.get("tool_call_id") == call_id_1
+                    for item in pending_list
+                )
+
+                deny_code, deny_body = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_ps_id}/tool-approval",
+                    {"tool_call_id": call_id_1, "decision": "deny"},
+                )
+                res1_ev = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_ps_id
+                    and p.get("tool_call_id") == call_id_1,
+                    timeout=8.0,
+                )
+                res1_payload = res1_ev[1] if res1_ev and isinstance(res1_ev[1], dict) else {}
+
+                req2_ev = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_ps_id
+                    and p.get("tool_call_id") != call_id_1,
+                    timeout=10.0,
+                )
+                req2_payload = req2_ev[1] if req2_ev and isinstance(req2_ev[1], dict) else {}
+                call_id_2 = str(req2_payload.get("tool_call_id", ""))
+
+                app_code, app_body = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_ps_id}/tool-approval",
+                    {"tool_call_id": call_id_2, "decision": "approve"},
+                )
+                res2_ev = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_ps_id
+                    and p.get("tool_call_id") == call_id_2,
+                    timeout=8.0,
+                )
+                res2_payload = res2_ev[1] if res2_ev and isinstance(res2_ev[1], dict) else {}
+
+                t_ps.join(timeout=20.0)
+                st_ps, evs_ps, err_ps = ps_holder.get("sse", (0, [], "missing"))
+                ps_tool_results = {
+                    p.get("id"): p
+                    for n, p in evs_ps
+                    if n == "tool_call_result" and isinstance(p, dict)
+                }
+                tr1 = ps_tool_results.get(call_id_1, {})
+                tr2 = ps_tool_results.get(call_id_2, {})
+                logger.check(
+                    "access_mode_read_only_powershell_deny_and_approve_with_live_turn_recovery",
+                    bool(call_id_1)
+                    and req1_payload.get("action") == "powershell"
+                    and lt_code == 200
+                    and live_turn_has_pending
+                    and deny_code == 200
+                    and isinstance(deny_body, dict)
+                    and deny_body.get("decision") == "deny"
+                    and res1_payload.get("decision") == "deny"
+                    and bool(call_id_2)
+                    and req2_payload.get("action") == "powershell"
+                    and app_code == 200
+                    and isinstance(app_body, dict)
+                    and app_body.get("decision") == "approve"
+                    and res2_payload.get("decision") == "approve"
+                    and st_ps == 200
+                    and err_ps is None
+                    and tr1.get("is_error") is True
+                    and "Command denied by user" in str(tr1.get("result", ""))
+                    and not os.path.exists(denied_marker)
+                    and tr2.get("is_error") is False
+                    and "APPROVED_OK_777" in str(tr2.get("result", "")),
+                    f"id1={call_id_1} lt={live_turn_has_pending} deny={deny_code}:{res1_payload} "
+                    f"id2={call_id_2} app={app_code}:{res2_payload} st={st_ps} "
+                    f"tr1={tr1.get('is_error')}:{str(tr1.get('result', ''))[:50]} "
+                    f"marker_exists={os.path.exists(denied_marker)} "
+                    f"tr2={tr2.get('is_error')}:{str(tr2.get('result', ''))[:50]}",
+                )
+
+                # -----------------------------------------------------------------
+                # 5. access_mode_read_only_background_terminal_read_list_stdin_kill
+                # -----------------------------------------------------------------
+                _, chat_bg = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                        "access_mode": "read_only",
+                    },
+                )
+                chat_bg_id = chat_bg["id"]
+
+                def wait_ev_since(start_idx: int, predicate, timeout: float = 10.0):
+                    deadline = time.perf_counter() + timeout
+                    while time.perf_counter() < deadline:
+                        snap = events_sub.snapshot()
+                        for ev_name, ev_payload in snap[start_idx:]:
+                            if predicate(ev_name, ev_payload):
+                                return (ev_name, ev_payload)
+                        time.sleep(0.03)
+                    return None
+
+                # Turn A: Background_Terminal (requires Approve)
+                bg_cmd = (
+                    "while ($true) { "
+                    "$line = [Console]::In.ReadLine(); "
+                    "if ($line -eq 'EXIT_NOW') { Write-Output 'GOT_EXIT_NOW'; break }; "
+                    "if ($line) { Write-Output ('ECHO:' + $line) } "
+                    "}"
+                )
+                bg_turn_a_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Background_Terminal",
+                                "args": {"command": bg_cmd, "wake_on_exit": False},
+                            }
+                        ]
+                    ],
+                    "reply": "BG_STARTED",
+                }
+                bg_a_holder: dict = {}
+
+                def run_bg_a() -> None:
+                    bg_a_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_bg_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(bg_turn_a_script)}"},
+                        timeout=25.0,
+                    )
+
+                ev_idx_a = len(events_sub.snapshot())
+                t_bg_a = threading.Thread(target=run_bg_a, daemon=True)
+                t_bg_a.start()
+                bg_req_a = wait_ev_since(
+                    ev_idx_a,
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id,
+                    timeout=10.0,
+                )
+                bg_req_a_p = bg_req_a[1] if bg_req_a and isinstance(bg_req_a[1], dict) else {}
+                bg_call_a = str(bg_req_a_p.get("tool_call_id", ""))
+                bg_app_a_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_bg_id}/tool-approval",
+                    {"tool_call_id": bg_call_a, "decision": "approve"},
+                )
+                bg_res_a = wait_ev_since(
+                    ev_idx_a,
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id
+                    and p.get("tool_call_id") == bg_call_a,
+                    timeout=8.0,
+                )
+                t_bg_a.join(timeout=20.0)
+                st_bga, evs_bga, err_bga = bg_a_holder.get("sse", (0, [], "missing"))
+                _, terms_a = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_bg_id}")
+                term_id = (
+                    terms_a[0].get("id", "")
+                    if isinstance(terms_a, list) and len(terms_a) > 0 and isinstance(terms_a[0], dict)
+                    else ""
+                )
+
+                # Turn B: Manage_Terminal list + read (NO approval required)
+                ev_idx_b = len(events_sub.snapshot())
+                bg_turn_b_script = {
+                    "steps": [
+                        [
+                            {"name": "Manage_Terminal", "args": {"action": "list"}},
+                            {
+                                "name": "Manage_Terminal",
+                                "args": {"action": "read", "terminal_id": term_id},
+                            },
+                        ]
+                    ],
+                    "reply": "BG_LIST_READ_DONE",
+                }
+                st_bgb, evs_bgb, err_bgb = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_bg_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(bg_turn_b_script)}"},
+                    timeout=15.0,
+                )
+                bgb_approvals = [
+                    p
+                    for n, p in events_sub.snapshot()[ev_idx_b:]
+                    if n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id
+                ]
+                bgb_results = [
+                    p for n, p in evs_bgb if n == "tool_call_result" and isinstance(p, dict)
+                ]
+                bgb_ok = (
+                    st_bgb == 200
+                    and err_bgb is None
+                    and len(bgb_approvals) == 0
+                    and len(bgb_results) == 2
+                    and all(r.get("is_error") is False for r in bgb_results)
+                )
+
+                # Turn C: Manage_Terminal stdin (requires Approve, action == terminal_stdin)
+                bg_turn_c_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Manage_Terminal",
+                                "args": {
+                                    "action": "stdin",
+                                    "terminal_id": term_id,
+                                    "input": "PING_123",
+                                },
+                            }
+                        ]
+                    ],
+                    "reply": "BG_STDIN_DONE",
+                }
+                bg_c_holder: dict = {}
+
+                def run_bg_c() -> None:
+                    bg_c_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_bg_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(bg_turn_c_script)}"},
+                        timeout=20.0,
+                    )
+
+                ev_idx_c = len(events_sub.snapshot())
+                t_bg_c = threading.Thread(target=run_bg_c, daemon=True)
+                t_bg_c.start()
+                bg_req_c = wait_ev_since(
+                    ev_idx_c,
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id,
+                    timeout=10.0,
+                )
+                bg_req_c_p = bg_req_c[1] if bg_req_c and isinstance(bg_req_c[1], dict) else {}
+                bg_call_c = str(bg_req_c_p.get("tool_call_id", ""))
+                bg_app_c_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_bg_id}/tool-approval",
+                    {"tool_call_id": bg_call_c, "decision": "approve"},
+                )
+                wait_ev_since(
+                    ev_idx_c,
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id
+                    and p.get("tool_call_id") == bg_call_c,
+                    timeout=8.0,
+                )
+                t_bg_c.join(timeout=15.0)
+                st_bgc, evs_bgc, err_bgc = bg_c_holder.get("sse", (0, [], "missing"))
+                bgc_res = next(
+                    (p for n, p in evs_bgc if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                bgc_ok = (
+                    st_bgc == 200
+                    and err_bgc is None
+                    and bg_app_c_code == 200
+                    and bg_req_c_p.get("action") == "terminal_stdin"
+                    and bg_req_c_p.get("input") == "PING_123"
+                    and bgc_res.get("is_error") is False
+                )
+
+                # Turn D1: Manage_Terminal kill -> Deny (terminal remains running)
+                bg_kill_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Manage_Terminal",
+                                "args": {"action": "kill", "terminal_id": term_id},
+                            }
+                        ]
+                    ],
+                    "reply": "BG_KILL_ATTEMPT",
+                }
+                bg_d1_holder: dict = {}
+
+                def run_bg_d1() -> None:
+                    bg_d1_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_bg_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(bg_kill_script)}"},
+                        timeout=20.0,
+                    )
+
+                ev_idx_d1 = len(events_sub.snapshot())
+                t_bg_d1 = threading.Thread(target=run_bg_d1, daemon=True)
+                t_bg_d1.start()
+                bg_req_d1 = wait_ev_since(
+                    ev_idx_d1,
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id,
+                    timeout=10.0,
+                )
+                bg_req_d1_p = bg_req_d1[1] if bg_req_d1 and isinstance(bg_req_d1[1], dict) else {}
+                bg_call_d1 = str(bg_req_d1_p.get("tool_call_id", ""))
+                bg_deny_d1_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_bg_id}/tool-approval",
+                    {"tool_call_id": bg_call_d1, "decision": "deny"},
+                )
+                wait_ev_since(
+                    ev_idx_d1,
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id
+                    and p.get("tool_call_id") == bg_call_d1,
+                    timeout=8.0,
+                )
+                t_bg_d1.join(timeout=15.0)
+                st_bgd1, evs_bgd1, err_bgd1 = bg_d1_holder.get("sse", (0, [], "missing"))
+                bgd1_res = next(
+                    (p for n, p in evs_bgd1 if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                _, terms_after_deny = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_bg_id}")
+                term_after_deny = (
+                    next((t for t in terms_after_deny if isinstance(t, dict) and t.get("id") == term_id), {})
+                    if isinstance(terms_after_deny, list)
+                    else {}
+                )
+                still_running_after_deny = term_after_deny.get("status") == "running"
+
+                # Turn D2: Manage_Terminal kill -> Approve (terminal stops)
+                bg_d2_holder: dict = {}
+
+                def run_bg_d2() -> None:
+                    bg_d2_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_bg_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(bg_kill_script)}"},
+                        timeout=20.0,
+                    )
+
+                ev_idx_d2 = len(events_sub.snapshot())
+                t_bg_d2 = threading.Thread(target=run_bg_d2, daemon=True)
+                t_bg_d2.start()
+                bg_req_d2 = wait_ev_since(
+                    ev_idx_d2,
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id,
+                    timeout=10.0,
+                )
+                bg_req_d2_p = bg_req_d2[1] if bg_req_d2 and isinstance(bg_req_d2[1], dict) else {}
+                bg_call_d2 = str(bg_req_d2_p.get("tool_call_id", ""))
+                bg_app_d2_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_bg_id}/tool-approval",
+                    {"tool_call_id": bg_call_d2, "decision": "approve"},
+                )
+                wait_ev_since(
+                    ev_idx_d2,
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_bg_id
+                    and p.get("tool_call_id") == bg_call_d2,
+                    timeout=8.0,
+                )
+                t_bg_d2.join(timeout=15.0)
+                st_bgd2, evs_bgd2, err_bgd2 = bg_d2_holder.get("sse", (0, [], "missing"))
+                bgd2_res = next(
+                    (p for n, p in evs_bgd2 if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                _, terms_after_kill = http_json(base_url, "GET", f"/api/terminals?chat_id={chat_bg_id}")
+                term_after_kill = (
+                    next((t for t in terms_after_kill if isinstance(t, dict) and t.get("id") == term_id), {})
+                    if isinstance(terms_after_kill, list)
+                    else {}
+                )
+                stopped_after_approve = term_after_kill.get("status") != "running"
+                if term_id:
+                    http_json(base_url, "DELETE", f"/api/terminals/{term_id}")
+
+                logger.check(
+                    "access_mode_read_only_background_terminal_read_list_stdin_kill",
+                    st_bga == 200
+                    and err_bga is None
+                    and bg_req_a_p.get("action") == "background_terminal"
+                    and bg_app_a_code == 200
+                    and bg_res_a is not None
+                    and bool(term_id)
+                    and bgb_ok
+                    and bgc_ok
+                    and st_bgd1 == 200
+                    and err_bgd1 is None
+                    and bg_req_d1_p.get("action") == "terminal_kill"
+                    and bg_deny_d1_code == 200
+                    and bgd1_res.get("is_error") is True
+                    and "Command denied by user" in str(bgd1_res.get("result", ""))
+                    and still_running_after_deny
+                    and st_bgd2 == 200
+                    and err_bgd2 is None
+                    and bg_req_d2_p.get("action") == "terminal_kill"
+                    and bg_app_d2_code == 200
+                    and bgd2_res.get("is_error") is False
+                    and stopped_after_approve,
+                    f"term={term_id} a_act={bg_req_a_p.get('action')} bgb={bgb_ok} bgc={bgc_ok} "
+                    f"d1_running={still_running_after_deny} d2_status={term_after_kill.get('status')}",
+                )
+
+                # -----------------------------------------------------------------
+                # 6. access_mode_read_only_stop_cancels_pending_approval
+                # -----------------------------------------------------------------
+                _, chat_stop = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                        "access_mode": "read_only",
+                    },
+                )
+                chat_stop_id = chat_stop["id"]
+                stopped_marker = os.path.join(proj_dir, "stopped_marker.txt")
+                stop_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Set-Content -Path 'stopped_marker.txt' -Value 'BAD'"},
+                            }
+                        ]
+                    ],
+                    "reply": "SHOULD_NOT_COMPLETE",
+                }
+                stop_holder: dict = {}
+
+                def run_stop_turn() -> None:
+                    stop_holder["sse"] = http_sse(
+                        base_url,
+                        f"/api/chats/{chat_stop_id}/send",
+                        {"content": f"[CASE:RW_SCRIPT]{json.dumps(stop_script)}"},
+                        timeout=15.0,
+                    )
+
+                t_stop = threading.Thread(target=run_stop_turn, daemon=True)
+                t_stop.start()
+                stop_req = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_stop_id,
+                    timeout=10.0,
+                )
+                stop_call_id = (
+                    str(stop_req[1].get("tool_call_id", ""))
+                    if stop_req and isinstance(stop_req[1], dict)
+                    else ""
+                )
+                t_stop0 = time.monotonic()
+                stop_code, stop_body = http_json(
+                    base_url, "POST", f"/api/chats/{chat_stop_id}/stop"
+                )
+                stop_res = events_sub.wait_for(
+                    lambda n, p: n == "tool_approval_resolved"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_stop_id
+                    and p.get("tool_call_id") == stop_call_id,
+                    timeout=5.0,
+                )
+                stop_res_p = stop_res[1] if stop_res and isinstance(stop_res[1], dict) else {}
+                t_stop.join(timeout=5.0)
+                stop_elapsed = time.monotonic() - t_stop0
+                late_code, _ = http_json(
+                    base_url,
+                    "POST",
+                    f"/api/chats/{chat_stop_id}/tool-approval",
+                    {"tool_call_id": stop_call_id, "decision": "approve"},
+                )
+                logger.check(
+                    "access_mode_read_only_stop_cancels_pending_approval",
+                    bool(stop_call_id)
+                    and stop_code == 200
+                    and isinstance(stop_body, dict)
+                    and stop_body.get("stopped") is True
+                    and stop_res_p.get("decision") == "cancelled"
+                    and not t_stop.is_alive()
+                    and stop_elapsed < 3.0
+                    and not os.path.exists(stopped_marker)
+                    and late_code == 409,
+                    f"call_id={stop_call_id} stop={stop_code} resolved={stop_res_p} "
+                    f"elapsed={stop_elapsed:.2f}s marker={os.path.exists(stopped_marker)} late={late_code}",
+                )
+
+                # -----------------------------------------------------------------
+                # 7. access_mode_all_runs_powershell_without_approval
+                # -----------------------------------------------------------------
+                _, chat_all = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {
+                        "provider_id": provider_id,
+                        "model": "mock-fast-v1",
+                        "reasoning": "off",
+                        "project_id": project_id,
+                        "access_mode": "all",
+                    },
+                )
+                chat_all_id = chat_all["id"]
+                ev_idx_all = len(events_sub.snapshot())
+                all_script = {
+                    "steps": [
+                        [
+                            {
+                                "name": "Powershell",
+                                "args": {"command": "Write-Output 'ALL_MODE_NO_PROMPT_999'"},
+                            }
+                        ]
+                    ],
+                    "reply": "ALL_MODE_DONE",
+                }
+                st_all, evs_all, err_all = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_all_id}/send",
+                    {"content": f"[CASE:RW_SCRIPT]{json.dumps(all_script)}"},
+                    timeout=20.0,
+                )
+                all_approvals = [
+                    p
+                    for n, p in events_sub.snapshot()[ev_idx_all:]
+                    if n == "tool_approval_required"
+                    and isinstance(p, dict)
+                    and p.get("chat_id") == chat_all_id
+                ]
+                all_res = next(
+                    (p for n, p in evs_all if n == "tool_call_result" and isinstance(p, dict)),
+                    {},
+                )
+                logger.check(
+                    "access_mode_all_runs_powershell_without_approval",
+                    st_all == 200
+                    and err_all is None
+                    and len(all_approvals) == 0
+                    and all_res.get("is_error") is False
+                    and "ALL_MODE_NO_PROMPT_999" in str(all_res.get("result", "")),
+                    f"st={st_all} approvals={len(all_approvals)} res={all_res}",
+                )
+            finally:
+                if events_sub is not None:
+                    events_sub.stop()
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                finally:
+                    try:
+                        out_file.close()
+                    except OSError:
+                        pass
+    finally:
+        mock_server.shutdown()
+        mock_server.server_close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Harness2000 HTTP/SSE stress test suite")
     parser.add_argument(
@@ -14234,6 +15166,11 @@ def main() -> None:
         "--restart-only",
         action="store_true",
         help="Run only the graceful restart & idle gating suite against an isolated backend",
+    )
+    parser.add_argument(
+        "--access-only",
+        action="store_true",
+        help="Run only the access_mode (all / read_only) & terminal approval suite against an isolated backend",
     )
     parser.add_argument(
         "--base-url",
@@ -14259,8 +15196,11 @@ def main() -> None:
             run_live_smoke(args.base_url.rstrip("/"), logger)
         elif args.restart_only:
             run_graceful_restart_suite(args.exe, logger)
+        elif args.access_only:
+            run_access_mode_suite(args.exe, logger)
         else:
             run_offline_suite(args.exe, args.port, logger)
+            run_access_mode_suite(args.exe, logger)
             run_remote_tunnel_suite(args.exe, logger)
             run_graceful_restart_suite(args.exe, logger)
     except Exception as exc:

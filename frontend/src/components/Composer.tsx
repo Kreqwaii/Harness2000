@@ -18,11 +18,13 @@ import {
   Cpu,
   FileText,
   Loader2,
+  Lock,
   Mic,
   Paperclip,
   Play,
   Quote,
   Server,
+  Shield,
   Square,
   Volume2,
   X,
@@ -41,6 +43,7 @@ import {
 } from '../state/voiceSession';
 import {
   CONTEXT_WINDOW_LIMIT_TOKENS,
+  type AccessMode,
   type ComposerImage,
   type ComposerSegment,
   type MessageSegment,
@@ -100,9 +103,11 @@ export interface ComposerProps {
   selectedProviderId: string | null;
   selectedModel: string;
   selectedReasoning: ReasoningLevel;
+  selectedAccessMode?: AccessMode;
   onSelectProvider: (providerId: string) => void;
   onSelectModel: (model: string) => void;
   onSelectReasoning: (reasoning: ReasoningLevel) => void;
+  onSelectAccessMode?: (mode: AccessMode) => void;
   onOpenSettings: () => void;
   focusTrigger: number;
   contextTokens?: number;
@@ -165,7 +170,7 @@ interface InspectedQuote {
   text: string;
 }
 
-type OpenMenu = 'provider' | 'model' | 'reasoning' | null;
+type OpenMenu = 'provider' | 'model' | 'reasoning' | 'access' | null;
 
 let gComposerInstanceSeq = 0;
 
@@ -186,6 +191,15 @@ const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }>
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+];
+
+const ACCESS_MODE_OPTIONS: ReadonlyArray<{
+  value: AccessMode;
+  label: string;
+  description: string;
+}> = [
+  { value: 'all', label: 'All', description: 'Full tools and terminal' },
+  { value: 'read_only', label: 'Read Only', description: 'Read only, approve commands' },
 ];
 
 function clampSavedRange(range: SavedRange | undefined, maxLen: number): SavedRange {
@@ -244,9 +258,11 @@ export const Composer = memo(
       selectedProviderId,
       selectedModel,
       selectedReasoning,
+      selectedAccessMode = 'all',
       onSelectProvider,
       onSelectModel,
       onSelectReasoning,
+      onSelectAccessMode,
       onOpenSettings,
       focusTrigger,
       contextTokens = 0,
@@ -344,6 +360,7 @@ export const Composer = memo(
       selectedProviderId,
       selectedModel,
       selectedReasoning,
+      selectedAccessMode,
       hasValidModel,
     });
     voiceTargetMetaRef.current = {
@@ -356,6 +373,7 @@ export const Composer = memo(
       selectedProviderId,
       selectedModel,
       selectedReasoning,
+      selectedAccessMode,
       hasValidModel,
     };
 
@@ -508,6 +526,7 @@ export const Composer = memo(
             provider_id: meta.selectedProviderId,
             model: meta.selectedModel,
             reasoning: meta.selectedReasoning,
+            access_mode: meta.selectedAccessMode,
             project_id: meta.projectId,
           },
           hasValidModel: meta.hasValidModel,
@@ -1275,6 +1294,8 @@ export const Composer = memo(
 
     const reasoningLabel =
       REASONING_OPTIONS.find((opt) => opt.value === selectedReasoning)?.label ?? 'Off';
+    const isReadOnlyAccess = selectedAccessMode === 'read_only';
+    const accessLabel = isReadOnlyAccess ? 'Read Only' : 'All';
 
     const hasProviders = providers.length > 0;
     const providerLabel = selectedProvider
@@ -1716,6 +1737,68 @@ export const Composer = memo(
                             }}
                           >
                             <span>{option.label}</span>
+                            {isSelected && <Check size={14} aria-hidden="true" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Access Mode Dropdown */}
+              <div className="dropdown dropdown-access">
+                <button
+                  type="button"
+                  className={`dropdown-trigger${openMenu === 'access' ? ' open' : ''}${
+                    isReadOnlyAccess ? ' access-readonly' : ''
+                  }`}
+                  onClick={() => toggleMenu('access')}
+                  aria-expanded={openMenu === 'access'}
+                  aria-haspopup="listbox"
+                  title={
+                    isReadOnlyAccess
+                      ? 'Access mode: Read Only (approve terminal commands)'
+                      : 'Access mode: All (full access)'
+                  }
+                >
+                  {isReadOnlyAccess ? (
+                    <Lock size={13} aria-hidden="true" />
+                  ) : (
+                    <Shield size={13} aria-hidden="true" />
+                  )}
+                  <span className="dropdown-label">{accessLabel}</span>
+                  <ChevronUp size={13} aria-hidden="true" />
+                </button>
+
+                {openMenu === 'access' && (
+                  <div className="dropdown-menu" role="listbox" aria-label="Access mode">
+                    <div className="dropdown-items">
+                      {ACCESS_MODE_OPTIONS.map((option) => {
+                        const isSelected = option.value === selectedAccessMode;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={`dropdown-item${isSelected ? ' selected' : ''}`}
+                            onClick={() => {
+                              onSelectAccessMode?.(option.value);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <span className="dropdown-item-col">
+                              <span className="dropdown-item-title">
+                                {option.value === 'read_only' ? (
+                                  <Lock size={13} aria-hidden="true" />
+                                ) : (
+                                  <Shield size={13} aria-hidden="true" />
+                                )}
+                                <span>{option.label}</span>
+                              </span>
+                              <span className="dropdown-item-desc">{option.description}</span>
+                            </span>
                             {isSelected && <Check size={14} aria-hidden="true" />}
                           </button>
                         );

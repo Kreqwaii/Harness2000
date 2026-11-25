@@ -2,6 +2,35 @@ export const CONTEXT_WINDOW_LIMIT_TOKENS = 256_000;
 
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high';
 
+export type AccessMode = 'all' | 'read_only';
+
+export type ApprovalDecision = 'approve' | 'deny';
+
+export interface PendingApprovalInfo {
+  chat_id: string;
+  tool_call_id: string;
+  tool_name: string;
+  action:
+    | 'powershell'
+    | 'powershell_detached'
+    | 'background_terminal'
+    | 'terminal_stdin'
+    | 'terminal_kill'
+    | string;
+  command: string;
+  cwd?: string | null;
+  terminal_id?: string | null;
+  input?: string | null;
+  detached?: boolean;
+  wake_on_exit?: boolean;
+}
+
+export interface ToolApprovalResolvedPayload {
+  chat_id: string;
+  tool_call_id: string;
+  decision: 'approve' | 'deny' | 'cancelled' | string;
+}
+
 export type StageName =
   | 'building_prompt'
   | 'sending_request'
@@ -117,6 +146,7 @@ export interface ChatSummary {
   provider_id: string | null;
   model: string;
   reasoning: ReasoningLevel;
+  access_mode?: AccessMode;
   status: 'idle' | 'generating';
   root_chat_id?: string | null;
   parent_chat_id?: string | null;
@@ -296,6 +326,7 @@ export interface CreateSideChatRequest {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  access_mode?: AccessMode;
 }
 
 export interface CreateChatRequest {
@@ -303,6 +334,7 @@ export interface CreateChatRequest {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  access_mode?: AccessMode;
   rule_profile?: string | null;
   rule_overrides?: RuleOverrides | null;
 }
@@ -313,6 +345,7 @@ export interface UpdateChatRequest {
   provider_id?: string | null;
   model?: string;
   reasoning?: ReasoningLevel;
+  access_mode?: AccessMode;
   pinned?: boolean;
   rule_profile?: string | null;
   rule_overrides?: RuleOverrides | null;
@@ -395,6 +428,7 @@ export interface LiveTurnSnapshot {
   blocks: TurnBlock[];
   file_changes?: FileChange[];
   context_tokens?: number;
+  pending_approvals?: PendingApprovalInfo[];
 }
 
 export interface ChatDetailResponse {
@@ -478,6 +512,7 @@ export interface LiveStreamState {
   blocks: LiveTurnBlock[];
   fileChanges: FileChange[];
   isFinishing: boolean;
+  pending_approvals?: PendingApprovalInfo[];
 }
 
 export interface SseUserSavedPayload {

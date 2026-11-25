@@ -12,9 +12,10 @@ use crate::{
     db,
     error::AppError,
     models::{
-        ChatDetailResponse, ChatSummary, CreateChatRequest, CreateSideChatRequest, GlobalEvent,
-        MessageDto, ReasoningLevel, RewindRequest, RewindResponse, SubagentSwarmResponse,
-        SubmitChoiceRequest, ToolCallDetailResponse, TurnBlock, UpdateChatRequest,
+        AccessMode, ChatDetailResponse, ChatSummary, CreateChatRequest, CreateSideChatRequest,
+        GlobalEvent, MessageDto, ReasoningLevel, RewindRequest, RewindResponse,
+        SubagentSwarmResponse, SubmitChoiceRequest, SubmitToolApprovalRequest,
+        ToolCallDetailResponse, TurnBlock, UpdateChatRequest,
     },
     state::AppState,
 };
@@ -164,6 +165,10 @@ pub async fn create_chat(
         .unwrap_or(ReasoningLevel::Off);
     let rule_profile = req.as_ref().and_then(|r| r.rule_profile.clone());
     let rule_overrides = req.as_ref().and_then(|r| r.rule_overrides.clone());
+    let access_mode = req
+        .as_ref()
+        .and_then(|r| r.access_mode)
+        .unwrap_or(AccessMode::All);
 
     let (provider_id, model) = match requested_provider {
         Some(pid) => (Some(pid), requested_model.unwrap_or_default()),
@@ -174,7 +179,7 @@ pub async fn create_chat(
         }
     };
 
-    let chat = db::chats::create_chat_with_options(
+    let chat = db::chats::create_chat_with_access_mode(
         &state.db,
         "",
         provider_id,
@@ -183,6 +188,7 @@ pub async fn create_chat(
         project_id,
         rule_profile,
         rule_overrides,
+        access_mode,
     )
     .await?;
     let overlaid = overlay_status(&state, chat);
@@ -979,6 +985,27 @@ pub async fn submit_choice(
     {
         Ok(selected) => Ok(Json(json!({ "ok": true, "selection": selected }))),
         Err(msg) if msg.contains("empty") => Err(AppError::BadRequest(msg)),
+        Err(msg) => Err(AppError::Conflict(msg)),
+    }
+}
+
+/// Approves or denies a pending terminal command approval request in Read Only mode.
+pub async fn submit_tool_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SubmitToolApprovalRequest>,
+) -> Result<Json<Value>, AppError> {
+    let tool_call_id = req.tool_call_id.trim();
+    if tool_call_id.is_empty() {
+        return Err(AppError::BadRequest(
+            "tool_call_id must not be empty".to_string(),
+        ));
+    }
+    match state.approvals.resolve(&id, tool_call_id, req.decision) {
+        Ok(_) => Ok(Json(json!({
+            "ok": true,
+            "decision": req.decision.as_str(),
+        }))),
         Err(msg) => Err(AppError::Conflict(msg)),
     }
 }

@@ -48,6 +48,72 @@ impl ReasoningLevel {
     }
 }
 
+/// Access mode persisted on chats controlling whether mutating tools/commands are permitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    #[default]
+    All,
+    ReadOnly,
+}
+
+impl AccessMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "read-only" => Self::ReadOnly,
+            _ => Self::All,
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+/// User decision for a pending tool approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+}
+
+impl ApprovalDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// Details of a pending tool execution awaiting explicit user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalInfo {
+    pub chat_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub action: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub wake_on_exit: bool,
+}
+
 /// Ordered pipeline stage names tracked during an assistant turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +268,8 @@ pub struct LiveTurnSnapshot {
     pub context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_changes: Vec<FileChangeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_approvals: Vec<PendingApprovalInfo>,
 }
 
 /// Raw provider database row including the unmasked API key.
@@ -299,6 +367,8 @@ pub struct ChatSummary {
     pub provider_id: Option<String>,
     pub model: String,
     pub reasoning: ReasoningLevel,
+    #[serde(default)]
+    pub access_mode: AccessMode,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_chat_id: Option<String>,
@@ -368,6 +438,8 @@ pub struct CreateSideChatRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning: Option<ReasoningLevel>,
+    #[serde(default)]
+    pub access_mode: Option<AccessMode>,
 }
 
 /// Inter-agent communication record linking two agents inside a root chat swarm.
@@ -404,6 +476,8 @@ pub struct CreateChatRequest {
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     #[serde(default)]
+    pub access_mode: Option<AccessMode>,
+    #[serde(default)]
     pub rule_profile: Option<String>,
     #[serde(default)]
     pub rule_overrides: Option<RuleOverrides>,
@@ -418,6 +492,8 @@ pub struct UpdateChatRequest {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
+    #[serde(default)]
+    pub access_mode: Option<AccessMode>,
     #[serde(default)]
     pub pinned: Option<bool>,
     #[serde(default)]
@@ -733,6 +809,13 @@ pub struct SubmitChoiceRequest {
     pub selection: String,
 }
 
+/// Request payload for approving or denying a pending tool call.
+#[derive(Debug, Deserialize)]
+pub struct SubmitToolApprovalRequest {
+    pub tool_call_id: String,
+    pub decision: ApprovalDecision,
+}
+
 /// Restored image payload returned when rewinding to a user message with image attachments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestoredImageDto {
@@ -916,6 +999,15 @@ pub enum GlobalEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_chat_id: Option<String>,
         is_side_chat: bool,
+    },
+    ToolApprovalRequired {
+        chat_id: String,
+        approval: PendingApprovalInfo,
+    },
+    ToolApprovalResolved {
+        chat_id: String,
+        tool_call_id: String,
+        decision: String,
     },
 }
 
