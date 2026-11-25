@@ -1,0 +1,12 @@
+/target/
+/target_*/
+Cargo.lock
+AppLogs.txt
+TestLogs.txt
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

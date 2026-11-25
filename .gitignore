@@ -27,7 +27,8 @@ OldVer/frontend/node_modules/
 OldVer/frontend/dist/
 config/
 /memory/
-/tools/
+/tools/*
+!/tools/ctxmap/
 /stt/
 .wrangler/
 cloud/.wrangler/
