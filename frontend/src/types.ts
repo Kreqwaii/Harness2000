@@ -83,6 +83,14 @@ export type TurnBlock =
       type: 'wakeup';
       wakeup_source: string;
       content: string;
+    }
+  | {
+      type: 'retry';
+      attempt: number;
+      max_attempts?: number | null;
+      delay_ms: number;
+      reason: string;
+      detail?: string | null;
     };
 
 export interface Project {
@@ -498,6 +506,14 @@ export type LiveTurnBlock =
       type: 'wakeup';
       wakeup_source: string;
       content: string;
+    }
+  | {
+      type: 'retry';
+      attempt: number;
+      max_attempts?: number | null;
+      delay_ms: number;
+      reason: string;
+      detail?: string | null;
     };
 
 export interface LiveStreamState {

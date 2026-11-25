@@ -7995,16 +7995,24 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 m for m in auto_a_detail.get("messages", []) if m.get("role") == "assistant"
             ]
             auto_a_content = auto_a_asst[-1].get("content", "") if auto_a_asst else ""
+            auto_a_blocks = auto_a_asst[-1].get("blocks", []) if auto_a_asst else []
+            auto_a_retry_blocks = [
+                b for b in auto_a_blocks if isinstance(b, dict) and b.get("type") == "retry"
+            ]
             logger.check(
-                "autonomy_retry_429_503_and_midstream_truncation_reset: retries 429/503, emits step_reset on truncated stream, and saves clean final message",
+                "autonomy_retry_429_503_and_midstream_truncation_reset: retries 429/503, emits step_reset on truncated stream, persists visible retry blocks, and saves clean final message",
                 auto_a_code == 200
                 and auto_a_err is None
-                and len(auto_a_resets) >= 1
+                and len(auto_a_resets) >= 3
+                and len(auto_a_retry_blocks) >= 3
+                and any("429" in str(b.get("reason", "")) for b in auto_a_retry_blocks)
+                and any("503" in str(b.get("reason", "")) for b in auto_a_retry_blocks)
+                and any("[DONE]" in str(b.get("reason", "")) for b in auto_a_retry_blocks)
                 and len(auto_a_done) == 1
                 and auto_a_done[0].get("stopped") is False
                 and auto_a_content == "CLEAN_RECOVERED_FINAL"
                 and "GHOST_TRUNCATED_PREFIX" not in auto_a_content,
-                f"resets={len(auto_a_resets)} done={len(auto_a_done)} content={auto_a_content!r}",
+                f"resets={len(auto_a_resets)} retry_blocks={len(auto_a_retry_blocks)} done={len(auto_a_done)} content={auto_a_content!r}",
             )
 
             # Test A2: thinking_only_after_tools_step_retries_and_recovers
@@ -9659,12 +9667,20 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 _, gf2_det = http_json(base_url, "GET", f"/api/chats/{gf2_id}")
                 gf2_msgs = gf2_det.get("messages", []) if isinstance(gf2_det, dict) else []
                 gf2_asst = [m for m in gf2_msgs if m.get("role") == "assistant"]
+                gf2_retry_blocks = [
+                    b
+                    for b in (gf2_asst[0].get("blocks", []) if gf2_asst else [])
+                    if isinstance(b, dict) and b.get("type") == "retry"
+                ]
                 gf2_clean_ok = (
                     gf2_code == 200
                     and gf2_err is None
                     and len(gf2_asst) == 1
                     and "GEMINI_GLITCH_RECOVERED_OK" in str(gf2_asst[0].get("content", ""))
                     and "blocked by Gemini's filters" not in str(gf2_asst[0].get("content", ""))
+                    and len(gf2_retry_blocks) == 1
+                    and "Gemini content filter" in str(gf2_retry_blocks[0].get("reason", ""))
+                    and "blocked by Gemini's filters" in str(gf2_retry_blocks[0].get("detail", ""))
                 )
 
                 # F3: Persistent Gemini filter stub exhausts 5 Task Recovery attempts and pauses cleanly

@@ -5937,6 +5937,10 @@ button.floating-update-pill:focus-visible,
   color: var(--amber);
 }
 
+.task-wakeup-icon.tone-red {
+  color: var(--red);
+}
+
 .task-wakeup-label {
   font-size: 11.5px;
   font-weight: 600;
@@ -5946,6 +5950,20 @@ button.floating-update-pill:focus-visible,
 
 .task-wakeup-label.tone-amber {
   color: var(--amber);
+}
+
+.task-wakeup-label.tone-red {
+  color: var(--red);
+}
+
+.retry-notice-detail {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .agent-wakeup-handle {

@@ -132,6 +132,7 @@ struct RetryBudgets {
     incomplete: usize,
     filter: usize,
     proxy_restart_wait_ms: u64,
+    proxy_restart_attempt: usize,
     saw_proxy_restart: bool,
 }
 
@@ -623,8 +624,11 @@ pub enum LlmStreamEvent {
     Usage(TokenUsage),
     RetryReset {
         attempt: usize,
+        max_attempts: Option<usize>,
         delay_ms: u64,
         reason: String,
+        detail: Option<String>,
+        coalesce: bool,
     },
     Finished { stopped: bool },
     Failed(String),
@@ -644,6 +648,7 @@ struct StreamProgress {
     saw_done_marker: bool,
     emitted_any_payload: bool,
     emitted_thinking: bool,
+    thinking_chars_total: usize,
     emitted_content: bool,
     flushed_content: bool,
     emitted_images: bool,
@@ -842,6 +847,37 @@ fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
     None
 }
 
+fn format_retry_delay(delay_ms: u64) -> String {
+    if delay_ms >= 1000 {
+        format!("{:.1}s", delay_ms as f64 / 1000.0)
+    } else {
+        format!("{delay_ms}ms")
+    }
+}
+
+fn build_incomplete_retry_detail(
+    progress: &StreamProgress,
+    stub_text: &str,
+    delay_ms: u64,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    let trimmed_stub = stub_text.trim();
+    if !trimmed_stub.is_empty() {
+        lines.push(format!("Upstream stub:\n{trimmed_stub}"));
+    }
+    if progress.thinking_chars_total > 0 {
+        lines.push(format!(
+            "Discarded {} thinking chars from failed attempt.",
+            progress.thinking_chars_total
+        ));
+    }
+    if let Some(fr) = progress.last_finish_reason.as_deref() {
+        lines.push(format!("finish_reason: {fr}"));
+    }
+    lines.push(format!("Retrying in {}.", format_retry_delay(delay_ms)));
+    Some(lines.join("\n"))
+}
+
 async fn evaluate_done_outcome(
     budgets: &mut RetryBudgets,
     progress: &mut StreamProgress,
@@ -868,7 +904,12 @@ async fn evaluate_done_outcome(
         return DoneOutcome::Finish;
     };
 
-    // Discard any held-back content-filter stub so it never flashes in the UI.
+    // Capture any held-back content-filter stub for the visible retry notice before clearing.
+    let captured_stub = if !progress.pending_filter_content.trim().is_empty() {
+        progress.pending_filter_content.trim().to_string()
+    } else {
+        progress.content_preview.trim().to_string()
+    };
     progress.pending_filter_content.clear();
 
     let is_filter_block = reason.starts_with(UPSTREAM_FILTER_BLOCKED_PREFIX);
@@ -885,15 +926,18 @@ async fn evaluate_done_outcome(
         let delay_ms = STREAM_RETRY_DELAYS_MS[*attempt_slot];
         *attempt_slot += 1;
         let attempt_num = *attempt_slot;
-        if progress.emitted_any_payload
-            && tx
-                .send(LlmStreamEvent::RetryReset {
-                    attempt: attempt_num,
-                    delay_ms,
-                    reason: reason.clone(),
-                })
-                .await
-                .is_err()
+        let detail = build_incomplete_retry_detail(progress, &captured_stub, delay_ms);
+        if tx
+            .send(LlmStreamEvent::RetryReset {
+                attempt: attempt_num,
+                max_attempts: Some(max_retries),
+                delay_ms,
+                reason: reason.clone(),
+                detail,
+                coalesce: false,
+            })
+            .await
+            .is_err()
         {
             return DoneOutcome::Stop;
         }
@@ -1291,6 +1335,27 @@ pub async fn stream_chat_with_tools_and_session(
                     && is_connection_refused_error(&err)
                 {
                     if let Some(delay_ms) = budgets.next_proxy_restart_delay_ms(None) {
+                        budgets.proxy_restart_attempt += 1;
+                        let detail = format!(
+                            "Waiting for local proxy restart (waited {} / {}, next check in {}).\n{err}",
+                            format_retry_delay(budgets.proxy_restart_wait_ms),
+                            format_retry_delay(MAX_PROXY_RESTART_WAIT_MS),
+                            format_retry_delay(delay_ms),
+                        );
+                        if tx
+                            .send(LlmStreamEvent::RetryReset {
+                                attempt: budgets.proxy_restart_attempt,
+                                max_attempts: None,
+                                delay_ms,
+                                reason: "Proxy restarting (connection refused)".to_string(),
+                                detail: Some(detail),
+                                coalesce: true,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                         tracing::warn!(
                             waited_ms = budgets.proxy_restart_wait_ms,
                             delay_ms = delay_ms,
@@ -1308,6 +1373,24 @@ pub async fn stream_chat_with_tools_and_session(
                 if budgets.network < STREAM_RETRY_DELAYS_MS.len() && is_retryable_send_error(&err) {
                     let delay_ms = STREAM_RETRY_DELAYS_MS[budgets.network];
                     budgets.network += 1;
+                    let detail = format!(
+                        "{err}\nRetrying in {}.",
+                        format_retry_delay(delay_ms),
+                    );
+                    if tx
+                        .send(LlmStreamEvent::RetryReset {
+                            attempt: budgets.network,
+                            max_attempts: Some(STREAM_RETRY_DELAYS_MS.len()),
+                            delay_ms,
+                            reason: "Upstream connection error".to_string(),
+                            detail: Some(detail),
+                            coalesce: false,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                     tracing::warn!(
                         attempt = budgets.network,
                         delay_ms = delay_ms,
@@ -1335,6 +1418,28 @@ pub async fn stream_chat_with_tools_and_session(
             if is_proxy_restarting_response(status, &snippet) {
                 budgets.saw_proxy_restart = true;
                 if let Some(delay_ms) = budgets.next_proxy_restart_delay_ms(retry_after_ms) {
+                    budgets.proxy_restart_attempt += 1;
+                    let detail = format!(
+                        "Waiting for upstream proxy restart (waited {} / {}, next check in {}).\n{}",
+                        format_retry_delay(budgets.proxy_restart_wait_ms),
+                        format_retry_delay(MAX_PROXY_RESTART_WAIT_MS),
+                        format_retry_delay(delay_ms),
+                        snippet.trim(),
+                    );
+                    if tx
+                        .send(LlmStreamEvent::RetryReset {
+                            attempt: budgets.proxy_restart_attempt,
+                            max_attempts: None,
+                            delay_ms,
+                            reason: format!("Proxy restarting (HTTP {})", status.as_u16()),
+                            detail: Some(detail),
+                            coalesce: true,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                     tracing::warn!(
                         status = status.as_u16(),
                         waited_ms = budgets.proxy_restart_wait_ms,
@@ -1358,6 +1463,33 @@ pub async fn stream_chat_with_tools_and_session(
                     _ => base_delay_ms,
                 };
                 budgets.network += 1;
+                let reason = match status.canonical_reason() {
+                    Some(text) => format!("Upstream HTTP {} ({text})", status.as_u16()),
+                    None => format!("Upstream HTTP {}", status.as_u16()),
+                };
+                let detail = if snippet.trim().is_empty() {
+                    format!("Retrying in {}.", format_retry_delay(delay_ms))
+                } else {
+                    format!(
+                        "{}\nRetrying in {}.",
+                        snippet.trim(),
+                        format_retry_delay(delay_ms),
+                    )
+                };
+                if tx
+                    .send(LlmStreamEvent::RetryReset {
+                        attempt: budgets.network,
+                        max_attempts: Some(STREAM_RETRY_DELAYS_MS.len()),
+                        delay_ms,
+                        reason,
+                        detail: Some(detail),
+                        coalesce: false,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 tracing::warn!(
                     status = status.as_u16(),
                     attempt = budgets.network,
@@ -1430,15 +1562,26 @@ pub async fn stream_chat_with_tools_and_session(
                             if budgets.network < STREAM_RETRY_DELAYS_MS.len() {
                                 let delay_ms = STREAM_RETRY_DELAYS_MS[budgets.network];
                                 budgets.network += 1;
-                                if progress.emitted_any_payload
-                                    && tx
-                                        .send(LlmStreamEvent::RetryReset {
-                                            attempt: budgets.network,
-                                            delay_ms,
-                                            reason: format!("Stream read error: {err}"),
-                                        })
-                                        .await
-                                        .is_err()
+                                let mut detail_lines = vec![format!("{err}")];
+                                if progress.thinking_chars_total > 0 || progress.content_bytes_total > 0 {
+                                    detail_lines.push(format!(
+                                        "Discarded partial output ({} thinking chars, {} content bytes).",
+                                        progress.thinking_chars_total,
+                                        progress.content_bytes_total,
+                                    ));
+                                }
+                                detail_lines.push(format!("Retrying in {}.", format_retry_delay(delay_ms)));
+                                if tx
+                                    .send(LlmStreamEvent::RetryReset {
+                                        attempt: budgets.network,
+                                        max_attempts: Some(STREAM_RETRY_DELAYS_MS.len()),
+                                        delay_ms,
+                                        reason: format!("Stream read error: {err}"),
+                                        detail: Some(detail_lines.join("\n")),
+                                        coalesce: false,
+                                    })
+                                    .await
+                                    .is_err()
                                 {
                                     return;
                                 }
@@ -1491,15 +1634,28 @@ pub async fn stream_chat_with_tools_and_session(
                                 if budgets.network < STREAM_RETRY_DELAYS_MS.len() {
                                     let delay_ms = STREAM_RETRY_DELAYS_MS[budgets.network];
                                     budgets.network += 1;
-                                    if progress.emitted_any_payload
-                                        && tx
-                                            .send(LlmStreamEvent::RetryReset {
-                                                attempt: budgets.network,
-                                                delay_ms,
-                                                reason: "Stream ended before [DONE]".to_string(),
-                                            })
-                                            .await
-                                            .is_err()
+                                    let mut detail_lines = Vec::new();
+                                    if progress.thinking_chars_total > 0 || progress.content_bytes_total > 0 {
+                                        detail_lines.push(format!(
+                                            "Connection closed mid-stream ({} thinking chars, {} content bytes discarded).",
+                                            progress.thinking_chars_total,
+                                            progress.content_bytes_total,
+                                        ));
+                                    } else {
+                                        detail_lines.push("Upstream closed SSE stream before sending any completion payload.".to_string());
+                                    }
+                                    detail_lines.push(format!("Retrying in {}.", format_retry_delay(delay_ms)));
+                                    if tx
+                                        .send(LlmStreamEvent::RetryReset {
+                                            attempt: budgets.network,
+                                            max_attempts: Some(STREAM_RETRY_DELAYS_MS.len()),
+                                            delay_ms,
+                                            reason: "Stream ended before [DONE]".to_string(),
+                                            detail: Some(detail_lines.join("\n")),
+                                            coalesce: false,
+                                        })
+                                        .await
+                                        .is_err()
                                     {
                                         return;
                                     }
@@ -1764,6 +1920,9 @@ async fn process_frame(
 
     if let Some(thinking) = delta.thinking {
         progress.emitted_thinking = true;
+        progress.thinking_chars_total = progress
+            .thinking_chars_total
+            .saturating_add(thinking.chars().count());
         progress.emitted_any_payload = true;
         if progress.active_stage != Some(StageName::Thinking) {
             progress.active_stage = Some(StageName::Thinking);
@@ -3058,6 +3217,7 @@ mod tests {
                     attempt,
                     delay_ms,
                     reason,
+                    ..
                 } => {
                     resets.push((attempt, delay_ms, reason));
                     current_content.clear();
@@ -3772,7 +3932,7 @@ mod tests {
 
         let http = Client::builder().no_proxy().build().expect("http");
         let (_cancel_tx, cancel_rx) = watch::channel(false);
-        let (tx, mut rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::channel(256);
 
         stream_chat_with_tools_and_session(
             http,
@@ -3791,11 +3951,15 @@ mod tests {
         server_task.abort();
 
         let mut failed = None;
+        let mut retry_resets = 0usize;
         while let Some(ev) = rx.recv().await {
-            if let LlmStreamEvent::Failed(e) = ev {
-                failed = Some(e);
+            match ev {
+                LlmStreamEvent::RetryReset { .. } => retry_resets += 1,
+                LlmStreamEvent::Failed(e) => failed = Some(e),
+                _ => {}
             }
         }
+        assert!(retry_resets >= 1, "expected visible RetryReset during persistent 503");
         let err = failed.expect("persistent 503 must fail once restart budget expires");
         assert!(err.contains("Upstream HTTP 503"), "got: {err}");
         assert!(err.contains("server_restarting"), "got: {err}");
@@ -4216,5 +4380,209 @@ mod tests {
             sanitize_generated_title("\"Rust Async Stream Fix!\"", "some prompt"),
             "Rust Async Stream Fix"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_payload_filter_stub_emits_visible_retry_reset_with_stub_detail() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let stub_text = "This request was blocked by Gemini's filters. Please try rephrasing.";
+        let server_task = tokio::spawn(async move {
+            // Attempt 1: zero thinking, immediate Gemini filter stub + [DONE]
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{stub_text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 1");
+                let _ = sock.shutdown().await;
+            }
+            // Attempt 2: clean final answer
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"CLEAN_AFTER_STUB\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 2");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut resets = Vec::new();
+        let mut content = String::new();
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset {
+                    attempt,
+                    max_attempts,
+                    reason,
+                    detail,
+                    coalesce,
+                    ..
+                } => resets.push((attempt, max_attempts, reason, detail, coalesce)),
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                LlmStreamEvent::Failed(e) => panic!("unexpected failure: {e}"),
+                _ => {}
+            }
+        }
+
+        assert!(finished_ok);
+        assert_eq!(content, "CLEAN_AFTER_STUB");
+        assert_eq!(resets.len(), 1, "zero-payload filter stub must emit RetryReset");
+        assert_eq!(resets[0].0, 1);
+        assert_eq!(resets[0].1, Some(MAX_FILTER_BLOCK_STEP_RETRIES));
+        assert!(resets[0].2.contains("Gemini content filter"));
+        let detail = resets[0].3.as_deref().unwrap_or("");
+        assert!(
+            detail.contains(stub_text),
+            "retry detail must capture exact upstream stub text, got: {detail}"
+        );
+        assert!(!resets[0].4);
+    }
+
+    #[tokio::test]
+    async fn http_429_and_proxy_restart_503_emit_visible_retry_reset_events() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server_task = tokio::spawn(async move {
+            // 1: HTTP 429 rate limit
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 429");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let err_body = r#"{"error":{"message":"rate limit hit"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 429");
+                let _ = sock.shutdown().await;
+            }
+            // 2: HTTP 503 server_restarting
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 503");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let err_body = r#"{"error":{"code":"server_restarting","message":"updating binary"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0.05\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write 503");
+                let _ = sock.shutdown().await;
+            }
+            // 3: 200 OK
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept ok");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"HTTP_RETRIES_VISIBLE_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write ok");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut resets = Vec::new();
+        let mut content = String::new();
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset {
+                    attempt,
+                    max_attempts,
+                    reason,
+                    detail,
+                    coalesce,
+                    ..
+                } => resets.push((attempt, max_attempts, reason, detail, coalesce)),
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                LlmStreamEvent::Failed(e) => panic!("unexpected failure: {e}"),
+                _ => {}
+            }
+        }
+
+        assert!(finished_ok);
+        assert_eq!(content, "HTTP_RETRIES_VISIBLE_OK");
+        assert_eq!(resets.len(), 2, "expected visible RetryReset for both 429 and 503");
+        assert_eq!(resets[0].0, 1);
+        assert_eq!(resets[0].1, Some(STREAM_RETRY_DELAYS_MS.len()));
+        assert!(resets[0].2.contains("429"));
+        assert!(resets[0].3.as_deref().unwrap_or("").contains("rate limit hit"));
+        assert!(!resets[0].4);
+
+        assert_eq!(resets[1].0, 1);
+        assert_eq!(resets[1].1, None);
+        assert!(resets[1].2.contains("Proxy restarting"));
+        assert!(resets[1].4, "proxy restart polls should coalesce");
     }
 }

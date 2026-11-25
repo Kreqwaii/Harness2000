@@ -14,6 +14,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowRightLeft,
   Bot,
@@ -189,6 +190,8 @@ function estimateVirtualRowHeight(
           height += block.name === 'Ask_Choice' ? 148 : 36;
         } else if (block.type === 'wakeup') {
           height += 38;
+        } else if (block.type === 'retry') {
+          height += 36;
         } else if (block.content.length > 0) {
           const newlineCount = (block.content.match(/\n/g) ?? []).length;
           const lines = Math.max(1, Math.ceil(block.content.length / 72) + newlineCount * 0.85);
@@ -1612,6 +1615,108 @@ const WakeupNoticeBlock = memo(function WakeupNoticeBlock({
   );
 });
 
+function formatRetryShortReason(reason: string): string {
+  const trimmed = reason.trim();
+  const filterPrefix = 'Upstream content filter blocked response:';
+  if (trimmed.startsWith(filterPrefix)) {
+    const rest = trimmed.slice(filterPrefix.length).trim();
+    if (rest.length > 0) return rest;
+  }
+  return trimmed || 'Upstream retry';
+}
+
+function formatRetryDelayLabel(delayMs: number): string {
+  if (delayMs >= 1000) {
+    return `${(delayMs / 1000).toFixed(1)}s`;
+  }
+  return `${delayMs}ms`;
+}
+
+interface RetryNoticeBlockProps {
+  spoilerId?: string;
+  persistedOpen?: boolean;
+  onToggleSpoiler?: (spoilerId: string, open: boolean) => void;
+  attempt: number;
+  maxAttempts?: number | null;
+  delayMs: number;
+  reason: string;
+  detail?: string | null;
+}
+
+const RetryNoticeBlock = memo(function RetryNoticeBlock({
+  spoilerId,
+  persistedOpen,
+  onToggleSpoiler,
+  attempt,
+  maxAttempts,
+  delayMs,
+  reason,
+  detail,
+}: RetryNoticeBlockProps) {
+  const [localOpen, setLocalOpen] = useState<boolean | null>(null);
+  const isOpen = localOpen !== null ? localOpen : (persistedOpen ?? false);
+
+  const handleToggle = () => {
+    const nextOpen = !isOpen;
+    setLocalOpen(nextOpen);
+    if (spoilerId && onToggleSpoiler) {
+      onToggleSpoiler(spoilerId, nextOpen);
+    }
+  };
+
+  const isTerminalBlock = attempt === 0;
+  const toneClass = isTerminalBlock ? ' tone-red' : ' tone-amber';
+  const label = isTerminalBlock
+    ? 'Blocked'
+    : typeof maxAttempts === 'number' && maxAttempts > 0
+      ? `Retry ${attempt}/${maxAttempts}`
+      : `Retry #${attempt}`;
+  const shortReason = formatRetryShortReason(reason);
+  const detailParts: string[] = [];
+  if (reason.trim().length > 0) {
+    detailParts.push(reason.trim());
+  }
+  if (detail && detail.trim().length > 0) {
+    detailParts.push(detail.trim());
+  } else if (delayMs > 0) {
+    detailParts.push(`Retrying in ${formatRetryDelayLabel(delayMs)}.`);
+  }
+  const fullDetail = detailParts.join('\n\n');
+
+  return (
+    <div className="wakeup-row agent-wakeup-row">
+      <div className="agent-wakeup-bar">
+        <button
+          type="button"
+          className="wakeup-header"
+          onClick={handleToggle}
+          aria-expanded={isOpen}
+        >
+          {isTerminalBlock ? (
+            <AlertTriangle size={13} className={`task-wakeup-icon${toneClass}`} aria-hidden="true" />
+          ) : (
+            <RefreshCw size={13} className={`task-wakeup-icon${toneClass}`} aria-hidden="true" />
+          )}
+          <span className={`task-wakeup-label${toneClass}`}>{label}</span>
+          <span className="tool-summary" title={reason}>
+            {shortReason}
+          </span>
+          {isOpen ? (
+            <ChevronDown size={14} aria-hidden="true" />
+          ) : (
+            <ChevronRight size={14} aria-hidden="true" />
+          )}
+        </button>
+      </div>
+      {isOpen && (
+        <div className="agent-wakeup-body">
+          <pre className="retry-notice-detail">{fullDetail}</pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface UserMessageRowProps {
   msg: Message;
   disabledRewind: boolean;
@@ -1972,6 +2077,21 @@ function renderPersistedBlocks(
               onOpenBrowserUrl={onOpenBrowserUrl}
             />
           );
+        } else if (block.type === 'retry') {
+          const retrySpoilerId = `retry:${msgId}:${idx}`;
+          blockNode = (
+            <RetryNoticeBlock
+              key={`${msgId}-retry-${idx}`}
+              spoilerId={retrySpoilerId}
+              persistedOpen={isSpoilerOpen ? isSpoilerOpen(retrySpoilerId) : undefined}
+              onToggleSpoiler={onToggleSpoiler}
+              attempt={block.attempt}
+              maxAttempts={block.max_attempts}
+              delayMs={block.delay_ms}
+              reason={block.reason}
+              detail={block.detail}
+            />
+          );
         } else if (block.content.length > 0) {
           blockNode = (
             <MarkdownRenderer
@@ -2127,6 +2247,17 @@ function renderLiveBlocks(
               onOpenAgentByHandle={onOpenAgentByHandle}
               onOpenFile={onOpenFile}
               onOpenBrowserUrl={onOpenBrowserUrl}
+            />
+          );
+        } else if (block.type === 'retry') {
+          blockNode = (
+            <RetryNoticeBlock
+              key={`${liveStream.totalStartedAtMs}-retry-${idx}`}
+              attempt={block.attempt}
+              maxAttempts={block.max_attempts}
+              delayMs={block.delay_ms}
+              reason={block.reason}
+              detail={block.detail}
             />
           );
         } else if (block.displayedContent.length > 0) {

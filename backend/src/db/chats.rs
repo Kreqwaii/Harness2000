@@ -1254,6 +1254,7 @@ fn estimate_turn_block_tokens(block: &TurnBlock) -> u64 {
             sum.saturating_add(8)
         }
         TurnBlock::Wakeup { content, .. } => estimate_text_tokens(content).saturating_add(4),
+        TurnBlock::Retry { .. } => 0,
     }
 }
 
@@ -2467,7 +2468,7 @@ async fn compute_tool_rewind_plan_conn(
     let keep_target_message = kept_blocks.iter().any(|b| match b {
         TurnBlock::Content { content } => !content.trim().is_empty(),
         TurnBlock::ToolCall { .. } | TurnBlock::Wakeup { .. } => true,
-        TurnBlock::Thinking { .. } => false,
+        TurnBlock::Thinking { .. } | TurnBlock::Retry { .. } => false,
     });
 
     let mut removed_tool_ids = Vec::new();

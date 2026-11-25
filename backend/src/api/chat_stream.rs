@@ -2019,7 +2019,7 @@ fn build_assistant_turn_llm_messages(
 
     for block in msg.blocks {
         match block {
-            TurnBlock::Thinking { .. } => {
+            TurnBlock::Thinking { .. } | TurnBlock::Retry { .. } => {
                 if !pending_calls.is_empty() {
                     flush_tool_run(
                         &mut out,
@@ -3858,7 +3858,7 @@ async fn run_turn_stream_inner(
 
         let step_base_thinking_len = thinking_buf.len();
         let step_base_content_len = content_buf.len();
-        let step_base_blocks = blocks.clone();
+        let mut step_base_blocks = blocks.clone();
         let step_base_needs_sep = needs_content_separator;
         let step_base_attachment_len = turn_tool_attachments.len();
         let mut iter_thinking = String::new();
@@ -4150,8 +4150,11 @@ async fn run_turn_stream_inner(
                 }
                 LlmStreamEvent::RetryReset {
                     attempt,
+                    max_attempts,
                     delay_ms,
                     reason,
+                    detail,
+                    coalesce,
                 } => {
                     inline_sanitizer.clear();
                     materialized_data_urls.clear();
@@ -4166,6 +4169,15 @@ async fn run_turn_stream_inner(
                     }
                     thinking_buf.truncate(step_base_thinking_len);
                     content_buf.truncate(step_base_content_len);
+                    crate::models::push_turn_retry_block(
+                        &mut step_base_blocks,
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        reason.clone(),
+                        detail.clone(),
+                        coalesce,
+                    );
                     blocks = step_base_blocks.clone();
                     needs_content_separator = step_base_needs_sep;
                     iter_thinking.clear();
@@ -4180,8 +4192,10 @@ async fn run_turn_stream_inner(
                             "content": &content_buf,
                             "blocks": &blocks,
                             "attempt": attempt,
+                            "max_attempts": max_attempts,
                             "delay_ms": delay_ms,
                             "reason": reason,
+                            "detail": detail,
                         }),
                         LiveTurnPatch::ResetStep {
                             thinking: &thinking_buf,
@@ -4195,23 +4209,22 @@ async fn run_turn_stream_inner(
                         send_stage_event(sink, &tracker).await;
                     }
 
-                    if checkpoint_msg_id.is_some()
-                        && flush_assistant_checkpoint(
-                            state,
-                            &chat_id,
-                            &sink.run_id,
-                            &mut checkpoint_msg_id,
-                            &thinking_buf,
-                            &content_buf,
-                            &mut blocks,
-                            &turn_tool_attachments,
-                            &mut committed_attachment_count,
-                            None,
-                            false,
-                            None,
-                        )
-                        .await
-                        .is_ok()
+                    if flush_assistant_checkpoint(
+                        state,
+                        &chat_id,
+                        &sink.run_id,
+                        &mut checkpoint_msg_id,
+                        &thinking_buf,
+                        &content_buf,
+                        &mut blocks,
+                        &turn_tool_attachments,
+                        &mut committed_attachment_count,
+                        None,
+                        false,
+                        None,
+                    )
+                    .await
+                    .is_ok()
                     {
                         checkpoint_dirty = false;
                         last_checkpoint_at = std::time::Instant::now();
@@ -4256,6 +4269,15 @@ async fn run_turn_stream_inner(
                         }
                         thinking_buf.truncate(step_base_thinking_len);
                         content_buf.truncate(step_base_content_len);
+                        crate::models::push_turn_retry_block(
+                            &mut step_base_blocks,
+                            0,
+                            None,
+                            0,
+                            err_msg.clone(),
+                            None,
+                            false,
+                        );
                         blocks = step_base_blocks.clone();
                         iter_thinking.clear();
                         iter_content.clear();
@@ -7087,5 +7109,114 @@ mod tests {
         let tasks_pos = last_user_text.find("<chat_tasks>").unwrap();
         let ctx_pos = last_user_text.find("<context_window>").unwrap();
         assert!(tasks_pos < ctx_pos);
+    }
+
+    #[test]
+    fn retry_turn_blocks_coalesce_proxy_polls_and_are_excluded_from_llm_context() {
+        let mut blocks = Vec::new();
+        crate::models::push_turn_retry_block(
+            &mut blocks,
+            1,
+            None,
+            500,
+            "Proxy restarting (HTTP 503)".to_string(),
+            Some("waited 500ms".to_string()),
+            true,
+        );
+        crate::models::push_turn_retry_block(
+            &mut blocks,
+            2,
+            None,
+            500,
+            "Proxy restarting (connection refused)".to_string(),
+            Some("waited 1.0s".to_string()),
+            true,
+        );
+        assert_eq!(blocks.len(), 1, "consecutive proxy restart polls must coalesce");
+        match &blocks[0] {
+            TurnBlock::Retry { attempt, reason, .. } => {
+                assert_eq!(*attempt, 2);
+                assert!(reason.contains("connection refused"));
+            }
+            other => panic!("expected Retry block, got {other:?}"),
+        }
+
+        crate::models::push_turn_retry_block(
+            &mut blocks,
+            1,
+            Some(2),
+            250,
+            "Upstream content filter blocked response: Gemini content filter".to_string(),
+            Some("Upstream stub:\nThis request was blocked by Gemini's filters.".to_string()),
+            false,
+        );
+        assert_eq!(blocks.len(), 2, "non-coalesced retry must append separately");
+
+        let retry_only_msg = MessageDto {
+            id: "m-retry-only".to_string(),
+            chat_id: "c1".to_string(),
+            seq: 2,
+            role: "assistant".to_string(),
+            content: String::new(),
+            thinking: String::new(),
+            blocks: blocks.clone(),
+            timings: None,
+            stopped: true,
+            wakeup_source: None,
+            images: Vec::new(),
+            file_changes: Vec::new(),
+            origin_root_seq: None,
+            segments: Vec::new(),
+            created_at: "2026-11-25T18:00:00Z".to_string(),
+        };
+        let empty_urls = HashMap::new();
+        let empty_paths = HashMap::new();
+        let retry_only_llm =
+            build_assistant_turn_llm_messages(retry_only_msg, &empty_urls, &empty_paths, false);
+        assert!(
+            retry_only_llm.is_empty(),
+            "assistant message containing only Retry blocks must not enter LLM context"
+        );
+
+        let mut mixed_blocks = blocks;
+        mixed_blocks.push(TurnBlock::ToolCall {
+            id: "call_1".to_string(),
+            name: "Read_File".to_string(),
+            summary: "Read_File".to_string(),
+            arguments: r#"{"path":"a.txt"}"#.to_string(),
+            extra_content: None,
+            result: Some("file body".to_string()),
+            is_error: false,
+            duration_ms: Some(10),
+            image: None,
+            images: Vec::new(),
+            truncated: None,
+        });
+        mixed_blocks.push(TurnBlock::Content {
+            content: "Final visible answer".to_string(),
+        });
+        let mixed_msg = MessageDto {
+            id: "m-mixed".to_string(),
+            chat_id: "c1".to_string(),
+            seq: 3,
+            role: "assistant".to_string(),
+            content: "Final visible answer".to_string(),
+            thinking: String::new(),
+            blocks: mixed_blocks,
+            timings: None,
+            stopped: false,
+            wakeup_source: None,
+            images: Vec::new(),
+            file_changes: Vec::new(),
+            origin_root_seq: None,
+            segments: Vec::new(),
+            created_at: "2026-11-25T18:00:05Z".to_string(),
+        };
+        let mixed_llm =
+            build_assistant_turn_llm_messages(mixed_msg, &empty_urls, &empty_paths, false);
+        let serialized = serde_json::to_string(&mixed_llm).unwrap();
+        assert!(!serialized.contains("Gemini content filter"));
+        assert!(!serialized.contains("Proxy restarting"));
+        assert!(serialized.contains("Final visible answer"));
     }
 }

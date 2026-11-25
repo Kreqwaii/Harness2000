@@ -192,6 +192,53 @@ pub enum TurnBlock {
         wakeup_source: String,
         content: String,
     },
+    Retry {
+        attempt: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_attempts: Option<usize>,
+        delay_ms: u64,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+/// Appends a retry notice block, coalescing consecutive status ticks (such as proxy restart polls)
+/// into a single updating entry so long restarts do not spam the timeline.
+pub fn push_turn_retry_block(
+    blocks: &mut Vec<TurnBlock>,
+    attempt: usize,
+    max_attempts: Option<usize>,
+    delay_ms: u64,
+    reason: String,
+    detail: Option<String>,
+    coalesce: bool,
+) {
+    if coalesce {
+        if let Some(TurnBlock::Retry {
+            attempt: prev_attempt,
+            max_attempts: prev_max,
+            delay_ms: prev_delay,
+            reason: prev_reason,
+            detail: prev_detail,
+        }) = blocks.last_mut()
+        {
+            if prev_max.is_none() && max_attempts.is_none() {
+                *prev_attempt = attempt;
+                *prev_delay = delay_ms;
+                *prev_reason = reason;
+                *prev_detail = detail;
+                return;
+            }
+        }
+    }
+    blocks.push(TurnBlock::Retry {
+        attempt,
+        max_attempts,
+        delay_ms,
+        reason,
+        detail,
+    });
 }
 
 /// Appends a thinking or content text delta into chronological turn blocks, merging matching adjacent blocks.

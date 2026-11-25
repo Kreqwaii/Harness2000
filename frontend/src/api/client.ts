@@ -80,8 +80,10 @@ export interface SseStepResetPayload {
   content: string;
   blocks: TurnBlock[];
   attempt?: number;
+  max_attempts?: number | null;
   delay_ms?: number;
   reason?: string;
+  detail?: string | null;
 }
 
 export type StreamEvent = SseEvent | { event: 'step_reset'; data: SseStepResetPayload };
@@ -251,8 +253,10 @@ export function dispatchSseEvent(
         content: typeof parsed.content === 'string' ? parsed.content : '',
         blocks: Array.isArray(parsed.blocks) ? (parsed.blocks as TurnBlock[]) : [],
         ...(typeof parsed.attempt === 'number' ? { attempt: parsed.attempt } : {}),
+        ...(typeof parsed.max_attempts === 'number' ? { max_attempts: parsed.max_attempts } : {}),
         ...(typeof parsed.delay_ms === 'number' ? { delay_ms: parsed.delay_ms } : {}),
         ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+        ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
       };
       handlers.onStepReset?.(payload, meta);
       return;
@@ -1110,8 +1114,10 @@ export const api = {
               content: typeof parsed.content === 'string' ? parsed.content : '',
               blocks: Array.isArray(parsed.blocks) ? (parsed.blocks as TurnBlock[]) : [],
               ...(typeof parsed.attempt === 'number' ? { attempt: parsed.attempt } : {}),
+              ...(typeof parsed.max_attempts === 'number' ? { max_attempts: parsed.max_attempts } : {}),
               ...(typeof parsed.delay_ms === 'number' ? { delay_ms: parsed.delay_ms } : {}),
               ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+              ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
             };
             onEvent({ event: 'step_reset', data: payload }, meta);
             return;

@@ -1554,6 +1554,16 @@ function convertSnapshotBlocks(blocks: TurnBlock[]): LiveTurnBlock[] {
         content: block.content,
       };
     }
+    if (block.type === 'retry') {
+      return {
+        type: 'retry',
+        attempt: block.attempt,
+        max_attempts: block.max_attempts ?? null,
+        delay_ms: block.delay_ms,
+        reason: block.reason,
+        detail: block.detail ?? null,
+      };
+    }
     return {
       type: 'tool_call',
       id: block.id,
