@@ -4191,6 +4191,10 @@ async fn run_turn_stream_inner(
                     )
                     .await;
 
+                    if tracker.advance(StageName::WaitingResponse) {
+                        send_stage_event(sink, &tracker).await;
+                    }
+
                     if checkpoint_msg_id.is_some()
                         && flush_assistant_checkpoint(
                             state,
