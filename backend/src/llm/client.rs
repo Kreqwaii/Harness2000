@@ -638,6 +638,7 @@ enum FrameOutcome {
     Continue,
     Done,
     ReceiverClosed,
+    RetryableError(String),
     Failed(String),
 }
 
@@ -1551,6 +1552,20 @@ pub async fn stream_chat_with_tools_and_session(
                                     FrameOutcome::ReceiverClosed => {
                                         return;
                                     }
+                                    FrameOutcome::RetryableError(err) => {
+                                        match handle_retryable_inband_error(
+                                            &mut budgets,
+                                            &progress,
+                                            &url,
+                                            err,
+                                            &tx,
+                                        )
+                                        .await
+                                        {
+                                            DoneOutcome::Retry(delay_ms) => break 'stream_loop delay_ms,
+                                            DoneOutcome::Finish | DoneOutcome::Stop => return,
+                                        }
+                                    }
                                     FrameOutcome::Failed(err) => {
                                         let _ = tx.send(LlmStreamEvent::Failed(err)).await;
                                         return;
@@ -1620,6 +1635,23 @@ pub async fn stream_chat_with_tools_and_session(
                                     }
                                     FrameOutcome::ReceiverClosed => {
                                         return;
+                                    }
+                                    FrameOutcome::RetryableError(err) => {
+                                        match handle_retryable_inband_error(
+                                            &mut budgets,
+                                            &progress,
+                                            &url,
+                                            err,
+                                            &tx,
+                                        )
+                                        .await
+                                        {
+                                            DoneOutcome::Retry(delay_ms) => {
+                                                retry_from_flush = Some(delay_ms);
+                                                break;
+                                            }
+                                            DoneOutcome::Finish | DoneOutcome::Stop => return,
+                                        }
                                     }
                                     FrameOutcome::Failed(err) => {
                                         let _ = tx.send(LlmStreamEvent::Failed(err)).await;
@@ -1903,6 +1935,62 @@ async fn flush_pending_filter_content(
     emit_content_to_sink(buffered, progress, tx).await
 }
 
+async fn handle_retryable_inband_error(
+    budgets: &mut RetryBudgets,
+    progress: &StreamProgress,
+    url: &str,
+    err: String,
+    tx: &mpsc::Sender<LlmStreamEvent>,
+) -> DoneOutcome {
+    if budgets.network < STREAM_RETRY_DELAYS_MS.len() {
+        let delay_ms = STREAM_RETRY_DELAYS_MS[budgets.network];
+        budgets.network += 1;
+        let mut detail_lines = vec![err.clone()];
+        if progress.thinking_chars_total > 0 || progress.content_bytes_total > 0 {
+            detail_lines.push(format!(
+                "Discarded partial output ({} thinking chars, {} content bytes).",
+                progress.thinking_chars_total,
+                progress.content_bytes_total,
+            ));
+        }
+        detail_lines.push(format!("Retrying in {}.", format_retry_delay(delay_ms)));
+        if tx
+            .send(LlmStreamEvent::RetryReset {
+                attempt: budgets.network,
+                max_attempts: Some(STREAM_RETRY_DELAYS_MS.len()),
+                delay_ms,
+                reason: err.clone(),
+                detail: Some(detail_lines.join("\n")),
+                coalesce: false,
+            })
+            .await
+            .is_err()
+        {
+            return DoneOutcome::Stop;
+        }
+        tracing::warn!(
+            attempt = budgets.network,
+            delay_ms = delay_ms,
+            emitted_any_payload = progress.emitted_any_payload,
+            emitted_thinking = progress.emitted_thinking,
+            emitted_content = progress.emitted_content,
+            error = %err,
+            url = %url,
+            "Upstream emitted retryable in-band SSE error; retrying"
+        );
+        return DoneOutcome::Retry(delay_ms);
+    }
+    tracing::error!(
+        emitted_thinking = progress.emitted_thinking,
+        emitted_content = progress.emitted_content,
+        error = %err,
+        url = %url,
+        "Upstream emitted retryable in-band SSE error and all retries were exhausted"
+    );
+    let _ = tx.send(LlmStreamEvent::Failed(err)).await;
+    DoneOutcome::Stop
+}
+
 async fn process_frame(
     frame: &str,
     progress: &mut StreamProgress,
@@ -1911,7 +1999,8 @@ async fn process_frame(
     let delta = match parse_openai_chunk(frame) {
         Ok(Some(delta)) => delta,
         Ok(None) => return FrameOutcome::Done,
-        Err(err) => return FrameOutcome::Failed(err),
+        Err(err) if err.retryable => return FrameOutcome::RetryableError(err.message),
+        Err(err) => return FrameOutcome::Failed(err.message),
     };
 
     if let Some(reason) = delta.finish_reason {
@@ -4584,5 +4673,143 @@ mod tests {
         assert_eq!(resets[1].1, None);
         assert!(resets[1].2.contains("Proxy restarting"));
         assert!(resets[1].4, "proxy restart polls should coalesce");
+    }
+
+    #[tokio::test]
+    async fn retryable_inband_sse_error_after_thinking_retries_and_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            // 1: Streams reasoning_content then emits retryable server_error / upstream_error
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept attempt 1");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Deep thinking...\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"error\":{\"type\":\"server_error\",\"code\":\"upstream_error\",\"message\":\"incomplete response from Gemini Web: 16 thought chars emitted without response text\"}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write attempt 1");
+                let _ = sock.shutdown().await;
+            }
+            // 2: Succeeds cleanly
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept attempt 2");
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"INBAND_RETRY_OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write attempt 2");
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut resets = Vec::new();
+        let mut content = String::new();
+        let mut finished_ok = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset { reason, detail, .. } => resets.push((reason, detail)),
+                LlmStreamEvent::ContentDelta(d) => content.push_str(&d),
+                LlmStreamEvent::Finished { stopped: false } => finished_ok = true,
+                LlmStreamEvent::Failed(e) => panic!("unexpected failure: {e}"),
+                _ => {}
+            }
+        }
+
+        assert!(finished_ok);
+        assert_eq!(content, "INBAND_RETRY_OK");
+        assert_eq!(resets.len(), 1);
+        assert!(resets[0].0.contains("incomplete response from Gemini Web"));
+        assert!(resets[0]
+            .1
+            .as_deref()
+            .unwrap_or("")
+            .contains("16 thinking chars"));
+    }
+
+    #[tokio::test]
+    async fn non_retryable_inband_sse_error_fails_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0_u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_request_error\",\"message\":\"bad request\"}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            let _ = sock.shutdown().await;
+        });
+
+        let http = Client::builder().no_proxy().build().expect("http");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+
+        stream_chat_with_tools_and_session(
+            http,
+            format!("http://{addr}"),
+            "sk-test".to_string(),
+            "test-model".to_string(),
+            ReasoningLevel::Off,
+            vec![LlmMessage::user("hi")],
+            None,
+            None,
+            cancel_rx,
+            tx,
+        )
+        .await;
+
+        server_task.await.expect("server_task");
+
+        let mut failed_msg = None;
+        let mut retry_count = 0;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                LlmStreamEvent::RetryReset { .. } => retry_count += 1,
+                LlmStreamEvent::Failed(e) => failed_msg = Some(e),
+                _ => {}
+            }
+        }
+        assert_eq!(retry_count, 0);
+        assert_eq!(failed_msg.as_deref(), Some("bad request"));
     }
 }

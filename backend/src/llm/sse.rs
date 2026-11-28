@@ -112,15 +112,49 @@ fn extract_frame_data(raw_frame: &[u8]) -> Option<String> {
     Some(joined)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseChunkError {
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl std::fmt::Display for SseChunkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn is_retryable_sse_error_field(raw: Option<&str>) -> bool {
+    let Some(val) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    matches!(
+        val.as_str(),
+        "server_error"
+            | "timeout_error"
+            | "rate_limit_error"
+            | "overloaded_error"
+            | "upstream_error"
+            | "gateway_timeout"
+            | "rate_limit_exceeded"
+            | "server_restarting"
+            | "service_unavailable"
+            | "overloaded"
+            | "internal_error"
+    )
+}
+
 /// Parses an OpenAI-compatible SSE payload into thinking/content deltas, returning `None` on `[DONE]`.
-pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
+pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, SseChunkError> {
     let trimmed = data.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return Ok(None);
     }
 
-    let value: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("Invalid SSE JSON chunk: {e}"))?;
+    let value: Value = serde_json::from_str(trimmed).map_err(|e| SseChunkError {
+        message: format!("Invalid SSE JSON chunk: {e}"),
+        retryable: false,
+    })?;
 
     if let Some(err_val) = value.get("error").filter(|v| !v.is_null()) {
         let msg = err_val
@@ -128,7 +162,14 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, String> {
             .and_then(Value::as_str)
             .map(ToString::to_string)
             .unwrap_or_else(|| err_val.to_string());
-        return Err(msg);
+        let err_type = err_val.get("type").and_then(Value::as_str);
+        let err_code = err_val.get("code").and_then(Value::as_str);
+        let retryable = is_retryable_sse_error_field(err_type)
+            || is_retryable_sse_error_field(err_code);
+        return Err(SseChunkError {
+            message: msg,
+            retryable,
+        });
     }
 
     let usage = value
@@ -422,7 +463,21 @@ mod tests {
 
         let err = parse_openai_chunk(r#"{"error":{"message":"Rate limit exceeded"}}"#)
             .expect_err("expected error");
-        assert_eq!(err, "Rate limit exceeded");
+        assert_eq!(err.message, "Rate limit exceeded");
+        assert!(!err.retryable);
+
+        let retryable_err = parse_openai_chunk(
+            r#"{"error":{"type":"server_error","code":"upstream_error","message":"incomplete response from Gemini Web"}}"#,
+        )
+        .expect_err("expected retryable error");
+        assert_eq!(retryable_err.message, "incomplete response from Gemini Web");
+        assert!(retryable_err.retryable);
+
+        let non_retryable = parse_openai_chunk(
+            r#"{"error":{"type":"invalid_request_error","code":"invalid_request_error","message":"bad prompt"}}"#,
+        )
+        .expect_err("expected non-retryable error");
+        assert!(!non_retryable.retryable);
     }
 
     #[test]
