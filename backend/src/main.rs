@@ -15,6 +15,7 @@ mod state;
 pub mod stt;
 mod tools;
 mod tunnel;
+mod usage_guard;
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -85,11 +86,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         remote::RemoteManager::init(&state.db, &config.config_dir).await?,
     );
     let state = state.with_remote(remote.clone()).with_server_port(config.port);
+    state.usage_guard.load_from_db().await?;
     state.register_notification_click_handler();
     // Resume microphone capture before GPU Whisper preload or HTTP bind so the restart gap stays minimal.
     state.stt.restore_interrupted_recording();
     state.mcp.spawn_startup_connect();
     state.snapshots.spawn_startup_gc();
+    {
+        let warm_state = state.clone();
+        tokio::spawn(async move {
+            if let Ok(providers) = db::providers::list_providers(&warm_state.db).await {
+                let _ = tools::enrich_providers_with_live_models(&warm_state, providers).await;
+            }
+        });
+    }
     if config.stt_preload {
         state.stt.spawn_preload();
     }
@@ -103,6 +113,19 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         loop {
             interval.tick().await;
             let _ = watcher_state.poll_and_broadcast_update_status();
+            let _ = watcher_state.sync_subagent_settings_from_disk();
+        }
+    });
+
+    let usage_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Some(status) = usage_state.usage_guard.tick().await {
+                usage_state.broadcast_event(models::GlobalEvent::UsageGuardUpdated { status });
+            }
         }
     });
 
@@ -151,6 +174,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
         }
         // `server` (and its TcpListener) drops here so port 8377 closes immediately before DB/STT teardown.
+    }
+
+    if let Err(err) = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.usage_guard.flush_to_db(),
+    )
+    .await
+    {
+        tracing::warn!(error = %err, "[UsageGuard] Timed out flushing usage state on shutdown");
     }
 
     if state.should_exit_for_restart() {

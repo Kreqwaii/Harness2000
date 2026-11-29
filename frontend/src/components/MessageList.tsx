@@ -17,6 +17,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowRightLeft,
+  BellRing,
   Bot,
   Check,
   ChevronDown,
@@ -433,6 +434,8 @@ function renderToolIcon(name: string, isRunning: boolean) {
       return <Clock size={13} aria-hidden="true" />;
     case 'Manage_Mcp':
       return <Plug size={13} aria-hidden="true" />;
+    case 'Notify_Owner_Urgent':
+      return <BellRing size={13} aria-hidden="true" />;
     default:
       return <Wrench size={13} aria-hidden="true" />;
   }

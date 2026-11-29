@@ -304,18 +304,13 @@ pub async fn mark_tasks_turn_started(
             }
         }
         _ => {
-            if st.verify_status == VERIFY_PASSED {
-                st.phase = PHASE_VERIFIED.to_string();
-            } else {
-                if st.verify_pass_count <= 0 {
-                    st.verify_pass_count = 1;
-                }
-                st.phase = PHASE_VERIFYING.to_string();
-                st.verify_status = VERIFY_RUNNING.to_string();
-                st.detail = Some(format!(
-                    "Pass {} · Checking build, tests, and edge cases",
-                    st.verify_pass_count
-                ));
+            st.phase = PHASE_VERIFIED.to_string();
+            st.verify_status = VERIFY_PASSED.to_string();
+            if st.detail.is_none() {
+                st.detail = st
+                    .verify_note
+                    .clone()
+                    .or_else(|| Some("All tasks completed".to_string()));
             }
         }
     }
@@ -655,12 +650,8 @@ pub fn format_chat_tasks_tail_from_data(
         }
     }
 
-    if phase == PHASE_VERIFYING || verify_status == VERIFY_RUNNING {
-        out.push_str("Active rule: You are in Final verification. Honestly verify files, build, tests, and edge cases. Call Manage_Tasks(action: \"verify_pass\", note: \"...\") ONLY when everything truly passes, or Manage_Tasks(action: \"reopen\", task_id: \"...\", note: \"...\") on specific broken items.\n");
-    } else if completed < total {
-        out.push_str("Active rule: Keep Manage_Tasks updated as you finish items. When all items are completed, an automatic Final verification turn will run.\n");
-    } else if verify_status != VERIFY_PASSED {
-        out.push_str("Active rule: All items are checked off; finish your turn so automatic Final verification can run.\n");
+    if completed < total {
+        out.push_str("Active rule: Keep Manage_Tasks updated as you finish items. Verify build/tests before marking the last item completed.\n");
     }
 
     out.push_str("</chat_tasks>");

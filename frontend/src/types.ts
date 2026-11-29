@@ -300,6 +300,65 @@ export interface SseChatFocusRequestedPayload {
   chat_id: string;
   root_chat_id?: string | null;
   is_side_chat: boolean;
+  urgent_alert_id?: string | null;
+}
+
+export type UsageGuardMode = 'normal' | 'locked' | 'urgent';
+
+export type UsageLockReason = 'daily_limit' | 'night_curfew' | 'daily_and_night';
+
+export interface UrgentSessionInfo {
+  alert_id: string;
+  chat_id: string;
+  root_chat_id?: string | null;
+  is_side_chat: boolean;
+  chat_title: string;
+  reason: string;
+  duration_secs: number;
+  claimed_at: string;
+  expires_at: string;
+  remaining_secs: number;
+}
+
+export interface UsageGuardStatus {
+  enabled: boolean;
+  mode: UsageGuardMode;
+  lock_reason: UsageLockReason | null;
+  daily_limit_secs: number;
+  window_duration_secs: number;
+  used_secs: number;
+  remaining_secs: number;
+  window_started_at: string | null;
+  window_resets_at: string | null;
+  night_lock_active: boolean;
+  night_start_hour: number;
+  night_end_hour: number;
+  unlocks_at: string | null;
+  server_now: string;
+  urgent_session: UrgentSessionInfo | null;
+}
+
+export interface ClaimUrgentResponse {
+  status: UsageGuardStatus;
+  opened_in_normal_mode: boolean;
+  chat_id: string;
+  root_chat_id?: string | null;
+  is_side_chat: boolean;
+  chat_title: string;
+  reason: string;
+  duration_secs: number;
+}
+
+export interface SseUrgentOwnerAlertPayload {
+  alert_id: string;
+  chat_id: string;
+  root_chat_id?: string | null;
+  is_side_chat: boolean;
+  chat_title: string;
+  reason: string;
+  duration_secs: number;
+  sound_volume: number;
+  created_at: string;
 }
 
 export interface LocalPortInfo {
@@ -727,6 +786,7 @@ export interface SystemSettings {
   completion_sound_enabled: boolean;
   completion_sound_volume: number;
   completion_sound_name?: string | null;
+  usage_guard_enabled: boolean;
   settings_path: string;
 }
 
@@ -735,6 +795,7 @@ export interface UpdateSystemSettingsRequest {
   completion_notifications_enabled?: boolean;
   completion_sound_enabled?: boolean;
   completion_sound_volume?: number;
+  usage_guard_enabled?: boolean;
 }
 
 export interface TestNotificationResponse {

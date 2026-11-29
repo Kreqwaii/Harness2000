@@ -749,7 +749,7 @@ pub fn openai_tool_definitions() -> Vec<Value> {
         ),
         tool_schema(
             "Manage_Tasks",
-            "View, add, update, complete, reopen, verify, delete, or pause/resume autopilot for checklist tasks in this chat (synced live with the Tasks tab in the right panel). Incomplete tasks ALWAYS wake you when your turn finishes regardless of timers or subagents. Once all tasks are completed, an automatic Final Verification turn runs so you can honestly verify build/tests/edge cases and call Manage_Tasks(action: 'verify_pass', note: '...') — or call Manage_Tasks(action: 'reopen', task_id: '...', note: '...') on only the specific broken item(s) without resetting unrelated tasks. If you intentionally need to wait for an async subagent, scheduled timer, or background terminal without immediate task auto-wakeup, call Manage_Tasks(action: 'wait', reason: '...') — waiting auto-resumes on the next reply, timer, or message.",
+            "View, add, update, complete, reopen, delete, or pause/resume autopilot for checklist tasks in this chat (synced live with the Tasks tab in the right panel). Incomplete tasks ALWAYS wake you when your turn finishes regardless of timers or subagents. Once all tasks are completed, the checklist finishes immediately with no extra verification turn — verify build/tests/edge cases BEFORE marking the last task completed. If you intentionally need to wait for an async subagent, scheduled timer, or background terminal without immediate task auto-wakeup, call Manage_Tasks(action: 'wait', reason: '...') — waiting auto-resumes on the next reply, timer, or message.",
             json!({
                 "type": "object",
                 "properties": {
@@ -870,6 +870,24 @@ pub fn openai_tool_definitions() -> Vec<Value> {
             }),
         ),
         mcp_control::manage_mcp_tool_schema(),
+        tool_schema(
+            "Notify_Owner_Urgent",
+            "Send an urgent push notification (Windows desktop toast + mobile push + alert chime) to reach the owner even when Harness2000 is locked by the daily usage limit (1h weekdays / 2h weekends) or night curfew (23:00-06:00). Clicking the push unlocks strictly this chat for the duration_minutes you specify so the owner can read and reply. Use ONLY for truly critical, time-sensitive situations where you cannot proceed without immediate owner input (e.g. urgent client escalation, payment/data risk, blocking manual confirmation). NEVER use for routine updates, normal task completion, or minor questions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Concise, specific explanation shown in the push notification of why the owner is needed right now (max ~300 chars)."
+                    },
+                    "duration_minutes": {
+                        "type": "number",
+                        "description": "Estimated number of minutes the owner needs to read and reply (1 to 30 minutes, e.g. 3 or 5)."
+                    }
+                },
+                "required": ["reason", "duration_minutes"]
+            }),
+        ),
     ]
 }
 
@@ -993,6 +1011,7 @@ pub fn is_tool_permitted_for_chat(chat: Option<&ChatSummary>, tool_name: &str) -
                 | "Read_Agent_Chat"
                 | "Ask_Choice"
                 | "Compact"
+                | "Notify_Owner_Urgent"
                 | "Powershell"
                 | "Background_Terminal"
                 | "Manage_Terminal"
@@ -1222,7 +1241,8 @@ pub fn build_agent_system_prompt(
          - Background work: use `Background_Terminal` for builds, test suites, servers, or interactive processes. Set `wake_on_exit=true` (default) for builds and finite tasks so you wake automatically when they exit; set `wake_on_exit=false` for long-running servers or daemons.\n\
          - Terminal control: use `Manage_Terminal` (`read`, `stdin`, `kill`, `list`) to check unread output, send input, list sessions, or stop running terminals; use `Delete_Terminal` (`terminal_id`) to permanently kill and purge unneeded terminals from memory and UI.\n\
          - Timers & delayed wakeups: use `Schedule_Wakeup` (`schedule` [default], `list`, `cancel`, `cancel_all`) instead of PowerShell `Start-Sleep` for delayed checks, periodic polling, or waking yourself after going idle.\n\
-         - Tasks: for any multi-step or non-trivial task, populate this chat's live checklist via `Manage_Tasks` (`action: \"add\", tasks: [...]`) and check items off as you finish them instead of maintaining a plain-text list in chat (skip for quick 1-step questions/edits). Actions: `list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `verify_pass`, `wait`, `resume`. Incomplete tasks ALWAYS wake you when your turn ends; once all tasks are completed, an automatic Final Verification turn runs — honestly verify build/tests/edge cases and call `Manage_Tasks(action: \"verify_pass\", note: \"...\")`, or `reopen` with `note` on only the specific broken item(s). If you intentionally need to pause auto-wakeup while waiting for an async subagent, timer, or terminal, call `Manage_Tasks(action: \"wait\", reason: \"...\")` (auto-resumes on the next reply, timer, or message).\n\
+         - Urgent owner alerts: Harness2000 enforces a strict daily active-time limit (1h weekdays / 2h weekends per 23h) and night curfew (23:00-06:00) on the UI while background agents run 24/7. Use `Notify_Owner_Urgent` (`reason`, `duration_minutes` 1..=30) ONLY when something is genuinely critical and requires the owner's immediate intervention (clicking the push unlocks ONLY this chat for that timer). Never call it for routine completions or non-urgent updates.\n\
+         - Tasks: for any multi-step or non-trivial task, populate this chat's live checklist via `Manage_Tasks` (`action: \"add\", tasks: [...]`) and check items off as you finish them instead of maintaining a plain-text list in chat (skip for quick 1-step questions/edits). Actions: `list`, `add`, `complete`, `reopen`, `update`, `delete`, `complete_all`, `clear_completed`, `verify_pass`, `wait`, `resume`. Incomplete tasks ALWAYS wake you when your turn ends; once all tasks are completed, the checklist finishes immediately (no extra verification turn — verify build/tests/edge cases BEFORE marking the last item completed). If you intentionally need to pause auto-wakeup while waiting for an async subagent, timer, or terminal, call `Manage_Tasks(action: \"wait\", reason: \"...\")` (auto-resumes on the next reply, timer, or message).\n\
          - User choices: in the main chat, use `Ask_Choice` to present 2-6 clickable choice cards for a concise closed technical decision when needed.\n\
          - Subagents & cross-chat collaboration: use `Spawn_Subagent` to delegate work or spin up specialized agents (`template` loads reusable presets from `config/subagents/*.md` or `.agents/subagents/*.md`, while explicit arguments override template defaults for that single spawn; `allowed_tools` and `denied_tools` support `*`/`?` wildcards and `mcp:<server>` shortcuts, with `denied_tools` always taking precedence; `wait=true` awaits completion; `wait=false` runs asynchronously; `delete=true` auto-deletes one-shot workers after they report; `include_rules=false` by default for lightweight workers, set `include_rules=true` only for senior/architect agents; `can_create_chat=false` by default; `no_tools=true` disables all tools for fast single-turn `web/*` workers; `attach_files` and `attach_commands` attach file slices or command outputs directly on the backend without bloating your own context). Use `Create_Chat` (when permitted) to create a standalone main chat in the sidebar for a project (`project`, `title`, `model`, `prompt` required; auto-creates missing project folders; `wait=false` and `notify_on_complete=false` by default). Use `Delete_Subagent` to remove finished subagents you spawned. Any agent can inspect or message any other agent or active chat by ID via `Read_Agent_Chat`, `Send_Agent_Message`, and `List_Agents` (`all=true` shows all older chats).\n\
          - MCP tools: configured MCP servers are OFF by default in every chat and subagent to keep context small. Call `Manage_Mcp(action: \"list\")` to see available servers, or `Manage_Mcp(action: \"enable\" | \"disable\" | \"set\", servers: [...], target?: \"self\" | \"@subagent\" | \"all_subagents\")` to toggle them on demand. Changes to your own chat take effect immediately on the very next step inside the same turn. You can also enable MCP servers directly for a subagent via `Spawn_Subagent(mcp_servers: [...])` without enabling them in your own chat. Once enabled, a server's tools appear prefixed with `mcp__<server>__<tool>` and can be called directly like built-in tools.\n\
@@ -1347,39 +1367,29 @@ pub fn merge_live_provider_models(
     out
 }
 
-/// Refreshes each provider's `selected_models` against live `/v1/models` responses cached in `AppState`
-/// (with graceful fallback to stored `selected_models` if a provider endpoint is unreachable).
+/// Enriches each provider's `selected_models` from the in-memory live `/v1/models` cache
+/// instantly (0ms, never blocks prompt building) and triggers a background refresh every 3 minutes.
 pub async fn enrich_providers_with_live_models(
     state: &AppState,
-    providers: Vec<ProviderDto>,
+    mut providers: Vec<ProviderDto>,
 ) -> Vec<ProviderDto> {
     if providers.is_empty() {
         return providers;
     }
 
-    let mut join_set = tokio::task::JoinSet::new();
-    for (idx, mut prov) in providers.into_iter().enumerate() {
-        let state = state.clone();
-        join_set.spawn(async move {
-            if let Ok(rec) = crate::db::providers::get_provider_record(&state.db, &prov.id).await {
-                let live = state
-                    .get_live_provider_models(&prov.id, &rec.base_url, &rec.api_key)
-                    .await;
-                prov.selected_models =
-                    merge_live_provider_models(&prov.selected_models, live.as_deref());
-            }
-            (idx, prov)
-        });
-    }
-
-    let mut enriched: Vec<(usize, ProviderDto)> = Vec::new();
-    while let Some(res) = join_set.join_next().await {
-        if let Ok(item) = res {
-            enriched.push(item);
+    for prov in &mut providers {
+        if let Ok(rec) = crate::db::providers::get_provider_record(&state.db, &prov.id).await {
+            let live = state.get_live_provider_models_cached_and_refresh(
+                &prov.id,
+                &rec.base_url,
+                &rec.api_key,
+            );
+            prov.selected_models =
+                merge_live_provider_models(&prov.selected_models, live.as_deref());
         }
     }
-    enriched.sort_by_key(|(idx, _)| *idx);
-    enriched.into_iter().map(|(_, p)| p).collect()
+
+    providers
 }
 
 fn append_agent_network_section(
@@ -1387,7 +1397,7 @@ fn append_agent_network_section(
     ctx: &AgentPromptContext<'_>,
     subagent_templates: &[crate::customizations::SubagentTemplateEntry],
 ) {
-    if ctx.self_chat.is_none() && ctx.providers.is_empty() && subagent_templates.is_empty() {
+    if ctx.self_chat.is_none() && subagent_templates.is_empty() {
         return;
     }
 
@@ -1439,24 +1449,37 @@ fn append_agent_network_section(
         }
     }
 
-    if !ctx.providers.is_empty() {
-        prompt.push_str("Configured providers & models available for `Spawn_Subagent` and `Create_Chat`:\n");
-        for prov in ctx.providers {
-            let models_list = if prov.selected_models.is_empty() {
-                "(any model supported by endpoint)".to_string()
-            } else {
-                prov.selected_models.join(", ")
-            };
-            prompt.push_str(&format!(
-                "- Provider `{}` (id: `{}`): {}\n",
-                prov.name, prov.id, models_list
-            ));
-        }
-    }
-
     crate::customizations::append_subagent_templates_lines(prompt, subagent_templates);
 
     prompt.push_str("</agent_network>");
+}
+
+/// Formats configured providers & live-cached models for transient tail injection at the end of the request,
+/// keeping the `system` prompt byte-for-byte cache-stable even when provider model lists refresh.
+pub fn format_available_models_tail(ctx: &AgentPromptContext<'_>) -> Option<String> {
+    if ctx.self_chat.is_some_and(|c| c.no_tools) {
+        return None;
+    }
+    if ctx.providers.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from(
+        "<available_models>\nConfigured providers & models available for `Spawn_Subagent` and `Create_Chat`:\n",
+    );
+    for prov in ctx.providers {
+        let models_list = if prov.selected_models.is_empty() {
+            "(any model supported by endpoint)".to_string()
+        } else {
+            prov.selected_models.join(", ")
+        };
+        out.push_str(&format!(
+            "- Provider `{}` (id: `{}`): {}\n",
+            prov.name, prov.id, models_list
+        ));
+    }
+    out.push_str("</available_models>");
+    Some(out)
 }
 
 /// Formats the live session agent roster plus globally active/recent chats for transient injection at the tail of the request,
@@ -1781,6 +1804,26 @@ pub fn summarize_tool_call(name: &str, arguments_json: &str, cwd: &Path) -> Stri
             .map(str::trim)
             .unwrap_or_default()
             .to_string(),
+        "Notify_Owner_Urgent" => {
+            let mins = args
+                .get("duration_minutes")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            match (mins, reason) {
+                (Some(m), Some(r)) => truncate_chars(
+                    &format!("{}m · {r}", (m.round() as i64).max(1)),
+                    SUMMARY_MAX_CHARS,
+                ),
+                (Some(m), None) => format!("{}m urgent alert", (m.round() as i64).max(1)),
+                (None, Some(r)) => truncate_chars(&r, SUMMARY_MAX_CHARS),
+                (None, None) => "urgent owner alert".to_string(),
+            }
+        }
         "Manage_Tasks" => {
             let action = args
                 .get("action")
@@ -2119,6 +2162,11 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Some(&mut deltas),
             )
             .await;
+            if res.is_ok() {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots.invalidate_project_tree_cache(ctx.project_id);
+                }
+            }
             if res.is_ok() && !deltas.is_empty() {
                 if let Some(state) = ctx.state {
                     crate::db::file_changes::record_tool_file_deltas(
@@ -2142,6 +2190,11 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Some(&mut deltas),
             )
             .await;
+            if res.is_ok() {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots.invalidate_project_tree_cache(ctx.project_id);
+                }
+            }
             if res.is_ok() && !deltas.is_empty() {
                 if let Some(state) = ctx.state {
                     crate::db::file_changes::record_tool_file_deltas(
@@ -2165,6 +2218,11 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Some(&mut deltas),
             )
             .await;
+            if res.is_ok() {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots.invalidate_project_tree_cache(ctx.project_id);
+                }
+            }
             if res.is_ok() && !deltas.is_empty() {
                 if let Some(state) = ctx.state {
                     crate::db::file_changes::record_tool_file_deltas(
@@ -2188,6 +2246,11 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Some(&mut deltas),
             )
             .await;
+            if res.is_ok() {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots.invalidate_project_tree_cache(ctx.project_id);
+                }
+            }
             if res.is_ok() && !deltas.is_empty() {
                 if let Some(state) = ctx.state {
                     crate::db::file_changes::record_tool_file_deltas(
@@ -2221,18 +2284,15 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         ),
         "Powershell" => {
             let detached = args.get("detached").and_then(Value::as_bool) == Some(true);
-            if !detached {
+            let is_readonly_cmd = args
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(powershell::is_definitely_readonly_shell_command);
+            let track_snapshot = !detached && !is_readonly_cmd;
+            if track_snapshot {
                 if let Some(snapshots) = ctx.snapshots {
                     snapshots
-                        .ensure_turn_snapshot(
-                            ctx.chat_id,
-                            ctx.turn_seq,
-                            ctx.project_id,
-                            ctx.project_path,
-                        )
-                        .await;
-                    snapshots
-                        .begin_tool_snapshot(
+                        .begin_shell_tool_snapshot(
                             ctx.chat_id,
                             ctx.turn_seq,
                             ctx.tool_call_id,
@@ -2253,7 +2313,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                 Ok((output, is_error)) => (output, is_error),
                 Err(err) => (err, true),
             };
-            if !detached {
+            if track_snapshot {
                 if let Some(snapshots) = ctx.snapshots {
                     snapshots
                         .finalize_tool_snapshot(ctx.chat_id, ctx.tool_call_id)
@@ -2265,15 +2325,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
         "Background_Terminal" => {
             if let Some(snapshots) = ctx.snapshots {
                 snapshots
-                    .ensure_turn_snapshot(
-                        ctx.chat_id,
-                        ctx.turn_seq,
-                        ctx.project_id,
-                        ctx.project_path,
-                    )
-                    .await;
-                snapshots
-                    .begin_tool_snapshot(
+                    .begin_shell_tool_snapshot(
                         ctx.chat_id,
                         ctx.turn_seq,
                         ctx.tool_call_id,
@@ -2282,22 +2334,22 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
                     )
                     .await;
             }
-            let outcome = match ctx.terminals.start_terminal_with_tool_call(
+            let res = ctx.terminals.start_terminal_with_tool_call(
                 ctx.chat_id,
                 ctx.turn_seq,
                 Some(ctx.tool_call_id),
                 ctx.default_cwd,
                 &args,
-            ) {
+            );
+            if res.is_ok() {
+                if let Some(snapshots) = ctx.snapshots {
+                    snapshots.invalidate_project_tree_cache(ctx.project_id);
+                }
+            }
+            match res {
                 Ok((_summary, message)) => (message, false),
                 Err(err) => (err, true),
-            };
-            if let Some(snapshots) = ctx.snapshots {
-                snapshots
-                    .finalize_tool_snapshot(ctx.chat_id, ctx.tool_call_id)
-                    .await;
             }
-            outcome
         }
         "Manage_Terminal" => {
             let is_stdin = args
@@ -2307,15 +2359,7 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             if is_stdin {
                 if let Some(snapshots) = ctx.snapshots {
                     snapshots
-                        .ensure_turn_snapshot(
-                            ctx.chat_id,
-                            ctx.turn_seq,
-                            ctx.project_id,
-                            ctx.project_path,
-                        )
-                        .await;
-                    snapshots
-                        .begin_tool_snapshot(
+                        .begin_shell_tool_snapshot(
                             ctx.chat_id,
                             ctx.turn_seq,
                             ctx.tool_call_id,
@@ -2649,6 +2693,69 @@ pub async fn execute_tool(ctx: &ToolContext<'_>, name: &str, arguments_json: &st
             }
             None => ("AppState unavailable for Manage_Mcp".to_string(), true),
         },
+        "Notify_Owner_Urgent" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mins = args
+                .get("duration_minutes")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 30.0);
+            match (reason, mins, ctx.state) {
+                (None, _, _) => (
+                    "Missing required non-empty string parameter 'reason' for tool 'Notify_Owner_Urgent'".to_string(),
+                    true,
+                ),
+                (_, None, _) => (
+                    "Parameter 'duration_minutes' for tool 'Notify_Owner_Urgent' must be a positive number between 1 and 30".to_string(),
+                    true,
+                ),
+                (_, _, None) => (
+                    "AppState unavailable for Notify_Owner_Urgent".to_string(),
+                    true,
+                ),
+                (Some(reason), Some(mins), Some(app_state)) => {
+                    let allow_short = app_state.usage_guard.config().allow_short_urgent;
+                    if !allow_short && !(1.0..=30.0).contains(&mins) {
+                        (
+                            "Parameter 'duration_minutes' for tool 'Notify_Owner_Urgent' must be between 1 and 30".to_string(),
+                            true,
+                        )
+                    } else if allow_short && (mins <= 0.0 || mins > 30.0) {
+                        (
+                            "Parameter 'duration_minutes' for tool 'Notify_Owner_Urgent' must be between 0.01 and 30".to_string(),
+                            true,
+                        )
+                    } else {
+                        let duration_secs = (mins * 60.0).round() as i64;
+                        match crate::db::chats::get_chat(&app_state.db, ctx.chat_id).await {
+                            Ok(chat) => match app_state
+                                .notify_owner_urgent(&chat, reason, duration_secs)
+                                .await
+                            {
+                                Ok(record) => (
+                                    format!(
+                                        "Urgent push alert '{}' sent to owner (PC + mobile) for chat '{}'. When clicked, strictly this chat will unlock for {}s. Reason: {}",
+                                        record.id, record.chat_title, record.duration_secs, record.reason
+                                    ),
+                                    false,
+                                ),
+                                Err(err) => (
+                                    format!("Failed to send urgent owner alert: {err}"),
+                                    true,
+                                ),
+                            },
+                            Err(err) => (
+                                format!("Failed to load chat metadata for Notify_Owner_Urgent: {err}"),
+                                true,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
         mcp_name if crate::mcp::is_mcp_tool_name(mcp_name) => match ctx.state {
             Some(app_state) => {
                 let permitted = ctx.chat.is_some_and(|chat| {
@@ -2753,7 +2860,7 @@ mod tests {
     #[test]
     fn openai_tool_definitions_match_expected_schema() {
         let defs = openai_tool_definitions();
-        assert_eq!(defs.len(), 24);
+        assert_eq!(defs.len(), 25);
 
         let names: Vec<&str> = defs
             .iter()
@@ -2786,6 +2893,7 @@ mod tests {
                 "Manage_Tasks",
                 "Create_Chat",
                 "Manage_Mcp",
+                "Notify_Owner_Urgent",
             ]
         );
 
@@ -3201,6 +3309,7 @@ mod tests {
             "List_Agents",
             "Compact",
             "Schedule_Wakeup",
+            "Notify_Owner_Urgent",
         ] {
             assert!(with_project.contains(name));
         }
@@ -3813,6 +3922,7 @@ mod tests {
             "List_Agents",
             "Read_Agent_Chat",
             "Compact",
+            "Notify_Owner_Urgent",
         ];
         let blocked = [
             "Write_File",
@@ -3831,7 +3941,7 @@ mod tests {
             "mcp__srv__tool",
         ];
 
-        assert_eq!(permitted.len() + blocked.len() - 1, 24);
+        assert_eq!(permitted.len() + blocked.len() - 1, 25);
 
         for tool in permitted {
             assert!(
@@ -4093,5 +4203,134 @@ mod tests {
             format_active_agents_tail(&agent_ctx).is_none(),
             "no_tools chat must skip <active_agents> tail"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_tool_validates_notify_owner_urgent_arguments() {
+        let cwd = test_cwd();
+        let terminals =
+            TerminalManager::new(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_, _, _| {}));
+        let (_tx, cancel_rx) = watch::channel(false);
+        let (_steer_tx, steer_rx) = watch::channel(false);
+
+        let chat = make_test_chat("root-urgent", None, None, false, "idle");
+        let ctx = ToolContext {
+            chat_id: &chat.id,
+            tool_call_id: "call-urgent-1",
+            turn_seq: 1,
+            project_id: None,
+            project_path: None,
+            default_cwd: &cwd,
+            terminals: &terminals,
+            snapshots: None,
+            attachments: None,
+            state: None,
+            chat: Some(&chat),
+            cancel_rx,
+            steer_rx,
+        };
+
+        assert!(is_tool_permitted_for_chat(Some(&chat), "Notify_Owner_Urgent"));
+
+        let mut ro_chat = chat.clone();
+        ro_chat.access_mode = crate::models::AccessMode::ReadOnly;
+        assert!(is_tool_permitted_for_chat(Some(&ro_chat), "Notify_Owner_Urgent"));
+
+        let missing_state = execute_tool(
+            &ctx,
+            "Notify_Owner_Urgent",
+            r#"{"reason":"Need manual confirmation","duration_minutes":5}"#,
+        )
+        .await;
+        assert!(missing_state.is_error);
+        assert!(missing_state.output.contains("unavailable"));
+
+        let empty_reason = execute_tool(
+            &ctx,
+            "Notify_Owner_Urgent",
+            r#"{"reason":"   ","duration_minutes":5}"#,
+        )
+        .await;
+        assert!(empty_reason.is_error);
+        assert!(empty_reason.output.contains("reason"));
+
+        let bad_duration = execute_tool(
+            &ctx,
+            "Notify_Owner_Urgent",
+            r#"{"reason":"Need approval","duration_minutes":0}"#,
+        )
+        .await;
+        assert!(bad_duration.is_error);
+        assert!(bad_duration.output.contains("duration_minutes"));
+
+        let over_max = execute_tool(
+            &ctx,
+            "Notify_Owner_Urgent",
+            r#"{"reason":"Need approval","duration_minutes":61}"#,
+        )
+        .await;
+        assert!(over_max.is_error);
+        assert!(over_max.output.contains("duration_minutes"));
+    }
+
+    #[test]
+    fn available_models_tail_keeps_system_prompt_cache_stable() {
+        let root = std::env::temp_dir().join(format!(
+            "h2k_models_tail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let main_chat = make_test_chat("root-1", None, None, true, "generating");
+        let provider_v1 = vec![ProviderDto {
+            id: "prov-1".to_string(),
+            name: "Gemini".to_string(),
+            base_url: "http://127.0.0.1:8484/v1".to_string(),
+            api_key_masked: String::new(),
+            has_api_key: false,
+            selected_models: vec!["model-a".to_string()],
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }];
+        let provider_v2 = vec![ProviderDto {
+            id: "prov-1".to_string(),
+            name: "Gemini".to_string(),
+            base_url: "http://127.0.0.1:8484/v1".to_string(),
+            api_key_masked: String::new(),
+            has_api_key: false,
+            selected_models: vec!["model-a".to_string(), "model-b-live".to_string()],
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }];
+
+        let ctx_v1 = AgentPromptContext {
+            self_chat: Some(&main_chat),
+            parent_handle: None,
+            providers: &provider_v1,
+            teammates: &[],
+            external_chats: &[],
+        };
+        let ctx_v2 = AgentPromptContext {
+            self_chat: Some(&main_chat),
+            parent_handle: None,
+            providers: &provider_v2,
+            teammates: &[],
+            external_chats: &[],
+        };
+
+        let sys_v1 = build_agent_system_prompt(None, None, &root, &ctx_v1);
+        let sys_v2 = build_agent_system_prompt(None, None, &root, &ctx_v2);
+        assert_eq!(
+            sys_v1, sys_v2,
+            "system prompt must stay byte-identical when provider models change"
+        );
+        assert!(
+            !sys_v1.contains("model-a") && !sys_v2.contains("model-b-live"),
+            "mutable model list must not be embedded in static system prompt"
+        );
+
+        let tail_v2 = format_available_models_tail(&ctx_v2).expect("models tail present");
+        assert!(tail_v2.starts_with("<available_models>"));
+        assert!(tail_v2.contains("model-a, model-b-live"));
+        assert!(tail_v2.ends_with("</available_models>"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

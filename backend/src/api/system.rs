@@ -1,10 +1,11 @@
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
+use serde::Deserialize;
 
 use crate::{
     error::AppError,
@@ -72,9 +73,22 @@ pub async fn post_test_notification(
     Json(state.trigger_test_notification())
 }
 
-/// `GET /api/system/notifications/sound` — returns the active completion sound as a PCM WAV stream.
-pub async fn get_notification_sound(State(state): State<AppState>) -> impl IntoResponse {
-    let wav = crate::notifications::load_notification_sound_wav(&state.config_dir);
+#[derive(Debug, Deserialize)]
+pub struct SoundQuery {
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// `GET /api/system/notifications/sound` — returns the active completion sound (or `?kind=urgent` alert sound) as a PCM WAV stream.
+pub async fn get_notification_sound(
+    State(state): State<AppState>,
+    Query(query): Query<SoundQuery>,
+) -> impl IntoResponse {
+    let wav = if query.kind.as_deref() == Some("urgent") {
+        crate::notifications::urgent_alert_wav().to_vec()
+    } else {
+        crate::notifications::load_notification_sound_wav(&state.config_dir)
+    };
     (
         StatusCode::OK,
         [
@@ -265,6 +279,8 @@ mod tests {
             crate::state::DEFAULT_COMPLETION_SOUND_VOLUME
         );
         assert!(initial.completion_sound_name.is_none());
+        assert!(!initial.usage_guard_enabled);
+        assert!(!state.usage_guard.is_enabled());
 
         let err_zero = put_settings(
             State(state.clone()),
@@ -310,6 +326,7 @@ mod tests {
             Json(UpdateSystemSettingsRequest {
                 completion_notifications_enabled: Some(false),
                 completion_sound_enabled: Some(false),
+                usage_guard_enabled: Some(true),
                 ..Default::default()
             }),
         )
@@ -319,6 +336,8 @@ mod tests {
         assert!(!toggled.completion_notifications_enabled);
         assert!(!toggled.completion_sound_enabled);
         assert_eq!(toggled.completion_sound_volume, 95);
+        assert!(toggled.usage_guard_enabled);
+        assert!(state.usage_guard.is_enabled());
 
         let Json(test_when_off) = post_test_notification(State(state.clone())).await;
         assert!(!test_when_off.notified);
@@ -347,7 +366,7 @@ mod tests {
         // Editing settings.json directly on disk is reflected immediately by GET.
         std::fs::write(
             &saved.settings_path,
-            "{\n  \"max_concurrent_subagents\": 12,\n  \"completion_notifications_enabled\": true,\n  \"completion_sound_enabled\": false,\n  \"completion_sound_volume\": 40\n}\n",
+            "{\n  \"max_concurrent_subagents\": 12,\n  \"completion_notifications_enabled\": true,\n  \"completion_sound_enabled\": false,\n  \"completion_sound_volume\": 40,\n  \"usage_guard_enabled\": false\n}\n",
         )
         .unwrap();
         let Json(reloaded) = get_settings(State(state.clone())).await;
@@ -355,6 +374,8 @@ mod tests {
         assert!(reloaded.completion_notifications_enabled);
         assert!(!reloaded.completion_sound_enabled);
         assert_eq!(reloaded.completion_sound_volume, 40);
+        assert!(!reloaded.usage_guard_enabled);
+        assert!(!state.usage_guard.is_enabled());
 
         let Json(test_when_on_in_cfg_test) = post_test_notification(State(state.clone())).await;
         assert!(test_when_on_in_cfg_test.suppressed);

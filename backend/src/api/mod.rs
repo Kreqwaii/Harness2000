@@ -12,6 +12,7 @@ pub mod stt;
 pub mod system;
 pub mod tasks;
 pub mod terminals;
+pub mod usage;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -37,6 +38,10 @@ const MAX_SEND_MESSAGE_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub fn router(state: AppState) -> Router {
     api_router(state.clone())
         .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            usage::usage_guard_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             state,
             remote::tunnel_auth_middleware,
         ))
@@ -48,6 +53,10 @@ pub fn router_with_dist(state: AppState, frontend_dist_dir: PathBuf) -> Router {
     let spa_service = ServeDir::new(&frontend_dist_dir)
         .not_found_service(ServeFile::new(frontend_dist_dir.join("index.html")));
     api_router(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            usage::usage_guard_middleware,
+        ))
         .fallback_service(spa_service)
         .layer(axum::middleware::from_fn_with_state(
             state,
@@ -59,6 +68,16 @@ pub fn router_with_dist(state: AppState, frontend_dist_dir: PathBuf) -> Router {
 fn api_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/usage/status", get(usage::get_usage_status))
+        .route("/api/usage/heartbeat", post(usage::post_usage_heartbeat))
+        .route(
+            "/api/usage/urgent/:id/claim",
+            post(usage::post_claim_urgent_alert),
+        )
+        .route(
+            "/api/usage/urgent/dismiss",
+            post(usage::post_dismiss_urgent_session),
+        )
         .route("/api/system/update-status", get(system::get_update_status))
         .route("/api/system/restart", post(system::post_restart))
         .route("/api/system/activity", get(system::get_activity))

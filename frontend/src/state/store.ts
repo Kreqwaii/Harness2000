@@ -42,6 +42,7 @@ import type {
   SystemUpdateStatus,
   TerminalSummary,
   TurnBlock,
+  UsageGuardStatus,
 } from '../types';
 import {
   areComposerSegmentsEqual,
@@ -54,7 +55,10 @@ import {
 } from '../utils/segments';
 import { makeFileTabId, normalizeFilePathKey } from '../utils/filePaths';
 import { makeBrowserTabId, parseLocalhostUrl } from '../utils/browserUrls';
-import { handleBrowserCompletionNotification } from '../utils/notifications';
+import {
+  handleBrowserCompletionNotification,
+  handleBrowserUrgentAlert,
+} from '../utils/notifications';
 
 export interface NativeSttSnapshot {
   status: SttStatusResponse;
@@ -92,6 +96,9 @@ export interface HarnessState {
   unreadCompletedChatIds: Record<string, true>;
   agentActivityByChat: Record<string, { lastActivityAtMs: number; queued: boolean }>;
   systemUpdateStatus: SystemUpdateStatus | null;
+  usageStatus: UsageGuardStatus | null;
+  usageStatusReceivedAtMs: number;
+  urgentAlertError: string | null;
   backendRestarting: boolean;
   nativeSttSnapshot: NativeSttSnapshot | null;
   composerDraftByChat: Record<string, ComposerSegment[]>;
@@ -733,6 +740,9 @@ let state: HarnessState = {
   ),
   agentActivityByChat: {},
   systemUpdateStatus: null,
+  usageStatus: null,
+  usageStatusReceivedAtMs: 0,
+  urgentAlertError: null,
   backendRestarting: false,
   nativeSttSnapshot: null,
   composerDraftByChat: initialComposerDrafts,
@@ -4315,6 +4325,9 @@ function startBackendRestartMonitor(): void {
 
 function refreshNativeSttStatus(): void {
   if (typeof api.getSttStatus !== 'function') return;
+  if (!state.usageStatus || (state.usageStatus.enabled && state.usageStatus.mode === 'locked')) {
+    return;
+  }
   const requestedAtMs = Date.now();
   void api
     .getSttStatus()
@@ -4335,6 +4348,9 @@ function refreshNativeSttStatus(): void {
 
 function refreshSystemActivity(): void {
   if (typeof api.getSystemActivity !== 'function') return;
+  if (!state.usageStatus || (state.usageStatus.enabled && state.usageStatus.mode !== 'normal')) {
+    return;
+  }
   void api
     .getSystemActivity()
     .then((resp) => {
@@ -4921,6 +4937,12 @@ function startGlobalEventSubscription(): void {
         onChatFocusRequested: (payload) => {
           harnessActions.focusChatFromNotification(payload);
         },
+        onUsageGuardUpdated: (status) => {
+          harnessActions.applyUsageStatus(status);
+        },
+        onUrgentOwnerAlert: (payload) => {
+          handleBrowserUrgentAlert(payload);
+        },
         onToolApprovalRequired: (approval) => {
           if (!approval?.chat_id || !approval.tool_call_id || deletedChatIds.has(approval.chat_id)) {
             return;
@@ -4984,6 +5006,44 @@ export const harnessActions = {
 
     const run = (async () => {
       startGlobalEventSubscription();
+
+      let usageStatus = state.usageStatus;
+      if (typeof api.getUsageStatus === 'function') {
+        try {
+          usageStatus = await api.getUsageStatus();
+          if (usageStatus) {
+            harnessActions.applyUsageStatus(usageStatus, { skipAutoInit: true });
+          }
+        } catch {
+          // Keep previous usage status if endpoint temporarily fails during startup.
+        }
+      }
+
+      if (usageStatus?.enabled && usageStatus.mode === 'locked') {
+        setState((prev) => ({
+          ...prev,
+          loadingChats: false,
+          loadingMessages: false,
+          settingsOpen: false,
+          rightPanelOpen: false,
+          error: null,
+        }));
+        return;
+      }
+
+      if (usageStatus?.enabled && usageStatus.mode === 'urgent' && usageStatus.urgent_session) {
+        const urgentChatId = usageStatus.urgent_session.chat_id;
+        setState((prev) => ({
+          ...prev,
+          loadingChats: false,
+          settingsOpen: false,
+          rightPanelOpen: false,
+          error: null,
+        }));
+        await harnessActions.loadUrgentChatOnly(urgentChatId);
+        return;
+      }
+
       refreshSystemStatusAndActivity();
       const showInitialLoader = !hasInitialized && state.chats.length === 0;
       setState((prev) => ({
@@ -4996,12 +5056,14 @@ export const harnessActions = {
           api.listProviders(),
           api.listProjects(),
           api.listChats(),
-          api.listSideChats().catch((err) => {
-            if ((err as { status?: number })?.status === 404) {
-              return null;
-            }
-            throw err;
-          }),
+          typeof api.listSideChats === 'function'
+            ? api.listSideChats().catch((err) => {
+                if ((err as { status?: number })?.status === 404) {
+                  return null;
+                }
+                throw err;
+              })
+            : Promise.resolve(null),
           api.listTerminals(),
         ]);
         hasInitialized = true;
@@ -5682,6 +5744,9 @@ export const harnessActions = {
     kind: 'side_chat' | 'subagent',
     options?: { preservePanelOpen?: boolean; explicitRootId?: string },
   ): Promise<void> {
+    if (state.usageStatus?.enabled && state.usageStatus.mode !== 'normal') {
+      return;
+    }
     if (!targetChatId || deletedChatIds.has(targetChatId)) return;
     touchViewedChat(targetChatId);
     const reqSeq = ++subagentSelectReqSeq;
@@ -6186,6 +6251,9 @@ export const harnessActions = {
   },
 
   async createNewChat(req?: CreateChatRequest): Promise<ChatSummary | null> {
+    if (state.usageStatus?.enabled && state.usageStatus.mode !== 'normal') {
+      return null;
+    }
     if (creatingChat) return null;
     creatingChat = true;
     setState((prev) => ({ ...prev, error: null }));
@@ -6269,7 +6337,189 @@ export const harnessActions = {
     }
   },
 
+  applyUsageStatus(
+    nextStatus: UsageGuardStatus,
+    options?: { skipAutoInit?: boolean },
+  ): void {
+    const prevStatus = state.usageStatus;
+    const prevMode = prevStatus?.mode ?? null;
+    const prevUrgentChatId = prevStatus?.urgent_session?.chat_id ?? null;
+    const nextUrgentChatId = nextStatus.urgent_session?.chat_id ?? null;
+
+    setState((prev) => ({
+      ...prev,
+      usageStatus: nextStatus,
+      usageStatusReceivedAtMs: Date.now(),
+      urgentAlertError: nextStatus.mode === 'urgent' ? null : prev.urgentAlertError,
+      settingsOpen: nextStatus.enabled && nextStatus.mode !== 'normal' ? false : prev.settingsOpen,
+      rightPanelOpen:
+        nextStatus.enabled && nextStatus.mode !== 'normal' ? false : prev.rightPanelOpen,
+    }));
+
+    if (!nextStatus.enabled) {
+      if (prevStatus === null || prevMode === 'locked') {
+        refreshNativeSttStatus();
+        refreshSystemActivity();
+      }
+      if (!options?.skipAutoInit && prevMode && prevMode !== 'normal') {
+        void harnessActions.init();
+      }
+      return;
+    }
+
+    if (nextStatus.mode === 'urgent' && nextUrgentChatId) {
+      startGlobalEventSubscription();
+      if (prevStatus === null || prevMode === 'locked') {
+        refreshNativeSttStatus();
+      }
+      if (
+        !options?.skipAutoInit &&
+        (prevMode !== 'urgent' ||
+          prevUrgentChatId !== nextUrgentChatId ||
+          state.activeChatId !== nextUrgentChatId ||
+          state.messagesByChat[nextUrgentChatId] === undefined)
+      ) {
+        void harnessActions.loadUrgentChatOnly(nextUrgentChatId);
+      }
+      return;
+    }
+
+    if (nextStatus.mode === 'normal') {
+      if (prevStatus === null || prevMode !== 'normal') {
+        refreshNativeSttStatus();
+        refreshSystemActivity();
+      }
+      if (!options?.skipAutoInit && (prevMode === 'locked' || prevMode === 'urgent' || !hasInitialized)) {
+        void harnessActions.init();
+      }
+    }
+  },
+
+  async loadUsageStatus(): Promise<UsageGuardStatus | null> {
+    try {
+      const status = await api.getUsageStatus();
+      harnessActions.applyUsageStatus(status);
+      return status;
+    } catch {
+      return state.usageStatus;
+    }
+  },
+
+  async sendUsageHeartbeat(clientId: string, visible: boolean): Promise<UsageGuardStatus | null> {
+    try {
+      const status = await api.postUsageHeartbeat(clientId, visible);
+      harnessActions.applyUsageStatus(status);
+      return status;
+    } catch {
+      return state.usageStatus;
+    }
+  },
+
+  async loadUrgentChatOnly(urgentChatId: string): Promise<void> {
+    if (!urgentChatId) return;
+    touchViewedChat(urgentChatId);
+    const reqSeq = ++selectRequestSeq;
+    setState((prev) => ({
+      ...prev,
+      activeChatId: urgentChatId,
+      rightPanelOpen: false,
+      settingsOpen: false,
+      loadingMessages: prev.messagesByChat[urgentChatId] === undefined,
+      error: null,
+    }));
+
+    try {
+      const [providers, detail] = await Promise.all([
+        state.providers.length > 0
+          ? Promise.resolve(state.providers)
+          : api.listProviders().catch(() => state.providers),
+        api.getChat(urgentChatId),
+      ]);
+      const preFetchMessageIds = new Set(
+        (state.messagesByChat[urgentChatId] ?? []).map((m) => m.id),
+      );
+      const preFetchCompactionIds = new Set(
+        (state.compactionsByChat[urgentChatId] ?? []).map((c) => c.id),
+      );
+      setState((prev) => ({
+        ...prev,
+        providers,
+        chats: prev.chats.some((c) => c.id === detail.chat.id)
+          ? prev.chats.map((c) => (c.id === detail.chat.id ? detail.chat : c))
+          : [detail.chat, ...prev.chats],
+      }));
+      applyFetchedChatDetail(urgentChatId, detail, {
+        updateActiveProject: false,
+        clearLoadingReqSeq: reqSeq,
+        preFetchMessageIds,
+        preFetchCompactionIds,
+      });
+      void harnessActions.loadChatTasks(urgentChatId);
+    } catch (err) {
+      if (reqSeq === selectRequestSeq) {
+        setState((prev) => ({
+          ...prev,
+          loadingMessages: false,
+          errorsByChat: withChatError(prev.errorsByChat, urgentChatId, toErrorMessage(err)),
+        }));
+      }
+    }
+  },
+
+  async claimUrgentAlert(alertId: string): Promise<boolean> {
+    const trimmed = alertId.trim();
+    if (!trimmed) return false;
+    setState((prev) => ({ ...prev, urgentAlertError: null }));
+    try {
+      const resp = await api.claimUrgentAlert(trimmed);
+      harnessActions.applyUsageStatus(resp.status, { skipAutoInit: true });
+      if (resp.opened_in_normal_mode) {
+        if (!hasInitialized) {
+          await harnessActions.init();
+        }
+        harnessActions.focusChatFromNotification({
+          chat_id: resp.chat_id,
+          root_chat_id: resp.root_chat_id ?? null,
+          is_side_chat: resp.is_side_chat,
+        });
+      } else {
+        startGlobalEventSubscription();
+        await harnessActions.loadUrgentChatOnly(resp.chat_id);
+      }
+      return true;
+    } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        urgentAlertError: toErrorMessage(err),
+      }));
+      void harnessActions.loadUsageStatus();
+      return false;
+    }
+  },
+
+  async dismissUrgentSession(): Promise<void> {
+    try {
+      const status = await api.dismissUrgentSession();
+      harnessActions.applyUsageStatus(status);
+    } catch {
+      void harnessActions.loadUsageStatus();
+    }
+  },
+
   focusChatFromNotification(target: SseChatFocusRequestedPayload): void {
+    const urgentAlertId = target.urgent_alert_id?.trim();
+    if (urgentAlertId) {
+      if (typeof window !== 'undefined') {
+        window.focus();
+      }
+      void harnessActions.claimUrgentAlert(urgentAlertId);
+      return;
+    }
+
+    if (state.usageStatus?.enabled && state.usageStatus.mode !== 'normal') {
+      return;
+    }
+
     const cid = target.chat_id?.trim();
     if (!cid || deletedChatIds.has(cid)) return;
     if (typeof window !== 'undefined') {
@@ -6291,7 +6541,20 @@ export const harnessActions = {
   },
 
   async selectChat(id: string): Promise<void> {
+    if (state.usageStatus?.enabled) {
+      if (state.usageStatus.mode === 'locked') {
+        return;
+      }
+      if (
+        state.usageStatus.mode === 'urgent' &&
+        state.usageStatus.urgent_session?.chat_id !== id
+      ) {
+        return;
+      }
+    }
     if (deletedChatIds.has(id)) return;
+    const isUrgentRestricted =
+      state.usageStatus?.enabled && state.usageStatus.mode === 'urgent';
     touchViewedChat(id);
     const reqSeq = ++selectRequestSeq;
     setState((prev) => {
@@ -6305,7 +6568,9 @@ export const harnessActions = {
       };
     });
 
-    void harnessActions.loadChatSubagents(id);
+    if (!isUrgentRestricted) {
+      void harnessActions.loadChatSubagents(id);
+    }
     void harnessActions.loadChatTasks(id);
 
     const preFetchMessageIds = new Set((state.messagesByChat[id] ?? []).map((m) => m.id));
@@ -8096,33 +8361,38 @@ if (hmr) {
     if (hasInitialized) {
       startGlobalEventSubscription();
       refreshSystemStatusAndActivity();
-      void api
-        .listSideChats()
-        .then((sideChats) => {
-          hasLoadedAllSideChats = true;
-          setState((prev) => {
-            const grouped: Record<string, ChatSummary[]> = {};
-            for (const sc of sideChats) {
-              if (!sc.root_chat_id || deletedChatIds.has(sc.id) || deletedChatIds.has(sc.root_chat_id)) {
-                continue;
+      if (
+        typeof api.listSideChats === 'function' &&
+        !(state.usageStatus?.enabled && state.usageStatus.mode !== 'normal')
+      ) {
+        void api
+          .listSideChats()
+          .then((sideChats) => {
+            hasLoadedAllSideChats = true;
+            setState((prev) => {
+              const grouped: Record<string, ChatSummary[]> = {};
+              for (const sc of sideChats) {
+                if (!sc.root_chat_id || deletedChatIds.has(sc.id) || deletedChatIds.has(sc.root_chat_id)) {
+                  continue;
+                }
+                const synced =
+                  prev.liveStreamsByChat[sc.id] && sc.status !== 'generating'
+                    ? { ...sc, status: 'generating' as const }
+                    : sc;
+                const bucket = grouped[sc.root_chat_id];
+                if (bucket) {
+                  bucket.push(synced);
+                } else {
+                  grouped[sc.root_chat_id] = [synced];
+                }
               }
-              const synced =
-                prev.liveStreamsByChat[sc.id] && sc.status !== 'generating'
-                  ? { ...sc, status: 'generating' as const }
-                  : sc;
-              const bucket = grouped[sc.root_chat_id];
-              if (bucket) {
-                bucket.push(synced);
-              } else {
-                grouped[sc.root_chat_id] = [synced];
-              }
-            }
-            return { ...prev, sideChatsByRoot: grouped };
+              return { ...prev, sideChatsByRoot: grouped };
+            });
+          })
+          .catch(() => {
+            // Ignore 404 before backend binary restart.
           });
-        })
-        .catch(() => {
-          // Ignore 404 before backend binary restart.
-        });
+      }
     }
     if (Object.keys(state.liveStreamsByChat).length > 0) {
       ensureAnimationLoop();

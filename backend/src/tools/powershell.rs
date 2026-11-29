@@ -19,6 +19,149 @@ use crate::tools::job_object::{
     strip_verbatim_prefix, WindowsJobObject, CREATE_NO_WINDOW,
 };
 
+/// Conservatively returns `true` ONLY when a single-line PowerShell command is guaranteed read-only
+/// (no redirection, no chaining, no script execution, no mutating cmdlets/subcommands).
+/// Any unknown or compound command returns `false` so shadow-git snapshots are always captured safely.
+pub fn is_definitely_readonly_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+
+    // Disallow redirection, command chaining, subexpressions, backticks, or assignment.
+    for forbidden in [">", ">>", "2>", "&>", ";", "&&", "||", "$(", "`", "="] {
+        if trimmed.contains(forbidden) {
+            return false;
+        }
+    }
+    if trimmed.starts_with('&') || trimmed.contains(" & ") {
+        return false;
+    }
+
+    let segments: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return false;
+    }
+
+    if !is_readonly_primary_segment(segments[0]) {
+        return false;
+    }
+
+    const READONLY_PIPE_FILTERS: &[&str] = &[
+        "select-object",
+        "select",
+        "select-string",
+        "sls",
+        "where-object",
+        "where",
+        "sort-object",
+        "sort",
+        "format-table",
+        "ft",
+        "format-list",
+        "fl",
+        "measure-object",
+        "measure",
+        "out-string",
+        "findstr",
+        "head",
+        "tail",
+        "wc",
+        "more",
+    ];
+
+    for seg in &segments[1..] {
+        let Some(cmd) = seg.split_whitespace().next() else {
+            return false;
+        };
+        if !READONLY_PIPE_FILTERS.contains(&cmd.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_readonly_primary_segment(seg: &str) -> bool {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+    let cmd = first.to_ascii_lowercase();
+
+    if cmd == "git" || cmd == "git.exe" {
+        let mut idx = 1;
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
+                idx += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            let sub = tok.to_ascii_lowercase();
+            return matches!(
+                sub.as_str(),
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "describe"
+                    | "shortlog"
+                    | "blame"
+                    | "cat-file"
+                    | "rev-list"
+            ) || (sub == "branch"
+                && tokens[idx + 1..].iter().all(|a| {
+                    matches!(
+                        *a,
+                        "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--list" | "--show-current"
+                    )
+                }));
+        }
+        return false;
+    }
+
+    matches!(
+        cmd.as_str(),
+        "get-content"
+            | "gc"
+            | "cat"
+            | "type"
+            | "get-childitem"
+            | "gci"
+            | "ls"
+            | "dir"
+            | "get-item"
+            | "gi"
+            | "get-itemproperty"
+            | "get-filehash"
+            | "get-location"
+            | "pwd"
+            | "get-date"
+            | "get-process"
+            | "ps"
+            | "get-service"
+            | "select-string"
+            | "sls"
+            | "test-path"
+            | "resolve-path"
+            | "whoami"
+            | "hostname"
+            | "where"
+            | "where.exe"
+            | "which"
+            | "rg"
+            | "fd"
+            | "echo"
+            | "write-output"
+    )
+}
+
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 300_000;
@@ -26,9 +169,9 @@ const HEAD_CAP: usize = 128 * 1024;
 const TAIL_CAP: usize = 128 * 1024;
 const PIPE_READ_CHUNK_SIZE: usize = 8_192;
 const READER_DRAIN_TIMEOUT_MS: u64 = 500;
-const DETACHED_POLL_TOTAL_MS: u64 = 2_500;
-const DETACHED_POLL_STEP_MS: u64 = 20;
-const WARM_POOL_TARGET_SIZE: usize = 2;
+const DETACHED_POLL_TOTAL_MS: u64 = 1_500;
+const DETACHED_POLL_STEP_MS: u64 = 25;
+const WARM_POOL_TARGET_SIZE: usize = 6;
 const WARM_READY_MARKER: &str = "__H2K_READY__";
 const WARM_BOOT_TIMEOUT_MS: u64 = 10_000;
 
@@ -1134,5 +1277,53 @@ $text = -join ([char]0x041F, [char]0x0440, [char]0x0438, [char]0x0432, [char]0x0
         assert!(fail_err, "expected error flag for throw: {fail_out}");
         assert!(fail_out.contains("Exit code: 1"), "out: {fail_out}");
         assert!(fail_out.contains("detached_boom"), "out: {fail_out}");
+    }
+
+    #[test]
+    fn readonly_shell_command_classifier_is_strictly_conservative() {
+        // Guaranteed read-only single commands & safe pipe filters
+        for safe in [
+            "git status",
+            "git status --short",
+            "git diff HEAD~1",
+            "git log -n 5 --oneline",
+            "Get-ChildItem src | Select-Object -First 10",
+            "Get-Content Cargo.toml | Select-String version",
+            "ls",
+            "pwd",
+            "rg pattern src",
+            "where.exe git",
+            "echo ok",
+        ] {
+            assert!(
+                is_definitely_readonly_shell_command(safe),
+                "expected read-only: {safe}"
+            );
+        }
+
+        // Mutating, compound, redirection, script, or unknown commands must NOT bypass snapshots
+        for unsafe_cmd in [
+            "",
+            "git commit -m test",
+            "git checkout -- .",
+            "git reset --hard",
+            "echo hi > out.txt",
+            "Get-Content a.txt | Set-Content b.txt",
+            "git status; Remove-Item a.txt",
+            "git status && cargo build",
+            "git status\nRemove-Item a.txt",
+            "python script.py",
+            "py -c \"open('x','w').write('1')\"",
+            "cargo build",
+            "npm run build",
+            "Get-ChildItem $(Remove-Item x)",
+            "$x = 1",
+            "& ./run.ps1",
+        ] {
+            assert!(
+                !is_definitely_readonly_shell_command(unsafe_cmd),
+                "expected NOT read-only: {unsafe_cmd}"
+            );
+        }
     }
 }

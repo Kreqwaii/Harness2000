@@ -520,6 +520,30 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                 self._stream_loop_guard_8x(last_user, tool_msgs)
             elif "[CASE:TASK_AUTO_VERIFY_LOOP]" in last_user:
                 self._stream_task_auto_verify_initial(tool_msgs)
+            elif "[Scheduled Wakeup]" in last_user and "USAGE_BG_URGENT_ONE" in last_user:
+                self._stream_notify_owner_urgent_case(
+                    tool_msgs,
+                    "Urgent manual refund approval",
+                    0.07,
+                    "BG_URGENT_SENT_ONE",
+                )
+            elif "[Scheduled Wakeup]" in last_user and "USAGE_BG_URGENT_TWO" in last_user:
+                self._stream_notify_owner_urgent_case(
+                    tool_msgs,
+                    "Urgent deploy confirmation",
+                    1.0,
+                    "BG_URGENT_SENT_TWO",
+                )
+            elif "[CASE:USAGE_SCHEDULE_URGENT_1]" in last_user:
+                self._stream_schedule_wakeup_case(
+                    tool_msgs, 4, "USAGE_BG_URGENT_ONE", "USAGE_TIMER_1_SET"
+                )
+            elif "[CASE:USAGE_SCHEDULE_URGENT_2]" in last_user:
+                self._stream_schedule_wakeup_case(
+                    tool_msgs, 2, "USAGE_BG_URGENT_TWO", "USAGE_TIMER_2_SET"
+                )
+            elif "[CASE:USAGE_URGENT_REPLY]" in last_user:
+                self._stream_simple_text("OWNER_URGENT_REPLY_ACK")
             elif "[Scheduled Wakeup]" in last_user and "Bump FunPay lots" in last_user:
                 self._stream_simple_text("WOKE_BY_TIMER_OK")
             elif "[CASE:SCHEDULE_WAKEUP_FIRE]" in last_user:
@@ -858,6 +882,27 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             },
         }
         self._write_flush(f"data: {json.dumps(usage_payload)}\n\n".encode("utf-8"))
+        self._write_flush(b"data: [DONE]\n\n")
+
+    def _stream_notify_owner_urgent_case(
+        self, tool_msgs: list[dict], reason: str, duration_minutes: float, reply: str
+    ) -> None:
+        time.sleep(0.02)
+        if len(tool_msgs) == 0:
+            self._write_flush(
+                _sse_tool_call_bytes(
+                    0,
+                    call_id="call_urgent_owner_1",
+                    name="Notify_Owner_Urgent",
+                    arguments=json.dumps(
+                        {"reason": reason, "duration_minutes": duration_minutes}
+                    ),
+                    finish_reason="tool_calls",
+                )
+            )
+            self._write_flush(b"data: [DONE]\n\n")
+            return
+        self._write_flush(_sse_chunk_bytes({"content": reply}, finish_reason="stop"))
         self._write_flush(b"data: [DONE]\n\n")
 
     def _stream_schedule_wakeup_case(
@@ -1392,6 +1437,56 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self._write_flush(b"data: [DONE]\n\n")
             return
 
+        if "[TASK_VERIFY_REOPEN_TARGET]" in prompt_head:
+            saw_reopen_reply = any(
+                m.get("role") == "assistant"
+                and "REOPEN_TARGET_TRIGGERED_OK" in str(m.get("content", ""))
+                for m in (messages or [])
+            )
+            if not saw_reopen_reply:
+                if len(tool_msgs) == 0:
+                    time.sleep(0.02)
+                    self._write_flush(
+                        _sse_tool_call_bytes(
+                            0,
+                            call_id="call_reopen_complete_all_first",
+                            name="Manage_Tasks",
+                            arguments=json.dumps({"action": "complete_all"}),
+                            finish_reason="tool_calls",
+                        )
+                    )
+                    self._write_flush(b"data: [DONE]\n\n")
+                    return
+                if len(tool_msgs) == 1:
+                    short_id = ""
+                    for line in prompt_head.splitlines():
+                        s = line.strip()
+                        if s.startswith("- [") and "[TASK_VERIFY_REOPEN_TARGET]" in s:
+                            short_id = s.split("[", 1)[1].split("]", 1)[0]
+                            break
+                    time.sleep(0.02)
+                    self._write_flush(
+                        _sse_tool_call_bytes(
+                            0,
+                            call_id="call_reopen_single_target",
+                            name="Manage_Tasks",
+                            arguments=json.dumps(
+                                {
+                                    "action": "reopen",
+                                    "task_id": short_id,
+                                    "note": "Edge case failed on pass 1",
+                                }
+                            ),
+                            finish_reason="tool_calls",
+                        )
+                    )
+                    self._write_flush(b"data: [DONE]\n\n")
+                    return
+                time.sleep(0.02)
+                self._write_flush(_sse_chunk_bytes({"content": "REOPEN_TARGET_TRIGGERED_OK"}))
+                self._write_flush(b"data: [DONE]\n\n")
+                return
+
         if len(tool_msgs) == 0:
             time.sleep(0.02)
             self._write_flush(
@@ -1882,11 +1977,15 @@ def http_json(
     path: str,
     payload: dict | None = None,
     timeout: float = 20.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict | list | None]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(base_url + path, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    if extra_headers:
+        for k, v in extra_headers.items():
+            req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -2212,6 +2311,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config_dir
         env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+        env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
         env["HARNESS_TASK_RETRY_BACKOFF_MS"] = "350,150,150,150,150"
         env["HARNESS_FILTER_WAKEUP_DELAY_MS"] = "200"
         env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
@@ -7291,6 +7391,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             crash_env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "crash_AppLogs.txt")
             crash_env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "crash_config")
             crash_env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+            crash_env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
             crash_env["HARNESS_STT_PRELOAD"] = "0"
 
             crash_out1_path = os.path.join(tmpdir, "crash_backend_1.log")
@@ -8921,7 +9022,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
             finally:
                 task_sse_sub.stop()
 
-            # Multi-turn auto-wakeup verification loop until all tasks are marked completed + Final Verification passes
+            # Multi-turn auto-wakeup loop until all tasks are completed (completes immediately as verified without extra Final Verification turn)
             _, tloop_chat = http_json(base_url, "POST", "/api/chats", {})
             tloop_id = tloop_chat["id"]
             http_json(base_url, "POST", f"/api/chats/{tloop_id}/tasks", {"content": "[TASK_VERIFY_MULTI_1]"})
@@ -8940,7 +9041,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 tl_status = str(tl_det.get("chat", {}).get("status", "")) if isinstance(tl_det, dict) else ""
                 tloop_msgs = tl_det.get("messages", []) if isinstance(tl_det, dict) else []
                 if tl_status == "idle" and any(
-                    m.get("role") == "assistant" and "FINAL_VERIFICATION_PASSED_OK" in str(m.get("content", ""))
+                    m.get("role") == "assistant" and "ALL_TASKS_VERIFIED_DONE" in str(m.get("content", ""))
                     for m in tloop_msgs
                 ):
                     tloop_done = True
@@ -8956,7 +9057,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 for m in tloop_msgs_final
             )
             logger.check(
-                "task_verification_wakes_agent_until_all_tasks_completed: Manage_Tasks + repeated wakeups + Final Verification run until 3/3 verified then stay idle",
+                "task_verification_wakes_agent_until_all_tasks_completed: Manage_Tasks + repeated wakeups complete 3/3 directly into verified without extra Final Verification turn",
                 tl_code == 200
                 and tl_err is None
                 and tloop_done
@@ -8967,7 +9068,6 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and isinstance(tloop_state, dict)
                 and tloop_state.get("phase") == "verified"
                 and tloop_state.get("verify_status") == "passed"
-                and tloop_state.get("verify_pass_count") == 1
                 and len(tloop_msgs_final) == len(tloop_msgs),
                 f"done={tloop_done} partial={tloop_saw_partial} state={tloop_state} tasks={[(t.get('content'), t.get('completed')) for t in (tloop_tasks or [])]} msgs={len(tloop_msgs_final)}",
             )
@@ -9159,14 +9259,16 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                         and treopen_det.get("chat", {}).get("status") == "idle"
                         and isinstance(treopen_final_state, dict)
                         and treopen_final_state.get("phase") == "verified"
-                        and treopen_final_state.get("verify_pass_count") == 2
+                        and treopen_final_state.get("verify_status") == "passed"
+                        and isinstance(treopen_final_tasks, list)
+                        and all(t.get("completed") is True for t in treopen_final_tasks)
                     ):
                         treopen_verified = True
                         break
                     time.sleep(0.12)
 
                 logger.check(
-                    "tasks_final_verification_reopen_non_cascading_and_pass_2: Pass 1 reopens only target item without cascading, fix triggers Pass 2 verified",
+                    "tasks_reopen_non_cascading_and_auto_wakeup_verified: reopen targets only broken item without cascading, wakeup completes directly to verified",
                     reopened_non_cascade_ok
                     and treopen_verified
                     and isinstance(treopen_final_state, dict)
@@ -10272,6 +10374,7 @@ def run_offline_suite(exe_path: str, requested_port: int | None, logger: SuiteLo
                 and set_get1.get("completion_sound_enabled") is True
                 and set_get1.get("completion_sound_volume") == 75
                 and set_get1.get("completion_sound_name") is None
+                and set_get1.get("usage_guard_enabled") is False
                 and set_bad0_code == 400
                 and set_bad_hi_code == 400
                 and set_bad_vol_code == 400
@@ -11925,7 +12028,7 @@ def run_frontend_hmr_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12049,7 +12152,7 @@ def run_frontend_draft_persistence_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12285,7 +12388,7 @@ def run_frontend_send_failure_restore_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12433,7 +12536,7 @@ def run_frontend_compact_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12568,7 +12671,7 @@ def run_frontend_stop_steer_and_side_rewind_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12747,7 +12850,7 @@ def run_frontend_sync_regression_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -12991,7 +13094,7 @@ def run_frontend_perf_store_check(logger: SuiteLogger) -> None:
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/segments';/, 'const { areComposerSegmentsEqual, extractCompactCommandSegments, fromWireSegments, hasSendableDraftContent, normalizeComposerSegments, segmentsToPlainText, toWireSegments } = globalThis.__mockSegments;')"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/filePaths';/, 'const normalizeFilePathKey = (p) => String(p || \"\").trim().replace(/\\\\\\\\/g, \"/\").toLowerCase(); const makeFileTabId = (p) => \"file:\" + normalizeFilePathKey(p);')\n"
         "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/browserUrls';/, 'const makeBrowserTabId = () => \"browser:\" + Date.now(); const parseLocalhostUrl = (u) => { const s = String(u || \"\").trim(); if (!s) return null; try { const p = new URL(s.startsWith(\"http://\") || s.startsWith(\"https://\") ? s : \"http://\" + s); return (p.hostname === \"localhost\" || p.hostname === \"127.0.0.1\") ? p.href : null; } catch { return null; } };')"
-        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {};')"
+        "  .replace(/import\\s+\\{[\\s\\S]*?\\}\\s+from\\s+'\\.\\.\\/utils\\/notifications';/, 'const handleBrowserCompletionNotification = () => {}; const handleBrowserUrgentAlert = () => {};')"
         "  .replace(/export\\s+const\\s+harnessActions\\s*=/, 'const harnessActions = globalThis.__lastActions =')"
         "  .replace(/export\\s+function\\s+useHarnessStore/, 'globalThis.__lastUseStore = function useHarnessStore')"
         "  .replace(/export\\s+function\\s+useStoreSelector/, 'globalThis.__lastUseStoreSelector = function useStoreSelector')"
@@ -13456,6 +13559,7 @@ def run_remote_tunnel_suite(exe_path: str, logger: SuiteLogger) -> None:
         env["HARNESS_LOG_PATH"] = test_log
         env["HARNESS_CONFIG_DIR"] = test_config
         env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+        env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
         env["HARNESS_FRONTEND_DIST_DIR"] = dist_dir
         env["HARNESS_STT_PRELOAD"] = "0"
         env["HARNESS_TUNNEL_ENABLED"] = "true"
@@ -13674,6 +13778,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
         env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
         env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
         env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+        env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
         env["HARNESS_STAGED_EXE"] = staged_dummy
         env["HARNESS_STT_PRELOAD"] = "0"
         env["HARNESS_TUNNEL_ENABLED"] = "false"
@@ -14115,6 +14220,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
             env["HARNESS_LOG_PATH"] = os.path.join(sub_dir, "AppLogs.txt")
             env["HARNESS_CONFIG_DIR"] = os.path.join(sub_dir, "config")
             env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+            env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
             env["HARNESS_STT_PRELOAD"] = "0"
             env["HARNESS_TUNNEL_ENABLED"] = "false"
             env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
@@ -14199,6 +14305,7 @@ def run_graceful_restart_suite(exe_path: str, logger: SuiteLogger) -> None:
             sup_env["HARNESS_LOG_PATH"] = os.path.join(sup_dir, "AppLogs.txt")
             sup_env["HARNESS_CONFIG_DIR"] = os.path.join(sup_dir, "config")
             sup_env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+            sup_env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
             sup_env["HARNESS_STAGED_EXE"] = sup_staged_exe
             sup_env["HARNESS_STT_PRELOAD"] = "0"
             sup_env["HARNESS_TUNNEL_ENABLED"] = "false"
@@ -14350,6 +14457,7 @@ def run_access_mode_suite(exe_path: str, logger: SuiteLogger) -> None:
             env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, "AppLogs.txt")
             env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, "config")
             env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+            env["HARNESS_DISABLE_USAGE_GUARD"] = "1"
             env["HARNESS_STT_PRELOAD"] = "0"
             env["HARNESS_TUNNEL_ENABLED"] = "false"
             env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
@@ -15254,6 +15362,580 @@ def run_access_mode_suite(exe_path: str, logger: SuiteLogger) -> None:
         mock_server.server_close()
 
 
+def run_usage_guard_suite(exe_path: str, logger: SuiteLogger) -> None:
+    logger.info("\n=== Usage Guard (1h/23h Limit, Night Curfew & Urgent Alert) Suite ===")
+    mock_state = MockProviderState(SECRET_API_KEY)
+    mock_port = pick_free_port()
+    mock_server = ThreadingMockHTTPServer(("127.0.0.1", mock_port), MockOpenAIHandler, mock_state)
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
+    mock_base_url = f"http://127.0.0.1:{mock_port}"
+
+    def spawn_usage_backend(tmpdir: str, db_path: str, label: str, extra_env: dict[str, str]):
+        port = pick_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        cmd = resolve_backend_command(exe_path, logger)
+        env = os.environ.copy()
+        env.pop("HARNESS_DISABLE_USAGE_GUARD", None)
+        env.pop("HARNESS_ENABLE_USAGE_GUARD", None)
+        env["HARNESS_HOST"] = "127.0.0.1"
+        env["HARNESS_PORT"] = str(port)
+        env["HARNESS_DB_PATH"] = db_path
+        env["HARNESS_ATTACHMENTS_DIR"] = os.path.join(tmpdir, "attachments")
+        env["HARNESS_LOG_PATH"] = os.path.join(tmpdir, f"AppLogs_{label}.txt")
+        env["HARNESS_CONFIG_DIR"] = os.path.join(tmpdir, f"config_{label}")
+        env["HARNESS_DISABLE_NOTIFICATIONS"] = "1"
+        env["HARNESS_STT_PRELOAD"] = "0"
+        env["HARNESS_TUNNEL_ENABLED"] = "false"
+        env["NO_PROXY"] = "127.0.0.1,localhost,127.0.0.2,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,127.0.0.2,::1"
+        env.update(extra_env)
+
+        out_path = os.path.join(tmpdir, f"stdout_{label}.log")
+        out_file = open(out_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=BACKEND_DIR,
+            env=env,
+            stdout=out_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return base_url, proc, out_file
+
+    def stop_usage_backend(proc: subprocess.Popen | None, out_file, sub: GlobalEventsSubscriber | None) -> None:
+        if sub is not None:
+            sub.stop()
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            if out_file is not None:
+                try:
+                    out_file.close()
+                except OSError:
+                    pass
+
+    try:
+        with temp_dir_force(prefix="harness2000_usage_guard_") as tmpdir:
+            # -----------------------------------------------------------------
+            # Phase 0: Default disabled on fresh install + live toggle via Settings API
+            # -----------------------------------------------------------------
+            phase0_db = os.path.join(tmpdir, "phase0_default_off.db")
+            p0_env = {
+                "HARNESS_USAGE_MOCK_LOCAL_HOUR": "23",
+                "HARNESS_USAGE_MOCK_WEEKEND": "0",
+            }
+            base_url, proc, out_file = spawn_usage_backend(tmpdir, phase0_db, "p0_off", p0_env)
+            sub0: GlobalEventsSubscriber | None = None
+            try:
+                healthy0 = wait_for_health(base_url, proc, timeout=15.0)
+                sub0 = GlobalEventsSubscriber(base_url)
+                sub0_ok = sub0.start(timeout=5.0) if healthy0 else False
+                set0_code, set0_body = http_json(base_url, "GET", "/api/system/settings")
+                st0_code, st0_body = http_json(base_url, "GET", "/api/usage/status")
+                browser_hdrs0 = {
+                    "Origin": "http://127.0.0.1:5173",
+                    "Sec-Fetch-Mode": "cors",
+                }
+                chats0_off_code, _ = http_json(
+                    base_url, "GET", "/api/chats", extra_headers=browser_hdrs0
+                )
+                put_on_code, put_on_body = http_json(
+                    base_url,
+                    "PUT",
+                    "/api/system/settings",
+                    {"usage_guard_enabled": True},
+                    extra_headers=browser_hdrs0,
+                )
+                sse_on = (
+                    sub0.wait_for(
+                        lambda name, payload: (
+                            name == "usage_guard_updated"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("status"), dict)
+                            and payload["status"].get("enabled") is True
+                            and payload["status"].get("mode") == "locked"
+                        ),
+                        timeout=3.0,
+                    )
+                    if sub0_ok
+                    else None
+                )
+                chats0_locked_code, _ = http_json(
+                    base_url, "GET", "/api/chats", extra_headers=browser_hdrs0
+                )
+                # While locked via browser, PUT /api/system/settings must also be blocked (423)
+                put_locked_code, _ = http_json(
+                    base_url,
+                    "PUT",
+                    "/api/system/settings",
+                    {"usage_guard_enabled": False},
+                    extra_headers=browser_hdrs0,
+                )
+                logger.check(
+                    "usage_guard defaults to disabled on fresh install, enables live via Settings API, and blocks browser Settings edits while locked",
+                    healthy0
+                    and set0_code == 200
+                    and isinstance(set0_body, dict)
+                    and set0_body.get("usage_guard_enabled") is False
+                    and st0_code == 200
+                    and isinstance(st0_body, dict)
+                    and st0_body.get("enabled") is False
+                    and st0_body.get("mode") == "normal"
+                    and chats0_off_code == 200
+                    and put_on_code == 200
+                    and isinstance(put_on_body, dict)
+                    and put_on_body.get("usage_guard_enabled") is True
+                    and sse_on is not None
+                    and chats0_locked_code == 423
+                    and put_locked_code == 423,
+                    f"h0={healthy0} set0={set0_code}:{set0_body} st0={st0_code}:{st0_body} off_chats={chats0_off_code} put_on={put_on_code}:{put_on_body} sse_on={sse_on is not None} locked_chats={chats0_locked_code} put_locked={put_locked_code}",
+                )
+            finally:
+                stop_usage_backend(proc, out_file, sub0)
+
+            # -----------------------------------------------------------------
+            # Phase 1: Daily active budget (single-rate across 2 tabs),
+            # restart persistence, 423 enforcement, and rolling window reset
+            # -----------------------------------------------------------------
+            phase1_db = os.path.join(tmpdir, "phase1_usage.db")
+            p1_env = {
+                "HARNESS_ENABLE_USAGE_GUARD": "1",
+                "HARNESS_USAGE_MOCK_LOCAL_HOUR": "14",
+                "HARNESS_USAGE_LIMIT_SECS": "6",
+                "HARNESS_USAGE_WINDOW_SECS": "24",
+            }
+            base_url, proc, out_file = spawn_usage_backend(tmpdir, phase1_db, "p1a", p1_env)
+            sub: GlobalEventsSubscriber | None = None
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                logger.check("usage_guard phase1 backend healthy", healthy, f"url={base_url}")
+                if not healthy:
+                    return
+
+                sub = GlobalEventsSubscriber(base_url)
+                sub_ok = sub.start(timeout=5.0)
+                init_usage_ev = sub.wait_for(
+                    lambda name, payload: name == "usage_guard_updated" and isinstance(payload, dict),
+                    timeout=3.0,
+                ) if sub_ok else None
+                st_code, st_init = http_json(base_url, "GET", "/api/usage/status")
+                logger.check(
+                    "usage_guard initial status is normal and emitted over SSE",
+                    sub_ok
+                    and init_usage_ev is not None
+                    and st_code == 200
+                    and isinstance(st_init, dict)
+                    and st_init.get("enabled") is True
+                    and st_init.get("mode") == "normal"
+                    and st_init.get("daily_limit_secs") == 6
+                    and st_init.get("remaining_secs") == 6,
+                    f"sub={sub_ok} ev={init_usage_ev is not None} st={st_code}:{st_init}",
+                )
+
+                # Two tabs sending heartbeats concurrently must accrue 1x time, not 2x
+                for _ in range(3):
+                    http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "pc-tab", "visible": True})
+                    http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "phone-tab", "visible": True})
+                    time.sleep(1.0)
+                _, st_mid = http_json(base_url, "GET", "/api/usage/status")
+                used_mid = int(st_mid.get("used_secs", 0)) if isinstance(st_mid, dict) else 0
+                logger.check(
+                    "usage_guard accrues 1x active time across 2 simultaneous visible tabs",
+                    isinstance(st_mid, dict) and 2 <= used_mid <= 4 and st_mid.get("mode") == "normal",
+                    f"st_mid={st_mid}",
+                )
+
+                # Hide both tabs and restart -> used_secs must persist in SQLite
+                http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "pc-tab", "visible": False})
+                http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "phone-tab", "visible": False})
+                stop_usage_backend(proc, out_file, sub)
+                proc, out_file, sub = None, None, None
+
+                base_url, proc, out_file = spawn_usage_backend(tmpdir, phase1_db, "p1b", p1_env)
+                healthy2 = wait_for_health(base_url, proc, timeout=15.0)
+                _, st_after_restart = http_json(base_url, "GET", "/api/usage/status")
+                used_after = int(st_after_restart.get("used_secs", 0)) if isinstance(st_after_restart, dict) else 0
+                logger.check(
+                    "usage_guard persists active budget across backend restart",
+                    healthy2 and used_after >= used_mid and st_after_restart.get("window_started_at") is not None,
+                    f"healthy2={healthy2} used_mid={used_mid} used_after={used_after} st={st_after_restart}",
+                )
+
+                # Burn remaining budget until daily_limit lock triggers
+                sub = GlobalEventsSubscriber(base_url)
+                sub.start(timeout=5.0)
+                lock_deadline = time.monotonic() + 8.0
+                locked_status = None
+                while time.monotonic() < lock_deadline:
+                    _, hb = http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "pc-tab", "visible": True})
+                    if isinstance(hb, dict) and hb.get("mode") == "locked":
+                        locked_status = hb
+                        break
+                    time.sleep(0.5)
+
+                browser_hdrs = {
+                    "Origin": "http://127.0.0.1:5173",
+                    "Sec-Fetch-Mode": "cors",
+                }
+                locked_chats_code, locked_chats_body = http_json(
+                    base_url, "GET", "/api/chats", extra_headers=browser_hdrs
+                )
+                locked_create_code, _ = http_json(
+                    base_url, "POST", "/api/chats", {}, extra_headers=browser_hdrs
+                )
+                locked_sse = sub.wait_for(
+                    lambda name, payload: (
+                        name == "usage_guard_updated"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("status"), dict)
+                        and payload["status"].get("mode") == "locked"
+                    ),
+                    timeout=3.0,
+                )
+                logger.check(
+                    "usage_guard locks API with 423 and broadcasts SSE on daily limit reached",
+                    locked_status is not None
+                    and locked_status.get("lock_reason") == "daily_limit"
+                    and locked_chats_code == 423
+                    and isinstance(locked_chats_body, dict)
+                    and locked_chats_body.get("error") == "usage_locked"
+                    and locked_create_code == 423
+                    and locked_sse is not None,
+                    f"locked={locked_status} chats={locked_chats_code}:{locked_chats_body} create={locked_create_code} sse={locked_sse is not None}",
+                )
+
+                # Wait for rolling 24h window (overridden to 24s) to auto-reset back to normal
+                reset_deadline = time.monotonic() + 26.0
+                reset_ok = False
+                reset_status = None
+                while time.monotonic() < reset_deadline:
+                    rc, rb = http_json(base_url, "GET", "/api/usage/status")
+                    if rc == 200 and isinstance(rb, dict) and rb.get("mode") == "normal" and rb.get("used_secs") == 0:
+                        reset_ok = True
+                        reset_status = rb
+                        break
+                    time.sleep(0.5)
+                chats_after_reset, _ = http_json(
+                    base_url, "GET", "/api/chats", extra_headers=browser_hdrs
+                )
+                logger.check(
+                    "usage_guard auto-resets rolling window back to normal and unlocks API",
+                    reset_ok and chats_after_reset == 200,
+                    f"reset_ok={reset_ok} chats_code={chats_after_reset} status={reset_status}",
+                )
+            finally:
+                stop_usage_backend(proc, out_file, sub)
+
+            # -----------------------------------------------------------------
+            # Phase 2: Background 24/7 agent wakeup during lock -> Notify_Owner_Urgent
+            # -> SSE urgent_owner_alert -> one-time claim -> strict single-chat
+            # isolation -> non-extending re-claim -> expiry re-lock -> 410 Gone
+            # -> dismiss early + Night Curfew (23:00-06:00)
+            # -----------------------------------------------------------------
+            phase2_db = os.path.join(tmpdir, "phase2_usage.db")
+            p2_env = {
+                "HARNESS_ENABLE_USAGE_GUARD": "1",
+                "HARNESS_USAGE_MOCK_LOCAL_HOUR": "14",
+                "HARNESS_USAGE_LIMIT_SECS": "5",
+                "HARNESS_USAGE_WINDOW_SECS": "3600",
+                "HARNESS_USAGE_ALLOW_SHORT_URGENT": "1",
+                "HARNESS_USAGE_DISABLE_COOLDOWN": "1",
+            }
+            base_url, proc, out_file = spawn_usage_backend(tmpdir, phase2_db, "p2_day", p2_env)
+            sub = None
+            chat_a = ""
+            chat_b = ""
+            try:
+                healthy = wait_for_health(base_url, proc, timeout=15.0)
+                if not healthy:
+                    logger.check("usage_guard phase2 backend healthy", False, f"url={base_url}")
+                    return
+
+                # Setup provider + 2 chats before hitting the 5s limit
+                _, p_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/providers",
+                    {"name": "UsageMock", "base_url": f"{mock_base_url}/", "api_key": SECRET_API_KEY},
+                )
+                provider_id = p_body.get("id", "") if isinstance(p_body, dict) else ""
+                _, ca_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "off"},
+                )
+                _, cb_body = http_json(
+                    base_url,
+                    "POST",
+                    "/api/chats",
+                    {"provider_id": provider_id, "model": "mock-fast-v1", "reasoning": "off"},
+                )
+                chat_a = ca_body.get("id", "") if isinstance(ca_body, dict) else ""
+                chat_b = cb_body.get("id", "") if isinstance(cb_body, dict) else ""
+                logger.check(
+                    "usage_guard phase2 setup provider and 2 chats",
+                    bool(provider_id and chat_a and chat_b),
+                    f"provider={provider_id} chat_a={chat_a} chat_b={chat_b}",
+                )
+                if not (provider_id and chat_a and chat_b):
+                    return
+
+                sub = GlobalEventsSubscriber(base_url)
+                sub.start(timeout=5.0)
+
+                # Schedule a background wakeup (4s) in chat_a, then burn daily budget into locked state
+                http_sse(
+                    base_url,
+                    f"/api/chats/{chat_a}/send",
+                    {"content": "[CASE:USAGE_SCHEDULE_URGENT_1] schedule urgent wakeup"},
+                    timeout=10.0,
+                )
+
+                lock_t0 = time.monotonic()
+                is_locked = False
+                while time.monotonic() - lock_t0 < 8.0:
+                    _, hb = http_json(base_url, "POST", "/api/usage/heartbeat", {"client_id": "burn-tab", "visible": True})
+                    if isinstance(hb, dict) and hb.get("mode") == "locked":
+                        is_locked = True
+                        break
+                    time.sleep(0.4)
+                logger.check("usage_guard phase2 reached locked before background wakeup fires", is_locked)
+                if not is_locked:
+                    return
+
+                # Background agent wakes up DURING lock and calls Notify_Owner_Urgent -> SSE arrives despite lock
+                urgent_ev = sub.wait_for(
+                    lambda name, payload: (
+                        name == "urgent_owner_alert"
+                        and isinstance(payload, dict)
+                        and payload.get("chat_id") == chat_a
+                    ),
+                    timeout=10.0,
+                )
+                alert_id_1 = urgent_ev[1].get("alert_id", "") if urgent_ev else ""
+                logger.check(
+                    "background agent runs during lock, invokes Notify_Owner_Urgent and emits SSE alert",
+                    urgent_ev is not None
+                    and bool(alert_id_1)
+                    and urgent_ev[1].get("reason") == "Urgent manual refund approval",
+                    f"urgent_ev={urgent_ev}",
+                )
+                if not alert_id_1:
+                    return
+
+                # Verify urgent wav sound endpoint works even while locked
+                snd_code, snd_headers, snd_bytes = http_bytes(
+                    base_url, "/api/system/notifications/sound?kind=urgent"
+                )
+                logger.check(
+                    "GET /api/system/notifications/sound?kind=urgent serves valid WAV while locked",
+                    snd_code == 200
+                    and snd_bytes[:4] == b"RIFF"
+                    and snd_bytes[8:12] == b"WAVE"
+                    and len(snd_bytes) > 1000,
+                    f"code={snd_code} ctype={snd_headers.get('content-type')} bytes={len(snd_bytes)}",
+                )
+
+                # Claim urgent alert -> opens strictly chat_a in urgent mode
+                claim_code, claim_body = http_json(base_url, "POST", f"/api/usage/urgent/{alert_id_1}/claim")
+                claim_status = claim_body.get("status", {}) if isinstance(claim_body, dict) else {}
+                urgent_sess_1 = claim_status.get("urgent_session") if isinstance(claim_status, dict) else None
+                expires_1 = urgent_sess_1.get("expires_at") if isinstance(urgent_sess_1, dict) else None
+                logger.check(
+                    "claim urgent alert transitions server to urgent mode bound to chat_a",
+                    claim_code == 200
+                    and claim_status.get("mode") == "urgent"
+                    and isinstance(urgent_sess_1, dict)
+                    and urgent_sess_1.get("chat_id") == chat_a
+                    and bool(expires_1),
+                    f"claim={claim_code}:{claim_body}",
+                )
+
+                # Strict single-chat isolation (browser UI requests): chat_a allowed (GET + send), chat_b & lists blocked with 423
+                browser_hdrs = {
+                    "Origin": "http://127.0.0.1:5173",
+                    "Sec-Fetch-Mode": "cors",
+                }
+                get_a_code, _ = http_json(
+                    base_url, "GET", f"/api/chats/{chat_a}", extra_headers=browser_hdrs
+                )
+                get_b_code, get_b_body = http_json(
+                    base_url, "GET", f"/api/chats/{chat_b}", extra_headers=browser_hdrs
+                )
+                list_chats_code, _ = http_json(
+                    base_url, "GET", "/api/chats", extra_headers=browser_hdrs
+                )
+                create_chat_code, _ = http_json(
+                    base_url, "POST", "/api/chats", {}, extra_headers=browser_hdrs
+                )
+                list_proj_code, _ = http_json(
+                    base_url, "GET", "/api/projects", extra_headers=browser_hdrs
+                )
+
+                # Re-claiming same active alert must NOT extend expires_at
+                time.sleep(1.1)
+                reclaim_code, reclaim_body = http_json(base_url, "POST", f"/api/usage/urgent/{alert_id_1}/claim")
+                reclaim_exp = (
+                    reclaim_body.get("status", {}).get("urgent_session", {}).get("expires_at")
+                    if isinstance(reclaim_body, dict)
+                    else None
+                )
+
+                # Owner can send reply inside chat_a and even schedule a second urgent alert
+                reply_code, reply_events, _ = http_sse(
+                    base_url,
+                    f"/api/chats/{chat_a}/send",
+                    {"content": "[CASE:USAGE_URGENT_REPLY] approved refund"},
+                    timeout=10.0,
+                )
+                reply_has_ack = reply_code == 200 and any(
+                    ev_name == "content" and "OWNER_URGENT_REPLY_ACK" in str(ev_data)
+                    for ev_name, ev_data in reply_events
+                )
+                logger.check(
+                    "urgent mode allows chat_a GET+send, blocks chat_b/chats/projects (423), and never extends timer on re-claim",
+                    get_a_code == 200
+                    and reply_has_ack
+                    and get_b_code == 423
+                    and isinstance(get_b_body, dict)
+                    and get_b_body.get("allowed_chat_id") == chat_a
+                    and list_chats_code == 423
+                    and create_chat_code == 423
+                    and list_proj_code == 423
+                    and reclaim_code == 200
+                    and reclaim_exp == expires_1,
+                    f"a={get_a_code} reply={reply_has_ack} b={get_b_code}:{get_b_body} list={list_chats_code} create={create_chat_code} proj={list_proj_code} reclaim={reclaim_code} exp1={expires_1} exp2={reclaim_exp}",
+                )
+
+                # Schedule second urgent wakeup right before first timer expires so we can test manual dismiss
+                http_sse(
+                    base_url,
+                    f"/api/chats/{chat_a}/send",
+                    {"content": "[CASE:USAGE_SCHEDULE_URGENT_2] schedule second urgent"},
+                    timeout=10.0,
+                )
+
+                # Wait for first urgent session (~4s) to expire automatically -> back to locked + 410 Gone on old alert
+                exp_deadline = time.monotonic() + 8.0
+                relocked_ok = False
+                while time.monotonic() < exp_deadline:
+                    _, st_exp = http_json(base_url, "GET", "/api/usage/status")
+                    if isinstance(st_exp, dict) and st_exp.get("mode") == "locked":
+                        relocked_ok = True
+                        break
+                    time.sleep(0.35)
+                chat_a_after_exp, _ = http_json(
+                    base_url, "GET", f"/api/chats/{chat_a}", extra_headers=browser_hdrs
+                )
+                reuse_code, _ = http_json(base_url, "POST", f"/api/usage/urgent/{alert_id_1}/claim")
+                logger.check(
+                    "urgent session auto-locks on expiry and rejects reuse of old alert with 410 Gone",
+                    relocked_ok and chat_a_after_exp == 423 and reuse_code == 410,
+                    f"relocked={relocked_ok} chat_a_after={chat_a_after_exp} reuse={reuse_code}",
+                )
+
+                # Second urgent alert arrives during lock -> claim -> manual dismiss -> immediate re-lock + 410 Gone
+                urgent_ev_2 = sub.wait_for(
+                    lambda name, payload: (
+                        name == "urgent_owner_alert"
+                        and isinstance(payload, dict)
+                        and payload.get("alert_id") != alert_id_1
+                        and payload.get("chat_id") == chat_a
+                    ),
+                    timeout=8.0,
+                )
+                alert_id_2 = urgent_ev_2[1].get("alert_id", "") if urgent_ev_2 else ""
+                c2_code, _ = http_json(base_url, "POST", f"/api/usage/urgent/{alert_id_2}/claim") if alert_id_2 else (0, {})
+                dis_code, dis_body = http_json(base_url, "POST", "/api/usage/urgent/dismiss")
+                reuse2_code, _ = http_json(base_url, "POST", f"/api/usage/urgent/{alert_id_2}/claim") if alert_id_2 else (0, {})
+                logger.check(
+                    "POST /api/usage/urgent/dismiss immediately re-locks and expires the alert (410 Gone)",
+                    bool(alert_id_2)
+                    and c2_code == 200
+                    and dis_code == 200
+                    and isinstance(dis_body, dict)
+                    and dis_body.get("mode") == "locked"
+                    and reuse2_code == 410,
+                    f"alert2={alert_id_2} claim2={c2_code} dismiss={dis_code}:{dis_body} reuse2={reuse2_code}",
+                )
+            finally:
+                stop_usage_backend(proc, out_file, sub)
+
+            # -----------------------------------------------------------------
+            # Phase 3: Night Curfew (23:00-06:00 local) + Weekday 1h / Weekend 2h
+            # -----------------------------------------------------------------
+            phase3_db = os.path.join(tmpdir, "phase3_night.db")
+            p3_env = {
+                "HARNESS_ENABLE_USAGE_GUARD": "1",
+                "HARNESS_USAGE_MOCK_LOCAL_HOUR": "23",
+                "HARNESS_USAGE_MOCK_WEEKEND": "0",
+            }
+            base_url, proc, out_file = spawn_usage_backend(tmpdir, phase3_db, "p3_night", p3_env)
+            try:
+                healthy_n = wait_for_health(base_url, proc, timeout=15.0)
+                nst_code, nst_body = http_json(base_url, "GET", "/api/usage/status")
+                nchats_code, nchats_body = http_json(
+                    base_url,
+                    "GET",
+                    "/api/chats",
+                    extra_headers={"Origin": "http://127.0.0.1:5173", "Sec-Fetch-Mode": "cors"},
+                )
+                logger.check(
+                    "night curfew (23:00-06:00) immediately locks API with 423 even at 0 used_secs (weekday 1h / 23h window)",
+                    healthy_n
+                    and nst_code == 200
+                    and isinstance(nst_body, dict)
+                    and nst_body.get("mode") == "locked"
+                    and nst_body.get("lock_reason") == "night_curfew"
+                    and nst_body.get("night_lock_active") is True
+                    and nst_body.get("daily_limit_secs") == 3600
+                    and nst_body.get("window_duration_secs") == 82800
+                    and nst_body.get("used_secs") == 0
+                    and nst_body.get("remaining_secs") == 3600
+                    and nst_body.get("unlocks_at") is not None
+                    and nchats_code == 423
+                    and isinstance(nchats_body, dict)
+                    and nchats_body.get("error") == "usage_locked",
+                    f"healthy={healthy_n} st={nst_code}:{nst_body} chats={nchats_code}:{nchats_body}",
+                )
+            finally:
+                stop_usage_backend(proc, out_file, None)
+
+            p3_we_env = {
+                "HARNESS_ENABLE_USAGE_GUARD": "1",
+                "HARNESS_USAGE_MOCK_LOCAL_HOUR": "14",
+                "HARNESS_USAGE_MOCK_WEEKEND": "1",
+            }
+            base_url, proc, out_file = spawn_usage_backend(tmpdir, phase3_db, "p3_weekend", p3_we_env)
+            try:
+                healthy_we = wait_for_health(base_url, proc, timeout=15.0)
+                wst_code, wst_body = http_json(base_url, "GET", "/api/usage/status")
+                logger.check(
+                    "weekend grants 2h (7200s) active budget in normal mode with 23h rolling window",
+                    healthy_we
+                    and wst_code == 200
+                    and isinstance(wst_body, dict)
+                    and wst_body.get("mode") == "normal"
+                    and wst_body.get("daily_limit_secs") == 7200
+                    and wst_body.get("window_duration_secs") == 82800
+                    and wst_body.get("remaining_secs") == 7200,
+                    f"healthy={healthy_we} st={wst_code}:{wst_body}",
+                )
+            finally:
+                stop_usage_backend(proc, out_file, None)
+    finally:
+        mock_server.shutdown()
+        mock_server.server_close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Harness2000 HTTP/SSE stress test suite")
     parser.add_argument(
@@ -15270,6 +15952,11 @@ def main() -> None:
         "--access-only",
         action="store_true",
         help="Run only the access_mode (all / read_only) & terminal approval suite against an isolated backend",
+    )
+    parser.add_argument(
+        "--usage-only",
+        action="store_true",
+        help="Run only the Usage Guard (1h/23h limit, night curfew & urgent owner alert) suite",
     )
     parser.add_argument(
         "--base-url",
@@ -15297,9 +15984,12 @@ def main() -> None:
             run_graceful_restart_suite(args.exe, logger)
         elif args.access_only:
             run_access_mode_suite(args.exe, logger)
+        elif args.usage_only:
+            run_usage_guard_suite(args.exe, logger)
         else:
             run_offline_suite(args.exe, args.port, logger)
             run_access_mode_suite(args.exe, logger)
+            run_usage_guard_suite(args.exe, logger)
             run_remote_tunnel_suite(args.exe, logger)
             run_graceful_restart_suite(args.exe, logger)
     except Exception as exc:

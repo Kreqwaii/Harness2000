@@ -11,7 +11,8 @@ typedef void (*HarnessToastClickCallback)(
     const char* chat_id,
     const char* root_chat_id,
     int is_side_chat,
-    const char* chat_title
+    const char* chat_title,
+    const char* urgent_alert_id
 );
 
 // Registers the process-wide callback invoked when a Windows Toast notification is clicked.
@@ -28,6 +29,8 @@ int harness_notify_show_toast(
     const char* chat_id,
     const char* root_chat_id,
     int is_side_chat,
+    const char* urgent_alert_id,
+    int is_urgent,
     char* err_buf,
     size_t err_buf_len
 );

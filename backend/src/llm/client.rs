@@ -654,6 +654,8 @@ struct StreamProgress {
     flushed_content: bool,
     emitted_images: bool,
     last_finish_reason: Option<String>,
+    last_raw_finish_reason: Option<String>,
+    last_finish_message: Option<String>,
     content_preview: String,
     content_bytes_total: usize,
     pending_filter_content: String,
@@ -807,8 +809,32 @@ pub fn detect_upstream_filter_stub(content: &str) -> Option<&'static str> {
 fn is_content_filter_finish_reason(reason: &str) -> bool {
     matches!(
         reason.trim().to_ascii_lowercase().as_str(),
-        "content_filter" | "safety" | "prohibited_content" | "blocklist" | "spii" | "recitation"
+        "content_filter"
+            | "safety"
+            | "prohibited_content"
+            | "blocklist"
+            | "spii"
+            | "recitation"
+            | "model_armor"
+            | "jailbreak"
+            | "image_safety"
+            | "image_prohibited_content"
+            | "image_recitation"
     )
+}
+
+fn format_finish_reason_label(progress: &StreamProgress) -> Option<String> {
+    match (
+        progress.last_finish_reason.as_deref(),
+        progress.last_raw_finish_reason.as_deref(),
+    ) {
+        (Some(reason), Some(raw)) if !raw.eq_ignore_ascii_case(reason) => {
+            Some(format!("{reason} / google: {raw}"))
+        }
+        (Some(reason), _) => Some(reason.to_string()),
+        (None, Some(raw)) => Some(format!("google: {raw}")),
+        (None, None) => None,
+    }
 }
 
 fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
@@ -819,23 +845,40 @@ fn incomplete_step_reason(progress: &StreamProgress) -> Option<String> {
             return Some(format!("{UPSTREAM_FILTER_BLOCKED_PREFIX}: {label}"));
         }
     }
-    if let Some(reason) = progress.last_finish_reason.as_deref() {
-        let lower = reason.trim().to_ascii_lowercase();
-        if !has_tool_calls && is_content_filter_finish_reason(&lower) {
+    if let Some(label) = format_finish_reason_label(progress) {
+        let primary_lower = progress
+            .last_finish_reason
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_lower = progress
+            .last_raw_finish_reason
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !has_tool_calls
+            && (is_content_filter_finish_reason(&primary_lower)
+                || is_content_filter_finish_reason(&raw_lower))
+        {
             return Some(format!(
-                "{UPSTREAM_FILTER_BLOCKED_PREFIX} (finish_reason: {reason})"
+                "{UPSTREAM_FILTER_BLOCKED_PREFIX} (finish_reason: {label})"
             ));
         }
-        if !has_tool_calls && lower.contains("malformed_function_call") {
+        if !has_tool_calls
+            && (primary_lower.contains("malformed_function_call")
+                || raw_lower.contains("malformed_function_call"))
+        {
             return Some(format!(
-                "Upstream returned finish_reason={reason} without tool calls"
+                "Upstream returned finish_reason={label} without tool calls"
             ));
         }
         if !has_output && !has_tool_calls {
             return Some(if progress.emitted_thinking {
-                format!("{THINKING_ONLY_ERROR_MSG} (finish_reason: {reason})")
+                format!("{THINKING_ONLY_ERROR_MSG} (finish_reason: {label})")
             } else {
-                format!("{EMPTY_DONE_ERROR_MSG} (finish_reason: {reason})")
+                format!("{EMPTY_DONE_ERROR_MSG} (finish_reason: {label})")
             });
         }
     } else if !has_output && !has_tool_calls {
@@ -872,8 +915,14 @@ fn build_incomplete_retry_detail(
             progress.thinking_chars_total
         ));
     }
-    if let Some(fr) = progress.last_finish_reason.as_deref() {
+    if let Some(fr) = format_finish_reason_label(progress) {
         lines.push(format!("finish_reason: {fr}"));
+    }
+    if let Some(msg) = progress.last_finish_message.as_deref() {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("Google message: {trimmed}"));
+        }
     }
     lines.push(format!("Retrying in {}.", format_retry_delay(delay_ms)));
     Some(lines.join("\n"))
@@ -949,6 +998,8 @@ async fn evaluate_done_outcome(
             emitted_thinking = progress.emitted_thinking,
             emitted_content = progress.emitted_content,
             finish_reason = ?progress.last_finish_reason,
+            raw_finish_reason = ?progress.last_raw_finish_reason,
+            finish_message = ?progress.last_finish_message,
             url = %url,
             reason = %reason,
             "Upstream finished step without output; retrying"
@@ -960,6 +1011,8 @@ async fn evaluate_done_outcome(
         emitted_thinking = progress.emitted_thinking,
         emitted_content = progress.emitted_content,
         finish_reason = ?progress.last_finish_reason,
+        raw_finish_reason = ?progress.last_raw_finish_reason,
+        finish_message = ?progress.last_finish_message,
         url = %url,
         reason = %reason,
         "Upstream finished step without output and all retries were exhausted"
@@ -2005,6 +2058,12 @@ async fn process_frame(
 
     if let Some(reason) = delta.finish_reason {
         progress.last_finish_reason = Some(reason);
+    }
+    if let Some(raw_reason) = delta.raw_finish_reason {
+        progress.last_raw_finish_reason = Some(raw_reason);
+    }
+    if let Some(finish_message) = delta.finish_message {
+        progress.last_finish_message = Some(finish_message);
     }
 
     if let Some(thinking) = delta.thinking {
@@ -3712,6 +3771,17 @@ mod tests {
         let cf_reason = incomplete_step_reason(&cf_progress).expect("content_filter finish_reason must trigger");
         assert!(cf_reason.starts_with(UPSTREAM_FILTER_BLOCKED_PREFIX));
         assert!(cf_reason.contains("content_filter"));
+
+        let mut armor_progress = StreamProgress::default();
+        let armor_frame = r#"{"choices":[{"delta":{},"finish_reason":"content_filter","raw_finish_reason":"MODEL_ARMOR","finish_message":"Blocked by Model Armor policy"}]}"#;
+        assert!(matches!(
+            process_frame(armor_frame, &mut armor_progress, &tx).await,
+            FrameOutcome::Continue
+        ));
+        let armor_reason = incomplete_step_reason(&armor_progress).expect("MODEL_ARMOR must trigger");
+        assert!(armor_reason.contains("content_filter / google: MODEL_ARMOR"));
+        let armor_detail = build_incomplete_retry_detail(&armor_progress, "", 250).unwrap_or_default();
+        assert!(armor_detail.contains("Google message: Blocked by Model Armor policy"));
     }
 
     #[tokio::test]

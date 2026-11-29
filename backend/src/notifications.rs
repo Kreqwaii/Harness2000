@@ -30,6 +30,7 @@ pub struct ToastClickEvent {
     pub root_chat_id: Option<String>,
     pub is_side_chat: bool,
     pub chat_title: String,
+    pub urgent_alert_id: Option<String>,
 }
 
 type ClickHandler = Arc<dyn Fn(ToastClickEvent) + Send + Sync>;
@@ -48,6 +49,8 @@ struct NotificationJob {
     play_sound: bool,
     sound_volume: u8,
     config_dir: PathBuf,
+    urgent_alert_id: Option<String>,
+    is_urgent: bool,
 }
 
 /// Non-blocking desktop notification + completion sound dispatcher.
@@ -126,6 +129,8 @@ impl NotificationService {
             play_sound: effective_sound,
             sound_volume: sound_volume.min(100),
             config_dir: config_dir.to_path_buf(),
+            urgent_alert_id: None,
+            is_urgent: false,
         })
     }
 
@@ -157,6 +162,54 @@ impl NotificationService {
             play_sound: effective_sound,
             sound_volume: sound_volume.min(100),
             config_dir: config_dir.to_path_buf(),
+            urgent_alert_id: None,
+            is_urgent: false,
+        })
+    }
+
+    /// Dispatches an urgent owner alert toast (scenario="alarm") + distinct urgent alert sound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_urgent(
+        &self,
+        config_dir: &Path,
+        chat_id: &str,
+        root_chat_id: Option<&str>,
+        is_side_chat: bool,
+        chat_title: &str,
+        reason: &str,
+        duration_secs: i64,
+        alert_id: &str,
+        sound_volume: u8,
+    ) -> TestNotificationResponse {
+        if Self::is_suppressed() {
+            return TestNotificationResponse {
+                notified: false,
+                sound_played: false,
+                suppressed: true,
+            };
+        }
+
+        let title = format!("Urgent: {}", truncate_chars_clean(chat_title, 48));
+        let body = format!(
+            "{} ({})",
+            truncate_chars_clean(&collapse_whitespace(reason), 140),
+            format_duration_short(duration_secs)
+        );
+        let tag = build_urgent_toast_tag(alert_id);
+
+        self.dispatch_job(NotificationJob {
+            tag,
+            title,
+            body,
+            chat_id: chat_id.to_string(),
+            root_chat_id: root_chat_id.map(ToString::to_string),
+            is_side_chat,
+            show_toast: true,
+            play_sound: true,
+            sound_volume: sound_volume.clamp(70, 100),
+            config_dir: config_dir.to_path_buf(),
+            urgent_alert_id: Some(alert_id.to_string()),
+            is_urgent: true,
         })
     }
 
@@ -466,6 +519,42 @@ fn build_toast_tag(chat_id: &str) -> String {
     }
 }
 
+fn build_urgent_toast_tag(alert_id: &str) -> String {
+    let compact: String = alert_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    if compact.is_empty() {
+        "u_urgent".to_string()
+    } else {
+        format!("u_{compact}")
+    }
+}
+
+fn format_duration_short(duration_secs: i64) -> String {
+    let secs = duration_secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins} min")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
 fn collapse_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = true;
@@ -693,6 +782,83 @@ pub fn build_completion_chime_wav() -> Vec<u8> {
     wav
 }
 
+/// Returns the cached full-scale built-in urgent alert WAV buffer.
+pub fn urgent_alert_wav() -> &'static [u8] {
+    static URGENT_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    URGENT_WAV.get_or_init(build_urgent_alert_wav).as_slice()
+}
+
+/// Synthesizes a distinct double high-pitched urgent alert ping (A5 880 Hz -> D6 1174.66 Hz,
+/// repeated twice over ~0.85s) in PCM16 44.1kHz mono format.
+pub fn build_urgent_alert_wav() -> Vec<u8> {
+    let duration_secs = 0.85_f64;
+    let num_samples = (SAMPLE_RATE as f64 * duration_secs) as usize;
+    let data_bytes = (num_samples * 2) as u32;
+    let riff_chunk_size = 36_u32 + data_bytes;
+
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_chunk_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+
+    // fmt subchunk (PCM, mono, 44100 Hz, 16-bit)
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+
+    // data subchunk
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    // Double urgent ping: 880 Hz -> 1174.66 Hz -> pause -> 880 Hz -> 1174.66 Hz.
+    const NOTES: &[(f64, f64, f64, f64)] = &[
+        (0.00, 880.00, 14.0, 0.78),
+        (0.11, 1174.66, 11.5, 0.86),
+        (0.42, 880.00, 14.0, 0.78),
+        (0.53, 1174.66, 9.5, 0.88),
+    ];
+
+    let two_pi = std::f64::consts::TAU;
+    for i in 0..num_samples {
+        let t = i as f64 / SAMPLE_RATE as f64;
+        let mut sample = 0.0_f64;
+
+        for &(start, freq, decay, gain) in NOTES {
+            if t < start {
+                continue;
+            }
+            let dt = t - start;
+            let attack = if dt < 0.004 {
+                0.5 - 0.5 * (std::f64::consts::PI * dt / 0.004).cos()
+            } else {
+                1.0
+            };
+            let env = attack * (-decay * dt).exp();
+            let fundamental = (two_pi * freq * dt).sin();
+            let harmonic2 = 0.18 * (two_pi * freq * 2.0 * dt).sin() * (-decay * 1.3 * dt).exp();
+            let harmonic3 = 0.06 * (two_pi * freq * 3.0 * dt).sin() * (-decay * 1.9 * dt).exp();
+            sample += gain * env * (fundamental + harmonic2 + harmonic3);
+        }
+
+        let tail_start = duration_secs - 0.015;
+        if t > tail_start {
+            let tail_ratio = ((duration_secs - t) / 0.015).clamp(0.0, 1.0);
+            sample *= tail_ratio;
+        }
+
+        let clamped = sample.clamp(-0.96, 0.96);
+        let pcm = (clamped * i16::MAX as f64).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+
+    wav
+}
+
 /// Parses RIFF/WAVE subchunks and returns `(data_offset, data_len)` when the file is 16-bit PCM WAV.
 fn find_pcm16_data_chunk(wav: &[u8]) -> Option<(usize, usize)> {
     if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
@@ -775,6 +941,7 @@ mod win_bridge {
         root_chat_id: *const c_char,
         is_side_chat: i32,
         chat_title: *const c_char,
+        urgent_alert_id: *const c_char,
     );
 
     extern "C" {
@@ -789,6 +956,8 @@ mod win_bridge {
             chat_id: *const c_char,
             root_chat_id: *const c_char,
             is_side_chat: i32,
+            urgent_alert_id: *const c_char,
+            is_urgent: i32,
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
@@ -808,6 +977,7 @@ mod win_bridge {
         root_chat_id: *const c_char,
         is_side_chat: i32,
         chat_title: *const c_char,
+        urgent_alert_id: *const c_char,
     ) {
         let _ = std::panic::catch_unwind(|| {
             let cid = if chat_id.is_null() {
@@ -836,6 +1006,18 @@ mod win_bridge {
                     .to_string_lossy()
                     .into_owned()
             };
+            let uid = if urgent_alert_id.is_null() {
+                None
+            } else {
+                let s = unsafe { CStr::from_ptr(urgent_alert_id) }
+                    .to_string_lossy()
+                    .into_owned();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
             if let Some(cell) = CLICK_HANDLER.get() {
                 let handler = cell
                     .lock()
@@ -847,6 +1029,7 @@ mod win_bridge {
                         root_chat_id: rcid,
                         is_side_chat: is_side_chat != 0,
                         chat_title: title,
+                        urgent_alert_id: uid,
                     });
                 }
             }
@@ -873,6 +1056,8 @@ mod win_bridge {
         chat_id: &str,
         root_chat_id: Option<&str>,
         is_side_chat: bool,
+        urgent_alert_id: Option<&str>,
+        is_urgent: bool,
     ) -> Result<(), String> {
         let app_id_w = to_wide_null(app_id);
         let display_w = to_wide_null(display_name);
@@ -881,6 +1066,7 @@ mod win_bridge {
         let body_w = to_wide_null(body);
         let cid_c = CString::new(chat_id).unwrap_or_default();
         let rcid_c = root_chat_id.and_then(|s| CString::new(s).ok());
+        let uid_c = urgent_alert_id.and_then(|s| CString::new(s).ok());
         let mut err_buf = [0_i8; 512];
 
         let rc = unsafe {
@@ -895,6 +1081,10 @@ mod win_bridge {
                     .as_ref()
                     .map_or(std::ptr::null(), |s| s.as_ptr()),
                 i32::from(is_side_chat),
+                uid_c
+                    .as_ref()
+                    .map_or(std::ptr::null(), |s| s.as_ptr()),
+                i32::from(is_urgent),
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -938,8 +1128,13 @@ fn execute_notification_job(job: &NotificationJob, active_sound_buf: &mut Option
     #[cfg(windows)]
     {
         if job.play_sound && job.sound_volume > 0 {
-            let base_wav = load_notification_sound_wav(&job.config_dir);
-            if let Some(scaled) = scale_pcm16_wav_volume(&base_wav, job.sound_volume) {
+            let scaled = if job.is_urgent {
+                scale_pcm16_wav_volume(urgent_alert_wav(), job.sound_volume)
+            } else {
+                let base_wav = load_notification_sound_wav(&job.config_dir);
+                scale_pcm16_wav_volume(&base_wav, job.sound_volume)
+            };
+            if let Some(scaled) = scaled {
                 // Stop previous async playback synchronously before dropping/replacing the buffer.
                 win_bridge::stop_sound();
                 *active_sound_buf = Some(scaled);
@@ -960,6 +1155,8 @@ fn execute_notification_job(job: &NotificationJob, active_sound_buf: &mut Option
                 &job.chat_id,
                 job.root_chat_id.as_deref(),
                 job.is_side_chat,
+                job.urgent_alert_id.as_deref(),
+                job.is_urgent,
             ) {
                 tracing::warn!(
                     title = %job.title,
@@ -1117,5 +1314,17 @@ mod tests {
         let tag = build_toast_tag("6930f50b-b852-4b3a-85b1-46ec7e81a1f1");
         assert!(tag.len() <= 16);
         assert_eq!(tag, "c-6930f50bb852");
+    }
+
+    #[test]
+    fn urgent_alert_wav_has_valid_pcm_header() {
+        let wav = urgent_alert_wav();
+        assert!(wav.len() > 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert!(is_valid_pcm16_wav(wav));
+        let peak = max_pcm_abs(wav);
+        assert!(peak > 20_000, "urgent alert sound should be strong and distinct");
+        assert!(peak < i16::MAX as i32, "urgent alert sound must not clip");
     }
 }

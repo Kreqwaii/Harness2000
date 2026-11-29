@@ -5,6 +5,7 @@ import type {
   ChatSummary,
   ChatTask,
   ChatTaskState,
+  ClaimUrgentResponse,
   CreateChatRequest,
   CreateProviderRequest,
   CreateSideChatRequest,
@@ -37,6 +38,7 @@ import type {
   SseToolCallStartPayload,
   SseTurnEventPayload,
   SseTurnFileChangesUpdatedPayload,
+  SseUrgentOwnerAlertPayload,
   SseUserSavedPayload,
   SseWakeupBlockPayload,
   SseWakeupTurnEventPayload,
@@ -57,16 +59,24 @@ import type {
   UpdateChatRequest,
   UpdateProviderRequest,
   UpdateSystemSettingsRequest,
+  UsageGuardStatus,
 } from '../types';
 import { buildFilePreviewUrl } from '../utils/filePaths';
 
 const API_BASE = '/api';
 
 export const REMOTE_UNAUTHORIZED_EVENT = 'harness:remote-unauthorized';
+export const USAGE_LOCKED_EVENT = 'harness:usage-locked';
 
 export function notifyRemoteUnauthorized(): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(REMOTE_UNAUTHORIZED_EVENT));
+  }
+}
+
+export function notifyUsageLocked(status: UsageGuardStatus | null): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(USAGE_LOCKED_EVENT, { detail: status }));
   }
 }
 
@@ -139,6 +149,8 @@ export interface GlobalEventHandlers {
   }) => void;
   onChatWorkCompleted?: (payload: SseChatWorkCompletedPayload) => void;
   onChatFocusRequested?: (payload: SseChatFocusRequestedPayload) => void;
+  onUsageGuardUpdated?: (status: UsageGuardStatus) => void;
+  onUrgentOwnerAlert?: (payload: SseUrgentOwnerAlertPayload) => void;
   onToolApprovalRequired?: (approval: PendingApprovalInfo) => void;
   onToolApprovalResolved?: (payload: ToolApprovalResolvedPayload) => void;
   onConnect?: () => void;
@@ -191,6 +203,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const rawText = await response.text();
   const parsed = parseJsonSafe(rawText);
+
+  if (response.status === 423) {
+    const lockedStatus =
+      isObjectRecord(parsed) && isObjectRecord(parsed.status)
+        ? (parsed.status as unknown as UsageGuardStatus)
+        : null;
+    notifyUsageLocked(lockedStatus);
+  }
 
   if (!response.ok) {
     const err = new Error(
@@ -499,6 +519,36 @@ function dispatchGlobalEvent(
         chat_id: parsed.chat_id,
         root_chat_id: typeof parsed.root_chat_id === 'string' ? parsed.root_chat_id : null,
         is_side_chat: Boolean(parsed.is_side_chat),
+        urgent_alert_id:
+          typeof parsed.urgent_alert_id === 'string' ? parsed.urgent_alert_id : null,
+      });
+      return;
+    }
+    case 'usage_guard_updated': {
+      if (!isObjectRecord(parsed) || !isObjectRecord(parsed.status)) {
+        return;
+      }
+      handlers.onUsageGuardUpdated?.(parsed.status as unknown as UsageGuardStatus);
+      return;
+    }
+    case 'urgent_owner_alert': {
+      if (
+        !isObjectRecord(parsed) ||
+        typeof parsed.alert_id !== 'string' ||
+        typeof parsed.chat_id !== 'string'
+      ) {
+        return;
+      }
+      handlers.onUrgentOwnerAlert?.({
+        alert_id: parsed.alert_id,
+        chat_id: parsed.chat_id,
+        root_chat_id: typeof parsed.root_chat_id === 'string' ? parsed.root_chat_id : null,
+        is_side_chat: Boolean(parsed.is_side_chat),
+        chat_title: typeof parsed.chat_title === 'string' ? parsed.chat_title : 'Chat',
+        reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+        duration_secs: typeof parsed.duration_secs === 'number' ? parsed.duration_secs : 300,
+        sound_volume: typeof parsed.sound_volume === 'number' ? parsed.sound_volume : 85,
+        created_at: typeof parsed.created_at === 'string' ? parsed.created_at : '',
       });
       return;
     }
@@ -1364,6 +1414,55 @@ export const api = {
 
   pickRuleFile(): Promise<{ path: string | null }> {
     return request<{ path: string | null }>('/rules/pick-file', {
+      method: 'POST',
+    });
+  },
+
+  getUsageStatus(): Promise<UsageGuardStatus> {
+    return request<UsageGuardStatus>('/usage/status');
+  },
+
+  postUsageHeartbeat(clientId: string, visible: boolean): Promise<UsageGuardStatus> {
+    return request<UsageGuardStatus>('/usage/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, visible }),
+    });
+  },
+
+  sendUsageHeartbeatBeacon(clientId: string, visible: boolean): void {
+    const payload = JSON.stringify({ client_id: clientId, visible });
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([payload], { type: 'application/json' });
+        if (navigator.sendBeacon(`${API_BASE}/usage/heartbeat`, blob)) {
+          return;
+        }
+      }
+    } catch {
+      // Fall back to keepalive fetch below.
+    }
+    try {
+      void fetch(`${API_BASE}/usage/heartbeat`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: true,
+      });
+    } catch {
+      // Ignore unload fetch failures.
+    }
+  },
+
+  claimUrgentAlert(alertId: string): Promise<ClaimUrgentResponse> {
+    return request<ClaimUrgentResponse>(
+      `/usage/urgent/${encodeURIComponent(alertId)}/claim`,
+      { method: 'POST' },
+    );
+  },
+
+  dismissUrgentSession(): Promise<UsageGuardStatus> {
+    return request<UsageGuardStatus>('/usage/urgent/dismiss', {
       method: 'POST',
     });
   },

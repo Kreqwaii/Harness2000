@@ -905,11 +905,13 @@ function GeneralSettingsPane({ isRemote = false }: { isRemote?: boolean }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savingNotify, setSavingNotify] = useState(false);
+  const [savingUsageGuard, setSavingUsageGuard] = useState(false);
   const [uploadingSound, setUploadingSound] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [notifyError, setNotifyError] = useState<string | null>(null);
+  const [usageGuardError, setUsageGuardError] = useState<string | null>(null);
   const [browserPermission, setBrowserPermission] = useState<BrowserNotificationPermission>(() =>
     getBrowserNotificationPermission(),
   );
@@ -959,7 +961,31 @@ function GeneralSettingsPane({ isRemote = false }: { isRemote?: boolean }) {
   const soundEnabled = settings?.completion_sound_enabled ?? true;
   const savedVolume = settings?.completion_sound_volume ?? 75;
   const customSoundName = settings?.completion_sound_name ?? null;
+  const usageGuardEnabled = settings?.usage_guard_enabled ?? false;
   const useBrowserNotify = isRemote || shouldUseBrowserNotifications();
+
+  const handleToggleUsageGuard = useCallback(async (enabled: boolean) => {
+    setUsageGuardError(null);
+    setSavingUsageGuard(true);
+    setSettings((prev) => (prev ? { ...prev, usage_guard_enabled: enabled } : prev));
+    try {
+      const updated = await api.updateSystemSettings({ usage_guard_enabled: enabled });
+      setSettings(updated);
+      void harnessActions.loadUsageStatus();
+    } catch (err) {
+      setUsageGuardError(
+        err instanceof Error ? err.message : 'Failed to save Usage Guard setting.',
+      );
+      try {
+        const fresh = await api.getSystemSettings();
+        setSettings(fresh);
+      } catch {
+        // Keep inline error visible if refresh also fails.
+      }
+    } finally {
+      setSavingUsageGuard(false);
+    }
+  }, []);
 
   const commitNotificationSettings = useCallback(
     async (patch: {
@@ -1338,6 +1364,29 @@ function GeneralSettingsPane({ isRemote = false }: { isRemote?: boolean }) {
             </div>
           </div>
           {notifyError && <span className="settings-inline-error">{notifyError}</span>}
+        </div>
+
+        <div className="settings-section">
+          <h3 className="settings-section-title">Usage Guard</h3>
+          <label className="settings-system-row" htmlFor="usage-guard-enabled-checkbox">
+            <div className="settings-system-row-text">
+              <span className="settings-system-row-title">Daily limit & night curfew</span>
+              <span className="settings-system-row-desc">
+                Limit active UI time to 1h on weekdays / 2h on weekends (23h rolling reset) and lock
+                UI during 23:00–06:00. Background agents keep running 24/7.
+              </span>
+            </div>
+            <span className="settings-system-toggle">
+              <input
+                id="usage-guard-enabled-checkbox"
+                type="checkbox"
+                checked={usageGuardEnabled}
+                disabled={loading || savingUsageGuard}
+                onChange={(e) => void handleToggleUsageGuard(e.target.checked)}
+              />
+            </span>
+          </label>
+          {usageGuardError && <span className="settings-inline-error">{usageGuardError}</span>}
         </div>
 
         <div className="settings-section">

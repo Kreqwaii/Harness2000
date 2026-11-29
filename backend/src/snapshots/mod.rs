@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -17,6 +18,8 @@ use crate::error::AppError;
 const BACKUPS_SUBDIR: &str = "backups";
 const PROJECTS_SUBDIR: &str = "projects";
 const SHADOW_GC_LOOSE_THRESHOLD: usize = 300;
+const BATCH_SNAPSHOT_COALESCE_WINDOW: Duration = Duration::from_millis(500);
+const TURN_FINALIZE_CACHE_WINDOW: Duration = Duration::from_secs(2);
 
 pub use file_backups::should_skip_backup_path;
 
@@ -60,6 +63,14 @@ struct TimedBackupRow {
     created_at: String,
 }
 
+#[derive(Clone)]
+struct CachedProjectTree {
+    tree_hash: String,
+    captured_at: Instant,
+    mutation_gen: u64,
+    post_tool: bool,
+}
+
 /// Manages per-turn shadow-git project snapshots and per-file tool backups for exact rewind.
 #[derive(Clone)]
 pub struct SnapshotManager {
@@ -68,6 +79,8 @@ pub struct SnapshotManager {
     project_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     backup_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     captured_turns: Arc<Mutex<HashSet<(String, i64)>>>,
+    project_mutation_gen: Arc<Mutex<HashMap<String, u64>>>,
+    project_tree_cache: Arc<Mutex<HashMap<String, CachedProjectTree>>>,
 }
 
 impl SnapshotManager {
@@ -79,7 +92,93 @@ impl SnapshotManager {
             project_locks: Arc::new(Mutex::new(HashMap::new())),
             backup_locks: Arc::new(Mutex::new(HashMap::new())),
             captured_turns: Arc::new(Mutex::new(HashSet::new())),
+            project_mutation_gen: Arc::new(Mutex::new(HashMap::new())),
+            project_tree_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Invalidates cached shadow-git tree hashes for `project_id` after any file/shell mutation.
+    pub fn invalidate_project_tree_cache(&self, project_id: Option<&str>) {
+        let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let mut gen_guard = self
+            .project_mutation_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = gen_guard.entry(pid.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        drop(gen_guard);
+
+        let mut cache_guard = self
+            .project_tree_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache_guard.remove(pid);
+    }
+
+    fn current_project_gen(&self, project_id: &str) -> u64 {
+        self.project_mutation_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(project_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_project_gen(&self, project_id: &str) -> u64 {
+        let mut gen_guard = self
+            .project_mutation_gen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = gen_guard.entry(project_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn fresh_cached_tree(
+        &self,
+        project_id: &str,
+        max_age: Duration,
+        require_post_tool: bool,
+    ) -> Option<String> {
+        let cur_gen = self.current_project_gen(project_id);
+        let guard = self
+            .project_tree_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(project_id).and_then(|cached| {
+            if cached.mutation_gen == cur_gen
+                && cached.captured_at.elapsed() <= max_age
+                && (!require_post_tool || cached.post_tool)
+            {
+                Some(cached.tree_hash.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn store_cached_tree(
+        &self,
+        project_id: &str,
+        tree_hash: String,
+        mutation_gen: u64,
+        post_tool: bool,
+    ) {
+        let mut guard = self
+            .project_tree_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            project_id.to_string(),
+            CachedProjectTree {
+                tree_hash,
+                captured_at: Instant::now(),
+                mutation_gen,
+                post_tool,
+            },
+        );
     }
 
     fn backups_root(&self) -> PathBuf {
@@ -134,6 +233,7 @@ impl SnapshotManager {
     }
 
     /// Lazily ensures a pre-turn shadow-git snapshot exists before the first shell tool runs in `(chat_id, seq)`.
+    #[cfg(test)]
     pub async fn ensure_turn_snapshot(
         &self,
         chat_id: &str,
@@ -155,6 +255,7 @@ impl SnapshotManager {
     }
 
     /// Captures the pre-turn shadow-git tree for a project-bound turn.
+    #[cfg(test)]
     pub async fn begin_turn_snapshot(
         &self,
         chat_id: &str,
@@ -254,9 +355,26 @@ impl SnapshotManager {
         }
     }
 
-    /// Captures the post-turn shadow-git tree and computes per-chat touched paths,
-    /// also invoked when a background terminal from `seq` exits or is killed on rewind.
+    /// Captures the post-turn shadow-git tree and computes per-chat touched paths.
+    /// May reuse a fresh post-tool tree hash captured immediately after a synchronous shell tool.
     pub async fn finalize_or_refresh_turn_snapshot(&self, chat_id: &str, seq: i64) {
+        self.finalize_or_refresh_turn_snapshot_inner(chat_id, seq, false)
+            .await;
+    }
+
+    /// Forces a fresh disk capture of the shadow-git tree (bypassing tree cache),
+    /// used when a background terminal exits/is killed or during rewind.
+    pub async fn refresh_turn_snapshot_fresh(&self, chat_id: &str, seq: i64) {
+        self.finalize_or_refresh_turn_snapshot_inner(chat_id, seq, true)
+            .await;
+    }
+
+    async fn finalize_or_refresh_turn_snapshot_inner(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        force_rescan: bool,
+    ) {
         let row = match sqlx::query_as::<_, TurnSnapshotRow>(
             "SELECT project_id, project_path, before_tree, after_tree, touched_paths_json, created_at
              FROM turn_snapshots
@@ -299,22 +417,55 @@ impl SnapshotManager {
             .clone()
             .unwrap_or_else(|| before_tree.to_string());
 
-        let git_res = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
-            let current_tree = git_shadow::capture_tree(&shadow_clone, &proj_clone)?;
-            let delta = git_shadow::diff_tree_paths(&shadow_clone, &baseline_tree, &current_tree)?;
-            Ok((current_tree, delta))
-        })
-        .await;
-
-        let (current_tree, delta_paths) = match git_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed capturing post-turn shadow snapshot");
+        let cached_tree = if force_rescan {
+            None
+        } else {
+            self.fresh_cached_tree(pid, TURN_FINALIZE_CACHE_WINDOW, true)
+        };
+        let (current_tree, delta_paths) = if let Some(cached) = cached_tree {
+            if cached == baseline_tree {
                 return;
             }
-            Err(err) => {
-                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Post-turn snapshot task panicked");
-                return;
+            let cached_for_diff = cached.clone();
+            let diff_res = tokio::task::spawn_blocking(move || {
+                git_shadow::diff_tree_paths(&shadow_clone, &baseline_tree, &cached_for_diff)
+            })
+            .await;
+            match diff_res {
+                Ok(Ok(delta)) => (cached, delta),
+                Ok(Err(err)) => {
+                    tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed diffing cached post-turn shadow snapshot");
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Cached post-turn diff task panicked");
+                    return;
+                }
+            }
+        } else {
+            let cur_gen = self.current_project_gen(pid);
+            let git_res =
+                tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
+                    let current_tree = git_shadow::capture_tree(&shadow_clone, &proj_clone)?;
+                    let delta =
+                        git_shadow::diff_tree_paths(&shadow_clone, &baseline_tree, &current_tree)?;
+                    Ok((current_tree, delta))
+                })
+                .await;
+
+            match git_res {
+                Ok(Ok((tree, delta))) => {
+                    self.store_cached_tree(pid, tree.clone(), cur_gen, false);
+                    (tree, delta)
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed capturing post-turn shadow snapshot");
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Post-turn snapshot task panicked");
+                    return;
+                }
             }
         };
 
@@ -361,7 +512,171 @@ impl SnapshotManager {
         }
     }
 
+    /// Captures both pre-turn and pre-tool shadow-git snapshots under a single project lock and
+    /// at most one `git_shadow::capture_tree` invocation (reusing a fresh batch-coalesced tree when clean).
+    pub async fn begin_shell_tool_snapshot(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        tool_call_id: &str,
+        project_id: Option<&str>,
+        project_path: Option<&Path>,
+    ) {
+        let (Some(pid), Some(proj_path)) = (
+            project_id.map(str::trim).filter(|s| !s.is_empty()),
+            project_path,
+        ) else {
+            return;
+        };
+
+        if !git_shadow::is_safe_project_root(proj_path) {
+            tracing::warn!(
+                chat_id = %chat_id,
+                seq = seq,
+                tool_call_id = %tool_call_id,
+                path = %proj_path.display(),
+                "Skipping shell shadow snapshot for unsafe root directory"
+            );
+            return;
+        }
+
+        let tid = tool_call_id.trim();
+        let lock = self.lock_for_project(pid);
+        let _guard = lock.lock().await;
+
+        let need_turn = {
+            let guard = self
+                .captured_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            !guard.contains(&(chat_id.to_string(), seq))
+        };
+
+        let need_tool = if tid.is_empty() {
+            false
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM tool_snapshots WHERE chat_id = ? AND tool_call_id = ?",
+            )
+            .bind(chat_id)
+            .bind(tid)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        };
+
+        if !need_turn && !need_tool {
+            return;
+        }
+
+        let before_tree = if let Some(cached) =
+            self.fresh_cached_tree(pid, BATCH_SNAPSHOT_COALESCE_WINDOW, false)
+        {
+            cached
+        } else {
+            let cur_gen = self.current_project_gen(pid);
+            let shadow_dir = self.shadow_repo_dir(pid);
+            let proj_owned = proj_path.to_path_buf();
+            let captured = tokio::task::spawn_blocking(move || {
+                git_shadow::capture_tree(&shadow_dir, &proj_owned)
+            })
+            .await;
+
+            match captured {
+                Ok(Ok(hash)) => {
+                    self.store_cached_tree(pid, hash.clone(), cur_gen, false);
+                    hash
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        chat_id = %chat_id,
+                        seq = seq,
+                        tool_call_id = %tid,
+                        project_id = %pid,
+                        error = %err,
+                        "Failed capturing pre-shell shadow snapshot"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        chat_id = %chat_id,
+                        seq = seq,
+                        tool_call_id = %tid,
+                        error = %err,
+                        "Pre-shell shadow snapshot task panicked"
+                    );
+                    return;
+                }
+            }
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let proj_str = proj_path.to_string_lossy().into_owned();
+
+        if need_turn {
+            if let Err(err) = sqlx::query(
+                "INSERT INTO turn_snapshots
+                    (chat_id, seq, project_id, project_path, before_tree, after_tree, touched_paths_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, NULL, '[]', ?, ?)
+                 ON CONFLICT(chat_id, seq) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    project_path = excluded.project_path,
+                    before_tree = COALESCE(turn_snapshots.before_tree, excluded.before_tree),
+                    updated_at = excluded.updated_at",
+            )
+            .bind(chat_id)
+            .bind(seq)
+            .bind(pid)
+            .bind(&proj_str)
+            .bind(&before_tree)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.db)
+            .await
+            {
+                tracing::warn!(chat_id = %chat_id, seq = seq, error = %err, "Failed saving pre-turn snapshot");
+            } else {
+                let mut guard = self
+                    .captured_turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.insert((chat_id.to_string(), seq));
+            }
+        }
+
+        if need_tool {
+            if let Err(err) = sqlx::query(
+                "INSERT OR IGNORE INTO tool_snapshots
+                    (chat_id, turn_seq, tool_call_id, project_id, project_path, before_tree, after_tree, touched_paths_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, '[]', ?, ?)",
+            )
+            .bind(chat_id)
+            .bind(seq)
+            .bind(tid)
+            .bind(pid)
+            .bind(&proj_str)
+            .bind(&before_tree)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.db)
+            .await
+            {
+                tracing::warn!(
+                    chat_id = %chat_id,
+                    seq = seq,
+                    tool_call_id = %tid,
+                    error = %err,
+                    "Failed saving pre-tool snapshot"
+                );
+            }
+        }
+    }
+
     /// Captures the pre-tool shadow-git tree before a shell/terminal tool executes.
+    #[cfg(test)]
     pub async fn begin_tool_snapshot(
         &self,
         chat_id: &str,
@@ -500,6 +815,7 @@ impl SnapshotManager {
 
         let lock = self.lock_for_project(&row.project_id);
         let _guard = lock.lock().await;
+        let next_gen = self.bump_project_gen(&row.project_id);
 
         let shadow_dir = self.shadow_repo_dir(&row.project_id);
         let shadow_clone = shadow_dir.clone();
@@ -517,7 +833,10 @@ impl SnapshotManager {
         .await;
 
         let (current_tree, delta_paths) = match git_res {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok(pair)) => {
+                self.store_cached_tree(&row.project_id, pair.0.clone(), next_gen, true);
+                pair
+            }
             Ok(Err(err)) => {
                 tracing::warn!(chat_id = %chat_id, tool_call_id = %tid, error = %err, "Failed capturing post-tool shadow snapshot");
                 return;
@@ -585,18 +904,14 @@ impl SnapshotManager {
         Ok(())
     }
 
-    async fn backup_file_before_modify_bytes(
+    async fn capture_and_insert_turn_backup(
         &self,
         chat_id: &str,
         seq: i64,
-        resolved_path: &Path,
-    ) -> Result<Option<u64>, String> {
-        let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
-        if file_backups::should_skip_backup_path(&clean_path) {
-            return Ok(None);
-        }
-
-        let lock = self.lock_for_backup_key(chat_id, seq, &path_key);
+        path_key: &str,
+        clean_path: &Path,
+    ) -> Result<Option<(bool, Option<String>, u64)>, String> {
+        let lock = self.lock_for_backup_key(chat_id, seq, path_key);
         let _guard = lock.lock().await;
 
         let already: Option<i64> = sqlx::query_scalar(
@@ -604,7 +919,7 @@ impl SnapshotManager {
         )
         .bind(chat_id)
         .bind(seq)
-        .bind(&path_key)
+        .bind(path_key)
         .fetch_optional(&self.db)
         .await
         .map_err(|e| format!("Failed checking file backup state: {e}"))?;
@@ -615,7 +930,7 @@ impl SnapshotManager {
 
         let backups_root = self.backups_root();
         let (existed, backup_file, bytes) =
-            match file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await? {
+            match file_backups::capture_backup_file(&backups_root, chat_id, clean_path).await? {
                 file_backups::BackupCapture::Captured {
                     existed,
                     backup_file,
@@ -636,7 +951,7 @@ impl SnapshotManager {
         .bind(&id)
         .bind(chat_id)
         .bind(seq)
-        .bind(&path_key)
+        .bind(path_key)
         .bind(&file_str)
         .bind(if existed { 1_i64 } else { 0_i64 })
         .bind(&backup_file)
@@ -652,7 +967,24 @@ impl SnapshotManager {
             return Ok(None);
         }
 
-        Ok(Some(bytes))
+        Ok(Some((existed, backup_file, bytes)))
+    }
+
+    async fn backup_file_before_modify_bytes(
+        &self,
+        chat_id: &str,
+        seq: i64,
+        resolved_path: &Path,
+    ) -> Result<Option<u64>, String> {
+        let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
+        if file_backups::should_skip_backup_path(&clean_path) {
+            return Ok(None);
+        }
+
+        Ok(self
+            .capture_and_insert_turn_backup(chat_id, seq, &path_key, &clean_path)
+            .await?
+            .map(|(_, _, bytes)| bytes))
     }
 
     /// Backs up a list of files for a recursive directory operation (`Delete_File` / `Move_File`),
@@ -715,17 +1047,18 @@ impl SnapshotManager {
         tool_call_id: &str,
         resolved_path: &Path,
     ) -> Result<Option<u64>, String> {
-        self.backup_file_before_modify(chat_id, seq, resolved_path)
+        let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
+        if file_backups::should_skip_backup_path(&clean_path) {
+            return Ok(None);
+        }
+
+        let fresh_turn_backup = self
+            .capture_and_insert_turn_backup(chat_id, seq, &path_key, &clean_path)
             .await?;
 
         let tid = tool_call_id.trim();
         if tid.is_empty() {
-            return Ok(None);
-        }
-
-        let (path_key, clean_path) = file_backups::normalize_backup_target(resolved_path);
-        if file_backups::should_skip_backup_path(&clean_path) {
-            return Ok(None);
+            return Ok(fresh_turn_backup.map(|(_, _, bytes)| bytes));
         }
 
         let lock = self.lock_for_tool_backup_key(chat_id, tid, &path_key);
@@ -746,14 +1079,21 @@ impl SnapshotManager {
         }
 
         let backups_root = self.backups_root();
-        let (existed, backup_file, bytes) =
-            match file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await? {
-                file_backups::BackupCapture::Captured {
-                    existed,
-                    backup_file,
-                    bytes,
-                } => (existed, backup_file, bytes),
-                file_backups::BackupCapture::Skipped => return Ok(None),
+        let (existed, backup_file, bytes, owns_fresh_blob) =
+            if let Some((existed, backup_file, bytes)) = fresh_turn_backup {
+                // First modification of this path in this turn: reuse the exact `.bin` blob
+                // already copied for `turn_file_backups` (half the disk I/O; cleanup refcounts).
+                (existed, backup_file, bytes, false)
+            } else {
+                match file_backups::capture_backup_file(&backups_root, chat_id, &clean_path).await?
+                {
+                    file_backups::BackupCapture::Captured {
+                        existed,
+                        backup_file,
+                        bytes,
+                    } => (existed, backup_file, bytes, true),
+                    file_backups::BackupCapture::Skipped => return Ok(None),
+                }
             };
 
         let id = Uuid::new_v4().to_string();
@@ -779,8 +1119,10 @@ impl SnapshotManager {
         .map_err(|e| format!("Failed saving tool file backup record: {e}"))?;
 
         if res.rows_affected() == 0 {
-            if let Some(fname) = backup_file {
-                file_backups::delete_backup_files(&backups_root, chat_id, &[fname]).await;
+            if owns_fresh_blob {
+                if let Some(fname) = backup_file {
+                    file_backups::delete_backup_files(&backups_root, chat_id, &[fname]).await;
+                }
             }
             return Ok(None);
         }
@@ -1227,12 +1569,35 @@ impl SnapshotManager {
         }
     }
 
-    /// Removes specific backup blob files from disk after rewind DB commit.
+    /// Removes specific backup blob files from disk after rewind DB commit,
+    /// skipping any blob still referenced by surviving `turn_file_backups` or `tool_file_backups` rows.
     pub async fn cleanup_backup_files(&self, chat_id: &str, files: &[String]) {
         if files.is_empty() {
             return;
         }
-        file_backups::delete_backup_files(&self.backups_root(), chat_id, files).await;
+        let still_referenced: HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT backup_file FROM turn_file_backups WHERE chat_id = ? AND backup_file IS NOT NULL
+             UNION
+             SELECT backup_file FROM tool_file_backups WHERE chat_id = ? AND backup_file IS NOT NULL",
+        )
+        .bind(chat_id)
+        .bind(chat_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+        let mut seen = HashSet::new();
+        let safe_to_delete: Vec<String> = files
+            .iter()
+            .filter(|f| !still_referenced.contains(f.as_str()) && seen.insert((*f).clone()))
+            .cloned()
+            .collect();
+
+        if !safe_to_delete.is_empty() {
+            file_backups::delete_backup_files(&self.backups_root(), chat_id, &safe_to_delete).await;
+        }
     }
 
     /// Removes all stored per-file backup blobs for a deleted chat.
@@ -2019,5 +2384,148 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "after tool 1\n");
         assert!(!file_b.exists());
+    }
+
+    #[tokio::test]
+    async fn shell_tool_snapshot_and_backup_dedup_preserve_refcounted_rewind() {
+        let env = TestEnv::new().await;
+        let project_dir = env.root.join("proj_dedup");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let file_a = project_dir.join("a.txt");
+        let shell_out = project_dir.join("shell.txt");
+        std::fs::write(&file_a, "v0\n").unwrap();
+
+        let proj = db::projects::create_or_get_project(
+            &env.pool,
+            &project_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .unwrap();
+        let chat = db::chats::create_chat(
+            &env.pool,
+            None,
+            "".to_string(),
+            ReasoningLevel::Off,
+            Some(proj.id.clone()),
+        )
+        .await
+        .unwrap();
+
+        // Tool 1: file edit — first modification in turn must deduplicate turn + tool .bin backup
+        env.snapshots
+            .backup_file_before_tool_modify(&chat.id, 1, "tc_1", &file_a)
+            .await
+            .unwrap();
+        std::fs::write(&file_a, "v1\n").unwrap();
+
+        let turn_bin: Option<String> = sqlx::query_scalar(
+            "SELECT backup_file FROM turn_file_backups WHERE chat_id = ? AND seq = ?",
+        )
+        .bind(&chat.id)
+        .bind(1_i64)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let tool1_bin: Option<String> = sqlx::query_scalar(
+            "SELECT backup_file FROM tool_file_backups WHERE chat_id = ? AND tool_call_id = ?",
+        )
+        .bind(&chat.id)
+        .bind("tc_1")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert!(turn_bin.is_some());
+        assert_eq!(
+            turn_bin, tool1_bin,
+            "first tool edit in a turn must reuse turn backup .bin without duplicating on disk"
+        );
+        let shared_bin_path = env
+            .snapshots
+            .backups_root()
+            .join(&chat.id)
+            .join(turn_bin.as_ref().unwrap());
+        assert!(shared_bin_path.exists());
+
+        // Tool 2: second edit of same file creates its own pre-tool backup (v1)
+        env.snapshots
+            .backup_file_before_tool_modify(&chat.id, 1, "tc_2", &file_a)
+            .await
+            .unwrap();
+        std::fs::write(&file_a, "v2\n").unwrap();
+
+        // Tool 3: shell tool via combined begin_shell_tool_snapshot creates shell.txt
+        env.snapshots
+            .begin_shell_tool_snapshot(&chat.id, 1, "tc_3", Some(&proj.id), Some(&project_dir))
+            .await;
+        std::fs::write(&shell_out, "from_shell\n").unwrap();
+        env.snapshots.finalize_tool_snapshot(&chat.id, "tc_3").await;
+        env.snapshots
+            .finalize_or_refresh_turn_snapshot(&chat.id, 1)
+            .await;
+
+        // Tool rewind removing tc_2 and tc_3 restores a.txt -> v1 and deletes shell.txt
+        env.snapshots
+            .restore_for_tool_rewind(&chat.id, 1, &["tc_2".to_string(), "tc_3".to_string()], &[])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v1\n");
+        assert!(!shell_out.exists());
+
+        // Tool rewind removing tc_1 deletes tool_file_backups row + runs cleanup_backup_files,
+        // but shared .bin MUST stay alive while turn_file_backups still references it!
+        let tool1_cleanup_files = env
+            .snapshots
+            .collect_tool_rewind_backup_files(&chat.id, 1, &["tc_1".to_string()], &[])
+            .await
+            .unwrap();
+        env.snapshots
+            .restore_for_tool_rewind(&chat.id, 1, &["tc_1".to_string()], &[])
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND tool_call_id = ?")
+            .bind(&chat.id)
+            .bind("tc_1")
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        env.snapshots
+            .cleanup_backup_files_by_chat(&tool1_cleanup_files)
+            .await;
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v0\n");
+        assert!(
+            shared_bin_path.exists(),
+            "shared .bin must NOT be unlinked while turn_file_backups still references it"
+        );
+
+        // Modify again, then full turn rewind + DB row removal + cleanup_backup_files MUST restore v0 and unlink .bin!
+        std::fs::write(&file_a, "v_after_tool_rewind\n").unwrap();
+        let turn_cleanup_files = env
+            .snapshots
+            .collect_backup_files_from_seq(&chat.id, 1)
+            .await
+            .unwrap();
+        env.snapshots
+            .restore_for_rewind(&chat.id, 1)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM turn_file_backups WHERE chat_id = ? AND seq >= 1")
+            .bind(&chat.id)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM tool_file_backups WHERE chat_id = ? AND turn_seq >= 1")
+            .bind(&chat.id)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        env.snapshots
+            .cleanup_backup_files(&chat.id, &turn_cleanup_files)
+            .await;
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "v0\n");
+        assert!(
+            !shared_bin_path.exists(),
+            "shared .bin must be unlinked once both tool and turn backup rows are removed"
+        );
     }
 }

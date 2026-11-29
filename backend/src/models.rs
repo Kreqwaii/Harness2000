@@ -1048,6 +1048,23 @@ pub enum GlobalEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_chat_id: Option<String>,
         is_side_chat: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        urgent_alert_id: Option<String>,
+    },
+    UsageGuardUpdated {
+        status: crate::usage_guard::UsageGuardStatus,
+    },
+    UrgentOwnerAlert {
+        alert_id: String,
+        chat_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_chat_id: Option<String>,
+        is_side_chat: bool,
+        chat_title: String,
+        reason: String,
+        duration_secs: i64,
+        sound_volume: u8,
+        created_at: String,
     },
     ToolApprovalRequired {
         chat_id: String,
@@ -1111,6 +1128,8 @@ pub struct SystemSettings {
     pub completion_sound_volume: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_sound_name: Option<String>,
+    #[serde(default)]
+    pub usage_guard_enabled: bool,
     pub settings_path: String,
 }
 
@@ -1125,6 +1144,8 @@ pub struct UpdateSystemSettingsRequest {
     pub completion_sound_enabled: Option<bool>,
     #[serde(default)]
     pub completion_sound_volume: Option<u8>,
+    #[serde(default)]
+    pub usage_guard_enabled: Option<bool>,
 }
 
 /// Response payload for `POST /api/system/notifications/test`.

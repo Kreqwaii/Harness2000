@@ -24,6 +24,8 @@ pub struct StreamDelta {
     pub tool_calls: Vec<ToolCallDelta>,
     pub usage: Option<TokenUsage>,
     pub finish_reason: Option<String>,
+    pub raw_finish_reason: Option<String>,
+    pub finish_message: Option<String>,
 }
 
 /// Byte-buffered SSE frame extractor that preserves multi-byte UTF-8 sequences across chunk boundaries.
@@ -206,6 +208,9 @@ pub fn parse_openai_chunk(data: &str) -> Result<Option<StreamDelta>, SseChunkErr
 
     result.usage = usage;
     result.finish_reason = non_empty_str(choice.get("finish_reason"));
+    result.raw_finish_reason = non_empty_str(choice.get("raw_finish_reason"));
+    result.finish_message = non_empty_str(choice.get("finish_message"))
+        .or_else(|| non_empty_str(choice.get("finishMessage")));
 
     Ok(Some(result))
 }
@@ -359,6 +364,8 @@ fn extract_delta_fields(obj: &Value) -> StreamDelta {
         tool_calls,
         usage: None,
         finish_reason: None,
+        raw_finish_reason: None,
+        finish_message: None,
     }
 }
 
@@ -551,6 +558,12 @@ mod tests {
         let null_chunk = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#;
         let delta2 = parse_openai_chunk(null_chunk).unwrap().unwrap();
         assert_eq!(delta2.finish_reason, None);
+
+        let raw_chunk = r#"{"choices":[{"delta":{},"finish_reason":"content_filter","raw_finish_reason":"MODEL_ARMOR","finish_message":"Blocked by Model Armor"}]}"#;
+        let delta3 = parse_openai_chunk(raw_chunk).unwrap().unwrap();
+        assert_eq!(delta3.finish_reason.as_deref(), Some("content_filter"));
+        assert_eq!(delta3.raw_finish_reason.as_deref(), Some("MODEL_ARMOR"));
+        assert_eq!(delta3.finish_message.as_deref(), Some("Blocked by Model Armor"));
     }
 
     #[test]

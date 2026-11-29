@@ -24,6 +24,7 @@ self.addEventListener('notificationclick', (event) => {
             chat_id: data.chat_id || '',
             root_chat_id: data.root_chat_id || null,
             is_side_chat: Boolean(data.is_side_chat),
+            urgent_alert_id: typeof data.urgent_alert_id === 'string' ? data.urgent_alert_id : null,
           });
           await client.focus();
           return;

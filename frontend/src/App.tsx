@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BellRing,
   Check,
   Clock,
   FileUp,
@@ -25,7 +26,13 @@ import { SearchModal } from './components/SearchModal';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { TerminalBar } from './components/TerminalBar';
-import { REMOTE_UNAUTHORIZED_EVENT } from './api/client';
+import { UsageLockScreen } from './components/UsageLockScreen';
+import { UsageTimerPill } from './components/UsageTimerPill';
+import {
+  api,
+  REMOTE_UNAUTHORIZED_EVENT,
+  USAGE_LOCKED_EVENT,
+} from './api/client';
 import {
   setNotificationRemoteMode,
   setupBrowserNotificationBridge,
@@ -1570,6 +1577,18 @@ export function App() {
     ),
   );
 
+  const usageStatus = useStoreSelector((s) => s.usageStatus);
+  const usageStatusReceivedAtMs = useStoreSelector((s) => s.usageStatusReceivedAtMs);
+  const urgentAlertError = useStoreSelector((s) => s.urgentAlertError);
+  const isUsageLocked = Boolean(usageStatus?.enabled && usageStatus.mode === 'locked');
+  const isUrgentMode = Boolean(
+    usageStatus?.enabled && usageStatus.mode === 'urgent' && usageStatus.urgent_session,
+  );
+  const urgentSession = isUrgentMode ? (usageStatus?.urgent_session ?? null) : null;
+  const usageClientIdRef = useRef<string | null>(null);
+  const noopVoid = useCallback(() => {}, []);
+  const noopString = useCallback((_text: string) => {}, []);
+
   const [remoteSession, setRemoteSession] = useState<RemoteSessionInfo | null>(null);
   const [remoteSessionError, setRemoteSessionError] = useState<string | null>(null);
   const [showRemoteProjectModal, setShowRemoteProjectModal] = useState(false);
@@ -1665,12 +1684,23 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     const chatParam = params.get('chat')?.trim();
     const sideParam = params.get('side')?.trim();
-    if (!chatParam && !sideParam) return;
+    const urgentParam = params.get('urgent')?.trim();
+    if (!chatParam && !sideParam && !urgentParam) return;
     params.delete('chat');
     params.delete('side');
+    params.delete('urgent');
     const nextSearch = params.toString();
     const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
     window.history.replaceState(null, '', cleanUrl);
+    if (urgentParam) {
+      harnessActions.focusChatFromNotification({
+        chat_id: chatParam || '',
+        root_chat_id: null,
+        is_side_chat: false,
+        urgent_alert_id: urgentParam,
+      });
+      return;
+    }
     if (sideParam && chatParam) {
       harnessActions.focusChatFromNotification({
         chat_id: sideParam,
@@ -1748,6 +1778,72 @@ export function App() {
     };
     window.addEventListener(REMOTE_UNAUTHORIZED_EVENT, handleUnauthorized);
     return () => window.removeEventListener(REMOTE_UNAUTHORIZED_EVENT, handleUnauthorized);
+  }, []);
+
+  useEffect(() => {
+    const handleUsageLocked = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (detail && typeof detail === 'object') {
+        harnessActions.applyUsageStatus(detail);
+      } else {
+        void harnessActions.loadUsageStatus();
+      }
+    };
+    window.addEventListener(USAGE_LOCKED_EVENT, handleUsageLocked);
+    return () => window.removeEventListener(USAGE_LOCKED_EVENT, handleUsageLocked);
+  }, []);
+
+  const isSessionReady = Boolean(
+    remoteSession && (!remoteSession.is_tunnel || remoteSession.authenticated),
+  );
+  const isUsageGuardEnabled = Boolean(usageStatus?.enabled);
+
+  useEffect(() => {
+    if (!isSessionReady || !isUsageGuardEnabled || typeof document === 'undefined') return;
+    if (!usageClientIdRef.current) {
+      usageClientIdRef.current = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    const clientId = usageClientIdRef.current;
+
+    const sendNow = (visible: boolean) => {
+      void harnessActions.sendUsageHeartbeat(clientId, visible);
+    };
+
+    sendNow(document.visibilityState === 'visible');
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        sendNow(true);
+      }
+    }, 5000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        sendNow(true);
+      } else {
+        api.sendUsageHeartbeatBeacon(clientId, false);
+      }
+    };
+
+    const handlePageHide = () => {
+      api.sendUsageHeartbeatBeacon(clientId, false);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      api.sendUsageHeartbeatBeacon(clientId, false);
+    };
+  }, [isSessionReady, isUsageGuardEnabled]);
+
+  const handleDismissUrgent = useCallback(() => {
+    void harnessActions.dismissUrgentSession();
   }, []);
 
   const handleQuoteText = useCallback((text: string) => {
@@ -1909,7 +2005,9 @@ export function App() {
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === 'KeyK') {
-        if (settingsOpen || showRemoteProjectModal || lightbox) return;
+        if (isUrgentMode || isUsageLocked || settingsOpen || showRemoteProjectModal || lightbox) {
+          return;
+        }
         event.preventDefault();
         setSearchOpen((prev) => !prev);
       }
@@ -1917,7 +2015,7 @@ export function App() {
 
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [settingsOpen, showRemoteProjectModal, lightbox]);
+  }, [isUrgentMode, isUsageLocked, settingsOpen, showRemoteProjectModal, lightbox]);
 
   const handleOpenSearch = useCallback(() => {
     setSearchOpen(true);
@@ -2158,24 +2256,36 @@ export function App() {
     );
   }
 
+  if (isUsageLocked && usageStatus) {
+    return (
+      <UsageLockScreen
+        status={usageStatus}
+        receivedAtMs={usageStatusReceivedAtMs}
+        urgentError={urgentAlertError}
+      />
+    );
+  }
+
   return (
     <div
-      className="app-shell"
+      className={`app-shell${isUrgentMode ? ' urgent-mode-shell' : ''}`}
       onDragOver={handleShellDragOver}
       onDrop={handleShellDrop}
     >
-      <ConnectedSidebar
-        collapsed={sidebarCollapsed}
-        isRemote={isRemote}
-        onToggleCollapse={handleToggleSidebar}
-        onOpenSearch={handleOpenSearch}
-        onNewChat={handleNewChat}
-        onSelectChat={handleSelectChat}
-        onSelectSideChat={handleSelectSideChat}
-        onPickProjectFolder={handlePickProjectFolder}
-        onOpenSettings={handleOpenSettings}
-        onSelectChatAfterMobile={closeMobileSidebar}
-      />
+      {!isUrgentMode && (
+        <ConnectedSidebar
+          collapsed={sidebarCollapsed}
+          isRemote={isRemote}
+          onToggleCollapse={handleToggleSidebar}
+          onOpenSearch={handleOpenSearch}
+          onNewChat={handleNewChat}
+          onSelectChat={handleSelectChat}
+          onSelectSideChat={handleSelectSideChat}
+          onPickProjectFolder={handlePickProjectFolder}
+          onOpenSettings={handleOpenSettings}
+          onSelectChatAfterMobile={closeMobileSidebar}
+        />
+      )}
 
       <main
         className="main-area"
@@ -2193,8 +2303,10 @@ export function App() {
           </div>
         )}
 
-        <header className={`chat-header${sidebarCollapsed ? ' has-sidebar-toggle' : ''}`}>
-          {sidebarCollapsed && (
+        <header
+          className={`chat-header${!isUrgentMode && sidebarCollapsed ? ' has-sidebar-toggle' : ''}${isUrgentMode ? ' urgent-header' : ''}`}
+        >
+          {!isUrgentMode && sidebarCollapsed && (
             <button
               type="button"
               className="floating-sidebar-toggle"
@@ -2207,31 +2319,54 @@ export function App() {
           )}
           <div className="chat-header-left">
             <div className="chat-header-breadcrumb">
-              {activeProjectName && (
+              {isUrgentMode ? (
                 <>
-                  <span className="chat-header-project" title={activeProjectName}>
-                    {activeProjectName}
+                  <BellRing size={14} className="urgent-header-icon" aria-hidden="true" />
+                  <span
+                    className="chat-header-title"
+                    title={urgentSession?.chat_title || activeChatTitle}
+                  >
+                    {urgentSession?.chat_title || activeChatTitle}
                   </span>
-                  <span className="chat-header-sep" aria-hidden="true">
-                    /
+                </>
+              ) : (
+                <>
+                  {activeProjectName && (
+                    <>
+                      <span className="chat-header-project" title={activeProjectName}>
+                        {activeProjectName}
+                      </span>
+                      <span className="chat-header-sep" aria-hidden="true">
+                        /
+                      </span>
+                    </>
+                  )}
+                  <span className="chat-header-title" title={activeChatTitle}>
+                    {activeChatTitle}
                   </span>
                 </>
               )}
-              <span className="chat-header-title" title={activeChatTitle}>
-                {activeChatTitle}
-              </span>
             </div>
           </div>
 
           <div className="floating-right-controls">
-            <RuleProfilePopover
-              chatId={activeChatId}
-              projectId={effectiveProjectId}
-              ruleProfile={activeRuleProfile}
-              ruleOverrides={activeRuleOverrides}
-            />
-            {hasBackendUpdate && <BackendUpdatePill />}
-            {!rightPanelOpen && tasksCount > 0 && (() => {
+            {usageStatus && (
+              <UsageTimerPill
+                status={usageStatus}
+                receivedAtMs={usageStatusReceivedAtMs}
+                onDismissUrgent={isUrgentMode ? handleDismissUrgent : undefined}
+              />
+            )}
+            {!isUrgentMode && (
+              <RuleProfilePopover
+                chatId={activeChatId}
+                projectId={effectiveProjectId}
+                ruleProfile={activeRuleProfile}
+                ruleOverrides={activeRuleOverrides}
+              />
+            )}
+            {!isUrgentMode && hasBackendUpdate && <BackendUpdatePill />}
+            {!isUrgentMode && !rightPanelOpen && tasksCount > 0 && (() => {
               const allDone = completedTasksCount === tasksCount;
               const phase: TaskAutopilotPhase =
                 activeChatTaskPhase === 'ready' && activeChatGenerating
@@ -2327,7 +2462,7 @@ export function App() {
                 </span>
               </button>
             )}
-            {!rightPanelOpen && (
+            {!isUrgentMode && !rightPanelOpen && (
               <button
                 type="button"
                 className="floating-right-toggle"
@@ -2340,6 +2475,13 @@ export function App() {
             )}
           </div>
         </header>
+
+        {isUrgentMode && urgentSession && (
+          <div className="urgent-reason-banner" role="status">
+            <span className="urgent-reason-label">Urgent alert</span>
+            <span className="urgent-reason-text">{urgentSession.reason}</span>
+          </div>
+        )}
 
         {error !== null && (
           <div className="error-banner" role="alert">
@@ -2360,12 +2502,12 @@ export function App() {
           onCopy={handleCopy}
           onRewind={handleRewind}
           onQuoteText={handleQuoteText}
-          onAskBtw={handleAskBtwSelection}
+          onAskBtw={isUrgentMode ? noopString : handleAskBtwSelection}
           onPreviewImages={handlePreviewHistoryImages}
-          onOpenSettings={handleOpenSettings}
+          onOpenSettings={isUrgentMode ? noopVoid : handleOpenSettings}
         />
 
-        <ConnectedTerminalBar />
+        {!isUrgentMode && <ConnectedTerminalBar />}
 
         <ConnectedLiveChangedFilesBar />
 
@@ -2378,22 +2520,24 @@ export function App() {
           onUpdatePendingConfig={setPendingConfig}
           onAddImages={handleAddFiles}
           onPreviewImages={handlePreviewHistoryImages}
-          onOpenSettings={handleOpenSettings}
+          onOpenSettings={isUrgentMode ? noopVoid : handleOpenSettings}
         />
       </main>
 
-      <ConnectedRightPanel
-        isRemote={isRemote}
-        onCreateSideChat={handleCreateSideChat}
-        onCreateTask={handleCreateTask}
-        onAskBtw={handleAskBtwSelection}
-        onFocusMainChat={handleFocusMainChat}
-        onCopy={handleCopy}
-        onPreviewImages={handlePreviewHistoryImages}
-        onOpenSettings={handleOpenSettings}
-      />
+      {!isUrgentMode && (
+        <ConnectedRightPanel
+          isRemote={isRemote}
+          onCreateSideChat={handleCreateSideChat}
+          onCreateTask={handleCreateTask}
+          onAskBtw={handleAskBtwSelection}
+          onFocusMainChat={handleFocusMainChat}
+          onCopy={handleCopy}
+          onPreviewImages={handlePreviewHistoryImages}
+          onOpenSettings={handleOpenSettings}
+        />
+      )}
 
-      {settingsOpen && (
+      {!isUrgentMode && settingsOpen && (
         <SettingsModal
           providers={providers}
           onClose={handleCloseSettingsAction}
@@ -2403,7 +2547,7 @@ export function App() {
         />
       )}
 
-      {showRemoteProjectModal && (
+      {!isUrgentMode && showRemoteProjectModal && (
         <RemoteProjectModal
           onClose={handleCloseRemoteProjectModal}
           onSubmitPath={handleSubmitRemoteProjectPath}
@@ -2419,11 +2563,13 @@ export function App() {
         />
       )}
 
-      <SearchModal
-        open={searchOpen}
-        onClose={handleCloseSearch}
-        onSelectResult={handleSelectSearchResult}
-      />
+      {!isUrgentMode && (
+        <SearchModal
+          open={searchOpen}
+          onClose={handleCloseSearch}
+          onSelectResult={handleSelectSearchResult}
+        />
+      )}
     </div>
   );
 }

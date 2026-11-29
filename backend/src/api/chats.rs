@@ -537,7 +537,7 @@ pub async fn rewind_chat(
             if refreshed_seqs.insert(*turn_seq) {
                 state
                     .snapshots
-                    .finalize_or_refresh_turn_snapshot(target_cid, *turn_seq)
+                    .refresh_turn_snapshot_fresh(target_cid, *turn_seq)
                     .await;
             }
         }
@@ -758,7 +758,7 @@ async fn rewind_chat_to_tool<P>(
         if refreshed_main_seqs.insert(*turn_seq) {
             state
                 .snapshots
-                .finalize_or_refresh_turn_snapshot(&id, *turn_seq)
+                .refresh_turn_snapshot_fresh(&id, *turn_seq)
                 .await;
         }
     }
@@ -778,7 +778,7 @@ async fn rewind_chat_to_tool<P>(
             if refreshed_seqs.insert(*turn_seq) {
                 state
                     .snapshots
-                    .finalize_or_refresh_turn_snapshot(target_cid, *turn_seq)
+                    .refresh_turn_snapshot_fresh(target_cid, *turn_seq)
                     .await;
             }
         }
@@ -816,7 +816,7 @@ async fn rewind_chat_to_tool<P>(
     if plan.keep_target_message {
         state
             .snapshots
-            .finalize_or_refresh_turn_snapshot(&id, message_seq)
+            .refresh_turn_snapshot_fresh(&id, message_seq)
             .await;
     }
 

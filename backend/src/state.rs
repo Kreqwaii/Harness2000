@@ -47,6 +47,7 @@ pub const DEFAULT_COMPLETION_NOTIFICATIONS_ENABLED: bool = true;
 pub const DEFAULT_COMPLETION_SOUND_ENABLED: bool = true;
 pub const DEFAULT_COMPLETION_SOUND_VOLUME: u8 = 75;
 pub const MAX_COMPLETION_SOUND_VOLUME: u8 = 100;
+pub const DEFAULT_USAGE_GUARD_ENABLED: bool = false;
 pub const SETTINGS_FILENAME: &str = "settings.json";
 const MAX_CONCURRENT_SUBAGENTS_ENV: &str = "HARNESS_MAX_CONCURRENT_SUBAGENTS";
 
@@ -56,7 +57,8 @@ const STAGED_EXE_FILENAME: &str = "harness2000_staged.exe";
 const STAGED_EXE_ENV: &str = "HARNESS_STAGED_EXE";
 
 const AGENT_ACTIVITY_BROADCAST_INTERVAL: Duration = Duration::from_secs(5);
-const LIVE_MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+const LIVE_MODELS_CACHE_TTL: Duration = Duration::from_secs(180);
+const LIVE_MODELS_ERROR_RETRY_TTL: Duration = Duration::from_secs(60);
 const LIVE_MODELS_FETCH_TIMEOUT: Duration = Duration::from_millis(2500);
 const RESTART_NOTIFY_DELAY: Duration = Duration::from_millis(150);
 
@@ -420,8 +422,8 @@ pub type SelectiveSubscriberRegistration = (
     Vec<LiveTurnSnapshot>,
 );
 
-/// Cached model IDs per provider along with fetch timestamp.
-type LiveModelsCache = HashMap<String, (Instant, Vec<String>)>;
+/// Cached model IDs per provider along with fetch timestamp (`None` records a recent failed fetch for retry backoff).
+type LiveModelsCache = HashMap<String, (Instant, Option<Vec<String>>)>;
 
 /// Shared application state injected into Axum route handlers.
 #[derive(Clone)]
@@ -451,10 +453,12 @@ pub struct AppState {
     completion_sound_enabled: Arc<AtomicBool>,
     completion_sound_volume: Arc<AtomicU8>,
     completion_sound_name: Arc<Mutex<Option<String>>>,
+    usage_guard_enabled: Arc<AtomicBool>,
     notifications: NotificationService,
     queued_subagents: Arc<Mutex<HashMap<String, QueuedSubagentEntry>>>,
     queued_subagent_seq: Arc<AtomicU64>,
     provider_live_models: Arc<Mutex<LiveModelsCache>>,
+    provider_live_models_refreshing: Arc<Mutex<HashSet<String>>>,
     pub restart_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     restart_requested_exit: Arc<AtomicBool>,
@@ -470,6 +474,7 @@ pub struct AppState {
     pub mcp: McpManager,
     pub stt: crate::stt::SttService,
     pub remote: Arc<crate::remote::RemoteManager>,
+    pub usage_guard: crate::usage_guard::UsageGuardManager,
     pub file_changes: Arc<crate::db::file_changes::TurnFileTracker>,
     pub config_dir: PathBuf,
     pub server_port: u16,
@@ -545,7 +550,7 @@ impl AppState {
                 let snaps = exit_snapshots.clone();
                 handle.spawn(async move {
                     snaps
-                        .finalize_or_refresh_turn_snapshot(&chat_id, turn_seq)
+                        .refresh_turn_snapshot_fresh(&chat_id, turn_seq)
                         .await;
                     if let Some(tid) = tool_call_id {
                         snaps.finalize_tool_snapshot(&chat_id, &tid).await;
@@ -560,6 +565,10 @@ impl AppState {
         let approvals = ApprovalRegistry::new();
         let mcp = McpManager::new(db.clone(), http.clone());
         let remote = Arc::new(crate::remote::RemoteManager::disabled());
+        let usage_guard = crate::usage_guard::UsageGuardManager::new(
+            db.clone(),
+            crate::usage_guard::UsageGuardConfig::from_env(),
+        );
 
         let disk_settings = read_settings_from_file(&config_dir.join(SETTINGS_FILENAME));
         let max_concurrent_subagents = disk_settings
@@ -580,6 +589,10 @@ impl AppState {
         } else {
             None
         };
+        let usage_guard_enabled = disk_settings
+            .usage_guard_enabled
+            .unwrap_or(DEFAULT_USAGE_GUARD_ENABLED);
+        let _ = usage_guard.set_enabled(usage_guard_enabled);
 
         let state = Self {
             db,
@@ -614,10 +627,12 @@ impl AppState {
             completion_sound_enabled: Arc::new(AtomicBool::new(completion_sound_enabled)),
             completion_sound_volume: Arc::new(AtomicU8::new(completion_sound_volume)),
             completion_sound_name: Arc::new(Mutex::new(completion_sound_name)),
+            usage_guard_enabled: Arc::new(AtomicBool::new(usage_guard_enabled)),
             notifications: NotificationService::new(),
             queued_subagents: Arc::new(Mutex::new(HashMap::new())),
             queued_subagent_seq: Arc::new(AtomicU64::new(1)),
             provider_live_models: Arc::new(Mutex::new(HashMap::new())),
+            provider_live_models_refreshing: Arc::new(Mutex::new(HashSet::new())),
             restart_notify: Arc::new(Notify::new()),
             shutdown_tx,
             restart_requested_exit: Arc::new(AtomicBool::new(false)),
@@ -633,6 +648,7 @@ impl AppState {
             mcp,
             stt,
             remote,
+            usage_guard,
             file_changes: Arc::new(crate::db::file_changes::TurnFileTracker::new()),
             config_dir,
             server_port: 0,
@@ -2257,6 +2273,13 @@ impl AppState {
             self.completion_sound_volume
                 .store(volume.min(MAX_COMPLETION_SOUND_VOLUME), Ordering::Release);
         }
+        if let Some(usage_enabled) = disk.usage_guard_enabled {
+            self.usage_guard_enabled
+                .store(usage_enabled, Ordering::Release);
+            if let Some(status) = self.usage_guard.set_enabled(usage_enabled) {
+                self.broadcast_event(GlobalEvent::UsageGuardUpdated { status });
+            }
+        }
         let custom_exists = crate::notifications::custom_sound_wav_path(&self.config_dir).is_file();
         let mut name_guard = self
             .completion_sound_name
@@ -2297,6 +2320,7 @@ impl AppState {
             completion_sound_enabled: self.completion_sound_enabled.load(Ordering::Acquire),
             completion_sound_volume: self.completion_sound_volume.load(Ordering::Acquire),
             completion_sound_name,
+            usage_guard_enabled: self.usage_guard_enabled.load(Ordering::Acquire),
             settings_path: self.settings_file_path().to_string_lossy().into_owned(),
         }
     }
@@ -2345,6 +2369,9 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let next_usage_guard = req
+            .usage_guard_enabled
+            .unwrap_or_else(|| self.usage_guard_enabled.load(Ordering::Acquire));
 
         let path = self.settings_file_path();
         write_settings_to_file(
@@ -2355,6 +2382,7 @@ impl AppState {
                 completion_sound_enabled: Some(next_sound),
                 completion_sound_volume: Some(next_volume),
                 completion_sound_name: Some(current_sound_name),
+                usage_guard_enabled: Some(next_usage_guard),
             },
         )
         .map_err(|err| {
@@ -2371,6 +2399,11 @@ impl AppState {
             .store(next_sound, Ordering::Release);
         self.completion_sound_volume
             .store(next_volume, Ordering::Release);
+        self.usage_guard_enabled
+            .store(next_usage_guard, Ordering::Release);
+        if let Some(status) = self.usage_guard.set_enabled(next_usage_guard) {
+            self.broadcast_event(GlobalEvent::UsageGuardUpdated { status });
+        }
         Ok(self.build_system_settings_snapshot(applied))
     }
 
@@ -2385,6 +2418,7 @@ impl AppState {
             .load(Ordering::Acquire);
         let current_sound = self.completion_sound_enabled.load(Ordering::Acquire);
         let current_volume = self.completion_sound_volume.load(Ordering::Acquire);
+        let current_usage_guard = self.usage_guard_enabled.load(Ordering::Acquire);
 
         let path = self.settings_file_path();
         write_settings_to_file(
@@ -2395,6 +2429,7 @@ impl AppState {
                 completion_sound_enabled: Some(current_sound),
                 completion_sound_volume: Some(current_volume),
                 completion_sound_name: Some(sound_name.clone()),
+                usage_guard_enabled: Some(current_usage_guard),
             },
         )
         .map_err(|err| {
@@ -2426,12 +2461,53 @@ impl AppState {
     /// Registers the Windows toast click callback to focus the Harness2000 browser tab and navigate to the chat.
     pub fn register_notification_click_handler(&self) {
         let state = self.clone();
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
         self.notifications.set_click_handler(move |click| {
-            if !click.chat_id.is_empty() {
+            let urgent_alert_id = click
+                .urgent_alert_id
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+
+            // If the user clicked an urgent push toast, claim the urgent window immediately on the backend
+            // so the focused tab unlocks right away without waiting for a separate roundtrip.
+            if let (Some(alert_id), Some(handle)) = (urgent_alert_id.clone(), runtime_handle.clone())
+            {
+                let claim_state = state.clone();
+                let click_chat_id = click.chat_id.clone();
+                let click_root_id = click.root_chat_id.clone();
+                let click_is_side = click.is_side_chat;
+                handle.spawn(async move {
+                    match claim_state.usage_guard.claim_urgent_alert(&alert_id).await {
+                        Ok((resp, changed)) => {
+                            if changed {
+                                claim_state.broadcast_event(GlobalEvent::UsageGuardUpdated {
+                                    status: resp.status,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                alert_id = %alert_id,
+                                error = %err,
+                                "Failed to claim urgent alert on Windows toast click"
+                            );
+                        }
+                    }
+                    if !click_chat_id.is_empty() {
+                        claim_state.broadcast_event(GlobalEvent::ChatFocusRequested {
+                            chat_id: click_chat_id,
+                            root_chat_id: click_root_id,
+                            is_side_chat: click_is_side,
+                            urgent_alert_id: Some(alert_id),
+                        });
+                    }
+                });
+            } else if !click.chat_id.is_empty() {
                 state.broadcast_event(GlobalEvent::ChatFocusRequested {
                     chat_id: click.chat_id.clone(),
                     root_chat_id: click.root_chat_id.clone(),
                     is_side_chat: click.is_side_chat,
+                    urgent_alert_id: urgent_alert_id.clone(),
                 });
             }
 
@@ -2458,7 +2534,13 @@ impl AppState {
                     } else {
                         format!("http://127.0.0.1:{server_port}")
                     };
-                    let fallback_url = if chat_id.is_empty() {
+                    let fallback_url = if let Some(alert_id) = urgent_alert_id {
+                        if chat_id.is_empty() {
+                            format!("{base}/?urgent={alert_id}")
+                        } else {
+                            format!("{base}/?chat={chat_id}&urgent={alert_id}")
+                        }
+                    } else if chat_id.is_empty() {
                         base
                     } else if is_side_chat {
                         if let Some(root_id) = root_chat_id {
@@ -2472,6 +2554,56 @@ impl AppState {
                     crate::notifications::focus_harness_browser_or_open(&title, &fallback_url);
                 });
         });
+    }
+
+    /// Creates a one-time urgent alert and pushes it to both local Windows Toast and remote/mobile clients.
+    pub async fn notify_owner_urgent(
+        &self,
+        chat: &ChatSummary,
+        reason: &str,
+        duration_secs: i64,
+    ) -> Result<crate::usage_guard::UrgentAlertRecord, crate::error::AppError> {
+        let title = crate::notifications::format_notification_title(chat);
+        let record = self
+            .usage_guard
+            .create_urgent_alert(
+                &chat.id,
+                chat.root_chat_id.as_deref(),
+                chat.is_side_chat,
+                &title,
+                reason,
+                duration_secs,
+            )
+            .await?;
+
+        let settings = self.get_system_settings();
+        let sound_volume = settings.completion_sound_volume.clamp(70, 100);
+
+        self.broadcast_event(GlobalEvent::UrgentOwnerAlert {
+            alert_id: record.id.clone(),
+            chat_id: record.chat_id.clone(),
+            root_chat_id: record.root_chat_id.clone(),
+            is_side_chat: record.is_side_chat,
+            chat_title: record.chat_title.clone(),
+            reason: record.reason.clone(),
+            duration_secs: record.duration_secs,
+            sound_volume,
+            created_at: record.created_at.clone(),
+        });
+
+        let _ = self.notifications.notify_urgent(
+            &self.config_dir,
+            &record.chat_id,
+            record.root_chat_id.as_deref(),
+            record.is_side_chat,
+            &record.chat_title,
+            &record.reason,
+            record.duration_secs,
+            &record.id,
+            sound_volume,
+        );
+
+        Ok(record)
     }
 
     /// Broadcasts completion notification metadata to remote/browser clients and dispatches native Windows toast + sound.
@@ -2743,9 +2875,10 @@ impl AppState {
         guard.contains_key(chat_id)
     }
 
-    /// Fetches and caches live model IDs from a provider endpoint (60s TTL, 2.5s timeout).
-    /// Returns stale cache or `None` on network errors or timeout without failing the caller.
-    pub async fn get_live_provider_models(
+    /// Returns cached live model IDs immediately (0ms, never blocks prompt building) and
+    /// triggers a deduplicated background refresh every 3 minutes (stale-while-revalidate).
+    /// On network error/timeout the previous cached models are kept intact.
+    pub fn get_live_provider_models_cached_and_refresh(
         &self,
         provider_id: &str,
         base_url: &str,
@@ -2759,43 +2892,91 @@ impl AppState {
             guard.get(provider_id).cloned()
         };
 
-        if let Some((fetched_at, models)) = &cached {
-            if fetched_at.elapsed() < LIVE_MODELS_CACHE_TTL {
-                return Some(models.clone());
+        let needs_refresh = match &cached {
+            Some((fetched_at, _)) => fetched_at.elapsed() >= LIVE_MODELS_CACHE_TTL,
+            None => true,
+        };
+
+        if needs_refresh {
+            let should_spawn = {
+                let mut inflight = self
+                    .provider_live_models_refreshing
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inflight.insert(provider_id.to_string())
+            };
+
+            if should_spawn {
+                let http = self.http.clone();
+                let cache = Arc::clone(&self.provider_live_models);
+                let inflight = Arc::clone(&self.provider_live_models_refreshing);
+                let pid = provider_id.to_string();
+                let url = base_url.to_string();
+                let key = api_key.to_string();
+
+                tokio::spawn(async move {
+                    let result = tokio::time::timeout(
+                        LIVE_MODELS_FETCH_TIMEOUT,
+                        crate::llm::client::fetch_models(&http, &url, &key),
+                    )
+                    .await;
+
+                    match result {
+                        Ok(Ok(models)) => {
+                            let mut guard = cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.insert(pid.clone(), (Instant::now(), Some(models)));
+                        }
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                provider_id = %pid,
+                                error = %err,
+                                "Background live provider model refresh failed; keeping cached models"
+                            );
+                            let retry_ts = Instant::now()
+                                .checked_sub(LIVE_MODELS_CACHE_TTL - LIVE_MODELS_ERROR_RETRY_TTL)
+                                .unwrap_or_else(Instant::now);
+                            let mut guard = cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match guard.get_mut(&pid) {
+                                Some((fetched_at, _)) => *fetched_at = retry_ts,
+                                None => {
+                                    guard.insert(pid.clone(), (retry_ts, None));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                provider_id = %pid,
+                                timeout_ms = LIVE_MODELS_FETCH_TIMEOUT.as_millis() as u64,
+                                "Background live provider model refresh timed out; keeping cached models"
+                            );
+                            let retry_ts = Instant::now()
+                                .checked_sub(LIVE_MODELS_CACHE_TTL - LIVE_MODELS_ERROR_RETRY_TTL)
+                                .unwrap_or_else(Instant::now);
+                            let mut guard = cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match guard.get_mut(&pid) {
+                                Some((fetched_at, _)) => *fetched_at = retry_ts,
+                                None => {
+                                    guard.insert(pid.clone(), (retry_ts, None));
+                                }
+                            }
+                        }
+                    }
+
+                    let mut in_guard = inflight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    in_guard.remove(&pid);
+                });
             }
         }
 
-        match tokio::time::timeout(
-            LIVE_MODELS_FETCH_TIMEOUT,
-            crate::llm::client::fetch_models(&self.http, base_url, api_key),
-        )
-        .await
-        {
-            Ok(Ok(models)) => {
-                let mut guard = self
-                    .provider_live_models
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.insert(provider_id.to_string(), (Instant::now(), models.clone()));
-                Some(models)
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(
-                    provider_id,
-                    error = %err,
-                    "Live provider model refresh failed; falling back to cache"
-                );
-                cached.map(|(_, models)| models)
-            }
-            Err(_) => {
-                tracing::debug!(
-                    provider_id,
-                    timeout_ms = LIVE_MODELS_FETCH_TIMEOUT.as_millis() as u64,
-                    "Live provider model refresh timed out; falling back to cache"
-                );
-                cached.map(|(_, models)| models)
-            }
-        }
+        cached.and_then(|(_, models)| models)
     }
 
     /// Returns true when graceful shutdown was triggered for a launcher-managed restart (exit code 42).
@@ -3322,6 +3503,7 @@ struct DiskSettings {
     completion_sound_enabled: Option<bool>,
     completion_sound_volume: Option<u8>,
     completion_sound_name: Option<Option<String>>,
+    usage_guard_enabled: Option<bool>,
 }
 
 fn read_settings_from_file(path: &Path) -> DiskSettings {
@@ -3352,12 +3534,16 @@ fn read_settings_from_file(path: &Path) -> DiskSettings {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     });
+    let usage_guard_enabled = parsed
+        .get("usage_guard_enabled")
+        .and_then(|v| v.as_bool());
     DiskSettings {
         max_concurrent_subagents,
         completion_notifications_enabled,
         completion_sound_enabled,
         completion_sound_volume,
         completion_sound_name,
+        usage_guard_enabled,
     }
 }
 
@@ -3407,6 +3593,12 @@ fn write_settings_to_file(path: &Path, settings: DiskSettings) -> std::io::Resul
             }
         }
     }
+    if let Some(usage_enabled) = settings.usage_guard_enabled {
+        map.insert(
+            "usage_guard_enabled".to_string(),
+            serde_json::json!(usage_enabled),
+        );
+    }
     let mut body = serde_json::to_string_pretty(&serde_json::Value::Object(map))
         .map_err(std::io::Error::other)?;
     body.push('\n');
@@ -3435,6 +3627,7 @@ pub fn ensure_default_settings_file(config_dir: &Path) -> std::io::Result<()> {
             completion_sound_enabled: Some(DEFAULT_COMPLETION_SOUND_ENABLED),
             completion_sound_volume: Some(DEFAULT_COMPLETION_SOUND_VOLUME),
             completion_sound_name: Some(None),
+            usage_guard_enabled: Some(DEFAULT_USAGE_GUARD_ENABLED),
         },
     )
 }

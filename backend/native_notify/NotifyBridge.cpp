@@ -472,6 +472,8 @@ extern "C" int harness_notify_show_toast(
     const char* chat_id,
     const char* root_chat_id,
     int is_side_chat,
+    const char* urgent_alert_id,
+    int is_urgent,
     char* err_buf,
     size_t err_buf_len
 ) {
@@ -493,7 +495,11 @@ extern "C" int harness_notify_show_toast(
 
         std::wstring xml;
         xml.reserve(256);
-        xml += L"<toast duration=\"short\"><visual><binding template=\"ToastGeneric\">";
+        if (is_urgent != 0) {
+            xml += L"<toast scenario=\"alarm\"><visual><binding template=\"ToastGeneric\">";
+        } else {
+            xml += L"<toast duration=\"short\"><visual><binding template=\"ToastGeneric\">";
+        }
         xml += L"<text>";
         xml += xml_escape(title);
         xml += L"</text><text>";
@@ -511,16 +517,17 @@ extern "C" int harness_notify_show_toast(
                 clean_tag.resize(16);
             }
             toast.Tag(clean_tag);
-            toast.Group(L"chat_done");
+            toast.Group(is_urgent != 0 ? L"urgent_alert" : L"chat_done");
         }
 
         const std::string cid = chat_id ? std::string(chat_id) : std::string();
         const std::string rcid = root_chat_id ? std::string(root_chat_id) : std::string();
         const std::string title_utf8 = wide_to_utf8(std::wstring(title));
         const int side_flag = is_side_chat ? 1 : 0;
+        const std::string uid = urgent_alert_id ? std::string(urgent_alert_id) : std::string();
 
         auto token = toast.Activated(
-            [cid, rcid, side_flag, title_utf8](
+            [cid, rcid, side_flag, title_utf8, uid](
                 winrt::Windows::UI::Notifications::ToastNotification const&,
                 winrt::Windows::Foundation::IInspectable const&
             ) {
@@ -530,7 +537,8 @@ extern "C" int harness_notify_show_toast(
                         cid.c_str(),
                         rcid.empty() ? nullptr : rcid.c_str(),
                         side_flag,
-                        title_utf8.c_str()
+                        title_utf8.c_str(),
+                        uid.c_str()
                     );
                 }
             }

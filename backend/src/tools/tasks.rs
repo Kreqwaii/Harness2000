@@ -6,7 +6,7 @@ use crate::{
         self,
         tasks::{
             default_chat_task_state, sanitize_optional_note, PHASE_READY, PHASE_REOPENED,
-            PHASE_VERIFIED, PHASE_VERIFYING, PHASE_WAITING, PHASE_WORKING, VERIFY_PASSED,
+            PHASE_VERIFIED, PHASE_WAITING, PHASE_WORKING, VERIFY_PASSED,
             VERIFY_PENDING, VERIFY_REOPENED, VERIFY_RUNNING,
         },
     },
@@ -298,12 +298,18 @@ pub async fn exec_manage_tasks(
             let incomplete = current_tasks.iter().filter(|t| !t.completed).count();
             let any_reopened = current_tasks.iter().any(|t| !t.completed && t.reopened);
             if incomplete == 0 {
-                if next.verify_status != VERIFY_PASSED {
-                    next.phase = PHASE_WORKING.to_string();
-                    next.verify_status = VERIFY_PENDING.to_string();
-                    next.detail =
-                        Some("All tasks checked · Final verification runs next".to_string());
-                }
+                next.phase = PHASE_VERIFIED.to_string();
+                next.verify_status = VERIFY_PASSED.to_string();
+                next.detail = next
+                    .verify_note
+                    .clone()
+                    .or_else(|| Some("All tasks completed".to_string()));
+                next.waiting_reason = None;
+                next.retry_attempt = 0;
+                next.retry_at = None;
+                next.retry_error = None;
+                state.clear_task_waiting(chat_id);
+                state.cancel_task_retry(chat_id);
             } else if any_reopened {
                 next.phase = PHASE_REOPENED.to_string();
                 next.verify_status = VERIFY_REOPENED.to_string();
@@ -373,12 +379,18 @@ pub async fn exec_manage_tasks(
             } else {
                 let mut next = load_or_default_state(state, chat_id).await?;
                 next.no_progress_wakeups = 0;
-                if next.verify_status != VERIFY_PASSED {
-                    next.phase = PHASE_WORKING.to_string();
-                    next.verify_status = VERIFY_PENDING.to_string();
-                    next.detail =
-                        Some("All tasks checked · Final verification runs next".to_string());
-                }
+                next.phase = PHASE_VERIFIED.to_string();
+                next.verify_status = VERIFY_PASSED.to_string();
+                next.detail = next
+                    .verify_note
+                    .clone()
+                    .or_else(|| Some("All tasks completed".to_string()));
+                next.waiting_reason = None;
+                next.retry_attempt = 0;
+                next.retry_at = None;
+                next.retry_error = None;
+                state.clear_task_waiting(chat_id);
+                state.cancel_task_retry(chat_id);
                 save_state_and_broadcast(state, chat_id, Some(next)).await?
             };
             let waiting = state.task_waiting_reason(chat_id);
@@ -415,19 +427,14 @@ pub async fn exec_manage_tasks(
             }
 
             let mut next = load_or_default_state(state, chat_id).await?;
-            if next.verify_status == VERIFY_PASSED && next.phase == PHASE_VERIFIED {
+            if next.verify_status == VERIFY_PASSED && next.phase == PHASE_VERIFIED && note.is_none()
+            {
                 return Ok(format_tasks_checklist(
-                    "Final verification already passed.",
+                    "All tasks already completed.",
                     &tasks,
                     Some(&next),
                     None,
                 ));
-            }
-            if next.verify_status != VERIFY_RUNNING && next.phase != PHASE_VERIFYING {
-                return Err(
-                    "Final verification has not started yet. Finish your current turn so the automatic Final Verification pass can run, then verify build/tests and call 'verify_pass'."
-                        .to_string(),
-                );
             }
 
             let final_note = note.unwrap_or_else(|| "All checks passed".to_string());

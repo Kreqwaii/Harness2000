@@ -13,6 +13,8 @@ pub enum AppError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
+    Gone(String),
+    #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
     Upstream(String),
@@ -27,6 +29,7 @@ impl IntoResponse for AppError {
         let (status, message) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            Self::Gone(msg) => (StatusCode::GONE, msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::Upstream(msg) => {
                 tracing::error!(error = %msg, "Upstream provider error");
@@ -59,6 +62,10 @@ mod tests {
         assert_eq!(
             AppError::NotFound("missing".into()).into_response().status(),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            AppError::Gone("expired".into()).into_response().status(),
+            StatusCode::GONE
         );
         assert_eq!(
             AppError::Conflict("busy".into()).into_response().status(),

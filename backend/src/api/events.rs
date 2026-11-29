@@ -114,13 +114,29 @@ pub async fn stream_events(
             return;
         }
 
+        let initial_usage_status = state.usage_guard.current_status();
+        let filtered_initial_turns = match initial_usage_status.mode {
+            crate::usage_guard::UsageGuardMode::Normal => initial_turns,
+            crate::usage_guard::UsageGuardMode::Locked => Vec::new(),
+            crate::usage_guard::UsageGuardMode::Urgent => {
+                let allowed_chat = initial_usage_status
+                    .urgent_session
+                    .as_ref()
+                    .map(|u| u.chat_id.as_str());
+                initial_turns
+                    .into_iter()
+                    .filter(|t| Some(t.chat_id.as_str()) == allowed_chat)
+                    .collect()
+            }
+        };
+
         let initial_sync_payload = match subscriber_id {
             Some(ref sub_id) => json!({
-                "turns": initial_turns,
+                "turns": filtered_initial_turns,
                 "subscriber_id": sub_id,
             }),
             None => json!({
-                "turns": initial_turns,
+                "turns": filtered_initial_turns,
             }),
         };
         if let Some(sync_event) = build_sse_event("active_turns_sync", &initial_sync_payload) {
@@ -132,6 +148,13 @@ pub async fn stream_events(
             build_sse_event("system_update_changed", &json!({ "status": initial_update_status }))
         {
             yield Ok(update_event);
+        }
+
+        if let Some(usage_event) = build_sse_event(
+            "usage_guard_updated",
+            &json!({ "status": initial_usage_status }),
+        ) {
+            yield Ok(usage_event);
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -177,14 +200,19 @@ pub async fn stream_events(
 
             match recv_result {
                 Ok(global_event) => {
+                    let Some(guard_filtered) =
+                        filter_event_for_usage_guard(&state.usage_guard, global_event)
+                    else {
+                        continue;
+                    };
                     let filtered = match watched_set {
                         Some(ref watch_arc) => {
-                            let Some(ev) = filter_selective_event(global_event, watch_arc) else {
+                            let Some(ev) = filter_selective_event(guard_filtered, watch_arc) else {
                                 continue;
                             };
                             ev
                         }
-                        None => global_event,
+                        None => guard_filtered,
                     };
 
                     match coalescer.ingest(filtered) {
@@ -218,6 +246,22 @@ pub async fn stream_events(
                         yield Ok(sse_event);
                     }
 
+                    let usage_status = state.usage_guard.current_status();
+                    let filter_turns = |turns: Vec<crate::models::LiveTurnSnapshot>| match usage_status.mode {
+                        crate::usage_guard::UsageGuardMode::Normal => turns,
+                        crate::usage_guard::UsageGuardMode::Locked => Vec::new(),
+                        crate::usage_guard::UsageGuardMode::Urgent => {
+                            let allowed = usage_status
+                                .urgent_session
+                                .as_ref()
+                                .map(|u| u.chat_id.as_str());
+                            turns
+                                .into_iter()
+                                .filter(|t| Some(t.chat_id.as_str()) == allowed)
+                                .collect()
+                        }
+                    };
+
                     let resync_payload = match (&subscriber_id, &watched_set) {
                         (Some(sub_id), Some(watch_arc)) => {
                             let watched_snapshot = watch_arc
@@ -225,7 +269,7 @@ pub async fn stream_events(
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .clone();
                             let latest_turns =
-                                state.snapshot_selective_live_turns(&watched_snapshot);
+                                filter_turns(state.snapshot_selective_live_turns(&watched_snapshot));
                             json!({
                                 "turns": latest_turns,
                                 "resync_required": true,
@@ -233,7 +277,7 @@ pub async fn stream_events(
                             })
                         }
                         _ => {
-                            let latest_turns = state.snapshot_all_live_turns();
+                            let latest_turns = filter_turns(state.snapshot_all_live_turns());
                             json!({
                                 "turns": latest_turns,
                                 "resync_required": true,
@@ -403,6 +447,52 @@ impl DeltaCoalescer {
             .drain(..)
             .filter_map(|d| map_global_event(d.into_global_event()))
             .collect()
+    }
+}
+
+fn filter_event_for_usage_guard(
+    usage_guard: &crate::usage_guard::UsageGuardManager,
+    global_event: GlobalEvent,
+) -> Option<GlobalEvent> {
+    if !usage_guard.is_enabled() {
+        return Some(global_event);
+    }
+
+    let status = usage_guard.current_status();
+    match status.mode {
+        crate::usage_guard::UsageGuardMode::Normal => Some(global_event),
+        crate::usage_guard::UsageGuardMode::Locked => match global_event {
+            GlobalEvent::UsageGuardUpdated { .. }
+            | GlobalEvent::UrgentOwnerAlert { .. }
+            | GlobalEvent::ChatFocusRequested { .. }
+            | GlobalEvent::SystemUpdateChanged { .. } => Some(global_event),
+            _ => None,
+        },
+        crate::usage_guard::UsageGuardMode::Urgent => {
+            let allowed_chat = status.urgent_session.as_ref().map(|u| u.chat_id.as_str())?;
+            match &global_event {
+                GlobalEvent::UsageGuardUpdated { .. }
+                | GlobalEvent::UrgentOwnerAlert { .. }
+                | GlobalEvent::ChatFocusRequested { .. }
+                | GlobalEvent::SystemUpdateChanged { .. } => Some(global_event),
+                GlobalEvent::TurnEvent { chat_id, .. }
+                | GlobalEvent::WakeupTurnEvent { chat_id, .. }
+                | GlobalEvent::TitleUpdated { chat_id, .. }
+                | GlobalEvent::AgentActivity { chat_id, .. }
+                | GlobalEvent::TurnFileChangesUpdated { chat_id, .. }
+                | GlobalEvent::ChatTasksUpdated { chat_id, .. }
+                | GlobalEvent::ToolApprovalRequired { chat_id, .. }
+                | GlobalEvent::ToolApprovalResolved { chat_id, .. }
+                    if chat_id == allowed_chat =>
+                {
+                    Some(global_event)
+                }
+                GlobalEvent::ChatUpdated(summary) if summary.id == allowed_chat => {
+                    Some(global_event)
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -681,12 +771,44 @@ fn map_global_event(event: GlobalEvent) -> Option<Event> {
             chat_id,
             root_chat_id,
             is_side_chat,
+            urgent_alert_id,
         } => build_sse_event(
             "chat_focus_requested",
             &json!({
                 "chat_id": chat_id,
                 "root_chat_id": root_chat_id,
                 "is_side_chat": is_side_chat,
+                "urgent_alert_id": urgent_alert_id,
+            }),
+        ),
+        GlobalEvent::UsageGuardUpdated { status } => build_sse_event(
+            "usage_guard_updated",
+            &json!({
+                "status": status,
+            }),
+        ),
+        GlobalEvent::UrgentOwnerAlert {
+            alert_id,
+            chat_id,
+            root_chat_id,
+            is_side_chat,
+            chat_title,
+            reason,
+            duration_secs,
+            sound_volume,
+            created_at,
+        } => build_sse_event(
+            "urgent_owner_alert",
+            &json!({
+                "alert_id": alert_id,
+                "chat_id": chat_id,
+                "root_chat_id": root_chat_id,
+                "is_side_chat": is_side_chat,
+                "chat_title": chat_title,
+                "reason": reason,
+                "duration_secs": duration_secs,
+                "sound_volume": sound_volume,
+                "created_at": created_at,
             }),
         ),
         GlobalEvent::ToolApprovalRequired {
@@ -1060,6 +1182,14 @@ mod tests {
             .expect("second SSE chunk should be valid");
         let second_text = String::from_utf8_lossy(&second);
         assert!(second_text.contains("system_update_changed"));
+
+        let third = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .expect("initial usage_guard_updated frame should arrive promptly")
+            .expect("SSE stream should yield initial usage guard status")
+            .expect("third SSE chunk should be valid");
+        let third_text = String::from_utf8_lossy(&third);
+        assert!(third_text.contains("usage_guard_updated"));
 
         assert_eq!(
             state
