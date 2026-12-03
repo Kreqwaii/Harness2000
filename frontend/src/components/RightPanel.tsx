@@ -44,9 +44,15 @@ import {
   readAttachmentFilesToComposerImages,
   UNSUPPORTED_ATTACHMENT_ERROR,
 } from '../utils/images';
-import { extractBtwCommandSegments, hasSendableDraftContent } from '../utils/segments';
+import {
+  extractBtwCommandSegments,
+  extractCompactCommandSegments,
+  hasSendableDraftContent,
+  segmentsToClipboardText,
+} from '../utils/segments';
 import { harnessActions, useStoreSelector } from '../state/store';
 import { Composer, type ComposerHandle } from './Composer';
+import { PrompterPanel } from './PrompterPanel';
 import { MessageList } from './MessageList';
 import { SubagentGraph } from './SubagentGraph';
 import { ConfirmModal } from './ConfirmModal';
@@ -378,6 +384,10 @@ export const RightPanel = memo(function RightPanel({
   const sidePendingApprovals = useStoreSelector((s) =>
     activeChatId ? s.pendingApprovalsByChat[activeChatId] : undefined,
   );
+  const prompterEnabled = useStoreSelector((s) => s.prompterEnabled);
+  const sidePrompterSession = useStoreSelector((s) =>
+    activeChatId ? s.prompterSessionsByKey[activeChatId] : undefined,
+  );
   const rootChatId = rootChat?.id ?? null;
   const rootChatError = useStoreSelector((s) =>
     rootChatId ? (s.errorsByChat?.[rootChatId] ?? null) : null,
@@ -570,6 +580,8 @@ export const RightPanel = memo(function RightPanel({
     providers,
     draft,
     draftImages,
+    prompterEnabled,
+    onOpenSettings,
     onFocusMainChat,
     onOpenSideChat,
     onOpenSubagent,
@@ -592,6 +604,8 @@ export const RightPanel = memo(function RightPanel({
       providers,
       draft,
       draftImages,
+      prompterEnabled,
+      onOpenSettings,
       onFocusMainChat,
       onOpenSideChat,
       onOpenSubagent,
@@ -758,8 +772,11 @@ export const RightPanel = memo(function RightPanel({
   const handleSideSend = useCallback((overrideSegments?: ComposerSegment[]) => {
     const {
       activeChatItem: currentItem,
+      providers: curProviders,
       draft: currentDraft,
       draftImages: currentDraftImages,
+      prompterEnabled: isPrompterEnabled,
+      onOpenSettings: openSettings,
       onCreateSideChat: createSide,
       onDraftChange: changeDraft,
       onRemoveDraftImage: removeImg,
@@ -786,7 +803,104 @@ export const RightPanel = memo(function RightPanel({
       return;
     }
 
+    if (extractCompactCommandSegments(contentSegments).matched) {
+      sendMsg(currentItem.id, contentSegments, currentDraftImages);
+      return;
+    }
+
+    if (isPrompterEnabled) {
+      const text = segmentsToClipboardText(contentSegments).trim();
+      if (!text) return;
+      const chatKey = currentItem.id;
+      const fallbackProvider = curProviders[0] ?? null;
+      const providerId = currentItem.provider_id || fallbackProvider?.id || '';
+      const matchedProvider =
+        curProviders.find((p) => p.id === providerId) ?? fallbackProvider;
+      const model = currentItem.model || matchedProvider?.selected_models[0] || '';
+      const reasoning = currentItem.reasoning || 'off';
+      if (!providerId || !model) {
+        harnessActions.setError('Configure a provider and model before using Prompter Mode.');
+        openSettings();
+        return;
+      }
+      changeDraft(chatKey, []);
+      void harnessActions.sendPrompterMessage({
+        draftKey: chatKey,
+        chatId: currentItem.id,
+        providerId,
+        model,
+        reasoning,
+        text,
+        attachmentNames: currentDraftImages.map((img) => img.filename).filter(Boolean),
+      });
+      return;
+    }
+
     sendMsg(currentItem.id, contentSegments, currentDraftImages);
+  }, []);
+
+  const handleSideSendPrompterToChat = useCallback((finalPrompt: string) => {
+    const trimmed = finalPrompt.trim();
+    if (!trimmed) return;
+    const {
+      activeChatItem: currentItem,
+      draftImages: currentDraftImages,
+      onSendMessage: sendMsg,
+    } = latestSideRef.current;
+    if (!currentItem) return;
+    const finalSegments: ComposerSegment[] = [{ type: 'text', text: trimmed }];
+    harnessActions.clearPrompterSession(currentItem.id);
+    sendMsg(currentItem.id, finalSegments, currentDraftImages);
+  }, []);
+
+  const handleSideTogglePrompter = useCallback(() => {
+    harnessActions.togglePrompterEnabled();
+  }, []);
+
+  const handleSideClosePrompter = useCallback(() => {
+    harnessActions.setPrompterEnabled(false);
+  }, []);
+
+  const handleSideStopPrompter = useCallback(() => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.stopPrompter(currentItem.id);
+    }
+  }, []);
+
+  const handleSideClearPrompter = useCallback(() => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.clearPrompterSession(currentItem.id);
+    }
+  }, []);
+
+  const handleSideStartPrompterEdit = useCallback((text: string) => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.setPrompterEditing(currentItem.id, text);
+    }
+  }, []);
+
+  const handleSideChangePrompterEdit = useCallback((text: string) => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.setPrompterEditing(currentItem.id, text);
+    }
+  }, []);
+
+  const handleSideCancelPrompterEdit = useCallback(() => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.setPrompterEditing(currentItem.id, null);
+    }
+  }, []);
+
+  const handleSideDismissPrompterError = useCallback(() => {
+    const currentItem = latestSideRef.current.activeChatItem;
+    if (currentItem) {
+      harnessActions.clearPrompterError(currentItem.id);
+    }
   }, []);
 
   const handleSideRewind = useCallback((seq: number, toolCallId?: string) => {
@@ -1467,6 +1581,37 @@ export const RightPanel = memo(function RightPanel({
               focusTrigger={focusTrigger}
               contextTokens={activeTabContextTokens ?? activeChatItem.context_tokens ?? 0}
               isRemote={isRemote}
+              prompterEnabled={prompterEnabled}
+              prompterHasMessages={Boolean(
+                sidePrompterSession && sidePrompterSession.messages.length > 0,
+              )}
+              isPrompterGenerating={Boolean(sidePrompterSession?.isGenerating)}
+              onTogglePrompter={handleSideTogglePrompter}
+              onStopPrompter={handleSideStopPrompter}
+              prompterPanel={
+                prompterEnabled ? (
+                  <PrompterPanel
+                    session={sidePrompterSession}
+                    onSendToChat={handleSideSendPrompterToChat}
+                    onClear={handleSideClearPrompter}
+                    onClose={handleSideClosePrompter}
+                    onStartEdit={handleSideStartPrompterEdit}
+                    onChangeEdit={handleSideChangePrompterEdit}
+                    onCancelEdit={handleSideCancelPrompterEdit}
+                    onDismissError={handleSideDismissPrompterError}
+                    sendDisabled={
+                      providers.length === 0 ||
+                      !(
+                        activeChatItem.model.trim() ||
+                        (
+                          providers.find((p) => p.id === activeChatItem.provider_id) ??
+                          providers[0]
+                        )?.selected_models[0]
+                      )
+                    }
+                  />
+                ) : undefined
+              }
             />
           </div>
         </div>

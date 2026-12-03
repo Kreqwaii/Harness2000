@@ -17,6 +17,7 @@ import type {
   Message,
   PendingApprovalInfo,
   Project,
+  PrompterStreamRequest,
   Provider,
   RewindResponse,
   RulesCatalogResponse,
@@ -97,6 +98,13 @@ export interface SseStepResetPayload {
 }
 
 export type StreamEvent = SseEvent | { event: 'step_reset'; data: SseStepResetPayload };
+
+export interface PrompterStreamHandlers {
+  onThinkingDelta?: (delta: string) => void;
+  onContentDelta?: (delta: string) => void;
+  onDone?: (stopped: boolean) => void;
+  onError?: (message: string) => void;
+}
 
 export interface ChatStreamHandlers {
   onStreamOpen?: () => void;
@@ -1095,6 +1103,84 @@ export const api = {
     await readSseStream(
       response.body,
       (eventName, rawData, eventId) => dispatchSseEvent(eventName, rawData, handlers, eventId),
+      signal,
+    );
+  },
+
+  async streamPrompter(
+    body: PrompterStreamRequest,
+    handlers: PrompterStreamHandlers,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const response = await fetch(`${API_BASE}/prompter/stream`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    if (response.status === 401) {
+      notifyRemoteUnauthorized();
+    }
+
+    if (!response.ok) {
+      const rawText = await response.text();
+      const parsed = parseJsonSafe(rawText);
+      if (response.status === 423) {
+        const lockedStatus =
+          isObjectRecord(parsed) && isObjectRecord(parsed.status)
+            ? (parsed.status as unknown as UsageGuardStatus)
+            : null;
+        notifyUsageLocked(lockedStatus);
+      }
+      throw new Error(extractErrorMessage(response.status, response.statusText, rawText, parsed));
+    }
+
+    if (!response.body) {
+      throw new Error('Empty response body from prompter stream');
+    }
+
+    await readSseStream(
+      response.body,
+      (eventName, rawData) => {
+        let data: unknown;
+        try {
+          data = JSON.parse(rawData) as unknown;
+        } catch {
+          return;
+        }
+        if (!isObjectRecord(data)) return;
+
+        switch (eventName) {
+          case 'thinking_delta': {
+            if (typeof data.delta === 'string') {
+              handlers.onThinkingDelta?.(data.delta);
+            }
+            return;
+          }
+          case 'content_delta': {
+            if (typeof data.delta === 'string') {
+              handlers.onContentDelta?.(data.delta);
+            }
+            return;
+          }
+          case 'done': {
+            handlers.onDone?.(Boolean(data.stopped));
+            return;
+          }
+          case 'error': {
+            const msg =
+              typeof data.message === 'string' && data.message
+                ? data.message
+                : 'Prompter stream error';
+            handlers.onError?.(msg);
+            return;
+          }
+          default:
+            return;
+        }
+      },
       signal,
     );
   },

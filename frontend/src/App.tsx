@@ -19,6 +19,7 @@ import { Composer, type ComposerHandle } from './components/Composer';
 import { ImageLightbox } from './components/ImageLightbox';
 import { MessageList } from './components/MessageList';
 import { PinLockScreen } from './components/PinLockScreen';
+import { PrompterPanel } from './components/PrompterPanel';
 import { RemoteProjectModal } from './components/RemoteProjectModal';
 import { RightPanel } from './components/RightPanel';
 import { RuleProfilePopover } from './components/RuleProfilePopover';
@@ -63,6 +64,7 @@ import type {
   OpenFileRequest,
   PendingApprovalInfo,
   Project,
+  PrompterSessionState,
   Provider,
   QueuedSteerMessage,
   ReasoningLevel,
@@ -84,6 +86,7 @@ import {
   extractBtwCommandSegments,
   extractCompactCommandSegments,
   hasSendableDraftContent,
+  segmentsToClipboardText,
 } from './utils/segments';
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -679,6 +682,8 @@ interface MainComposerSelection {
   draftImages: ComposerImage[];
   contextTokens: number;
   isGenerating: boolean;
+  prompterEnabled: boolean;
+  prompterSession: PrompterSessionState | undefined;
 }
 
 function selectMainComposerState(s: HarnessState): MainComposerSelection {
@@ -698,6 +703,8 @@ function selectMainComposerState(s: HarnessState): MainComposerSelection {
     draftImages: s.composerImagesByChat[draftKey] ?? EMPTY_COMPOSER_IMAGES,
     contextTokens: id ? (s.contextTokensByChat[id] ?? chat?.context_tokens ?? 0) : 0,
     isGenerating: Boolean(id && s.liveStreamsByChat[id]) || chat?.status === 'generating',
+    prompterEnabled: s.prompterEnabled,
+    prompterSession: s.prompterSessionsByKey[draftKey],
   };
 }
 
@@ -737,6 +744,8 @@ const MainComposerPane = memo(function MainComposerPane({
     draftImages,
     contextTokens,
     isGenerating,
+    prompterEnabled,
+    prompterSession,
   } = useStoreSelector(selectMainComposerState, shallowEqual);
 
   const draftKey = activeChatId ?? '';
@@ -776,6 +785,8 @@ const MainComposerPane = memo(function MainComposerPane({
     selectedModel,
     selectedReasoning,
     selectedAccessMode,
+    prompterEnabled,
+    onOpenSettings,
     onPreviewImages,
     onUpdatePendingConfig,
   });
@@ -793,6 +804,8 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedModel,
       selectedReasoning,
       selectedAccessMode,
+      prompterEnabled,
+      onOpenSettings,
       onPreviewImages,
       onUpdatePendingConfig,
     };
@@ -900,6 +913,8 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedModel: model,
       selectedReasoning: reasoning,
       selectedAccessMode: accessMode,
+      prompterEnabled: isPrompterEnabled,
+      onOpenSettings: openSettings,
     } = latestRef.current;
     const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : curDraft;
     if (!hasSendableDraftContent(contentSegments) && imagesToSend.length === 0) return;
@@ -938,6 +953,27 @@ const MainComposerPane = memo(function MainComposerPane({
       return;
     }
 
+    if (isPrompterEnabled) {
+      const text = segmentsToClipboardText(contentSegments).trim();
+      if (!text) return;
+      if (!provId || !model) {
+        harnessActions.setError('Configure a provider and model before using Prompter Mode.');
+        openSettings();
+        return;
+      }
+      harnessActions.setComposerDraft(key, EMPTY_COMPOSER_SEGMENTS);
+      void harnessActions.sendPrompterMessage({
+        draftKey: key,
+        chatId: cid,
+        providerId: provId,
+        model,
+        reasoning,
+        text,
+        attachmentNames: imagesToSend.map((img) => img.filename).filter(Boolean),
+      });
+      return;
+    }
+
     if (cid) {
       void harnessActions.sendMessage(cid, contentSegments, imagesToSend);
       return;
@@ -952,11 +988,73 @@ const MainComposerPane = memo(function MainComposerPane({
     });
   }, []);
 
+  const handleSendPrompterToChat = useCallback((finalPrompt: string) => {
+    const trimmed = finalPrompt.trim();
+    if (!trimmed) return;
+    const {
+      activeChatId: cid,
+      activeProjectId: pid,
+      draftKey: key,
+      draftImages: imagesToSend,
+      selectedProviderId: provId,
+      selectedModel: model,
+      selectedReasoning: reasoning,
+      selectedAccessMode: accessMode,
+    } = latestRef.current;
+    const finalSegments: ComposerSegment[] = [{ type: 'text', text: trimmed }];
+    harnessActions.clearPrompterSession(key);
+    if (cid) {
+      void harnessActions.sendMessage(cid, finalSegments, imagesToSend);
+      return;
+    }
+    void harnessActions.sendMessage(null, finalSegments, imagesToSend, {
+      provider_id: provId,
+      model,
+      reasoning,
+      access_mode: accessMode,
+      project_id: pid,
+    });
+  }, []);
+
+  const handleTogglePrompter = useCallback(() => {
+    harnessActions.togglePrompterEnabled();
+  }, []);
+
+  const handleClosePrompter = useCallback(() => {
+    harnessActions.setPrompterEnabled(false);
+  }, []);
+
+  const handleStopPrompter = useCallback(() => {
+    harnessActions.stopPrompter(latestRef.current.draftKey);
+  }, []);
+
+  const handleClearPrompter = useCallback(() => {
+    harnessActions.clearPrompterSession(latestRef.current.draftKey);
+  }, []);
+
+  const handleStartPrompterEdit = useCallback((text: string) => {
+    harnessActions.setPrompterEditing(latestRef.current.draftKey, text);
+  }, []);
+
+  const handleChangePrompterEdit = useCallback((text: string) => {
+    harnessActions.setPrompterEditing(latestRef.current.draftKey, text);
+  }, []);
+
+  const handleCancelPrompterEdit = useCallback(() => {
+    harnessActions.setPrompterEditing(latestRef.current.draftKey, null);
+  }, []);
+
+  const handleDismissPrompterError = useCallback(() => {
+    harnessActions.clearPrompterError(latestRef.current.draftKey);
+  }, []);
+
   const handleStop = useCallback(() => {
     const cid = latestRef.current.activeChatId;
     if (!cid) return;
     void harnessActions.stopGeneration(cid);
   }, []);
+
+  const prompterSendDisabled = !selectedProviderId || !selectedModel.trim();
 
   return (
     <Composer
@@ -989,6 +1087,26 @@ const MainComposerPane = memo(function MainComposerPane({
       focusTrigger={focusTrigger}
       contextTokens={contextTokens}
       isRemote={isRemote}
+      prompterEnabled={prompterEnabled}
+      prompterHasMessages={Boolean(prompterSession && prompterSession.messages.length > 0)}
+      isPrompterGenerating={Boolean(prompterSession?.isGenerating)}
+      onTogglePrompter={handleTogglePrompter}
+      onStopPrompter={handleStopPrompter}
+      prompterPanel={
+        prompterEnabled ? (
+          <PrompterPanel
+            session={prompterSession}
+            onSendToChat={handleSendPrompterToChat}
+            onClear={handleClearPrompter}
+            onClose={handleClosePrompter}
+            onStartEdit={handleStartPrompterEdit}
+            onChangeEdit={handleChangePrompterEdit}
+            onCancelEdit={handleCancelPrompterEdit}
+            onDismissError={handleDismissPrompterError}
+            sendDisabled={prompterSendDisabled}
+          />
+        ) : undefined
+      }
     />
   );
 });

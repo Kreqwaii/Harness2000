@@ -6,6 +6,7 @@ pub mod events;
 pub mod files;
 pub mod mcp;
 pub mod projects;
+pub mod prompter;
 pub mod providers;
 pub mod remote;
 pub mod stt;
@@ -186,6 +187,11 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/api/chats/:id/send",
             post(chat_stream::send_message)
+                .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
+        )
+        .route(
+            "/api/prompter/stream",
+            post(prompter::stream_prompter)
                 .layer(DefaultBodyLimit::max(MAX_SEND_MESSAGE_BODY_BYTES)),
         )
         .route("/api/attachments/:id", get(attachments::get_attachment))

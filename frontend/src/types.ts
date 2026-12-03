@@ -803,3 +803,33 @@ export interface TestNotificationResponse {
   sound_played: boolean;
   suppressed: boolean;
 }
+
+export interface PrompterMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking?: string;
+  isStreaming?: boolean;
+  error?: string | null;
+}
+
+export interface PrompterSessionState {
+  messages: PrompterMessage[];
+  isGenerating: boolean;
+  error: string | null;
+  editingPrompt: string | null;
+}
+
+export interface PrompterMessageInput {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface PrompterStreamRequest {
+  chat_id: string | null;
+  provider_id: string;
+  model: string;
+  reasoning: ReasoningLevel;
+  messages: PrompterMessageInput[];
+  attachment_names?: string[];
+}

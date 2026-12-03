@@ -20,6 +20,9 @@ import type {
   OpenFileRequest,
   PendingApprovalInfo,
   Project,
+  PrompterMessage,
+  PrompterMessageInput,
+  PrompterSessionState,
   Provider,
   QueuedSteerMessage,
   ReasoningLevel,
@@ -80,6 +83,8 @@ export interface HarnessState {
   tasksByChat: Record<string, ChatTask[]>;
   taskStateByChat: Record<string, ChatTaskState | null>;
   rightPanelOpen: boolean;
+  prompterEnabled: boolean;
+  prompterSessionsByKey: Record<string, PrompterSessionState>;
   rightPanelView: RightPanelView;
   rightPanelTabsByRoot: Record<string, RightPanelTab[]>;
   activeRightTabIdByRoot: Record<string, string | null>;
@@ -141,6 +146,7 @@ const ACTIVE_CHAT_STORAGE_KEY = 'harness2000.activeChatId';
 const ACTIVE_PROJECT_STORAGE_KEY = 'harness2000.activeProjectId';
 const UNREAD_COMPLETED_CHATS_STORAGE_KEY = 'harness2000.unreadCompletedChats';
 const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
+const PROMPTER_ENABLED_STORAGE_KEY = 'harness2000.prompterEnabled';
 const RIGHT_PANEL_TABS_STORAGE_KEY = 'harness2000.rightPanelTabs';
 const ACTIVE_RIGHT_TAB_STORAGE_KEY = 'harness2000.activeRightTab';
 const LANDING_RIGHT_PANEL_KEY = '__landing__';
@@ -259,6 +265,48 @@ function persistRightPanelOpen(open: boolean): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+function readPersistedPrompterEnabled(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(PROMPTER_ENABLED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function persistPrompterEnabled(enabled: boolean): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(PROMPTER_ENABLED_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function makePrompterMessageId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function finalizePrompterMessages(messages: PrompterMessage[]): PrompterMessage[] {
+  let changed = false;
+  const next: PrompterMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.isStreaming) {
+      changed = true;
+      if (!msg.content && !msg.thinking) {
+        continue;
+      }
+      next.push({ ...msg, isStreaming: false });
+    } else {
+      next.push(msg);
+    }
+  }
+  return changed ? next : messages;
 }
 
 function readPersistedRightPanelTabsByRoot(): Record<string, RightPanelTab[]> {
@@ -721,6 +769,8 @@ let state: HarnessState = {
   tasksByChat: {},
   taskStateByChat: {},
   rightPanelOpen: initialRightPanelOpen,
+  prompterEnabled: readPersistedPrompterEnabled(),
+  prompterSessionsByKey: {},
   rightPanelView: 'home',
   rightPanelTabsByRoot: initialRightPanelTabsByRoot,
   activeRightTabIdByRoot: initialActiveRightTabIdByRoot,
@@ -758,6 +808,8 @@ let state: HarnessState = {
 const listeners = new Set<() => void>();
 const streamControllers = new Map<string, Set<AbortController>>();
 const compactControllers = new Map<string, AbortController>();
+const prompterControllers = new Map<string, AbortController>();
+const prompterRunSeqByKey = new Map<string, number>();
 const pendingIdleDirectRunIds = new Map<string, number>();
 const streamRunIds = new Map<string, number>();
 const serverRunIds = new Map<string, string>();
@@ -1422,6 +1474,9 @@ function commitStateUpdate(updater: (prev: HarnessState) => HarnessState): boole
   }
   if (next.rightPanelOpen !== prevState.rightPanelOpen) {
     persistRightPanelOpen(next.rightPanelOpen);
+  }
+  if (next.prompterEnabled !== prevState.prompterEnabled) {
+    persistPrompterEnabled(next.prompterEnabled);
   }
   if (next.rightPanelTabsByRoot !== prevState.rightPanelTabsByRoot) {
     persistRightPanelTabsByRoot(next.rightPanelTabsByRoot);
@@ -8104,6 +8159,286 @@ export const harnessActions = {
       // Silently ignore (e.g. 404 on older backend binary).
     }
   },
+
+  setPrompterEnabled(enabled: boolean): void {
+    setState((prev) =>
+      prev.prompterEnabled === enabled ? prev : { ...prev, prompterEnabled: enabled },
+    );
+  },
+
+  togglePrompterEnabled(): void {
+    setState((prev) => ({ ...prev, prompterEnabled: !prev.prompterEnabled }));
+  },
+
+  async sendPrompterMessage(params: {
+    draftKey: string;
+    chatId: string | null;
+    providerId: string;
+    model: string;
+    reasoning: ReasoningLevel;
+    text: string;
+    attachmentNames?: string[];
+  }): Promise<void> {
+    const trimmedText = params.text.trim();
+    if (!trimmedText) return;
+
+    const { draftKey } = params;
+    const prevController = prompterControllers.get(draftKey);
+    if (prevController) {
+      prevController.abort();
+      prompterControllers.delete(draftKey);
+    }
+
+    const runSeq = (prompterRunSeqByKey.get(draftKey) ?? 0) + 1;
+    prompterRunSeqByKey.set(draftKey, runSeq);
+
+    const existingSession = state.prompterSessionsByKey[draftKey];
+    const existingMessages = existingSession
+      ? finalizePrompterMessages(existingSession.messages)
+      : [];
+    const wireMessages: PrompterMessageInput[] = [];
+    for (const msg of existingMessages) {
+      if (msg.content.trim().length > 0) {
+        wireMessages.push({ role: msg.role, content: msg.content });
+      }
+    }
+    wireMessages.push({ role: 'user', content: trimmedText });
+
+    const userMsg: PrompterMessage = {
+      id: makePrompterMessageId('prompter_u'),
+      role: 'user',
+      content: trimmedText,
+    };
+    const assistantId = makePrompterMessageId('prompter_a');
+    const assistantMsg: PrompterMessage = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      isStreaming: true,
+    };
+
+    setState((prev) => {
+      const prevSession = prev.prompterSessionsByKey[draftKey];
+      const baseMessages = prevSession ? finalizePrompterMessages(prevSession.messages) : [];
+      return {
+        ...prev,
+        prompterSessionsByKey: {
+          ...prev.prompterSessionsByKey,
+          [draftKey]: {
+            messages: [...baseMessages, userMsg, assistantMsg],
+            isGenerating: true,
+            error: null,
+            editingPrompt: null,
+          },
+        },
+      };
+    });
+
+    const controller = new AbortController();
+    prompterControllers.set(draftKey, controller);
+
+    let finalized = false;
+    const finishSession = (errorMessage: string | null): void => {
+      if (finalized) return;
+      finalized = true;
+      if (prompterControllers.get(draftKey) === controller) {
+        prompterControllers.delete(draftKey);
+      }
+      if (prompterRunSeqByKey.get(draftKey) !== runSeq) return;
+      setState((prev) => {
+        const current = prev.prompterSessionsByKey[draftKey];
+        if (!current) return prev;
+        const nextMessages = finalizePrompterMessages(current.messages);
+        return {
+          ...prev,
+          prompterSessionsByKey: {
+            ...prev.prompterSessionsByKey,
+            [draftKey]: {
+              ...current,
+              messages: nextMessages,
+              isGenerating: false,
+              error: errorMessage,
+            },
+          },
+        };
+      });
+    };
+
+    try {
+      await api.streamPrompter(
+        {
+          chat_id: params.chatId,
+          provider_id: params.providerId,
+          model: params.model,
+          reasoning: params.reasoning,
+          messages: wireMessages,
+          ...(params.attachmentNames && params.attachmentNames.length > 0
+            ? { attachment_names: params.attachmentNames }
+            : {}),
+        },
+        {
+          onThinkingDelta: (delta) => {
+            if (prompterRunSeqByKey.get(draftKey) !== runSeq || !delta) return;
+            setStateBatched((prev) => {
+              const current = prev.prompterSessionsByKey[draftKey];
+              if (!current) return prev;
+              const idx = current.messages.findIndex((m) => m.id === assistantId);
+              if (idx === -1) return prev;
+              const target = current.messages[idx];
+              const nextMessages = current.messages.slice();
+              nextMessages[idx] = {
+                ...target,
+                thinking: `${target.thinking ?? ''}${delta}`,
+              };
+              return {
+                ...prev,
+                prompterSessionsByKey: {
+                  ...prev.prompterSessionsByKey,
+                  [draftKey]: {
+                    ...current,
+                    messages: nextMessages,
+                  },
+                },
+              };
+            });
+          },
+          onContentDelta: (delta) => {
+            if (prompterRunSeqByKey.get(draftKey) !== runSeq || !delta) return;
+            setStateBatched((prev) => {
+              const current = prev.prompterSessionsByKey[draftKey];
+              if (!current) return prev;
+              const idx = current.messages.findIndex((m) => m.id === assistantId);
+              if (idx === -1) return prev;
+              const target = current.messages[idx];
+              const nextMessages = current.messages.slice();
+              nextMessages[idx] = {
+                ...target,
+                content: `${target.content}${delta}`,
+              };
+              return {
+                ...prev,
+                prompterSessionsByKey: {
+                  ...prev.prompterSessionsByKey,
+                  [draftKey]: {
+                    ...current,
+                    messages: nextMessages,
+                  },
+                },
+              };
+            });
+          },
+          onDone: () => {
+            if (prompterRunSeqByKey.get(draftKey) !== runSeq) return;
+            finishSession(null);
+          },
+          onError: (message) => {
+            if (prompterRunSeqByKey.get(draftKey) !== runSeq) return;
+            finishSession(message || 'Prompter stream error');
+          },
+        },
+        controller.signal,
+      );
+      if (!finalized && prompterRunSeqByKey.get(draftKey) === runSeq) {
+        finishSession(null);
+      }
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) {
+        if (prompterControllers.get(draftKey) === controller) {
+          prompterControllers.delete(draftKey);
+        }
+        return;
+      }
+      if (prompterRunSeqByKey.get(draftKey) !== runSeq) return;
+      finishSession(toErrorMessage(err));
+    } finally {
+      if (prompterControllers.get(draftKey) === controller) {
+        prompterControllers.delete(draftKey);
+      }
+    }
+  },
+
+  stopPrompter(draftKey: string): void {
+    const nextSeq = (prompterRunSeqByKey.get(draftKey) ?? 0) + 1;
+    prompterRunSeqByKey.set(draftKey, nextSeq);
+    const controller = prompterControllers.get(draftKey);
+    if (controller) {
+      controller.abort();
+      prompterControllers.delete(draftKey);
+    }
+    setState((prev) => {
+      const current = prev.prompterSessionsByKey[draftKey];
+      if (!current) return prev;
+      const nextMessages = finalizePrompterMessages(current.messages);
+      if (!current.isGenerating && nextMessages === current.messages) {
+        return prev;
+      }
+      return {
+        ...prev,
+        prompterSessionsByKey: {
+          ...prev.prompterSessionsByKey,
+          [draftKey]: {
+            ...current,
+            messages: nextMessages,
+            isGenerating: false,
+          },
+        },
+      };
+    });
+  },
+
+  clearPrompterSession(draftKey: string): void {
+    const nextSeq = (prompterRunSeqByKey.get(draftKey) ?? 0) + 1;
+    prompterRunSeqByKey.set(draftKey, nextSeq);
+    const controller = prompterControllers.get(draftKey);
+    if (controller) {
+      controller.abort();
+      prompterControllers.delete(draftKey);
+    }
+    setState((prev) => {
+      if (!(draftKey in prev.prompterSessionsByKey)) return prev;
+      const nextSessions = { ...prev.prompterSessionsByKey };
+      delete nextSessions[draftKey];
+      return {
+        ...prev,
+        prompterSessionsByKey: nextSessions,
+      };
+    });
+  },
+
+  setPrompterEditing(draftKey: string, text: string | null): void {
+    setState((prev) => {
+      const current = prev.prompterSessionsByKey[draftKey];
+      if (!current || current.editingPrompt === text) return prev;
+      return {
+        ...prev,
+        prompterSessionsByKey: {
+          ...prev.prompterSessionsByKey,
+          [draftKey]: {
+            ...current,
+            editingPrompt: text,
+          },
+        },
+      };
+    });
+  },
+
+  clearPrompterError(draftKey: string): void {
+    setState((prev) => {
+      const current = prev.prompterSessionsByKey[draftKey];
+      if (!current || current.error === null) return prev;
+      return {
+        ...prev,
+        prompterSessionsByKey: {
+          ...prev.prompterSessionsByKey,
+          [draftKey]: {
+            ...current,
+            error: null,
+          },
+        },
+      };
+    });
+  },
 };
 
 export function shallowEqual<T>(a: T, b: T): boolean {
@@ -8272,6 +8607,11 @@ function disposeCurrentStoreInstance(): StoreHmrData {
     ctrl.abort();
   }
   compactControllers.clear();
+  for (const ctrl of prompterControllers.values()) {
+    ctrl.abort();
+  }
+  prompterControllers.clear();
+  prompterRunSeqByKey.clear();
   for (const set of streamControllers.values()) {
     for (const controller of set) {
       controller.abort();
@@ -8318,9 +8658,23 @@ if (hmr) {
         delete normalizedDrafts[key];
       }
     }
+    const normalizedPrompterSessions: Record<string, PrompterSessionState> = {};
+    for (const [key, session] of Object.entries(hotData.state.prompterSessionsByKey ?? {})) {
+      if (!session || !Array.isArray(session.messages)) continue;
+      normalizedPrompterSessions[key] = {
+        ...session,
+        messages: finalizePrompterMessages(session.messages),
+        isGenerating: false,
+      };
+    }
     state = {
       ...state,
       ...hotData.state,
+      prompterEnabled:
+        typeof hotData.state.prompterEnabled === 'boolean'
+          ? hotData.state.prompterEnabled
+          : readPersistedPrompterEnabled(),
+      prompterSessionsByKey: normalizedPrompterSessions,
       tasksByChat: hotData.state.tasksByChat ?? {},
       taskStateByChat: hotData.state.taskStateByChat ?? {},
       compactionsByChat: hotData.state.compactionsByChat ?? {},

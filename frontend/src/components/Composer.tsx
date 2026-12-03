@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import {
   AlertTriangle,
@@ -25,6 +26,7 @@ import {
   Quote,
   Server,
   Shield,
+  Sparkles,
   Square,
   Volume2,
   X,
@@ -114,6 +116,12 @@ export interface ComposerProps {
   contextWindow?: number;
   isRemote?: boolean;
   useBrowserMic?: boolean;
+  prompterEnabled?: boolean;
+  prompterHasMessages?: boolean;
+  isPrompterGenerating?: boolean;
+  onTogglePrompter?: () => void;
+  onStopPrompter?: () => void;
+  prompterPanel?: ReactNode;
 }
 
 interface SlashCommandOption {
@@ -123,7 +131,7 @@ interface SlashCommandOption {
 
 const SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { command: '/btw', description: 'Side Chat' },
-  { command: '/compact', description: 'Compact Context' },
+  { command: '/compact', description: 'Compact (<focus> prompt)' },
 ];
 
 const CONTEXT_RING_RADIUS = 7.5;
@@ -185,12 +193,28 @@ const MODEL_SEARCH_THRESHOLD = 6;
 const MAX_UNDO_HISTORY = 100;
 const TYPING_UNDO_GROUP_MS = 650;
 const SEGMENT_CLIPBOARD_MIME = 'application/x-harness2000-segments';
+const MOBILE_DEVICE_UA_RE = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i;
+
+function isMobileTouchDevice(): boolean {
+  if (typeof navigator !== 'undefined' && MOBILE_DEVICE_UA_RE.test(navigator.userAgent)) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    // Touch-first devices (including iPadOS with desktop UA) expose a coarse primary pointer without hover.
+    return (
+      window.matchMedia('(pointer: coarse)').matches &&
+      window.matchMedia('(hover: none)').matches
+    );
+  }
+  return false;
+}
 
 const REASONING_OPTIONS: ReadonlyArray<{ value: ReasoningLevel; label: string }> = [
   { value: 'off', label: 'Off' },
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+  { value: 'max', label: 'Max' },
 ];
 
 const ACCESS_MODE_OPTIONS: ReadonlyArray<{
@@ -269,6 +293,12 @@ export const Composer = memo(
       contextWindow = CONTEXT_WINDOW_LIMIT_TOKENS,
       isRemote = false,
       useBrowserMic = false,
+      prompterEnabled = false,
+      prompterHasMessages = false,
+      isPrompterGenerating = false,
+      onTogglePrompter,
+      onStopPrompter,
+      prompterPanel,
     },
     ref,
   ) {
@@ -830,11 +860,14 @@ export const Composer = memo(
     }, [openMenu]);
 
     const hasVisualContent = hasComposerVisualContent(draft);
-    const hasSendableInput = hasSendableDraftContent(draft) || images.length > 0;
+    const effectiveIsGenerating = prompterEnabled ? Boolean(isPrompterGenerating) : isGenerating;
+    const hasSendableInput = prompterEnabled
+      ? hasSendableDraftContent(draft)
+      : hasSendableDraftContent(draft) || images.length > 0;
     const canSend =
       (hasSendableInput || micState === 'recording' || micState === 'transcribing') &&
       hasValidModel;
-    const showStopButton = isGenerating && !hasSendableInput && micState === 'idle';
+    const showStopButton = effectiveIsGenerating && !hasSendableInput && micState === 'idle';
 
     const handleTriggerSend = useCallback(() => {
       if (micStateRef.current === 'recording' || micStateRef.current === 'transcribing') {
@@ -861,7 +894,14 @@ export const Composer = memo(
         ) {
           return;
         }
-        if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (
+          !isMobileTouchDevice() &&
+          e.key === 'Enter' &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          !e.metaKey
+        ) {
           e.preventDefault();
           e.stopPropagation();
           handleTriggerSend();
@@ -1014,7 +1054,7 @@ export const Composer = memo(
       }
 
       if (event.key === 'Enter') {
-        if (event.shiftKey) {
+        if (event.shiftKey || isMobileTouchDevice()) {
           event.preventDefault();
           const current = draftRef.current;
           const sel = getActiveOrSavedSelection();
@@ -1316,7 +1356,11 @@ export const Composer = memo(
 
     const placeholderText = !hasProviders
       ? 'Configure a provider in Settings to start chatting...'
-      : 'Ask anything (/btw, /compact)';
+      : prompterEnabled
+        ? prompterHasMessages
+          ? 'Reply to Prompter or request edits...'
+          : 'Describe your task for Prompter...'
+        : 'Ask anything (/btw, /compact)';
 
     const safeContextLimit =
       contextWindow > 0 ? contextWindow : CONTEXT_WINDOW_LIMIT_TOKENS;
@@ -1370,7 +1414,13 @@ export const Composer = memo(
           </div>
         )}
 
-        <div className={`composer-box${isDraggingFiles ? ' drag-active' : ''}`}>
+        {prompterPanel}
+
+        <div
+          className={`composer-box${isDraggingFiles ? ' drag-active' : ''}${
+            prompterEnabled ? ' prompter-active' : ''
+          }`}
+        >
           {matchingSlashCommands.length > 0 && (
             <div className="composer-slash-popover" role="listbox" aria-label="Slash commands">
               {matchingSlashCommands.map((item, idx) => {
@@ -1512,6 +1562,7 @@ export const Composer = memo(
               className="composer-editor"
               contentEditable
               suppressContentEditableWarning
+              enterKeyHint="enter"
               role="textbox"
               aria-multiline="true"
               aria-label="Message input"
@@ -1847,6 +1898,20 @@ export const Composer = memo(
                 onChange={handleFileInputChange}
               />
 
+              {onTogglePrompter && (
+                <button
+                  type="button"
+                  className={prompterEnabled ? 'prompter-toggle-btn active' : 'prompter-toggle-btn'}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onTogglePrompter}
+                  aria-pressed={Boolean(prompterEnabled)}
+                  title="Prompter mode (refine prompt before sending)"
+                  aria-label="Toggle Prompter Mode"
+                >
+                  <Sparkles size={14} aria-hidden="true" />
+                </button>
+              )}
+
               <button
                 type="button"
                 className="attach-btn"
@@ -1920,9 +1985,9 @@ export const Composer = memo(
                 <button
                   type="button"
                   className="stop-btn"
-                  onClick={onStop}
-                  title="Stop generation"
-                  aria-label="Stop generation"
+                  onClick={prompterEnabled ? () => onStopPrompter?.() : onStop}
+                  title={prompterEnabled ? 'Stop prompter' : 'Stop generation'}
+                  aria-label={prompterEnabled ? 'Stop prompter' : 'Stop generation'}
                 >
                   <Square size={14} fill="currentColor" aria-hidden="true" />
                 </button>
@@ -1933,8 +1998,8 @@ export const Composer = memo(
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleTriggerSend()}
                   disabled={!canSend}
-                  title="Send message"
-                  aria-label="Send message"
+                  title={prompterEnabled ? 'Send to Prompter' : 'Send message'}
+                  aria-label={prompterEnabled ? 'Send to Prompter' : 'Send message'}
                 >
                   <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
                 </button>
