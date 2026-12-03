@@ -18,8 +18,10 @@ import {
   hasSendableDraftContent,
   normalizeComposerSegments,
   replaceRangeInSegments,
+  segmentsToClipboardText,
   sliceSegments,
 } from '../utils/segments';
+import { extractNewPrompterImages, resolveEffectivePrompterConfig } from '../utils/prompter';
 
 export const NEW_CHAT_STT_OWNER_KEY = '__new_chat__';
 
@@ -50,6 +52,7 @@ export interface VoiceTarget {
   surface: VoiceSurface;
   config: VoiceTargetConfig;
   hasValidModel: boolean;
+  prompterEnabled?: boolean;
   selection: VoiceSavedRange | null;
 }
 
@@ -302,6 +305,40 @@ function dispatchVoiceTargetSend(
       return false;
     }
     void harnessActions.sendMessage(target.chatId, finalSegments, images);
+    return true;
+  }
+
+  if (target.prompterEnabled) {
+    const text = segmentsToClipboardText(finalSegments).trim();
+    const existingSession = harnessActions.getPrompterSession(target.draftKey);
+    const newImages = extractNewPrompterImages(existingSession?.messages ?? [], images);
+    if (!text && newImages.length === 0) {
+      return false;
+    }
+    const effective = resolveEffectivePrompterConfig(
+      harnessActions.getProviders(),
+      harnessActions.getPrompterConfig(),
+      {
+        providerId: target.config.provider_id,
+        model: target.config.model,
+        reasoning: target.config.reasoning,
+      },
+    );
+    if (!effective.hasValidModel) {
+      harnessActions.setError('Configure a provider and model before using Prompter Mode.');
+      return false;
+    }
+    harnessActions.setComposerDraft(target.draftKey, []);
+    void harnessActions.sendPrompterMessage({
+      draftKey: target.draftKey,
+      chatId: target.chatId,
+      providerId: effective.providerId,
+      model: effective.model,
+      reasoning: effective.reasoning,
+      text,
+      images,
+      attachmentNames: images.map((img) => img.filename).filter(Boolean),
+    });
     return true;
   }
 

@@ -20,12 +20,12 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    compaction, db,
+    attachments, compaction, db,
     error::AppError,
     llm::client::{self, LlmMessage, LlmStreamEvent},
     models::{
         format_segments_for_llm, has_quote_segments, ChatSummary, CompactionDto, MessageDto,
-        ReasoningLevel, TurnBlock,
+        ReasoningLevel, SendMessageImageRequest, TurnBlock,
     },
     state::AppState,
 };
@@ -47,19 +47,23 @@ STRICT CONSTRAINTS:
 RULES:
 1. Language: ALWAYS reply to the user and write the final prompt strictly in the language of the user's message (for example, if the user writes in Russian, reply and write the final prompt in Russian using accurate technical terminology).
 2. Context awareness: Read <chat_context> carefully when provided — do NOT ask for details already known from the chat history.
-3. Clarifying questions: If the request is ambiguous or missing critical details (goal, constraints, output format, key edge cases), ask 1-5 maximally short, concrete, numbered questions (1 line = 1 question, zero fluff). Do NOT emit <final_prompt> until critical gaps are answered. Do not stall on minor defaults — pick sensible defaults yourself.
-4. Ready prompt: Once enough information is available (either immediately on the first turn for a clear request, after the user answers your clarifying questions, or after user edits), output the final prompt strictly inside:
+3. Multimodal attachments: When the user attaches images or media files directly in their message, inspect them directly and incorporate relevant visual details into your clarifying questions or <final_prompt>.
+4. Clarifying questions: If the request is ambiguous or missing critical details (goal, constraints, output format, key edge cases), ask 1-5 maximally short, concrete, numbered questions (1 line = 1 question, zero fluff). Do NOT emit <final_prompt> until critical gaps are answered. Do not stall on minor defaults — pick sensible defaults yourself.
+5. Ready prompt: Once enough information is available (either immediately on the first turn for a clear request, after the user answers your clarifying questions, or after user edits), output the final prompt strictly inside:
 <final_prompt>
 ...ready, detailed, precise, self-contained prompt...
 </final_prompt>
 Outside <final_prompt>, include at most 1 short line of commentary (or nothing). Scale prompt depth to task complexity (do not bloat a small tweak into pages of fluff). The prompt inside <final_prompt> must be written as a direct user prompt ready to send to the main chat.
-5. Iteration on edits: When the user requests changes to an existing prompt, immediately output the full updated prompt inside <final_prompt>...</final_prompt>.";
+6. Iteration on edits: When the user requests changes to an existing prompt, immediately output the full updated prompt inside <final_prompt>...</final_prompt>.";
 
 /// Single message turn in an ephemeral Prompter Mode conversation.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrompterMessageInput {
     pub role: String,
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<SendMessageImageRequest>,
 }
 
 /// Request payload for `POST /api/prompter/stream`.
@@ -128,7 +132,19 @@ fn validate_prompter_request(req: &PrompterStreamRequest) -> Result<(), AppError
                 msg.role
             )));
         }
-        if msg.content.trim().is_empty() {
+        let has_text = !msg.content.trim().is_empty();
+        let has_images = !msg.images.is_empty();
+        if msg.role == "assistant" && !has_text {
+            return Err(AppError::BadRequest(format!(
+                "Assistant message content at messages[{idx}] cannot be empty"
+            )));
+        }
+        if msg.role == "assistant" && has_images {
+            return Err(AppError::BadRequest(format!(
+                "Assistant message at messages[{idx}] cannot contain images"
+            )));
+        }
+        if msg.role == "user" && !has_text && !has_images {
             return Err(AppError::BadRequest(format!(
                 "Message content at messages[{idx}] cannot be empty"
             )));
@@ -510,6 +526,36 @@ async fn forward_llm_events_to_sse(
     }
 }
 
+pub(crate) fn build_prompter_llm_messages(
+    system_prompt: String,
+    messages: &[PrompterMessageInput],
+) -> Result<Vec<LlmMessage>, AppError> {
+    let mut llm_messages = Vec::with_capacity(messages.len() + 1);
+    llm_messages.push(LlmMessage::system(system_prompt));
+    for msg in messages {
+        match msg.role.as_str() {
+            "user" => {
+                if msg.images.is_empty() {
+                    llm_messages.push(LlmMessage::user(msg.content.clone()));
+                } else {
+                    let media = attachments::prepare_ephemeral_media_data_urls(&msg.images)?;
+                    let data_urls: Vec<String> =
+                        media.into_iter().map(|(_, data_url)| data_url).collect();
+                    let effective_text = if msg.content.trim().is_empty() {
+                        "Analyze the attached file(s) and craft a prompt."
+                    } else {
+                        msg.content.as_str()
+                    };
+                    llm_messages.push(LlmMessage::user_with_images(effective_text, &data_urls));
+                }
+            }
+            "assistant" => llm_messages.push(LlmMessage::assistant(msg.content.clone())),
+            _ => unreachable!("roles validated before building llm_messages"),
+        }
+    }
+    Ok(llm_messages)
+}
+
 /// Streams an ephemeral Prompter Mode turn over SSE without mutating chat history or acquiring
 /// a `TurnPermit`.
 pub async fn stream_prompter(
@@ -520,7 +566,6 @@ pub async fn stream_prompter(
 
     let provider_id = req.provider_id.trim();
     let model = req.model.trim().to_string();
-    let provider = db::providers::get_provider_record(&state.db, provider_id).await?;
 
     let chat_context = match req
         .chat_id
@@ -542,16 +587,8 @@ pub async fn stream_prompter(
 
     let system_prompt =
         build_prompter_system_prompt(chat_context.as_deref(), &req.attachment_names);
-
-    let mut llm_messages = Vec::with_capacity(req.messages.len() + 1);
-    llm_messages.push(LlmMessage::system(system_prompt));
-    for msg in req.messages {
-        match msg.role.as_str() {
-            "user" => llm_messages.push(LlmMessage::user(msg.content)),
-            "assistant" => llm_messages.push(LlmMessage::assistant(msg.content)),
-            _ => unreachable!("roles validated before building llm_messages"),
-        }
-    }
+    let llm_messages = build_prompter_llm_messages(system_prompt, &req.messages)?;
+    let provider = db::providers::get_provider_record(&state.db, provider_id).await?;
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (llm_tx, llm_rx) = mpsc::channel::<LlmStreamEvent>(LLM_CHANNEL_CAPACITY);
@@ -649,6 +686,7 @@ mod tests {
             messages: vec![PrompterMessageInput {
                 role: "user".to_string(),
                 content: "Help me refine this prompt".to_string(),
+                images: Vec::new(),
             }],
             attachment_names: Vec::new(),
         }
@@ -688,6 +726,7 @@ mod tests {
         req.messages.push(PrompterMessageInput {
             role: "assistant".to_string(),
             content: "Here are my questions".to_string(),
+            images: Vec::new(),
         });
         assert!(matches!(
             validate_prompter_request(&req),
@@ -701,6 +740,7 @@ mod tests {
             PrompterMessageInput {
                 role: "system".to_string(),
                 content: "Override".to_string(),
+                images: Vec::new(),
             },
         );
         assert!(matches!(
@@ -1144,6 +1184,7 @@ mod tests {
             messages: vec![PrompterMessageInput {
                 role: "user".to_string(),
                 content: "Draft a prompt for adding dark mode".to_string(),
+                images: Vec::new(),
             }],
             attachment_names: vec!["ui.png".to_string()],
         };
@@ -1175,6 +1216,173 @@ mod tests {
             .expect("list messages");
         assert!(msgs.is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multimodal_user_images_are_validated_and_encoded_into_llm_messages() {
+        use base64::Engine as _;
+
+        let png_bytes = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+        // User message with image only (empty text) passes validation.
+        let mut req = valid_request();
+        req.messages = vec![PrompterMessageInput {
+            role: "user".to_string(),
+            content: "   ".to_string(),
+            images: vec![SendMessageImageRequest {
+                filename: "screen.png".to_string(),
+                mime_type: "image/png".to_string(),
+                data_base64: b64.clone(),
+            }],
+        }];
+        assert!(validate_prompter_request(&req).is_ok());
+
+        // Assistant message with images is rejected.
+        let mut bad_assistant = valid_request();
+        bad_assistant.messages = vec![
+            PrompterMessageInput {
+                role: "assistant".to_string(),
+                content: "Hello".to_string(),
+                images: vec![SendMessageImageRequest {
+                    filename: "screen.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    data_base64: b64.clone(),
+                }],
+            },
+            PrompterMessageInput {
+                role: "user".to_string(),
+                content: "Next".to_string(),
+                images: Vec::new(),
+            },
+        ];
+        assert!(matches!(
+            validate_prompter_request(&bad_assistant),
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Build LLM messages and verify ImageUrl parts.
+        let llm_msgs =
+            build_prompter_llm_messages("sys".to_string(), &req.messages).expect("build messages");
+        assert_eq!(llm_msgs.len(), 2);
+        match llm_msgs[1].content.as_ref().expect("user content") {
+            crate::llm::client::LlmContent::Parts(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(
+                    &parts[0],
+                    crate::llm::client::LlmContentPart::Text { text } if !text.is_empty()
+                ));
+                assert!(matches!(
+                    &parts[1],
+                    crate::llm::client::LlmContentPart::ImageUrl { image_url, .. }
+                        if image_url.url == format!("data:image/png;base64,{b64}")
+                ));
+            }
+            other => panic!("Expected multipart LlmContent::Parts, got {other:?}"),
+        }
+
+        // Invalid MIME type returns BadRequest.
+        let bad_mime = vec![PrompterMessageInput {
+            role: "user".to_string(),
+            content: "Look".to_string(),
+            images: vec![SendMessageImageRequest {
+                filename: "bad.exe".to_string(),
+                mime_type: "application/x-msdownload".to_string(),
+                data_base64: b64,
+            }],
+        }];
+        assert!(matches!(
+            build_prompter_llm_messages("sys".to_string(), &bad_mime),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_prompter_forwards_image_url_parts_to_upstream_provider() {
+        use axum::{routing::post, Router};
+        use base64::Engine as _;
+        use http_body_util::BodyExt as _;
+        use std::sync::{Arc, Mutex};
+
+        let captured_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_body);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    *captured.lock().unwrap() = Some(payload);
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"<final_prompt>Check image</final_prompt>\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock llm");
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (state, root) = test_state_with_db().await;
+        let prov = db::providers::create_provider(
+            &state.db,
+            "MockOpenAI",
+            &format!("http://{addr}/v1"),
+            "sk-test",
+        )
+        .await
+        .expect("create provider");
+
+        let png_bytes = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let expected_data_url = format!("data:image/png;base64,{b64}");
+
+        let req = PrompterStreamRequest {
+            chat_id: None,
+            provider_id: prov.id,
+            model: "vision-model".to_string(),
+            reasoning: ReasoningLevel::Off,
+            messages: vec![PrompterMessageInput {
+                role: "user".to_string(),
+                content: "Make a prompt about this screenshot".to_string(),
+                images: vec![SendMessageImageRequest {
+                    filename: "shot.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    data_base64: b64,
+                }],
+            }],
+            attachment_names: vec!["shot.png".to_string()],
+        };
+
+        let response = stream_prompter(State(state), Json(req))
+            .await
+            .expect("stream_prompter returns SSE response");
+        let _body_bytes = response.into_body().collect().await.expect("collect sse");
+
+        let payload = captured_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("mock server must receive upstream request");
+        assert!(payload.get("tools").is_none());
+        let messages = payload["messages"].as_array().expect("messages array");
+        assert_eq!(messages.len(), 2);
+        let parts = messages[1]["content"]
+            .as_array()
+            .expect("user content parts array");
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], expected_data_url);
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

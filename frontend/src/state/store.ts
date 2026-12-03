@@ -22,6 +22,7 @@ import type {
   Project,
   PrompterMessage,
   PrompterMessageInput,
+  PrompterModelConfig,
   PrompterSessionState,
   Provider,
   QueuedSteerMessage,
@@ -58,6 +59,7 @@ import {
 } from '../utils/segments';
 import { makeFileTabId, normalizeFilePathKey } from '../utils/filePaths';
 import { makeBrowserTabId, parseLocalhostUrl } from '../utils/browserUrls';
+import { extractNewPrompterImages } from '../utils/prompter';
 import {
   handleBrowserCompletionNotification,
   handleBrowserUrgentAlert,
@@ -84,6 +86,7 @@ export interface HarnessState {
   taskStateByChat: Record<string, ChatTaskState | null>;
   rightPanelOpen: boolean;
   prompterEnabled: boolean;
+  prompterConfig: PrompterModelConfig | null;
   prompterSessionsByKey: Record<string, PrompterSessionState>;
   rightPanelView: RightPanelView;
   rightPanelTabsByRoot: Record<string, RightPanelTab[]>;
@@ -147,6 +150,7 @@ const ACTIVE_PROJECT_STORAGE_KEY = 'harness2000.activeProjectId';
 const UNREAD_COMPLETED_CHATS_STORAGE_KEY = 'harness2000.unreadCompletedChats';
 const RIGHT_PANEL_OPEN_STORAGE_KEY = 'harness2000.rightPanelOpen';
 const PROMPTER_ENABLED_STORAGE_KEY = 'harness2000.prompterEnabled';
+const PROMPTER_CONFIG_STORAGE_KEY = 'harness2000.prompterConfig';
 const RIGHT_PANEL_TABS_STORAGE_KEY = 'harness2000.rightPanelTabs';
 const ACTIVE_RIGHT_TAB_STORAGE_KEY = 'harness2000.activeRightTab';
 const LANDING_RIGHT_PANEL_KEY = '__landing__';
@@ -280,6 +284,54 @@ function persistPrompterEnabled(enabled: boolean): void {
   try {
     if (typeof window === 'undefined') return;
     window.localStorage.setItem(PROMPTER_ENABLED_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const VALID_REASONING_LEVELS: ReadonlySet<ReasoningLevel> = new Set([
+  'off',
+  'low',
+  'medium',
+  'high',
+  'max',
+]);
+
+function normalizePrompterConfig(raw: unknown): PrompterModelConfig | null {
+  if (!isRecord(raw)) return null;
+  const providerId =
+    typeof raw.providerId === 'string' && raw.providerId.trim().length > 0
+      ? raw.providerId.trim()
+      : null;
+  if (!providerId) return null;
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  const reasoning =
+    typeof raw.reasoning === 'string' &&
+    VALID_REASONING_LEVELS.has(raw.reasoning as ReasoningLevel)
+      ? (raw.reasoning as ReasoningLevel)
+      : 'off';
+  return { providerId, model, reasoning };
+}
+
+function readPersistedPrompterConfig(): PrompterModelConfig | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(PROMPTER_CONFIG_STORAGE_KEY);
+    if (!raw) return null;
+    return normalizePrompterConfig(JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+function persistPrompterConfig(config: PrompterModelConfig | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (!config || !config.providerId) {
+      window.localStorage.removeItem(PROMPTER_CONFIG_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(PROMPTER_CONFIG_STORAGE_KEY, JSON.stringify(config));
   } catch {
     // Ignore storage errors
   }
@@ -770,6 +822,7 @@ let state: HarnessState = {
   taskStateByChat: {},
   rightPanelOpen: initialRightPanelOpen,
   prompterEnabled: readPersistedPrompterEnabled(),
+  prompterConfig: readPersistedPrompterConfig(),
   prompterSessionsByKey: {},
   rightPanelView: 'home',
   rightPanelTabsByRoot: initialRightPanelTabsByRoot,
@@ -1477,6 +1530,9 @@ function commitStateUpdate(updater: (prev: HarnessState) => HarnessState): boole
   }
   if (next.prompterEnabled !== prevState.prompterEnabled) {
     persistPrompterEnabled(next.prompterEnabled);
+  }
+  if (next.prompterConfig !== prevState.prompterConfig) {
+    persistPrompterConfig(next.prompterConfig);
   }
   if (next.rightPanelTabsByRoot !== prevState.rightPanelTabsByRoot) {
     persistRightPanelTabsByRoot(next.rightPanelTabsByRoot);
@@ -7856,6 +7912,18 @@ export const harnessActions = {
     }
   },
 
+  getProviders(): Provider[] {
+    return state.providers;
+  },
+
+  getPrompterConfig(): PrompterModelConfig | null {
+    return state.prompterConfig;
+  },
+
+  getPrompterSession(draftKey: string): PrompterSessionState | undefined {
+    return state.prompterSessionsByKey[draftKey];
+  },
+
   getComposerDraft(chatId: string): ComposerSegment[] {
     return state.composerDraftByChat[chatId] ?? [];
   },
@@ -8170,6 +8238,24 @@ export const harnessActions = {
     setState((prev) => ({ ...prev, prompterEnabled: !prev.prompterEnabled }));
   },
 
+  setPrompterConfig(config: PrompterModelConfig | null): void {
+    const normalized = config ? normalizePrompterConfig(config) : null;
+    setState((prev) => {
+      const a = prev.prompterConfig;
+      if (
+        a === normalized ||
+        (a &&
+          normalized &&
+          a.providerId === normalized.providerId &&
+          a.model === normalized.model &&
+          a.reasoning === normalized.reasoning)
+      ) {
+        return prev;
+      }
+      return { ...prev, prompterConfig: normalized };
+    });
+  },
+
   async sendPrompterMessage(params: {
     draftKey: string;
     chatId: string | null;
@@ -8177,12 +8263,19 @@ export const harnessActions = {
     model: string;
     reasoning: ReasoningLevel;
     text: string;
+    images?: ComposerImage[];
     attachmentNames?: string[];
   }): Promise<void> {
     const trimmedText = params.text.trim();
-    if (!trimmedText) return;
-
     const { draftKey } = params;
+
+    const existingSession = state.prompterSessionsByKey[draftKey];
+    const existingMessages = existingSession
+      ? finalizePrompterMessages(existingSession.messages)
+      : [];
+    const newImages = extractNewPrompterImages(existingMessages, params.images ?? []);
+    if (!trimmedText && newImages.length === 0) return;
+
     const prevController = prompterControllers.get(draftKey);
     if (prevController) {
       prevController.abort();
@@ -8192,22 +8285,28 @@ export const harnessActions = {
     const runSeq = (prompterRunSeqByKey.get(draftKey) ?? 0) + 1;
     prompterRunSeqByKey.set(draftKey, runSeq);
 
-    const existingSession = state.prompterSessionsByKey[draftKey];
-    const existingMessages = existingSession
-      ? finalizePrompterMessages(existingSession.messages)
-      : [];
     const wireMessages: PrompterMessageInput[] = [];
     for (const msg of existingMessages) {
-      if (msg.content.trim().length > 0) {
-        wireMessages.push({ role: msg.role, content: msg.content });
+      const hasImages = Boolean(msg.images && msg.images.length > 0);
+      if (msg.content.trim().length > 0 || (msg.role === 'user' && hasImages)) {
+        wireMessages.push({
+          role: msg.role,
+          content: msg.content,
+          ...(msg.role === 'user' && hasImages ? { images: msg.images } : {}),
+        });
       }
     }
-    wireMessages.push({ role: 'user', content: trimmedText });
+    wireMessages.push({
+      role: 'user',
+      content: trimmedText,
+      ...(newImages.length > 0 ? { images: newImages } : {}),
+    });
 
     const userMsg: PrompterMessage = {
       id: makePrompterMessageId('prompter_u'),
       role: 'user',
       content: trimmedText,
+      ...(newImages.length > 0 ? { images: newImages } : {}),
     };
     const assistantId = makePrompterMessageId('prompter_a');
     const assistantMsg: PrompterMessage = {
@@ -8674,6 +8773,10 @@ if (hmr) {
         typeof hotData.state.prompterEnabled === 'boolean'
           ? hotData.state.prompterEnabled
           : readPersistedPrompterEnabled(),
+      prompterConfig:
+        hotData.state.prompterConfig !== undefined
+          ? normalizePrompterConfig(hotData.state.prompterConfig)
+          : readPersistedPrompterConfig(),
       prompterSessionsByKey: normalizedPrompterSessions,
       tasksByChat: hotData.state.tasksByChat ?? {},
       taskStateByChat: hotData.state.taskStateByChat ?? {},

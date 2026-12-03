@@ -39,6 +39,10 @@ import {
   setupBrowserNotificationBridge,
 } from './utils/notifications';
 import type { ChatSearchResult } from './api/search';
+import {
+  extractNewPrompterImages,
+  resolveEffectivePrompterConfig,
+} from './utils/prompter';
 import { getRemoteSession, type RemoteSessionInfo } from './api/remote';
 import {
   collectLiveSidebarChatIds,
@@ -64,6 +68,7 @@ import type {
   OpenFileRequest,
   PendingApprovalInfo,
   Project,
+  PrompterModelConfig,
   PrompterSessionState,
   Provider,
   QueuedSteerMessage,
@@ -683,6 +688,7 @@ interface MainComposerSelection {
   contextTokens: number;
   isGenerating: boolean;
   prompterEnabled: boolean;
+  prompterConfig: PrompterModelConfig | null;
   prompterSession: PrompterSessionState | undefined;
 }
 
@@ -704,6 +710,7 @@ function selectMainComposerState(s: HarnessState): MainComposerSelection {
     contextTokens: id ? (s.contextTokensByChat[id] ?? chat?.context_tokens ?? 0) : 0,
     isGenerating: Boolean(id && s.liveStreamsByChat[id]) || chat?.status === 'generating',
     prompterEnabled: s.prompterEnabled,
+    prompterConfig: s.prompterConfig,
     prompterSession: s.prompterSessionsByKey[draftKey],
   };
 }
@@ -745,6 +752,7 @@ const MainComposerPane = memo(function MainComposerPane({
     contextTokens,
     isGenerating,
     prompterEnabled,
+    prompterConfig,
     prompterSession,
   } = useStoreSelector(selectMainComposerState, shallowEqual);
 
@@ -772,6 +780,20 @@ const MainComposerPane = memo(function MainComposerPane({
     ],
   );
 
+  const prompterFallbackConfig = useMemo(
+    () => ({
+      providerId: selectedProviderId,
+      model: selectedModel,
+      reasoning: selectedReasoning,
+    }),
+    [selectedProviderId, selectedModel, selectedReasoning],
+  );
+
+  const effectivePrompterConfig = useMemo(
+    () => resolveEffectivePrompterConfig(providers, prompterConfig, prompterFallbackConfig),
+    [providers, prompterConfig, prompterFallbackConfig],
+  );
+
   const latestRef = useRef({
     activeChatId,
     activeProjectId,
@@ -786,6 +808,9 @@ const MainComposerPane = memo(function MainComposerPane({
     selectedReasoning,
     selectedAccessMode,
     prompterEnabled,
+    prompterConfig,
+    prompterSession,
+    effectivePrompterConfig,
     onOpenSettings,
     onPreviewImages,
     onUpdatePendingConfig,
@@ -805,6 +830,9 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedReasoning,
       selectedAccessMode,
       prompterEnabled,
+      prompterConfig,
+      prompterSession,
+      effectivePrompterConfig,
       onOpenSettings,
       onPreviewImages,
       onUpdatePendingConfig,
@@ -914,6 +942,8 @@ const MainComposerPane = memo(function MainComposerPane({
       selectedReasoning: reasoning,
       selectedAccessMode: accessMode,
       prompterEnabled: isPrompterEnabled,
+      prompterSession: curPrompterSession,
+      effectivePrompterConfig: effPrompter,
       onOpenSettings: openSettings,
     } = latestRef.current;
     const contentSegments = Array.isArray(overrideSegments) ? overrideSegments : curDraft;
@@ -955,8 +985,12 @@ const MainComposerPane = memo(function MainComposerPane({
 
     if (isPrompterEnabled) {
       const text = segmentsToClipboardText(contentSegments).trim();
-      if (!text) return;
-      if (!provId || !model) {
+      const newImages = extractNewPrompterImages(
+        curPrompterSession?.messages ?? [],
+        imagesToSend,
+      );
+      if (!text && newImages.length === 0) return;
+      if (!effPrompter.hasValidModel) {
         harnessActions.setError('Configure a provider and model before using Prompter Mode.');
         openSettings();
         return;
@@ -965,10 +999,11 @@ const MainComposerPane = memo(function MainComposerPane({
       void harnessActions.sendPrompterMessage({
         draftKey: key,
         chatId: cid,
-        providerId: provId,
-        model,
-        reasoning,
+        providerId: effPrompter.providerId,
+        model: effPrompter.model,
+        reasoning: effPrompter.reasoning,
         text,
+        images: imagesToSend,
         attachmentNames: imagesToSend.map((img) => img.filename).filter(Boolean),
       });
       return;
@@ -1048,6 +1083,10 @@ const MainComposerPane = memo(function MainComposerPane({
     harnessActions.clearPrompterError(latestRef.current.draftKey);
   }, []);
 
+  const handleChangePrompterConfig = useCallback((config: PrompterModelConfig | null) => {
+    harnessActions.setPrompterConfig(config);
+  }, []);
+
   const handleStop = useCallback(() => {
     const cid = latestRef.current.activeChatId;
     if (!cid) return;
@@ -1089,6 +1128,7 @@ const MainComposerPane = memo(function MainComposerPane({
       isRemote={isRemote}
       prompterEnabled={prompterEnabled}
       prompterHasMessages={Boolean(prompterSession && prompterSession.messages.length > 0)}
+      prompterHasValidModel={effectivePrompterConfig.hasValidModel}
       isPrompterGenerating={Boolean(prompterSession?.isGenerating)}
       onTogglePrompter={handleTogglePrompter}
       onStopPrompter={handleStopPrompter}
@@ -1096,6 +1136,11 @@ const MainComposerPane = memo(function MainComposerPane({
         prompterEnabled ? (
           <PrompterPanel
             session={prompterSession}
+            providers={providers}
+            prompterConfig={prompterConfig}
+            fallbackConfig={prompterFallbackConfig}
+            onChangeConfig={handleChangePrompterConfig}
+            onOpenSettings={onOpenSettings}
             onSendToChat={handleSendPrompterToChat}
             onClear={handleClearPrompter}
             onClose={handleClosePrompter}

@@ -804,11 +804,18 @@ export interface TestNotificationResponse {
   suppressed: boolean;
 }
 
+export interface PrompterModelConfig {
+  providerId: string | null;
+  model: string;
+  reasoning: ReasoningLevel;
+}
+
 export interface PrompterMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   thinking?: string;
+  images?: SendMessageImageRequest[];
   isStreaming?: boolean;
   error?: string | null;
 }
@@ -823,6 +830,7 @@ export interface PrompterSessionState {
 export interface PrompterMessageInput {
   role: 'user' | 'assistant';
   content: string;
+  images?: SendMessageImageRequest[];
 }
 
 export interface PrompterStreamRequest {

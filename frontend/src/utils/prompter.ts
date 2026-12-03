@@ -1,4 +1,11 @@
-import type { PrompterMessage } from '../types';
+import type {
+  ComposerImage,
+  PrompterMessage,
+  PrompterModelConfig,
+  Provider,
+  ReasoningLevel,
+  SendMessageImageRequest,
+} from '../types';
 
 export interface ParsedPrompterContent {
   leadText: string;
@@ -84,4 +91,108 @@ export function getLatestFinalPrompt(
     return parsed.finalPrompt && parsed.finalPrompt.length > 0 ? parsed.finalPrompt : null;
   }
   return null;
+}
+
+export const PROMPTER_REASONING_OPTIONS: ReadonlyArray<{
+  value: ReasoningLevel;
+  label: string;
+}> = [
+  { value: 'off', label: 'Off' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+  { value: 'max', label: 'Max' },
+];
+
+export interface PrompterFallbackConfig {
+  providerId: string | null;
+  model: string;
+  reasoning: ReasoningLevel;
+}
+
+export interface EffectivePrompterConfig {
+  providerId: string;
+  model: string;
+  reasoning: ReasoningLevel;
+  provider: Provider | null;
+  isUsingCustomConfig: boolean;
+  hasValidModel: boolean;
+}
+
+export function resolveEffectivePrompterConfig(
+  providers: ReadonlyArray<Provider>,
+  customConfig: PrompterModelConfig | null,
+  fallback: PrompterFallbackConfig,
+): EffectivePrompterConfig {
+  if (customConfig && customConfig.providerId) {
+    const matchedProvider =
+      providers.find((p) => p.id === customConfig.providerId) ?? null;
+    if (matchedProvider) {
+      const configuredModel = customConfig.model.trim();
+      const effectiveModel =
+        configuredModel.length > 0 &&
+        (matchedProvider.selected_models.length === 0 ||
+          matchedProvider.selected_models.includes(configuredModel))
+          ? configuredModel
+          : (matchedProvider.selected_models[0] ?? configuredModel);
+      return {
+        providerId: matchedProvider.id,
+        model: effectiveModel,
+        reasoning: customConfig.reasoning,
+        provider: matchedProvider,
+        isUsingCustomConfig: true,
+        hasValidModel: effectiveModel.trim().length > 0,
+      };
+    }
+  }
+
+  const fallbackProviderId = fallback.providerId ?? '';
+  const fallbackProvider =
+    providers.find((p) => p.id === fallbackProviderId) ?? null;
+  const fallbackModel =
+    fallback.model.trim() || (fallbackProvider?.selected_models[0] ?? '');
+
+  return {
+    providerId: fallbackProvider?.id ?? fallbackProviderId,
+    model: fallbackModel,
+    reasoning: fallback.reasoning,
+    provider: fallbackProvider,
+    isUsingCustomConfig: false,
+    hasValidModel: fallbackProvider !== null && fallbackModel.trim().length > 0,
+  };
+}
+
+function imageIdentityKey(img: SendMessageImageRequest): string {
+  return `${img.filename}\0${img.mime_type}\0${img.data_base64}`;
+}
+
+export function extractNewPrompterImages(
+  existingMessages: ReadonlyArray<PrompterMessage>,
+  composerImages: ReadonlyArray<ComposerImage>,
+): SendMessageImageRequest[] {
+  if (composerImages.length === 0) return [];
+
+  const seen = new Set<string>();
+  for (const msg of existingMessages) {
+    if (msg.role !== 'user' || !msg.images) continue;
+    for (const img of msg.images) {
+      seen.add(imageIdentityKey(img));
+    }
+  }
+
+  const fresh: SendMessageImageRequest[] = [];
+  for (const img of composerImages) {
+    if (!img.dataBase64) continue;
+    const req: SendMessageImageRequest = {
+      filename: img.filename,
+      mime_type: img.mimeType,
+      data_base64: img.dataBase64,
+    };
+    const key = imageIdentityKey(req);
+    if (!seen.has(key)) {
+      seen.add(key);
+      fresh.push(req);
+    }
+  }
+  return fresh;
 }

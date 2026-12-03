@@ -542,6 +542,36 @@ fn prepare_incoming_images_sync(
     Ok(prepared)
 }
 
+/// Validates and normalizes incoming attachment payloads into `(filename, data:<mime>;base64,<b64>)`
+/// tuples without writing anything to disk (used by ephemeral endpoints such as Prompter Mode).
+pub fn prepare_ephemeral_media_data_urls(
+    incoming: &[SendMessageImageRequest],
+) -> Result<Vec<(String, String)>, AppError> {
+    if incoming.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::with_capacity(incoming.len());
+    let mut total_bytes: usize = 0;
+
+    for (idx, item) in incoming.iter().enumerate() {
+        let (mime_type, ext) = normalize_image_mime(&item.mime_type)?;
+        let bytes = decode_image_base64(&item.data_base64, idx)?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_TOTAL_ATTACHMENTS_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "Total attachment size exceeds {MAX_TOTAL_ATTACHMENTS_BYTES}-byte limit"
+            )));
+        }
+        let filename = sanitize_filename(&item.filename, ext, idx);
+        let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let data_url = format!("data:{mime_type};base64,{clean_b64}");
+        out.push((filename, data_url));
+    }
+
+    Ok(out)
+}
+
 /// Parses a `data:image/<png|jpeg|jpg|webp|gif>;base64,<b64>` data URL into a `PreparedImage`.
 pub fn prepare_data_url_image(
     chat_id: &str,

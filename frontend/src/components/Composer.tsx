@@ -118,6 +118,7 @@ export interface ComposerProps {
   useBrowserMic?: boolean;
   prompterEnabled?: boolean;
   prompterHasMessages?: boolean;
+  prompterHasValidModel?: boolean;
   isPrompterGenerating?: boolean;
   onTogglePrompter?: () => void;
   onStopPrompter?: () => void;
@@ -295,6 +296,7 @@ export const Composer = memo(
       useBrowserMic = false,
       prompterEnabled = false,
       prompterHasMessages = false,
+      prompterHasValidModel,
       isPrompterGenerating = false,
       onTogglePrompter,
       onStopPrompter,
@@ -378,6 +380,9 @@ export const Composer = memo(
       [providers, selectedProviderId],
     );
     const hasValidModel = selectedProvider !== null && selectedModel.trim().length > 0;
+    const effectiveHasValidModel = prompterEnabled
+      ? (prompterHasValidModel ?? hasValidModel)
+      : hasValidModel;
     const micStateRef = useRef<VoicePhase>(micState);
     micStateRef.current = micState;
     const voiceTargetMetaRef = useRef({
@@ -391,7 +396,8 @@ export const Composer = memo(
       selectedModel,
       selectedReasoning,
       selectedAccessMode,
-      hasValidModel,
+      hasValidModel: effectiveHasValidModel,
+      prompterEnabled: Boolean(prompterEnabled),
     });
     voiceTargetMetaRef.current = {
       draftKey,
@@ -404,7 +410,8 @@ export const Composer = memo(
       selectedModel,
       selectedReasoning,
       selectedAccessMode,
-      hasValidModel,
+      hasValidModel: effectiveHasValidModel,
+      prompterEnabled: Boolean(prompterEnabled),
     };
 
     const isComposingRef = useRef(false);
@@ -560,6 +567,7 @@ export const Composer = memo(
             project_id: meta.projectId,
           },
           hasValidModel: meta.hasValidModel,
+          prompterEnabled: meta.prompterEnabled,
           selection:
             selectionOverride !== undefined
               ? selectionOverride
@@ -862,11 +870,11 @@ export const Composer = memo(
     const hasVisualContent = hasComposerVisualContent(draft);
     const effectiveIsGenerating = prompterEnabled ? Boolean(isPrompterGenerating) : isGenerating;
     const hasSendableInput = prompterEnabled
-      ? hasSendableDraftContent(draft)
+      ? hasSendableDraftContent(draft) || (!prompterHasMessages && images.length > 0)
       : hasSendableDraftContent(draft) || images.length > 0;
     const canSend =
       (hasSendableInput || micState === 'recording' || micState === 'transcribing') &&
-      hasValidModel;
+      effectiveHasValidModel;
     const showStopButton = effectiveIsGenerating && !hasSendableInput && micState === 'idle';
 
     const handleTriggerSend = useCallback(() => {

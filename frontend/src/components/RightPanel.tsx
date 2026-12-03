@@ -32,6 +32,7 @@ import type {
   LiveStreamState,
   Message,
   OpenFileRequest,
+  PrompterModelConfig,
   Provider,
   QueuedSteerMessage,
   ReasoningLevel,
@@ -50,6 +51,10 @@ import {
   hasSendableDraftContent,
   segmentsToClipboardText,
 } from '../utils/segments';
+import {
+  extractNewPrompterImages,
+  resolveEffectivePrompterConfig,
+} from '../utils/prompter';
 import { harnessActions, useStoreSelector } from '../state/store';
 import { Composer, type ComposerHandle } from './Composer';
 import { PrompterPanel } from './PrompterPanel';
@@ -109,7 +114,7 @@ export interface RightPanelProps {
   onUpdateTask: (
     chatId: string,
     taskId: string,
-    patch: { content?: string; completed?: boolean },
+    patch: { content?: string; completed?: boolean; status?: 'pending' | 'in_progress' | 'completed' },
   ) => void;
   onDeleteTask: (chatId: string, taskId: string) => void;
   onClearCompletedTasks: (chatId: string) => void;
@@ -385,6 +390,7 @@ export const RightPanel = memo(function RightPanel({
     activeChatId ? s.pendingApprovalsByChat[activeChatId] : undefined,
   );
   const prompterEnabled = useStoreSelector((s) => s.prompterEnabled);
+  const prompterConfig = useStoreSelector((s) => s.prompterConfig);
   const sidePrompterSession = useStoreSelector((s) =>
     activeChatId ? s.prompterSessionsByKey[activeChatId] : undefined,
   );
@@ -573,6 +579,27 @@ export const RightPanel = memo(function RightPanel({
     };
   }, []);
 
+  const sidePrompterFallbackConfig = useMemo(() => {
+    const fallbackProvider = providers[0] ?? null;
+    const providerId = activeChatItem?.provider_id || fallbackProvider?.id || null;
+    const matchedProvider =
+      providers.find((p) => p.id === providerId) ?? fallbackProvider;
+    const model =
+      activeChatItem?.model || matchedProvider?.selected_models[0] || '';
+    const reasoning = activeChatItem?.reasoning || 'off';
+    return { providerId, model, reasoning };
+  }, [providers, activeChatItem]);
+
+  const effectiveSidePrompterConfig = useMemo(
+    () =>
+      resolveEffectivePrompterConfig(
+        providers,
+        prompterConfig,
+        sidePrompterFallbackConfig,
+      ),
+    [providers, prompterConfig, sidePrompterFallbackConfig],
+  );
+
   const latestSideRef = useRef({
     activeChatItem,
     sideChats,
@@ -581,6 +608,8 @@ export const RightPanel = memo(function RightPanel({
     draft,
     draftImages,
     prompterEnabled,
+    sidePrompterSession,
+    effectiveSidePrompterConfig,
     onOpenSettings,
     onFocusMainChat,
     onOpenSideChat,
@@ -605,6 +634,8 @@ export const RightPanel = memo(function RightPanel({
       draft,
       draftImages,
       prompterEnabled,
+      sidePrompterSession,
+      effectiveSidePrompterConfig,
       onOpenSettings,
       onFocusMainChat,
       onOpenSideChat,
@@ -772,10 +803,11 @@ export const RightPanel = memo(function RightPanel({
   const handleSideSend = useCallback((overrideSegments?: ComposerSegment[]) => {
     const {
       activeChatItem: currentItem,
-      providers: curProviders,
       draft: currentDraft,
       draftImages: currentDraftImages,
       prompterEnabled: isPrompterEnabled,
+      sidePrompterSession: curSidePrompterSession,
+      effectiveSidePrompterConfig: effSidePrompter,
       onOpenSettings: openSettings,
       onCreateSideChat: createSide,
       onDraftChange: changeDraft,
@@ -810,15 +842,13 @@ export const RightPanel = memo(function RightPanel({
 
     if (isPrompterEnabled) {
       const text = segmentsToClipboardText(contentSegments).trim();
-      if (!text) return;
+      const newImages = extractNewPrompterImages(
+        curSidePrompterSession?.messages ?? [],
+        currentDraftImages,
+      );
+      if (!text && newImages.length === 0) return;
       const chatKey = currentItem.id;
-      const fallbackProvider = curProviders[0] ?? null;
-      const providerId = currentItem.provider_id || fallbackProvider?.id || '';
-      const matchedProvider =
-        curProviders.find((p) => p.id === providerId) ?? fallbackProvider;
-      const model = currentItem.model || matchedProvider?.selected_models[0] || '';
-      const reasoning = currentItem.reasoning || 'off';
-      if (!providerId || !model) {
+      if (!effSidePrompter.hasValidModel) {
         harnessActions.setError('Configure a provider and model before using Prompter Mode.');
         openSettings();
         return;
@@ -827,10 +857,11 @@ export const RightPanel = memo(function RightPanel({
       void harnessActions.sendPrompterMessage({
         draftKey: chatKey,
         chatId: currentItem.id,
-        providerId,
-        model,
-        reasoning,
+        providerId: effSidePrompter.providerId,
+        model: effSidePrompter.model,
+        reasoning: effSidePrompter.reasoning,
         text,
+        images: currentDraftImages,
         attachmentNames: currentDraftImages.map((img) => img.filename).filter(Boolean),
       });
       return;
@@ -902,6 +933,13 @@ export const RightPanel = memo(function RightPanel({
       harnessActions.clearPrompterError(currentItem.id);
     }
   }, []);
+
+  const handleSideChangePrompterConfig = useCallback(
+    (config: PrompterModelConfig | null) => {
+      harnessActions.setPrompterConfig(config);
+    },
+    [],
+  );
 
   const handleSideRewind = useCallback((seq: number, toolCallId?: string) => {
     const { activeChatItem: currentItem, onRewindChat: rewind } = latestSideRef.current;
@@ -1585,6 +1623,7 @@ export const RightPanel = memo(function RightPanel({
               prompterHasMessages={Boolean(
                 sidePrompterSession && sidePrompterSession.messages.length > 0,
               )}
+              prompterHasValidModel={effectiveSidePrompterConfig.hasValidModel}
               isPrompterGenerating={Boolean(sidePrompterSession?.isGenerating)}
               onTogglePrompter={handleSideTogglePrompter}
               onStopPrompter={handleSideStopPrompter}
@@ -1592,6 +1631,11 @@ export const RightPanel = memo(function RightPanel({
                 prompterEnabled ? (
                   <PrompterPanel
                     session={sidePrompterSession}
+                    providers={providers}
+                    prompterConfig={prompterConfig}
+                    fallbackConfig={sidePrompterFallbackConfig}
+                    onChangeConfig={handleSideChangePrompterConfig}
+                    onOpenSettings={onOpenSettings}
                     onSendToChat={handleSideSendPrompterToChat}
                     onClear={handleSideClearPrompter}
                     onClose={handleSideClosePrompter}
