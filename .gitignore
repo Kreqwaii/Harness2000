@@ -22,9 +22,7 @@ harness2000.db*
 AppLogs.txt
 TestLogs.txt
 __pycache__/
-OldVer/backend/target/
-OldVer/frontend/node_modules/
-OldVer/frontend/dist/
+OldVer/
 config/
 /memory/
 /tools/*
